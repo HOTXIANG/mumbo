@@ -30,6 +30,7 @@ See [../../docs/architecture/neomumble-ui-migration.md](../../docs/architecture/
   - `MumboRootView.swift` — Adaptive stateless `MumboRootView` plus connected `MumboWorkspaceView` with NeoMumble macOS audio toolbar.
 - `Sources/MumboApp/`:
   - `MumboApp.swift` — Pure SwiftUI macOS 14+ / iOS 17+ executable entrypoint wired to `LiveKitVoiceTransport`.
+- `iOSApp/` — Xcode project for the installable iOS app (scheme `Mumbo`), with background voice and CallKit. See [iOS signing](../../docs/CLIENT_SIGNING_AND_RELEASE.md).
 - `scripts/run-macos-app.sh` — Builds, packages (with `NSMicrophoneUsageDescription`), ad-hoc signs, and launches `.build/Mumbo.app` on macOS.
 - `Tests/MumboCoreTests/` — Offline unit tests (zero LiveKit import).
 

@@ -218,7 +218,7 @@ func (s *Server) buildChannelACLResponse(ctx context.Context, channelID string, 
 		rolesMap, overridesMap, _, loadErr := s.loadPermissionState(ctx)
 		if loadErr == nil {
 			rbacSubj, _ := s.resolveRBACSubject(ctx, subject.Identity, subject.Roles, subject.IsAdmin)
-			summary = rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj)
+			summary = evaluateSubject(path, rolesMap, overridesMap, allACLs, rbacSubj, subject.IsAdmin || len(subject.Roles) > 0)
 		}
 	}
 
@@ -291,7 +291,7 @@ func (s *Server) evaluateChannelPermissions(ctx context.Context, channelID strin
 		return acl.EffectivePermissions{}, err
 	}
 	rbacSubj, _ := s.resolveRBACSubject(ctx, subject.Identity, subject.Roles, subject.IsAdmin)
-	return rbac.Evaluate(path, rolesMap, overridesMap, allACLs, rbacSubj), nil
+	return evaluateSubject(path, rolesMap, overridesMap, allACLs, rbacSubj, false), nil
 }
 
 func (s *Server) removeLiveParticipant(ctx context.Context, ch channel.Channel, identity, reason string) *aclSyncError {
@@ -472,7 +472,7 @@ func (s *Server) syncChannelACLs(ctx context.Context, rootID string) ([]string, 
 				}
 				continue
 			}
-			perms := rbac.Evaluate(path, rolesMap, overridesMap, allACLs, subj)
+			perms := evaluateSubject(path, rolesMap, overridesMap, allACLs, subj, false)
 			if pErrs := s.applyParticipantPermissions(ctx, ch, p, perms); len(pErrs) > 0 {
 				syncErrors = append(syncErrors, pErrs...)
 				continue

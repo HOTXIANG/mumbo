@@ -14,16 +14,17 @@ use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator,
 };
 use crate::{
-    zeroize_string, AudioProfile, AudioQoSStats, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus,
-    LoopbackMode, LoopbackTelemetry, ParticipantState, ScreenSharePublishConfig,
-    ServerLoopbackParams, VadConfig, VideoStageError, VoiceConnectionState, VoiceJoinParams,
-    VoiceMediaOptions,
+    sanitize_stream_room_error, zeroize_string, ActiveAecMode, AudioProfile, AudioQoSStats,
+    AudioRole, E2eeConfig, E2eeKeyInputMode, E2eeKeyStatus, LoopbackMode, LoopbackTelemetry,
+    ParticipantState, ScreenSharePublishConfig, ServerLoopbackParams, StreamRoomJoinParams,
+    VadConfig, VideoStageError, VoiceConnectionState, VoiceJoinParams, VoiceMediaOptions,
 };
 
 #[cfg(not(feature = "livekit"))]
 use crate::{
-    ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator, E2eeSessionController,
-    LoopbackController, MockVoiceTransport, VideoStageController, VoiceTransport,
+    stream_room_state_label, ChannelSwitchAck, ChannelSwitchInbox, ChannelSwitchValidator,
+    E2eeSessionController, LoopbackController, MockVoiceTransport, VideoStageController,
+    VoiceTransport,
 };
 
 #[cfg(feature = "livekit")]
@@ -80,7 +81,38 @@ struct FfiConnectRequest {
     #[serde(default)]
     display_name: String,
     #[serde(default)]
+    voice_node_id: Option<String>,
+    #[serde(default)]
+    voice_node_region: Option<String>,
+    #[serde(default)]
+    stream_node_id: Option<String>,
+    #[serde(default)]
+    stream_node_region: Option<String>,
+    #[serde(default)]
+    stream_split: bool,
+    #[serde(default)]
+    live_room_name: Option<String>,
+    #[serde(default)]
     options: Option<VoiceMediaOptions>,
+}
+
+#[derive(Deserialize)]
+struct FfiStreamConnectRequest {
+    url: String,
+    token: String,
+    #[serde(default)]
+    channel_id: String,
+    room_name: String,
+    #[serde(default)]
+    stream_node_id: Option<String>,
+    #[serde(default)]
+    stream_node_region: Option<String>,
+    #[serde(default)]
+    identity: String,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    role: Option<String>,
 }
 
 impl FfiConnectRequest {
@@ -97,6 +129,7 @@ impl FfiConnectRequest {
                 target_bitrate_bps: current.target_bitrate_bps,
                 hi_res_audio: current.hi_res_audio,
                 auto_gain_control: current.auto_gain_control,
+                audio_role: current.audio_role,
                 ..VoiceMediaOptions::default()
             }
         })
@@ -129,6 +162,8 @@ struct FfiStateSnapshot {
     target_bitrate_bps: u64,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    audio_role: AudioRole,
+    active_aec_mode: ActiveAecMode,
     e2ee: E2eeKeyStatus,
     room_name: Option<String>,
     channel_id: Option<String>,
@@ -249,6 +284,7 @@ impl VoiceSession {
         let loopback = self.loopback.snapshot(options.deafened);
         let local_input_monitor_level = self.transport.local_input_monitor_level();
         let local_input_monitor_dbfs = crate::local_meter_dbfs(local_input_monitor_level);
+        let role_status = self.transport.audio_role_status();
 
         FfiStateSnapshot {
             backend: self.backend,
@@ -276,6 +312,8 @@ impl VoiceSession {
                 .max_bitrate_bps,
             hi_res_audio: options.hi_res_audio,
             auto_gain_control: options.auto_gain_control,
+            audio_role: role_status.audio_role,
+            active_aec_mode: role_status.active_aec_mode,
             e2ee,
             room_name: self.active_room.clone(),
             channel_id: self.active_channel_id.clone(),
@@ -433,6 +471,12 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             room_name: req.room_name,
             identity: req.identity,
             display_name: req.display_name,
+            voice_node_id: req.voice_node_id,
+            voice_node_region: req.voice_node_region,
+            stream_node_id: req.stream_node_id,
+            stream_node_region: req.stream_node_region,
+            stream_split: req.stream_split,
+            live_room_name: req.live_room_name,
         };
 
         #[cfg(not(feature = "livekit"))]
@@ -1130,7 +1174,12 @@ pub unsafe extern "C" fn mumbo_voice_live_tracks_json(
         #[cfg(not(feature = "livekit"))]
         let json = {
             let deafened = session.transport.media_options().deafened;
-            match session.video_stage.snapshot_json(deafened) {
+            let stream_status = session.transport.stream_room_status();
+            let mut snapshot = session.video_stage.snapshot(deafened);
+            snapshot.stream_split = stream_status.stream_split;
+            snapshot.stream_node_id = stream_status.stream_node_id;
+            snapshot.stream_room_state = stream_room_state_label(&stream_status.state).to_string();
+            match serde_json::to_string(&snapshot) {
                 Ok(s) => s,
                 Err(_) => return ptr::null_mut(),
             }
@@ -1406,6 +1455,21 @@ pub unsafe extern "C" fn mumbo_voice_set_screen_share_enabled(
                     Some(msg.clone()),
                 );
                 Err(VideoStageError::InvalidArg(msg))
+            } else if session.transport.is_stream_split()
+                && !matches!(
+                    session.transport.stream_room_status().state,
+                    VoiceConnectionState::Connected
+                )
+            {
+                let msg = "cannot start screen share in split mode without connected stream room"
+                    .to_string();
+                session.video_stage.set_local_screen_share_state(
+                    false,
+                    preset,
+                    None,
+                    Some(msg.clone()),
+                );
+                Err(VideoStageError::Transport(msg))
             } else if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
                 let msg = "cannot start screen share while disconnected".to_string();
                 session.video_stage.set_local_screen_share_state(
@@ -1441,9 +1505,166 @@ pub unsafe extern "C" fn mumbo_voice_set_screen_share_enabled(
     result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
 }
 
+/// Connects an independent secondary Live-Stream room using a UTF-8 JSON
+/// payload matching `StreamRoomJoinParams` (`url`, `token`, `room_name`, plus
+/// optional `channel_id`, `stream_node_id`, `stream_node_region`, `identity`,
+/// `display_name`, `role`). Scrubs `token` on every exit path and preserves
+/// the active primary voice session if connecting fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `token_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_connect_stream_room(
+    handle: *mut MumboVoiceHandle,
+    token_json: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || token_json.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `token_json` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(token_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        let mut req: FfiStreamConnectRequest = match serde_json::from_str(raw) {
+            Ok(req) => req,
+            Err(err) => {
+                session.last_error = Some(sanitize_stream_room_error(&err.to_string()));
+                return MUMBO_VOICE_ERR_JSON;
+            }
+        };
+        let token = std::mem::take(&mut req.token);
+        let params = StreamRoomJoinParams {
+            url: req.url,
+            token,
+            channel_id: req.channel_id,
+            room_name: req.room_name,
+            stream_node_id: req.stream_node_id,
+            stream_node_region: req.stream_node_region,
+            identity: req.identity,
+            display_name: req.display_name,
+            role: req.role,
+        };
+        match session.transport.connect_stream_room(params) {
+            Ok(()) => {
+                #[cfg(not(feature = "livekit"))]
+                {
+                    let status = session.transport.stream_room_status();
+                    session.video_stage.set_stream_room_metadata(
+                        status.stream_split,
+                        status.stream_node_id,
+                        stream_room_state_label(&status.state).to_string(),
+                    );
+                }
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                let sanitized = sanitize_stream_room_error(&err.to_string());
+                #[cfg(not(feature = "livekit"))]
+                {
+                    let status = session.transport.stream_room_status();
+                    session.video_stage.set_stream_room_metadata(
+                        status.stream_split,
+                        status.stream_node_id,
+                        stream_room_state_label(&status.state).to_string(),
+                    );
+                }
+                session.last_error = Some(sanitized);
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Disconnects the secondary Live-Stream room without disturbing the active
+/// primary voice session. Idempotent when already disconnected.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_disconnect_stream_room(handle: *mut MumboVoiceHandle) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        match session.transport.disconnect_stream_room() {
+            Ok(()) => {
+                #[cfg(not(feature = "livekit"))]
+                {
+                    let status = session.transport.stream_room_status();
+                    session.video_stage.set_stream_room_metadata(
+                        status.stream_split,
+                        status.stream_node_id,
+                        stream_room_state_label(&status.state).to_string(),
+                    );
+                }
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(sanitize_stream_room_error(&err.to_string()));
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot
+/// matching `StreamRoomStatusSnapshot`. Never contains JWTs, stream keys, or
+/// URL query strings.
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+/// Returns NULL if `handle` is NULL or serialization fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_stream_room_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let mut status = session.transport.stream_room_status();
+        status.last_error = status.last_error.map(|e| sanitize_stream_room_error(&e));
+        let Ok(json) = serde_json::to_string(&status) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 /// Frees a string returned by [`mumbo_voice_state_json`], [`mumbo_voice_qos_json`],
+/// [`mumbo_voice_noise_suppression_status_json`],
+/// [`mumbo_voice_audio_role_status_json`],
 /// [`mumbo_voice_list_audio_devices_json`], [`mumbo_voice_poll_channel_switch_json`],
-/// [`mumbo_voice_switch_status_json`], [`mumbo_voice_live_tracks_json`], or
+/// [`mumbo_voice_switch_status_json`], [`mumbo_voice_live_tracks_json`],
+/// [`mumbo_voice_stream_room_status_json`], or
 /// `out_ack_json` from [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
 ///
 /// # Safety
@@ -1831,6 +2052,147 @@ pub unsafe extern "C" fn mumbo_voice_qos_json(handle: *mut MumboVoiceHandle) -> 
     result.unwrap_or(ptr::null_mut())
 }
 
+/// Turns microphone noise suppression on or off, now and for later sessions on
+/// this handle. Returns `0` on success.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_noise_suppression(
+    handle: *mut MumboVoiceHandle,
+    enabled: bool,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        session.transport.set_noise_suppression_enabled(enabled);
+        MUMBO_VOICE_OK
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated JSON object describing which noise suppressor is
+/// processing microphone audio right now:
+/// `{ active_backend, bypass_reason, rtf_ema, frames_processed, sample_rate_hz }`.
+/// `active_backend` is `rnnoise`, `webrtc` or `none`.
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_noise_suppression_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Ok(json) = serde_json::to_string(&session.transport.noise_suppression_status()) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Sets the desktop audio session role (`"non_ducking_media"` or
+/// `"system_call_mode"`) on `handle`. Returns `MUMBO_VOICE_OK` (0) on success,
+/// `MUMBO_VOICE_ERR_NULL` (-1) on NULL handle or `role_name`,
+/// `MUMBO_VOICE_ERR_UTF8` (-2) on invalid UTF-8,
+/// `MUMBO_VOICE_ERR_INVALID_ARG` (-6) on unsupported role names, or
+/// `MUMBO_VOICE_ERR_TRANSPORT` / `MUMBO_VOICE_ERR_INTERNAL` on failure.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `role_name` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_set_audio_role(
+    handle: *mut MumboVoiceHandle,
+    role_name: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || role_name.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `role_name` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(role_name) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        let role = match AudioRole::parse(raw) {
+            Ok(r) => r,
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                return MUMBO_VOICE_ERR_INVALID_ARG;
+            }
+        };
+        match session.transport.set_audio_role(role) {
+            Ok(()) => {
+                session.last_error = None;
+                MUMBO_VOICE_OK
+            }
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot of
+/// `AudioRoleStatus` containing only enum, boolean, and static mechanism fields
+/// (never full environment variables, OS user paths, device IDs, or tokens).
+/// Caller must free the returned pointer with [`mumbo_voice_free_string`].
+/// Returns NULL if `handle` is NULL or serialization fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_audio_role_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let Ok(json) = serde_json::to_string(&session.transport.audio_role_status()) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
 /// Validates an inbound `mumbo.channel.switch` RPC payload using `#219`'s
 /// `ChannelSwitchValidator`, enqueuing accepted commands for
 /// [`mumbo_voice_poll_channel_switch_json`].
@@ -2179,6 +2541,12 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
             room_name: req.room_name,
             identity: req.identity,
             display_name: req.display_name,
+            voice_node_id: req.voice_node_id,
+            voice_node_region: req.voice_node_region,
+            stream_node_id: req.stream_node_id,
+            stream_node_region: req.stream_node_region,
+            stream_split: req.stream_split,
+            live_room_name: req.live_room_name,
         };
 
         match session
@@ -4248,6 +4616,123 @@ mod tests {
     }
 
     #[test]
+    fn ffi_noise_suppression_null_safety_and_status() {
+        unsafe {
+            assert_eq!(
+                mumbo_voice_set_noise_suppression(ptr::null_mut(), true),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_noise_suppression_status_json(ptr::null_mut()).is_null());
+
+            let handle = mumbo_voice_create();
+            for (enabled, reason) in [(true, "not_capturing"), (false, "disabled")] {
+                assert_eq!(
+                    mumbo_voice_set_noise_suppression(handle, enabled),
+                    MUMBO_VOICE_OK
+                );
+                let json = mumbo_voice_noise_suppression_status_json(handle);
+                assert!(!json.is_null());
+                let status: serde_json::Value =
+                    serde_json::from_str(CStr::from_ptr(json).to_str().unwrap()).unwrap();
+                mumbo_voice_free_string(json);
+                assert_eq!(status["active_backend"], "none");
+                assert_eq!(status["bypass_reason"], reason);
+                assert_eq!(status["frames_processed"], 0);
+                assert_eq!(status["sample_rate_hz"], 0);
+            }
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_audio_role_roundtrip_validation_redaction_and_carryover() {
+        unsafe {
+            assert_eq!(
+                mumbo_voice_set_audio_role(ptr::null_mut(), c"non_ducking_media".as_ptr()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+            assert_eq!(
+                mumbo_voice_set_audio_role(handle, ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_audio_role_status_json(ptr::null_mut()).is_null());
+
+            // Default state JSON includes additive `audio_role` and `active_aec_mode`.
+            let initial_state = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(initial_state["audio_role"], "non_ducking_media");
+            assert_eq!(initial_state["active_aec_mode"], "none");
+
+            // Invalid role names are rejected cleanly.
+            for bad in ["", "phone", "unknown_role"] {
+                let c_bad = CString::new(bad).unwrap();
+                assert_eq!(
+                    mumbo_voice_set_audio_role(handle, c_bad.as_ptr()),
+                    MUMBO_VOICE_ERR_INVALID_ARG
+                );
+            }
+
+            // Valid round-trip updates both state JSON and audio_role_status_json.
+            let sys_role = CString::new("system_call_mode").unwrap();
+            assert_eq!(
+                mumbo_voice_set_audio_role(handle, sys_role.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let status_ptr = mumbo_voice_audio_role_status_json(handle);
+            assert!(!status_ptr.is_null());
+            let raw_status = CStr::from_ptr(status_ptr).to_str().unwrap().to_string();
+            mumbo_voice_free_string(status_ptr);
+            let status: serde_json::Value = serde_json::from_str(&raw_status).unwrap();
+            let obj = status.as_object().expect("status must be JSON object");
+            assert_eq!(obj.len(), 6, "status schema must contain strictly 6 fields");
+            assert_eq!(status["audio_role"], "system_call_mode");
+            assert_eq!(status["applied_mechanism"], "system_call_mode");
+            assert!(status["linux_pre_adm_env_applied"].is_boolean());
+            assert!(status["windows_endpoint_pinned"].is_boolean());
+            assert_eq!(status["active_aec_mode"], "none");
+            assert!(status["effective_echo_cancellation"].is_boolean());
+
+            // Redaction: status JSON must never leak env vars, paths, or tokens.
+            for forbidden in ["HOME", "PATH", "/Users/", "/home/", "token", "secret"] {
+                assert!(
+                    !raw_status.contains(forbidden),
+                    "status JSON leaked unexpected substring {forbidden}: {raw_status}"
+                );
+            }
+
+            // FfiConnectRequest preserves `audio_role` when `options` is omitted.
+            let join_json = serde_json::json!({
+                "url": "ws://127.0.0.1:7880",
+                "token": "join-tok-redacted",
+                "channel_id": "general",
+                "room_name": "mumbo-general",
+                "identity": "alice",
+                "display_name": "Alice"
+            })
+            .to_string();
+            let mut request: FfiConnectRequest = serde_json::from_str(&join_json).unwrap();
+            let carried = request.take_media_options(&(*handle).session.lock().unwrap().transport);
+            assert_eq!(carried.audio_role, AudioRole::SystemCallMode);
+
+            let state_after = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(state_after["audio_role"], "system_call_mode");
+
+            let non_ducking = CString::new("non_ducking_media").unwrap();
+            assert_eq!(
+                mumbo_voice_set_audio_role(handle, non_ducking.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(
+                read_and_free(mumbo_voice_state_json(handle))["audio_role"],
+                "non_ducking_media"
+            );
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
     fn ffi_bvc_voiceprint_null_safety_and_round_trip() {
         let dir = std::env::temp_dir().join(format!(
             "mumbo_ffi_bvc_roundtrip_sentinel_{}",
@@ -4908,6 +5393,250 @@ mod tests {
                 mumbo_voice_free_string(err_snap_ptr);
                 assert!(!err_snap_str.contains("eyJhbGci"));
                 assert!(!err_snap_str.contains("voice.example.com"));
+            }
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_stream_room_null_safety_redaction_and_split_lifecycle() {
+        unsafe {
+            assert_eq!(
+                mumbo_voice_connect_stream_room(ptr::null_mut(), ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_disconnect_stream_room(ptr::null_mut()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_stream_room_status_json(ptr::null_mut()).is_null());
+
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+            assert_eq!(
+                mumbo_voice_connect_stream_room(handle, ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            let bad_utf8 = [0xff_u8, 0x00];
+            assert_eq!(
+                mumbo_voice_connect_stream_room(handle, bad_utf8.as_ptr().cast::<c_char>()),
+                MUMBO_VOICE_ERR_UTF8
+            );
+            let bad_json =
+                CString::new(r#"{"url":"wss://node-b?token=eyJhbGciOiJIUzI1NiJ9.bad.sig""#)
+                    .unwrap();
+            assert_eq!(
+                mumbo_voice_connect_stream_room(handle, bad_json.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+            let state_after_bad_json = read_and_free(mumbo_voice_state_json(handle));
+            let err_str = state_after_bad_json["last_error"].as_str().unwrap_or("");
+            assert!(!err_str.contains("eyJhbGci"));
+            assert!(!err_str.contains("token="));
+
+            // Invalid scheme rejected on both mock and livekit builds without leaking secrets.
+            let bad_url = CString::new(
+                r#"{"url":"https://node-b.example.com:7880?access_token=secret-q","token":"eyJhbGciOiJIUzI1NiJ9.tok.sig","room_name":"mumbo-live-1","stream_node_id":"node-b"}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect_stream_room(handle, bad_url.as_ptr()),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            let failed_status_ptr = mumbo_voice_stream_room_status_json(handle);
+            let failed_status_raw = CStr::from_ptr(failed_status_ptr)
+                .to_str()
+                .unwrap()
+                .to_owned();
+            mumbo_voice_free_string(failed_status_ptr);
+            assert!(!failed_status_raw.contains("eyJhbGci"));
+            assert!(!failed_status_raw.contains("secret-q"));
+            assert!(!failed_status_raw.contains("node-b.example.com"));
+
+            // Backward-compatible legacy FfiConnectRequest deserialization.
+            let legacy: FfiConnectRequest = serde_json::from_str(
+                r#"{"url":"wss://node-a.example.com:7880","token":"tok","room_name":"mumbo-1"}"#,
+            )
+            .unwrap();
+            assert!(!legacy.stream_split);
+            assert_eq!(legacy.voice_node_id, None);
+            assert_eq!(legacy.stream_node_id, None);
+            assert_eq!(legacy.live_room_name, None);
+
+            #[cfg(not(feature = "livekit"))]
+            {
+                let primary_split = CString::new(
+                    serde_json::json!({
+                        "url": "wss://node-a.example.com:7880",
+                        "token": "eyJhbGciOiJIUzI1NiJ9.primary.sig",
+                        "channel_id": "ch-1",
+                        "room_name": "mumbo-ch-1",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "voice_node_id": "node-a",
+                        "voice_node_region": "us-east",
+                        "stream_node_id": "node-b",
+                        "stream_node_region": "eu-west",
+                        "stream_split": true,
+                        "live_room_name": "mumbo-live-ch-1",
+                        "options": {
+                            "muted": false,
+                            "deafened": false,
+                            "echo_cancellation": true,
+                            "noise_suppression": true,
+                            "auto_gain_control": true,
+                            "e2ee_enabled": false,
+                            "e2ee_mode": "none",
+                            "allow_screen_share": true,
+                            "allow_video": true
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_connect(handle, primary_split.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+
+                // In split mode, screen share fails closed before stream_room connects.
+                assert_eq!(
+                    mumbo_voice_set_screen_share_enabled(handle, true, ptr::null()),
+                    MUMBO_VOICE_ERR_TRANSPORT
+                );
+
+                // Connect independent secondary stream room on Node B.
+                let stream_join = CString::new(
+                    serde_json::json!({
+                        "url": "wss://node-b.example.com:7880?access_token=never-leak",
+                        "token": "eyJhbGciOiJIUzI1NiJ9.streamb.sig",
+                        "channel_id": "ch-1",
+                        "room_name": "mumbo-live-ch-1",
+                        "stream_node_id": "node-b",
+                        "stream_node_region": "eu-west",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "role": "publisher"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_connect_stream_room(handle, stream_join.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+
+                let status_ptr = mumbo_voice_stream_room_status_json(handle);
+                let status_raw = CStr::from_ptr(status_ptr).to_str().unwrap().to_owned();
+                mumbo_voice_free_string(status_ptr);
+                assert!(!status_raw.contains("eyJhbGci"));
+                assert!(!status_raw.contains("never-leak"));
+                assert!(!status_raw.contains("streamb"));
+                let status: serde_json::Value = serde_json::from_str(&status_raw).unwrap();
+                assert_eq!(status["state"], "Connected");
+                assert_eq!(status["stream_split"], true);
+                assert_eq!(status["stream_node_id"], "node-b");
+                assert_eq!(status["stream_node_region"], "eu-west");
+                assert_eq!(status["room_name"], "mumbo-live-ch-1");
+                assert!(status["last_error"].is_null());
+
+                let tracks = read_and_free(mumbo_voice_live_tracks_json(handle));
+                assert_eq!(tracks["stream_split"], true);
+                assert_eq!(tracks["stream_node_id"], "node-b");
+                assert_eq!(tracks["stream_room_state"], "connected");
+
+                // Primary Node A session remains intact and audio_role/NS APIs keep working.
+                let state = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(state["state"], "Connected");
+                assert_eq!(state["room_name"], "mumbo-ch-1");
+                assert_eq!(state["audio_role"], "non_ducking_media");
+                let ns = read_and_free(mumbo_voice_noise_suppression_status_json(handle));
+                assert!(ns["active_backend"].is_string());
+
+                // Disconnecting secondary stream room leaves Node A connected.
+                assert_eq!(mumbo_voice_disconnect_stream_room(handle), MUMBO_VOICE_OK);
+                let state_after = read_and_free(mumbo_voice_state_json(handle));
+                assert_eq!(state_after["state"], "Connected");
+                let status_after = read_and_free(mumbo_voice_stream_room_status_json(handle));
+                assert_eq!(status_after["state"], "Disconnected");
+                assert!(status_after["stream_node_id"].is_null());
+                assert!(status_after["room_name"].is_null());
+
+                // Reconnect stream_room and verify cross-node warm switch tears it down.
+                assert_eq!(
+                    mumbo_voice_connect_stream_room(handle, stream_join.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let target_ch = CString::new("ch-2").unwrap();
+                let target_room = CString::new("mumbo-ch-2").unwrap();
+                let target_url = CString::new("wss://node-c.example.com:7880").unwrap();
+                let gen = mumbo_voice_switch_begin(
+                    handle,
+                    target_ch.as_ptr(),
+                    target_room.as_ptr(),
+                    target_url.as_ptr(),
+                );
+                assert!(gen >= 1);
+                let switch_payload = CString::new(
+                    serde_json::json!({
+                        "url": "wss://node-c.example.com:7880",
+                        "token": "eyJhbGciOiJIUzI1NiJ9.nodec.sig",
+                        "channel_id": "ch-2",
+                        "room_name": "mumbo-ch-2",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "voice_node_id": "node-c",
+                        "stream_node_id": "node-b",
+                        "stream_split": true,
+                        "live_room_name": "mumbo-live-ch-1"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_switch_connect(handle, gen, switch_payload.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let post_switch = read_and_free(mumbo_voice_stream_room_status_json(handle));
+                assert_eq!(post_switch["state"], "Disconnected");
+                assert!(post_switch["stream_node_id"].is_null());
+
+                // Same-origin primary switch changing stream_node_id also tears down stream_room.
+                assert_eq!(
+                    mumbo_voice_connect_stream_room(handle, stream_join.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let same_url = CString::new("wss://node-c.example.com:7880").unwrap();
+                let gen2 = mumbo_voice_switch_begin(
+                    handle,
+                    target_ch.as_ptr(),
+                    target_room.as_ptr(),
+                    same_url.as_ptr(),
+                );
+                let same_origin_new_stream = CString::new(
+                    serde_json::json!({
+                        "url": "wss://node-c.example.com:7880",
+                        "token": "eyJhbGciOiJIUzI1NiJ9.nodec2.sig",
+                        "channel_id": "ch-2",
+                        "room_name": "mumbo-ch-2",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "voice_node_id": "node-c",
+                        "stream_node_id": "node-d",
+                        "stream_split": true,
+                        "live_room_name": "mumbo-live-ch-2"
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_switch_connect(handle, gen2, same_origin_new_stream.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+                let post_same_origin = read_and_free(mumbo_voice_stream_room_status_json(handle));
+                assert_eq!(post_same_origin["state"], "Disconnected");
+                assert!(post_same_origin["stream_node_id"].is_null());
             }
 
             mumbo_voice_destroy(handle);

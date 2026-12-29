@@ -50,6 +50,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -117,8 +118,11 @@ fun GoLiveSheet(
     splitNodeBadgeLabel: String? = null,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedTransparency = LocalReducedTransparency.current
     val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
+        sheetState.targetValue == SheetValue.Expanded
 
     var whipTitle by remember { mutableStateOf("") }
     var whipPreset by remember { mutableStateOf(LiveStreamPreset.BYPASS) }
@@ -149,8 +153,14 @@ fun GoLiveSheet(
     ModalBottomSheet(
         onDismissRequest = requestClose,
         sheetState = sheetState,
-        containerColor = palette.secondaryBackground,
+        shape = mochiSheetShape(),
+        containerColor = mochiSheetContainerColor(
+            palette = palette,
+            isExpanded = isExpanded,
+            reducedTransparency = reducedTransparency,
+        ),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         Column(
             modifier = Modifier

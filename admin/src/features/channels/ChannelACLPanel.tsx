@@ -21,6 +21,7 @@ const ALL_PERMISSIONS: ReadonlyArray<ACLPermission> = [
   "screen_share_audio",
   "camera",
   "write_acl",
+  "manage_messages",
   "create_invite",
 ];
 

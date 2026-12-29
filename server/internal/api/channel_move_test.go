@@ -92,7 +92,7 @@ func newChannelMoveTestEnv(t *testing.T, extraOpts ...Option) *channelMoveTestEn
 
 	tracker := presence.NewTracker()
 	tracker.ApplyWebhookEvent("participant_joined", "mumbo-root", "alice", "Alice Display")
-	tracker.ApplyWebhookEvent("participant_joined", "mumbo-root", "mod", "Mod Display")
+	tracker.ApplyWebhookEvent("participant_joined", "mumbo-root", "usr_mod", "Mod Display")
 
 	env := &channelMoveTestEnv{
 		t:          t,
@@ -115,7 +115,7 @@ func newChannelMoveTestEnv(t *testing.T, extraOpts ...Option) *channelMoveTestEn
 
 	ctx := context.Background()
 	if _, err := env.userStore.Create(ctx, users.CreateInput{
-		Identity:    "mod",
+		Identity:    "usr_mod",
 		DisplayName: "Mod Display",
 		Roles:       []string{rbac.RoleModerator},
 	}); err != nil {
@@ -222,9 +222,9 @@ func assertMoveNoSecretLeak(t *testing.T, env *channelMoveTestEnv, rec *httptest
 
 func TestChannelMoveAuthAndValidation(t *testing.T) {
 	env := newChannelMoveTestEnv(t)
-	modToken := env.mintToken("mod", "mumbo-lobby")
+	modToken := env.mintToken("usr_mod", "mumbo-lobby")
 	aliceToken := env.mintToken("alice", "mumbo-root")
-	loopbackToken := env.mintToken("mod", livekit.LoopbackRoomPrefix+"sess-1")
+	loopbackToken := env.mintToken("usr_mod", livekit.LoopbackRoomPrefix+"sess-1")
 
 	// Missing token -> 401 unauthorized.
 	rec := env.doMove("/api/v1/channels/root/participants/alice/move", "", map[string]any{"target_channel_id": env.teamCh.ID}, nil)
@@ -243,7 +243,7 @@ func TestChannelMoveAuthAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewMinter short: %v", err)
 	}
-	expiredRes, err := shortMinter.MintJoinToken(livekit.TokenRequest{Identity: "mod", RoomName: "mumbo-root"})
+	expiredRes, err := shortMinter.MintJoinToken(livekit.TokenRequest{Identity: "usr_mod", RoomName: "mumbo-root"})
 	if err != nil {
 		t.Fatalf("mint expired: %v", err)
 	}
@@ -262,7 +262,7 @@ func TestChannelMoveAuthAndValidation(t *testing.T) {
 	// Identity spoofing via header/query is ignored (alice lacks move -> 403 move_permission_denied).
 	rec = env.doMove("/api/v1/channels/root/participants/mod/move?identity=mod&sender_identity=mod", aliceToken, map[string]any{
 		"target_channel_id": env.teamCh.ID,
-	}, map[string]string{"X-Mumbo-Identity": "mod"})
+	}, map[string]string{"X-Mumbo-Identity": "usr_mod"})
 	if rec.Code != http.StatusForbidden || decodeErrorCode(t, rec) != "move_permission_denied" {
 		t.Fatalf("spoofed header/query: want 403 move_permission_denied, got %d (%s)", rec.Code, rec.Body.String())
 	}
@@ -314,14 +314,14 @@ func TestChannelMoveAuthAndValidation(t *testing.T) {
 func TestChannelMoveACLPolicyPasswordAndCapacity(t *testing.T) {
 	env := newChannelMoveTestEnv(t)
 	ctx := context.Background()
-	modToken := env.mintToken("mod", "mumbo-lobby")
+	modToken := env.mintToken("usr_mod", "mumbo-lobby")
 
 	// Missing move ACL on source channel (deny mod on root only; allow on teamCh).
 	if _, err := env.aclStore.Put(ctx, acl.PutInput{
 		ChannelID:        channel.RootChannelID,
 		InheritParentACL: true,
 		Rules: []acl.Rule{
-			{ID: "deny-src", TargetType: acl.TargetIdentity, Target: "mod", InheritToChildren: false, Deny: []acl.Permission{acl.PermMove}},
+			{ID: "deny-src", TargetType: acl.TargetIdentity, Target: "usr_mod", InheritToChildren: false, Deny: []acl.Permission{acl.PermMove}},
 		},
 	}); err != nil {
 		t.Fatalf("put source acl: %v", err)
@@ -344,7 +344,7 @@ func TestChannelMoveACLPolicyPasswordAndCapacity(t *testing.T) {
 		ChannelID:        env.teamCh.ID,
 		InheritParentACL: true,
 		Rules: []acl.Rule{
-			{ID: "deny-tgt", TargetType: acl.TargetIdentity, Target: "mod", Deny: []acl.Permission{acl.PermMove}},
+			{ID: "deny-tgt", TargetType: acl.TargetIdentity, Target: "usr_mod", Deny: []acl.Permission{acl.PermMove}},
 		},
 	}); err != nil {
 		t.Fatalf("put target acl: %v", err)
@@ -429,7 +429,7 @@ func TestChannelMoveACLPolicyPasswordAndCapacity(t *testing.T) {
 	}
 
 	// Caller deactivated -> 403 user_deactivated.
-	modUser, err := env.userStore.GetByIdentity(ctx, "mod")
+	modUser, err := env.userStore.GetByIdentity(ctx, "usr_mod")
 	if err != nil {
 		t.Fatalf("get mod: %v", err)
 	}
@@ -443,7 +443,7 @@ func TestChannelMoveACLPolicyPasswordAndCapacity(t *testing.T) {
 
 	// Banned caller -> 403 banned.
 	if _, err := env.policy.CreateBan(ctx, policy.CreateBanInput{
-		Identity:  "mod",
+		Identity:  "usr_mod",
 		Reason:    "suspended",
 		CreatedBy: "admin",
 	}); err != nil {
@@ -458,7 +458,7 @@ func TestChannelMoveACLPolicyPasswordAndCapacity(t *testing.T) {
 func TestChannelMoveSFUSuccessPresenceMetricAndAudit(t *testing.T) {
 	env := newChannelMoveTestEnv(t)
 	// Caller is stationed in a different room (mumbo-lobby) and tries spoofing X-Mumbo-Identity.
-	modToken := env.mintToken("mod", "mumbo-lobby")
+	modToken := env.mintToken("usr_mod", "mumbo-lobby")
 
 	rec := env.doMove("/api/v1/channels/root/participants/alice/move?identity=spoofed", modToken, map[string]any{
 		"target_channel_id": env.teamCh.ID,
@@ -493,7 +493,7 @@ func TestChannelMoveSFUSuccessPresenceMetricAndAudit(t *testing.T) {
 		t.Fatalf("expected 1 audit entry, got %d", len(env.audits))
 	}
 	entry := env.audits[0]
-	if entry.Action != "participant_moved" || entry.Actor != "mod" || entry.ActorRole != "acl_move" {
+	if entry.Action != "participant_moved" || entry.Actor != "usr_mod" || entry.ActorRole != "acl_move" {
 		t.Fatalf("unexpected audit actor fields: %+v", entry)
 	}
 	if entry.TargetType != "participant" || entry.TargetID != "alice" || entry.RoomName != "mumbo-root" {
@@ -507,7 +507,7 @@ func TestChannelMoveSFUSuccessPresenceMetricAndAudit(t *testing.T) {
 func TestChannelMoveRPCSwitchFallbackACLGrantsModerationAndErrors(t *testing.T) {
 	env := newChannelMoveTestEnv(t)
 	ctx := context.Background()
-	modToken := env.mintToken("mod", "mumbo-lobby")
+	modToken := env.mintToken("usr_mod", "mumbo-lobby")
 
 	// Restrict alice on target channel: deny speak, text_message, camera; allow screen_share.
 	if _, err := env.aclStore.Put(ctx, acl.PutInput{
@@ -596,7 +596,7 @@ func TestChannelMoveRPCSwitchFallbackACLGrantsModerationAndErrors(t *testing.T) 
 	env.auditMu.Lock()
 	lastAudit := env.audits[len(env.audits)-1]
 	env.auditMu.Unlock()
-	if lastAudit.Actor != "mod" || lastAudit.ActorRole != "acl_move" || lastAudit.Metadata["move_mode"] != livekit.MoveModeRPCSwitch || lastAudit.Metadata["request_id"] != resp.RequestID {
+	if lastAudit.Actor != "usr_mod" || lastAudit.ActorRole != "acl_move" || lastAudit.Metadata["move_mode"] != livekit.MoveModeRPCSwitch || lastAudit.Metadata["request_id"] != resp.RequestID {
 		t.Fatalf("unexpected rpc_switch audit entry: %+v", lastAudit)
 	}
 
@@ -639,7 +639,7 @@ func TestChannelMoveRPCSwitchFallbackACLGrantsModerationAndErrors(t *testing.T) 
 func TestChannelMoveRateLimitAndUnavailableRooms(t *testing.T) {
 	now := time.Date(2026, 12, 25, 20, 0, 0, 0, time.UTC)
 	env := newChannelMoveTestEnv(t, WithChannelMoveRateLimiter(2, func() time.Time { return now }))
-	modToken := env.mintToken("mod", "mumbo-lobby")
+	modToken := env.mintToken("usr_mod", "mumbo-lobby")
 
 	for i := 0; i < 2; i++ {
 		rec := env.doMove("/api/v1/channels/root/participants/alice/move", modToken, map[string]any{"target_channel_id": env.teamCh.ID}, nil)
@@ -654,7 +654,7 @@ func TestChannelMoveRateLimitAndUnavailableRooms(t *testing.T) {
 
 	// Nil room manager -> 503 livekit_unavailable.
 	envNoRooms := newChannelMoveTestEnv(t, WithRoomManager(nil))
-	rec = envNoRooms.doMove("/api/v1/channels/root/participants/alice/move", envNoRooms.mintToken("mod", "mumbo-lobby"), map[string]any{"target_channel_id": envNoRooms.teamCh.ID}, nil)
+	rec = envNoRooms.doMove("/api/v1/channels/root/participants/alice/move", envNoRooms.mintToken("usr_mod", "mumbo-lobby"), map[string]any{"target_channel_id": envNoRooms.teamCh.ID}, nil)
 	if rec.Code != http.StatusServiceUnavailable || decodeErrorCode(t, rec) != "livekit_unavailable" {
 		t.Fatalf("nil rooms: want 503 livekit_unavailable, got %d (%s)", rec.Code, rec.Body.String())
 	}

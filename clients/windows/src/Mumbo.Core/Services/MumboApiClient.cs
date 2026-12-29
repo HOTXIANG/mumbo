@@ -15,22 +15,44 @@ namespace Mumbo.Core.Services;
 /// </summary>
 public sealed class MumboApiException : Exception
 {
-    public MumboApiException(HttpStatusCode statusCode, string code, string message)
+    public MumboApiException(
+        HttpStatusCode statusCode,
+        string code,
+        string message,
+        TimeSpan? retryAfter = null)
         : base($"Mumbo API error ({(int)statusCode} {code}): {message}")
     {
         StatusCode = statusCode;
         ErrorCode = code;
+        RetryAfter = retryAfter;
     }
 
     public HttpStatusCode StatusCode { get; }
 
     public string ErrorCode { get; }
 
+    /// <summary>Optional server-requested retry delay parsed from the HTTP <c>Retry-After</c> header.</summary>
+    public TimeSpan? RetryAfter { get; }
+
     public bool IsAttachmentExpired => StatusCode == HttpStatusCode.Gone;
 
     public bool IsVersionConflict =>
         StatusCode == HttpStatusCode.Conflict
         && string.Equals(ErrorCode, "version_conflict", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsStreamNotSplit =>
+        StatusCode == HttpStatusCode.Conflict
+        && string.Equals(ErrorCode, "stream_not_split", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsE2eeLiveSplitForbidden =>
+        StatusCode == HttpStatusCode.Conflict
+        && string.Equals(ErrorCode, "e2ee_live_split_forbidden", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsDirectMessageAccountRequired =>
+        StatusCode == HttpStatusCode.Forbidden
+        && string.Equals(ErrorCode, "account_required", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsNotFound => StatusCode == HttpStatusCode.NotFound;
 }
 
 /// <summary>
@@ -74,6 +96,83 @@ public sealed class MumboApiClient
         using HttpResponseMessage response = await _httpClient.GetAsync(
             BuildUri("healthz"), cancellationToken).ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<HealthResponse>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Lightweight unauthenticated RTT probe (<c>GET /healthz</c>) with <c>Cache-Control: no-cache, no-store</c>
+    /// and <c>Accept: application/json</c>. Never sends <c>Authorization</c>, cookies, or user identity,
+    /// and reuses the injected pooled <see cref="HttpClient"/>.
+    /// </summary>
+    public async Task<HealthResponse> ProbeHealthAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ServerLatencyBoard.TryNormalizeProbeBaseUrl(_baseUri.AbsoluteUri, out string? canonicalBaseUrl))
+        {
+            throw new InvalidOperationException(
+                "Health probe requires a valid http:// or https:// base URL without embedded credentials.");
+        }
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri($"{canonicalBaseUrl}/healthz"));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await ReadJsonOrThrowAsync<HealthResponse>(response, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Unauthenticated lightweight status probe (<c>GET /api/v1/status</c>) with <c>Cache-Control: no-cache, no-store</c>.
+    /// Never sends <c>Authorization</c>, cookies, or user identity.
+    /// Falls back to <c>GET /healthz</c> strictly on HTTP <c>404 Not Found</c>, preserving
+    /// <see cref="PublicStatusResponse.ActiveUsers"/> and <see cref="PublicStatusResponse.MaxUsers"/> as <see langword="null"/>.
+    /// </summary>
+    public async Task<PublicStatusResponse> GetPublicStatusAsync(CancellationToken cancellationToken = default)
+    {
+        if (!ServerLatencyBoard.TryNormalizeProbeBaseUrl(_baseUri.AbsoluteUri, out string? canonicalBaseUrl))
+        {
+            throw new InvalidOperationException(
+                "Status probe requires a valid http:// or https:// base URL without embedded credentials.");
+        }
+
+        Uri targetUri = new($"{canonicalBaseUrl}/api/v1/status");
+        using var request = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(request, cancellationToken)
+            .ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            using var healthRequest = new HttpRequestMessage(HttpMethod.Get, new Uri($"{canonicalBaseUrl}/healthz"));
+            healthRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+            healthRequest.Headers.CacheControl = new CacheControlHeaderValue { NoCache = true, NoStore = true };
+            using HttpResponseMessage healthResponse = await _httpClient.SendAsync(healthRequest, cancellationToken)
+                .ConfigureAwait(false);
+            HealthResponse health = await ReadJsonOrThrowAsync<HealthResponse>(healthResponse, cancellationToken)
+                .ConfigureAwait(false);
+            return new PublicStatusResponse(
+                Status: health.Status,
+                Version: string.Empty,
+                ChannelCount: 0,
+                AllowAnonymous: false,
+                ServerTime: string.Empty,
+                ActiveUsers: null,
+                MaxUsers: null,
+                ServerLoopbackEnabled: null);
+        }
+
+        if (response.StatusCode == HttpStatusCode.TooManyRequests)
+        {
+            throw await BuildApiExceptionAsync(response, cancellationToken).ConfigureAwait(false);
+        }
+
+        return await ReadJsonOrThrowAsync<PublicStatusResponse>(response, cancellationToken)
+            .ConfigureAwait(false);
     }
 
     public async Task<ServerInfo> GetServerInfoAsync(CancellationToken cancellationToken = default)
@@ -290,6 +389,87 @@ public sealed class MumboApiClient
         return await ReadJsonOrThrowAsync<Channel>(response, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Atomically updates a channel via <c>PATCH /api/v1/channels/{id}</c> (session bearer auth).
+    /// Empty string for <c>voice_node_id</c> or <c>stream_node_id</c> clears back to default routing.
+    /// </summary>
+    public async Task<Channel> UpdateChannelAsync(
+        string channelId,
+        UpdateChannelRequest request,
+        string? bearerToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Patch, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        string? rawToken = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            rawToken = ExtractBearerToken(bearerToken);
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<Channel>(response, cancellationToken, rawToken, request.Password)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Requests a scoped LiveKit join token for a split Live-Stream room via
+    /// <c>POST /api/v1/channels/{id}/live/token</c>. Authenticated with the active voice-room join JWT.
+    /// Always sets <c>Cache-Control: no-store</c> and strictly redacts JWTs on error paths.
+    /// </summary>
+    public async Task<LiveTokenResponse> RequestLiveJoinTokenAsync(
+        string channelId,
+        string bearerToken,
+        LiveStreamTokenRole role = LiveStreamTokenRole.Viewer,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedId = Uri.EscapeDataString(channelId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/live/token");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(new LiveTokenRequest(role.ToWireName()), options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return await ReadJsonOrThrowAsync<LiveTokenResponse>(response, cancellationToken, rawToken)
+                .ConfigureAwait(false);
+        }
+        catch (MumboApiException ex)
+        {
+            throw RedactApiExceptionJwt(ex, rawToken);
+        }
+    }
+
     public async Task DeleteChannelAsync(string channelId, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(channelId))
@@ -309,21 +489,25 @@ public sealed class MumboApiClient
     public async Task<JoinTokenResponse> RequestJoinTokenAsync(
         string channelId,
         JoinTokenRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? bearerToken = null)
     {
         (JoinTokenResponse token, _) = await RequestJoinTokenWithTimingAsync(
-            channelId, request, cancellationToken).ConfigureAwait(false);
+            channelId, request, cancellationToken, bearerToken).ConfigureAwait(false);
         return token;
     }
 
     /// <summary>
     /// Requests a channel join token and returns both the decoded payload and privacy-safe
     /// parsed <c>Server-Timing</c> durations (<c>acl</c>, <c>conflict</c>, <c>mint</c>).
+    /// When <paramref name="bearerToken"/> is supplied, sends it strictly in the
+    /// <c>Authorization: Bearer</c> header with <c>Cache-Control: no-store</c>.
     /// </summary>
     public async Task<(JoinTokenResponse Token, ServerTimingMetrics ServerTiming)> RequestJoinTokenWithTimingAsync(
         string channelId,
         JoinTokenRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? bearerToken = null)
     {
         if (string.IsNullOrWhiteSpace(channelId))
         {
@@ -332,15 +516,174 @@ public sealed class MumboApiClient
 
         ArgumentNullException.ThrowIfNull(request);
         string encodedId = Uri.EscapeDataString(channelId);
-        using HttpResponseMessage response = await _httpClient.PostAsJsonAsync(
-            BuildUri($"api/v1/channels/{encodedId}/token"), request, JsonOptions, cancellationToken)
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/token");
+        string? rawBearer = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            EnsureSameOrigin(targetUri);
+            rawBearer = ExtractBearerToken(bearerToken);
+        }
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        if (rawBearer is not null)
+        {
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawBearer);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
             .ConfigureAwait(false);
         ServerTimingMetrics timing = ParseServerTimingHeader(response);
         Volatile.Write(ref _lastJoinTokenServerTiming, timing);
-        JoinTokenResponse token = await ReadJsonOrThrowAsync<JoinTokenResponse>(response, cancellationToken)
-            .ConfigureAwait(false);
+        JoinTokenResponse token;
+        try
+        {
+            token = await ReadJsonOrThrowAsync<JoinTokenResponse>(
+                response, cancellationToken, redactedToken: rawBearer)
+                .ConfigureAwait(false);
+        }
+        catch (MumboApiException ex)
+        {
+            throw RedactApiExceptionJwt(ex, secretToken: rawBearer);
+        }
         return (token, timing);
     }
+
+    #region User Account Auth API
+
+    /// <summary>Creates a hybrid user session via <c>POST /api/v1/auth/session</c> with <c>Cache-Control: no-store</c>.</summary>
+    public async Task<AuthSessionResponse> CreateAuthSessionAsync(
+        AuthSessionRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        Uri targetUri = BuildUri("api/v1/auth/session");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            MumboApiException raw = await BuildApiExceptionAsync(
+                response,
+                cancellationToken,
+                redactedToken: request.Password,
+                extraSecret: request.Passphrase).ConfigureAwait(false);
+            string safeMessage = ModerationErrorFormatter.RedactTokens(
+                raw.Message,
+                request.Password,
+                request.Passphrase,
+                request.InviteCode);
+            string prefix = $"Mumbo API error ({(int)raw.StatusCode} {raw.ErrorCode}): ";
+            string detail = safeMessage.StartsWith(prefix, StringComparison.Ordinal)
+                ? safeMessage[prefix.Length..]
+                : safeMessage;
+            throw new MumboApiException(raw.StatusCode, raw.ErrorCode, detail, raw.RetryAfter);
+        }
+
+        AuthSessionResponse? session = await response.Content
+            .ReadFromJsonAsync<AuthSessionResponse>(JsonOptions, cancellationToken)
+            .ConfigureAwait(false);
+        return session ?? throw new InvalidOperationException(
+            $"Server returned empty JSON body for {nameof(AuthSessionResponse)}.");
+    }
+
+    /// <summary>Rotates a single-use refresh token via <c>POST /api/v1/auth/refresh</c> with <c>Cache-Control: no-store</c>.</summary>
+    public async Task<AuthSessionResponse> RefreshAuthSessionAsync(
+        AuthRefreshRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        Uri targetUri = BuildUri("api/v1/auth/refresh");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<AuthSessionResponse>(
+            response,
+            cancellationToken,
+            redactedToken: request.RefreshToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Revokes the current session token family via <c>POST /api/v1/auth/logout</c>.</summary>
+    public async Task LogoutAuthSessionAsync(
+        string? accessToken,
+        AuthLogoutRequest? request = null,
+        CancellationToken cancellationToken = default)
+    {
+        Uri targetUri = BuildUri("api/v1/auth/logout");
+        EnsureSameOrigin(targetUri);
+
+        string? rawAccess = null;
+        if (!string.IsNullOrWhiteSpace(accessToken))
+        {
+            rawAccess = ExtractBearerToken(accessToken);
+        }
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = request is null ? null : JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        if (rawAccess is not null)
+        {
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawAccess);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw await BuildApiExceptionAsync(
+                response,
+                cancellationToken,
+                redactedToken: rawAccess,
+                extraSecret: request?.RefreshToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Returns the authenticated account identity via <c>GET /api/v1/auth/me</c>.</summary>
+    public async Task<AuthMeResponse> GetAuthMeAsync(
+        string accessToken,
+        CancellationToken cancellationToken = default)
+    {
+        string rawAccess = ExtractBearerToken(accessToken);
+        Uri targetUri = BuildUri("api/v1/auth/me");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawAccess);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<AuthMeResponse>(
+            response,
+            cancellationToken,
+            redactedToken: rawAccess).ConfigureAwait(false);
+    }
+
+    #endregion
 
     /// <summary>
     /// Performs a best-effort, bounded-timeout DNS resolve and optional TCP/TLS pre-connect
@@ -1956,6 +2299,16 @@ public sealed class MumboApiClient
         return output.ToArray();
     }
 
+    private static MumboApiException RedactApiExceptionJwt(MumboApiException ex, string? secretToken)
+    {
+        string prefix = $"Mumbo API error ({(int)ex.StatusCode} {ex.ErrorCode}): ";
+        string detail = ex.Message.StartsWith(prefix, StringComparison.Ordinal)
+            ? ex.Message[prefix.Length..]
+            : ex.Message;
+        string redacted = RedactToken(detail, secretToken);
+        return new MumboApiException(ex.StatusCode, ex.ErrorCode, ChannelSwitchStatus.SanitizeError(redacted));
+    }
+
     private static string RedactToken(string text, string? secretToken, string? extraSecret = null)
     {
         string result = text;
@@ -1997,12 +2350,35 @@ public sealed class MumboApiClient
             $"Server returned empty JSON body for {typeof(T).Name}.");
     }
 
+    private static TimeSpan? ParseRetryAfter(HttpResponseMessage response)
+    {
+        RetryConditionHeaderValue? header = response.Headers.RetryAfter;
+        if (header is null)
+        {
+            return null;
+        }
+
+        if (header.Delta is TimeSpan delta)
+        {
+            return delta > TimeSpan.Zero ? delta : TimeSpan.Zero;
+        }
+
+        if (header.Date is DateTimeOffset date)
+        {
+            TimeSpan remaining = date - DateTimeOffset.UtcNow;
+            return remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero;
+        }
+
+        return null;
+    }
+
     private static async Task<MumboApiException> BuildApiExceptionAsync(
         HttpResponseMessage response,
         CancellationToken cancellationToken,
         string? redactedToken = null,
         string? extraSecret = null)
     {
+        TimeSpan? retryAfter = ParseRetryAfter(response);
         string body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -2012,7 +2388,8 @@ public sealed class MumboApiClient
                 return new MumboApiException(
                     response.StatusCode,
                     envelope.Error.Code,
-                    RedactToken(envelope.Error.Message, redactedToken, extraSecret));
+                    RedactToken(envelope.Error.Message, redactedToken, extraSecret),
+                    retryAfter);
             }
         }
         catch (JsonException)
@@ -2021,7 +2398,11 @@ public sealed class MumboApiClient
         }
 
         string fallback = string.IsNullOrWhiteSpace(body) ? response.ReasonPhrase ?? "Request failed" : body;
-        return new MumboApiException(response.StatusCode, "http_error", RedactToken(fallback, redactedToken, extraSecret));
+        return new MumboApiException(
+            response.StatusCode,
+            "http_error",
+            RedactToken(fallback, redactedToken, extraSecret),
+            retryAfter);
     }
 
     #region Moderation Console Admin API
@@ -2077,6 +2458,52 @@ public sealed class MumboApiClient
             ifMatchVersion: null,
             csrfToken: null,
             cancellationToken);
+
+    /// <summary>Lists registered distributed media nodes (redacted) via <c>GET /api/v1/admin/nodes</c>.</summary>
+    public Task<MediaNodeListResponse> AdminListMediaNodesAsync(
+        string adminToken,
+        CancellationToken cancellationToken = default) =>
+        SendAdminJsonAsync<MediaNodeListResponse>(
+            HttpMethod.Get,
+            "api/v1/admin/nodes",
+            adminToken,
+            content: null,
+            ifMatchVersion: null,
+            csrfToken: null,
+            cancellationToken);
+
+    /// <summary>Atomically updates channel metadata or node routing via <c>PATCH /api/v1/admin/channels/{id}</c>.</summary>
+    public async Task<Channel> AdminUpdateChannelAsync(
+        string channelId,
+        UpdateChannelRequest request,
+        string adminToken,
+        string? csrfToken = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = EncodeAdminSegment(channelId, nameof(channelId));
+        string rawAdminToken = RequireAdminBearerToken(adminToken);
+        using HttpRequestMessage httpRequest = CreateAdminRequest(
+            HttpMethod.Patch,
+            $"api/v1/admin/channels/{encodedId}",
+            rawAdminToken,
+            JsonContent.Create(request, options: JsonOptions),
+            ifMatchVersion: null,
+            csrfToken,
+            out string? safeCsrf);
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return await ReadAdminJsonOrThrowAsync<Channel>(response, cancellationToken, rawAdminToken, safeCsrf)
+                .ConfigureAwait(false);
+        }
+        catch (MumboApiException ex)
+        {
+            string redacted = RedactToken(ex.Message, rawAdminToken, request.Password);
+            throw new MumboApiException(ex.StatusCode, ex.ErrorCode, ChannelSwitchStatus.SanitizeError(redacted));
+        }
+    }
 
     /// <summary>Lists rooms via <c>GET /api/v1/admin/rooms</c>.</summary>
     public Task<AdminRoomsResponse> AdminListRoomsAsync(

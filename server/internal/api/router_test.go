@@ -19,6 +19,7 @@ import (
 	lkproto "github.com/livekit/protocol/livekit"
 
 	"github.com/mumbo-org/mumbo/server/internal/adminauth"
+	mumboauth "github.com/mumbo-org/mumbo/server/internal/auth"
 	"github.com/mumbo-org/mumbo/server/internal/channel"
 	"github.com/mumbo-org/mumbo/server/internal/config"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
@@ -167,6 +168,15 @@ func TestHealthAndServerInfo(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /healthz: want 200, got %d (%s)", rec.Code, rec.Body.String())
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("GET /healthz Cache-Control: want %q, got %q", "no-store", got)
+	}
+	if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("GET /healthz X-Content-Type-Options: want %q, got %q", "nosniff", got)
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Fatalf("GET /healthz Content-Type: want %q, got %q", "application/json; charset=utf-8", got)
+	}
 	var health healthResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &health); err != nil {
 		t.Fatalf("decode health: %v", err)
@@ -197,6 +207,50 @@ func TestHealthAndServerInfo(t *testing.T) {
 	infoRec := doJSON(t, h, http.MethodGet, "/api/v1/info", nil)
 	if infoRec.Code != http.StatusNotFound {
 		t.Fatalf("GET /api/v1/info: want 404, got %d", infoRec.Code)
+	}
+}
+
+func TestHealthNoStoreAndUnthrottled(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:            ":0",
+		LiveKitURL:            "ws://localhost:7880",
+		LiveKitAPIKey:         testAPIKey,
+		LiveKitAPISecret:      testAPISecret,
+		ServerName:            "Mumbo Test",
+		ServerVersion:         "0.1.0",
+		ProtocolVersion:       "1",
+		TokenTTL:              time.Hour,
+		ShutdownTimeout:       5 * time.Second,
+		StatusRateLimitPerMin: config.DefaultStatusRateLimitPerMin,
+	}
+	minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	h := NewHandlerWithOptions(cfg, channel.NewStore(), minter, minter, nil)
+
+	const totalRequests = config.DefaultStatusRateLimitPerMin + 30 // 150 > 120
+	for i := range totalRequests {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.RemoteAddr = "203.0.113.99:12345"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("request %d/%d: want 200 (never 429), got %d (%s)", i+1, totalRequests, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("request %d/%d Cache-Control: want %q, got %q", i+1, totalRequests, "no-store", got)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("request %d/%d X-Content-Type-Options: want %q, got %q", i+1, totalRequests, "nosniff", got)
+		}
+		if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+			t.Fatalf("request %d/%d Content-Type: want %q, got %q", i+1, totalRequests, "application/json; charset=utf-8", got)
+		}
+		if got := strings.TrimSpace(rec.Body.String()); got != `{"status":"ok"}` {
+			t.Fatalf("request %d/%d body: want %q, got %q", i+1, totalRequests, `{"status":"ok"}`, got)
+		}
 	}
 }
 
@@ -260,6 +314,278 @@ func TestServerInfoSanitizesLiveKitURLCredentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerInfoCapabilities(t *testing.T) {
+	if config.DefaultAdminEnabled {
+		t.Fatal("expected DefaultAdminEnabled to remain false")
+	}
+	if config.DefaultAdminListenAddr != "127.0.0.1:8090" {
+		t.Fatalf("expected DefaultAdminListenAddr 127.0.0.1:8090, got %q", config.DefaultAdminListenAddr)
+	}
+	if config.DefaultAuthMode != string(mumboauth.AuthModeOptional) {
+		t.Fatalf("expected DefaultAuthMode %q, got %q", mumboauth.AuthModeOptional, config.DefaultAuthMode)
+	}
+	if !config.DefaultAuthAllowLocalAccounts {
+		t.Fatal("expected DefaultAuthAllowLocalAccounts to remain true")
+	}
+
+	const (
+		bootstrapSecret = "cap-test-bootstrap-secret-924"
+		rawPassphrase   = "cap-test-instance-passphrase-924"
+	)
+	passphraseHash, err := mumboauth.HashPassword(rawPassphrase)
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+
+	baseCfg := func() config.Config {
+		return config.Config{
+			ListenAddr:             ":0",
+			LiveKitURL:             "ws://localhost:7880",
+			LiveKitAPIKey:          testAPIKey,
+			LiveKitAPISecret:       testAPISecret,
+			ServerName:             "Mumbo Cap Test",
+			ServerVersion:          "0.1.0",
+			ProtocolVersion:        "1",
+			TokenTTL:               time.Hour,
+			AuthAllowLocalAccounts: config.DefaultAuthAllowLocalAccounts,
+			AdminEnabled:           config.DefaultAdminEnabled,
+			AdminListenAddr:        config.DefaultAdminListenAddr,
+			InstancePassphraseHash: passphraseHash,
+		}
+	}
+
+	cases := []struct {
+		name               string
+		mutate             func(*config.Config)
+		opts               []Option
+		wantAuthMode       string
+		wantLocalAccounts  bool
+		wantGuestDMs       bool
+		wantAdminAvailable bool
+		wantAdminCfgStatus int
+	}{
+		{
+			name:               "default_all_off",
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "admin_enabled_missing_token_fail_closed",
+			mutate: func(c *config.Config) {
+				c.AdminEnabled = true
+				c.AdminBootstrapToken = ""
+			},
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "shared_admin_mounted",
+			mutate: func(c *config.Config) {
+				c.AdminEnabled = true
+				c.AdminBootstrapToken = bootstrapSecret
+				c.AdminMountPath = "/admin"
+			},
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: true,
+			wantAdminCfgStatus: http.StatusUnauthorized,
+		},
+		{
+			name: "dedicated_admin_listener_isolated",
+			mutate: func(c *config.Config) {
+				c.AdminEnabled = true
+				c.AdminBootstrapToken = bootstrapSecret
+				c.AdminListenAddr = "127.0.0.1:8090"
+				c.AdminMountPath = "/admin"
+			},
+			opts:               []Option{WithSharedAdminRoutes(false)},
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "guest_direct_messages_enabled",
+			mutate: func(c *config.Config) {
+				c.GuestDirectMessages = true
+			},
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       true,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "local_accounts_disabled_explicit_false",
+			mutate: func(c *config.Config) {
+				c.AuthAllowLocalAccounts = false
+			},
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  false,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "auth_mode_optional",
+			mutate: func(c *config.Config) {
+				c.AuthMode = string(mumboauth.AuthModeOptional)
+			},
+			wantAuthMode:       string(mumboauth.AuthModeOptional),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "auth_mode_required",
+			mutate: func(c *config.Config) {
+				c.AuthMode = string(mumboauth.AuthModeRequired)
+			},
+			wantAuthMode:       string(mumboauth.AuthModeRequired),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "auth_mode_passphrase",
+			mutate: func(c *config.Config) {
+				c.AuthMode = string(mumboauth.AuthModePassphrase)
+				c.InstancePassphraseHash = passphraseHash
+			},
+			wantAuthMode:       string(mumboauth.AuthModePassphrase),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+		{
+			name: "auth_mode_invite_only",
+			mutate: func(c *config.Config) {
+				c.AuthMode = string(mumboauth.AuthModeInviteOnly)
+			},
+			wantAuthMode:       string(mumboauth.AuthModeInviteOnly),
+			wantLocalAccounts:  true,
+			wantGuestDMs:       false,
+			wantAdminAvailable: false,
+			wantAdminCfgStatus: http.StatusNotFound,
+		},
+	}
+
+	assertNoLeakage := func(t *testing.T, body string, cfg config.Config) {
+		t.Helper()
+		for _, forbidden := range []string{
+			cfg.AdminListenAddr,
+			"8090",
+			"admin_listen_addr",
+			"admin_mount_path",
+			"bootstrap",
+			bootstrapSecret,
+			passphraseHash,
+			rawPassphrase,
+		} {
+			if forbidden != "" && strings.Contains(body, forbidden) {
+				t.Fatalf("GET /api/v1/server leaked forbidden substring %q: %s", forbidden, body)
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := baseCfg()
+			if tc.mutate != nil {
+				tc.mutate(&cfg)
+			}
+			minter, err := livekit.NewMinter(cfg.LiveKitAPIKey, cfg.LiveKitAPISecret, cfg.TokenTTL)
+			if err != nil {
+				t.Fatalf("NewMinter: %v", err)
+			}
+			h := NewHandlerWithOptions(cfg, channel.NewStore(), minter, minter, nil, tc.opts...)
+
+			rec := doJSON(t, h, http.MethodGet, "/api/v1/server", nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/server: want 200, got %d (%s)", rec.Code, rec.Body.String())
+			}
+
+			body := rec.Body.String()
+			assertNoLeakage(t, body, cfg)
+
+			var raw map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatalf("decode raw server info JSON: %v", err)
+			}
+			for _, boolKey := range []string{"allow_local_accounts", "guest_direct_messages", "admin_api_available"} {
+				v, ok := raw[boolKey]
+				if !ok {
+					t.Fatalf("raw JSON omitted required capability boolean %q: %s", boolKey, body)
+				}
+				if _, isBool := v.(bool); !isBool {
+					t.Fatalf("raw JSON key %q must be bool, got %T (%v)", boolKey, v, v)
+				}
+			}
+
+			var info serverInfoResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+				t.Fatalf("decode serverInfoResponse: %v", err)
+			}
+			if info.AuthMode != tc.wantAuthMode {
+				t.Fatalf("auth_mode: want %q, got %q", tc.wantAuthMode, info.AuthMode)
+			}
+			if info.AllowLocalAccounts != tc.wantLocalAccounts {
+				t.Fatalf("allow_local_accounts: want %v, got %v", tc.wantLocalAccounts, info.AllowLocalAccounts)
+			}
+			if info.GuestDirectMessages != tc.wantGuestDMs {
+				t.Fatalf("guest_direct_messages: want %v, got %v", tc.wantGuestDMs, info.GuestDirectMessages)
+			}
+			if info.AdminAPIAvailable != tc.wantAdminAvailable {
+				t.Fatalf("admin_api_available: want %v, got %v", tc.wantAdminAvailable, info.AdminAPIAvailable)
+			}
+			if !tc.wantLocalAccounts && !strings.Contains(body, `"allow_local_accounts":false`) {
+				t.Fatalf("expected explicit \"allow_local_accounts\":false in raw JSON, got %s", body)
+			}
+
+			adminRec := doJSON(t, h, http.MethodGet, "/api/v1/admin/config", nil)
+			if adminRec.Code != tc.wantAdminCfgStatus {
+				t.Fatalf("GET /api/v1/admin/config: want %d, got %d (%s)", tc.wantAdminCfgStatus, adminRec.Code, adminRec.Body.String())
+			}
+		})
+	}
+
+	t.Run("uninitialized_admin_service_reports_false", func(t *testing.T) {
+		cfg := baseCfg()
+		cfg.AdminEnabled = true
+		cfg.AdminBootstrapToken = bootstrapSecret
+		srv := &Server{
+			cfg:               cfg,
+			channels:          channel.NewStore(),
+			sharedAdminRoutes: true,
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/server", nil)
+		rec := httptest.NewRecorder()
+		srv.handleServerInfo(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("handleServerInfo: want 200, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		assertNoLeakage(t, rec.Body.String(), cfg)
+		var info serverInfoResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &info); err != nil {
+			t.Fatalf("decode serverInfoResponse: %v", err)
+		}
+		if info.AdminAPIAvailable {
+			t.Fatal("expected admin_api_available=false when s.admin is nil")
+		}
+	})
 }
 
 func TestChannelLifecycle(t *testing.T) {

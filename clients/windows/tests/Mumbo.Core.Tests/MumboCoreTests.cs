@@ -2368,7 +2368,8 @@ public sealed class MumboCoreTests
               ]
             }
             """);
-        await WaitUntilAsync(() => transport.LocalAudioLevel > 0.6f);
+        // The level is stored just before the event is raised, so wait for both.
+        await WaitUntilAsync(() => transport.LocalAudioLevel > 0.6f && Volatile.Read(ref events) > baselineEvents);
         Assert.True(Volatile.Read(ref events) > baselineEvents);
 
         // Exact drop to zero with transmitting stopped must always emit so meter resets to 0.

@@ -14,6 +14,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Controls;
+using Mumbo.Windows.MacControls;
 using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 using WinRT.Interop;
@@ -69,7 +70,6 @@ public sealed record SenderProfileRequestedEventArgs(
 /// </summary>
 public sealed partial class MessagesPane : UserControl
 {
-    private const double AutoScrollThresholdPx = 24.0;
     private const double SystemCaptionMaxWidth = 520.0;
     private const double PendingThumbMaxWidth = 84.0;
     private const double PendingThumbMaxHeight = 58.0;
@@ -89,11 +89,20 @@ public sealed partial class MessagesPane : UserControl
         Failed,
     }
 
+    private sealed class FileSizeLimitExceededException : Exception
+    {
+        public FileSizeLimitExceededException()
+            : base("Image file exceeds local processing size limit.")
+        {
+        }
+    }
+
     private sealed class PendingAttachmentItem
     {
         public string LocalId { get; } = Guid.NewGuid().ToString("N");
         public required byte[] RawBytes { get; init; }
         public required string FileName { get; init; }
+        public required AttachmentUploadTarget Target { get; init; }
         public PendingAttachmentState State { get; set; } = PendingAttachmentState.Compressing;
         public AttachmentResponse? Uploaded { get; set; }
         public BitmapImage? Thumbnail { get; set; }
@@ -101,10 +110,7 @@ public sealed partial class MessagesPane : UserControl
         public CancellationTokenSource? Cts { get; set; }
     }
 
-    private Brush _localBubbleBg = null!;
-    private SolidColorBrush _localBubbleBorder = null!;
-    private SolidColorBrush _remoteBubbleBg = null!;
-    private SolidColorBrush _remoteBubbleBorder = null!;
+    private SolidColorBrush _incomingTextBrush = null!;
     private SolidColorBrush _friendBubbleBg = null!;
     private SolidColorBrush _friendBubbleBorder = null!;
     private SolidColorBrush _pmBubbleBg = null!;
@@ -141,6 +147,7 @@ public sealed partial class MessagesPane : UserControl
     private readonly List<ChatMessage> _messages = new();
     private readonly List<PendingAttachmentItem> _pendingAttachments = new();
     private readonly List<PhotoStackControl> _activePhotoStacks = new();
+    private readonly AttachmentDimensionCache _attachmentDimensions = new();
     private readonly QuickLookFrameStore _quickLookFrameStore = new();
     private readonly Dictionary<string, (ChatMessageDeliveryState State, string? ErrorReason)> _deliveryOverrides =
         new(StringComparer.Ordinal);
@@ -176,6 +183,7 @@ public sealed partial class MessagesPane : UserControl
     private Storyboard? _typingStoryboard;
     private string _channelName = string.Empty;
     private string? _localIdentity;
+    private bool _isGuestDmRestricted;
     private string? _placeholderOverride;
     private bool _isConnected;
     private bool _isAtBottom = true;
@@ -188,7 +196,11 @@ public sealed partial class MessagesPane : UserControl
     private TextBlock? _pendingHoverTimestamp;
     private bool _sendButtonShown;
     private bool _animationsEnabled = true;
+    private bool _isWindowActive = true;
     private int _scrollAnchorGeneration;
+    private bool _isScrollingToBottom;
+    private int _foldedCount;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _autoFoldTimer;
     private bool _pendingScrollToBottom;
     private bool _pendingScrollDisableAnimation = true;
     private TextBlock? _latestDeliveryCaptionTextBlock;
@@ -201,6 +213,7 @@ public sealed partial class MessagesPane : UserControl
     private readonly Dictionary<string, ChatMessage> _messageById = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Border> _highlightTargetsByMessageId = new(StringComparer.Ordinal);
     private readonly List<RenderedMessageEntry> _renderedEntries = new();
+    private UIElement? _activeSelectionTextElement;
     private ChatMessage? _editingMessage;
     private bool _isImeComposing;
     private string? _highlightedMessageId;
@@ -215,8 +228,6 @@ public sealed partial class MessagesPane : UserControl
     private string? _inspectedMessageId;
     private Flyout? _openInspectorFlyout;
     private MessageReaderInspectorFlyout? _openInspectorControl;
-    private LiquidGlassBrush? _composerFieldGlassBrush;
-    private LiquidGlassBrush? _composerPlusGlassBrush;
     private LiquidGlassBrush? _composerFlyoutGlassBrush;
     private LiquidGlassBrush? _jumpToLatestGlassBrush;
     private LiquidGlassBrush? _mentionPopoverGlassBrush;
@@ -231,6 +242,7 @@ public sealed partial class MessagesPane : UserControl
         public ContentControl? ReceiptHost { get; set; }
         public TextBlock? DeliveryCaptionTextBlock { get; set; }
         public Border? HighlightBorder { get; set; }
+        public UIElement? TextElement { get; set; }
     }
 
     /// <summary>Raised when the user submits a non-empty text message (legacy text-only event).</summary>
@@ -274,6 +286,9 @@ public sealed partial class MessagesPane : UserControl
 
     /// <summary>Raised when the user picks "Direct Message" from a mention chip or sender header/avatar menu.</summary>
     public event EventHandler<string>? DirectMessageRequested;
+
+    /// <summary>Raised when the user clicks "Sign In" on the Guest DM account-required banner.</summary>
+    public event EventHandler? AccountSignInRequested;
 
     /// <summary>Raised when the user clicks "Back to #&lt;Channel&gt;" inside the dedicated 1:1 DM header.</summary>
     public event EventHandler? BackToChannelRequested;
@@ -323,8 +338,26 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Optional callback emitting outgoing ephemeral typing state for channels or 1:1 DMs.</summary>
     public Func<bool, string?, string?, CancellationToken, Task>? SendTypingAsync { get; set; }
 
-    /// <summary>Active channel identifier used when emitting channel typing indicators.</summary>
-    public string? ActiveChannelId { get; set; }
+    private string? _activeChannelId;
+
+    /// <summary>Active channel identifier used when emitting channel typing indicators and binding image uploads.</summary>
+    public string? ActiveChannelId
+    {
+        get => _activeChannelId;
+        set
+        {
+            string? normalized = ReadReceiptPolicy.NonEmptyTrimmed(value);
+            if (!string.Equals(_activeChannelId, normalized, StringComparison.Ordinal))
+            {
+                bool hadPrevious = _activeChannelId is not null;
+                _activeChannelId = normalized;
+                if (hadPrevious && _pendingAttachments.Count > 0)
+                {
+                    ClearPendingAttachments();
+                }
+            }
+        }
+    }
 
     /// <summary>When <see langword="true"/>, suppresses channel unread sections and renders DM peer receipt rows.</summary>
     public bool IsDirectConversation { get; set; }
@@ -335,8 +368,8 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Provides the host window HWND required to initialize <c>FileOpenPicker</c>.</summary>
     public Func<nint>? WindowHandleProvider { get; set; }
 
-    /// <summary>Callback invoked to upload a compressed image payload to the Mumbo control plane.</summary>
-    public Func<byte[], string, string, CancellationToken, Task<AttachmentResponse>>? UploadAttachmentAsync { get; set; }
+    /// <summary>Callback invoked to upload a compressed image payload bound to an explicit conversation target.</summary>
+    public Func<byte[], string, string, AttachmentUploadTarget, CancellationToken, Task<AttachmentResponse>>? UploadAttachmentAsync { get; set; }
 
     /// <summary>Callback invoked to fetch cached or authenticated thumbnail bytes for an attachment ID.</summary>
     public Func<string, AttachmentVariant, CancellationToken, Task<byte[]>>? LoadAttachmentBytesAsync { get; set; }
@@ -400,18 +433,13 @@ public sealed partial class MessagesPane : UserControl
     {
         _isLightTheme = ActualTheme == ElementTheme.Light;
 
-        // Outgoing NeoMumble vibrant blue gradient (#148AFF -> #0570F5) in both Light & Dark modes.
-        _localBubbleBg = CreateVibrantBlueGradientBrush();
+        // Outgoing NeoMumble vibrant blue gradient (#148AFF -> #0570F5) with 0.75px white @ 0.26 specular rim.
         _sendEnabledBg = CreateVibrantBlueGradientBrush();
-        _localBubbleBorder = _isLightTheme
-            ? BrushFromArgb(0x40, 0xFF, 0xFF, 0xFF)
-            : BrushFromArgb(0x3D, 0xFF, 0xFF, 0xFF);
-        _sendEnabledBorder = _localBubbleBorder;
+        _sendEnabledBorder = BrushFromArgb(0x42, 0xFF, 0xFF, 0xFF);
 
         if (_isLightTheme)
         {
-            _remoteBubbleBg = BrushFromArgb(0xE6, 0xFF, 0xFF, 0xFF);
-            _remoteBubbleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
+            _incomingTextBrush = BrushFromArgb(0xFF, 0x49, 0x49, 0x49);
             _friendBubbleBg = BrushFromArgb(0x24, 0xFF, 0x2D, 0x55);
             _friendBubbleBorder = BrushFromArgb(0x5C, 0xFF, 0x2D, 0x55);
             _pmBubbleBg = BrushFromArgb(0x24, 0xAF, 0x52, 0xDE);
@@ -420,9 +448,9 @@ public sealed partial class MessagesPane : UserControl
             _failedBubbleBorder = BrushFromArgb(0x7A, 0xFF, 0x3B, 0x30);
             _systemCapsuleBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
             _systemCapsuleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
-            _senderPillBg = BrushFromArgb(0xE0, 0xF2, 0xF2, 0xF7);
+            _senderPillBg = BrushFromArgb(0xFF, 0xF8, 0xF8, 0xF8);
             _senderPillBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
-            _avatarBg = BrushFromArgb(0xFF, 0xE5, 0xE5, 0xEA);
+            _avatarBg = BrushFromArgb(0xFF, 0xD0, 0xD0, 0xD0);
             _primaryTextBrush = BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E);
             _mutedTextBrush = BrushFromArgb(0x99, 0x3C, 0x3C, 0x43);
             _tertiaryTextBrush = BrushFromArgb(0x66, 0x3C, 0x3C, 0x43);
@@ -443,8 +471,7 @@ public sealed partial class MessagesPane : UserControl
         }
         else
         {
-            _remoteBubbleBg = BrushFromArgb(0xCC, 0x2C, 0x2C, 0x30);
-            _remoteBubbleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
+            _incomingTextBrush = BrushFromArgb(0xFF, 0xEC, 0xEC, 0xEC);
             _friendBubbleBg = BrushFromArgb(0x36, 0xFF, 0x37, 0x5F);
             _friendBubbleBorder = BrushFromArgb(0x5C, 0xFF, 0x37, 0x5F);
             _pmBubbleBg = BrushFromArgb(0x36, 0xBF, 0x5A, 0xF2);
@@ -453,9 +480,9 @@ public sealed partial class MessagesPane : UserControl
             _failedBubbleBorder = BrushFromArgb(0x7A, 0xFF, 0x45, 0x3A);
             _systemCapsuleBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
             _systemCapsuleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-            _senderPillBg = BrushFromArgb(0xB3, 0x2C, 0x2C, 0x30);
-            _senderPillBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
-            _avatarBg = BrushFromArgb(0xFF, 0x3A, 0x3A, 0x3F);
+            _senderPillBg = BrushFromArgb(0xFF, 0x3B, 0x3B, 0x3B);
+            _senderPillBorder = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
+            _avatarBg = BrushFromArgb(0xFF, 0x61, 0x61, 0x61);
             _primaryTextBrush = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
             _mutedTextBrush = BrushFromArgb(0xB3, 0xEB, 0xEB, 0xF5);
             _tertiaryTextBrush = BrushFromArgb(0x80, 0xEB, 0xEB, 0xF5);
@@ -517,19 +544,24 @@ public sealed partial class MessagesPane : UserControl
             _mentionRowSelectedBgBrush = BrushFromArgb(0x47, 0x0A, 0x84, 0xFF);
         }
 
-        // Static Tier 3 Edit Banner tokens matching docs/ui-reference/message-actions/README.md §2 (zero live blur shaders).
-        _editBannerAccentBrush = BrushFromArgb(0xFF, 0xFF, 0x95, 0x00);
-        _editHighlightBrush = BrushFromArgb(0xFF, 0xFF, 0x95, 0x00);
+        // Static Tier 3 Edit Banner tokens matching focused macOS #942 / message-actions/README.md (zero live blur shaders).
+        global::Windows.UI.Color editAccent = NeoMumbleThemeHelper.GetEditAccentColor(
+            _isLightTheme ? ElementTheme.Light : ElementTheme.Dark);
+        _editBannerAccentBrush = NeoMumbleThemeHelper.CreateBrush(editAccent);
+        _editHighlightBrush = NeoMumbleThemeHelper.CreateBrush(editAccent);
         _editBannerBgBrush = _isLightTheme
-            ? BrushFromArgb(0x14, 0xFF, 0x95, 0x00)
-            : BrushFromArgb(0x1F, 0xFF, 0x95, 0x00);
+            ? BrushFromArgb(0xFF, 0xEF, 0xEF, 0xEF)
+            : BrushFromArgb(0xFF, 0x33, 0x33, 0x33);
         _editBannerBorderBrush = _isLightTheme
-            ? BrushFromArgb(0x38, 0xFF, 0x95, 0x00)
-            : BrushFromArgb(0x47, 0xFF, 0x95, 0x00);
+            ? BrushFromArgb(0x1F, 0x00, 0x00, 0x00)
+            : BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
         EditBannerBorder.Background = _editBannerBgBrush;
         EditBannerBorder.BorderBrush = _editBannerBorderBrush;
         EditBannerAccentBar.Background = _editBannerAccentBrush;
-        EditBannerTitleText.Foreground = _editBannerAccentBrush;
+        // #9A4D00 on #EFEFEF achieves 5.32:1 WCAG AA in Light; #EC9A46 on #333333 achieves 5.58:1 in Dark.
+        EditBannerTitleText.Foreground = _isLightTheme
+            ? BrushFromArgb(0xFF, 0x9A, 0x4D, 0x00)
+            : _editBannerAccentBrush;
         EditBannerPreviewText.Foreground = _mutedTextBrush;
         EditBannerTitleText.Text = LocalizeUi("Editing message", "正在编辑消息");
         string cancelEditLabel = LocalizeUi("Cancel edit", "取消编辑");
@@ -542,27 +574,19 @@ public sealed partial class MessagesPane : UserControl
     private void ConfigureLiquidGlassChrome()
     {
         ElementTheme theme = ActualTheme;
-        _composerFieldGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
-        ComposerFieldBorder.Background = _composerFieldGlassBrush;
-        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, 20.0);
-
-        _composerPlusGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.StaticChrome, theme, _animationsEnabled);
-        ComposerPlusButton.Background = _composerPlusGlassBrush;
-        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerPlusButton, 17.0);
+        G2CornerClipHelper.ApplyContinuousCornerClip(ComposerFieldBorder, ComposerLayoutHelper.FieldCornerRadius);
 
         _composerFlyoutGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled, _isWindowActive);
 
         _jumpToLatestGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled, _isWindowActive);
         JumpToLatestButton.Background = _jumpToLatestGlassBrush;
         G2CornerClipHelper.ApplyContinuousCornerClip(JumpToLatestButton, 18.0);
         G2CornerClipHelper.ApplyContinuousCornerClip(UnreadCountBadge, 9.0);
 
         _mentionPopoverGlassBrush = LiquidGlassBrush.CreateForChrome(
-            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled);
+            LiquidGlassSurfaceRole.OnDemandOverlay, theme, _animationsEnabled, _isWindowActive);
         MentionAutocompleteBorder.Background = _mentionPopoverGlassBrush;
         G2CornerClipHelper.ApplyContinuousCornerClip(MentionAutocompleteBorder, 14.0);
     }
@@ -570,33 +594,19 @@ public sealed partial class MessagesPane : UserControl
     private void ApplyLiquidGlassChromeTheme()
     {
         ElementTheme theme = _isLightTheme ? ElementTheme.Light : ElementTheme.Dark;
-
-        if (_composerFieldGlassBrush is not null)
-        {
-            _composerFieldGlassBrush.SetTheme(theme);
-            _composerFieldGlassBrush.SetAnimationsEnabled(_animationsEnabled);
-            ComposerFieldBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.StaticChrome, theme, _composerFieldGlassBrush.ActiveTier);
-        }
-
-        if (_composerPlusGlassBrush is not null)
-        {
-            _composerPlusGlassBrush.SetTheme(theme);
-            _composerPlusGlassBrush.SetAnimationsEnabled(_animationsEnabled);
-            ComposerPlusButton.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.StaticChrome, theme, _composerPlusGlassBrush.ActiveTier);
-        }
+        double chromeOpacity = _isWindowActive ? 1.0 : LiquidGlassMaterialPolicy.InactiveChromeOpacity;
 
         if (_composerFlyoutGlassBrush is not null)
         {
             _composerFlyoutGlassBrush.SetTheme(theme);
             _composerFlyoutGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            _composerFlyoutGlassBrush.SetWindowActive(_isWindowActive);
             var flyoutStyle = new Style(typeof(MenuFlyoutPresenter));
             flyoutStyle.Setters.Add(new Setter(Control.BackgroundProperty, _composerFlyoutGlassBrush));
             flyoutStyle.Setters.Add(new Setter(
                 Control.BorderBrushProperty,
                 NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                    LiquidGlassSurfaceRole.OnDemandOverlay, theme, _composerFlyoutGlassBrush.ActiveTier)));
+                    LiquidGlassSurfaceRole.OnDemandOverlay, theme, _composerFlyoutGlassBrush.ActiveTier, _isWindowActive)));
             flyoutStyle.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
             flyoutStyle.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(12)));
             ComposerPlusFlyout.MenuFlyoutPresenterStyle = flyoutStyle;
@@ -606,17 +616,33 @@ public sealed partial class MessagesPane : UserControl
         {
             _jumpToLatestGlassBrush.SetTheme(theme);
             _jumpToLatestGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            _jumpToLatestGlassBrush.SetWindowActive(_isWindowActive);
             JumpToLatestButton.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _jumpToLatestGlassBrush.ActiveTier);
+                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _jumpToLatestGlassBrush.ActiveTier, _isWindowActive);
+            JumpToLatestButton.Opacity = chromeOpacity;
         }
 
         if (_mentionPopoverGlassBrush is not null)
         {
             _mentionPopoverGlassBrush.SetTheme(theme);
             _mentionPopoverGlassBrush.SetAnimationsEnabled(_animationsEnabled);
+            _mentionPopoverGlassBrush.SetWindowActive(_isWindowActive);
             MentionAutocompleteBorder.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
-                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _mentionPopoverGlassBrush.ActiveTier);
+                LiquidGlassSurfaceRole.OnDemandOverlay, theme, _mentionPopoverGlassBrush.ActiveTier, _isWindowActive);
+            MentionAutocompleteBorder.Opacity = chromeOpacity;
         }
+    }
+
+    /// <summary>Updates active vs. inactive window chrome state for floating composer/overlay glass.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        if (_isWindowActive == isWindowActive)
+        {
+            return;
+        }
+
+        _isWindowActive = isWindowActive;
+        ApplyLiquidGlassChromeTheme();
     }
 
     private static LinearGradientBrush CreateVibrantBlueGradientBrush()
@@ -749,8 +775,14 @@ public sealed partial class MessagesPane : UserControl
         bool isOnline = false,
         string? backChannelName = null)
     {
+        bool prevIsDirect = IsDirectConversation;
+        string? prevPeer = DirectPeerIdentity;
         IsDirectConversation = isDirect;
         DirectPeerIdentity = isDirect ? ReadReceiptPolicy.NonEmptyTrimmed(peerIdentity) : null;
+        if (prevIsDirect != IsDirectConversation || !string.Equals(prevPeer, DirectPeerIdentity, StringComparison.Ordinal))
+        {
+            ClearPendingAttachments();
+        }
         _directPeerDisplayName = isDirect
             ? (ReadReceiptPolicy.NonEmptyTrimmed(peerDisplayName) ?? DirectPeerIdentity ?? string.Empty)
             : null;
@@ -767,16 +799,61 @@ public sealed partial class MessagesPane : UserControl
         UpdateComposerState();
     }
 
+    /// <summary>Shows or hides the static Guest DM account-required banner above the composer.</summary>
+    public void SetGuestDirectMessageRestricted(bool restricted)
+    {
+        if (_isGuestDmRestricted == restricted)
+        {
+            UpdateGuestDmBanner();
+            return;
+        }
+
+        _isGuestDmRestricted = restricted;
+        UpdateGuestDmBanner();
+    }
+
+    private void UpdateGuestDmBanner()
+    {
+        bool show = IsDirectConversation && _isGuestDmRestricted;
+        GuestDmBannerBorder.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        if (!show)
+        {
+            return;
+        }
+
+        bool isLight = ActualTheme == ElementTheme.Light;
+        global::Windows.UI.Color accent = isLight
+            ? global::Windows.UI.Color.FromArgb(0xFF, 0x1D, 0x4E, 0xD8)  // #1D4ED8
+            : global::Windows.UI.Color.FromArgb(0xFF, 0x93, 0xC5, 0xFD); // #93C5FD
+        byte fillAlpha = isLight ? (byte)0x14 : (byte)0x24;              // 0.08 / 0.14
+        byte borderAlpha = isLight ? (byte)0x3D : (byte)0x57;            // 0.24 / 0.34
+        GuestDmBannerBorder.Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(fillAlpha, accent.R, accent.G, accent.B));
+        GuestDmBannerBorder.BorderBrush = new SolidColorBrush(global::Windows.UI.Color.FromArgb(borderAlpha, accent.R, accent.G, accent.B));
+        GuestDmBannerIcon.Foreground = new SolidColorBrush(accent);
+        string message = AccountAuthLocalization.Get("AuthGuestDmBanner");
+        string cta = AccountAuthLocalization.Get("AuthSignIn");
+        GuestDmBannerText.Text = message;
+        GuestDmBannerSignInButton.Content = cta;
+        AutomationProperties.SetName(GuestDmBannerSignInButton, cta);
+        AutomationProperties.SetName(GuestDmBannerBorder, message);
+    }
+
+    private void GuestDmBannerSignInButton_Click(object sender, RoutedEventArgs e)
+    {
+        AccountSignInRequested?.Invoke(this, EventArgs.Empty);
+    }
+
     private void UpdateDirectModeChrome()
     {
         if (!IsDirectConversation || string.IsNullOrEmpty(DirectPeerIdentity))
         {
             DirectMessageHeaderBorder.Visibility = Visibility.Collapsed;
             DirectPrivacyFooter.Visibility = Visibility.Collapsed;
+            UpdateGuestDmBanner();
             return;
         }
 
-        string name = string.IsNullOrWhiteSpace(_directPeerDisplayName) ? DirectPeerIdentity : _directPeerDisplayName;
+        string name = DirectMessageDisplayHelper.ResolveTitle(_directPeerDisplayName, username: null, DirectPeerIdentity);
         (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(DirectPeerIdentity);
         DirectHeaderAvatarBorder.Background = BrushFromArgb(0xFF, r, g, b);
         DirectHeaderAvatarInitial.Text = AvatarFallbackStyle.GetInitialCharacter(name, DirectPeerIdentity);
@@ -784,12 +861,13 @@ public sealed partial class MessagesPane : UserControl
             ? BrushFromArgb(0xFF, 0x30, 0xD1, 0x58)
             : BrushFromArgb(0xFF, 0x8E, 0x8E, 0x93);
         DirectHeaderNameText.Text = name;
-        DirectHeaderSubtitleText.Text = $"@{DirectPeerIdentity} · {(_directPeerOnline ? "Online" : "Offline")}";
+        DirectHeaderSubtitleText.Text = DirectMessageDisplayHelper.ResolveSubtitle(username: null, DirectPeerIdentity, _directPeerOnline);
         BackToChannelLabel.Text = $"Back to #{_backToChannelName}";
         AutomationProperties.SetName(BackToChannelButton, $"Back to #{_backToChannelName}");
         DirectPrivacyFooterText.Text = $"Direct messages are private between you and {name}. @all is disabled.";
         DirectMessageHeaderBorder.Visibility = Visibility.Visible;
         DirectPrivacyFooter.Visibility = Visibility.Visible;
+        UpdateGuestDmBanner();
     }
 
     private void BackToChannelButton_Click(object sender, RoutedEventArgs e)
@@ -832,18 +910,22 @@ public sealed partial class MessagesPane : UserControl
             _localIdentity = localIdentity;
         }
 
+        string? firstRenderedId = _foldedCount < _messages.Count ? _messages[_foldedCount].Id : null;
         _messages.Clear();
         if (messages is not null)
         {
             _messages.AddRange(messages);
         }
 
+        _foldedCount = TimelineScrollPolicy.PreserveFoldedCount(_messages, firstRenderedId);
         _unreadCount = 0;
         _isAtBottom = true;
         CancelPendingHoverTimestamp();
         SyncMessageListIncremental(animateLastMessage: false);
         UpdateEmptyStateVisuals();
+        UpdateShowEarlierVisual();
         UpdateJumpToLatestVisual();
+        RestartAutoFoldTimer();
 
         if (_messages.Count > 0)
         {
@@ -892,6 +974,7 @@ public sealed partial class MessagesPane : UserControl
         }
 
         UpdateJumpToLatestVisual();
+        RestartAutoFoldTimer();
     }
 
     /// <summary>Enables or disables the message composer based on channel/server connection state.</summary>
@@ -925,6 +1008,9 @@ public sealed partial class MessagesPane : UserControl
             stack.UpdateOriginalDownloadState(attachmentId, state);
         }
     }
+
+    /// <summary>Clears cached attachment dimensions on server disconnect / session change.</summary>
+    public void ClearAttachmentDimensionCache() => _attachmentDimensions.Clear();
 
     /// <summary>Cancels active thumbnail/upload tasks, closes any open Reader Inspector, and resets media stacks on channel or server switch.</summary>
     public void ResetForChannelSwitch()
@@ -993,6 +1079,7 @@ public sealed partial class MessagesPane : UserControl
     /// <summary>Cancels active thumbnail downloads, typing animations, reader inspector fetches, and pending uploads on teardown.</summary>
     public void CancelPendingLoads()
     {
+        _autoFoldTimer?.Stop();
         if (_highlightTimer is not null)
         {
             _highlightTimer.Stop();
@@ -1138,6 +1225,7 @@ public sealed partial class MessagesPane : UserControl
         _hoveredPhotoStacks.Clear();
         _draggingPhotoStacks.Clear();
         _swipeTimestampTransforms.Clear();
+        _activeSelectionTextElement = null;
         _renderedEntries.Clear();
         _lastRenderedSnapshots = [];
         _timelineSwipeOffsetX = 0.0;
@@ -1177,11 +1265,119 @@ public sealed partial class MessagesPane : UserControl
             : (WatermarkReadersMapProvider?.Invoke(_messages)
                 ?? new Dictionary<string, IReadOnlyList<MessageReader>>(StringComparer.Ordinal));
 
+    /// <summary>The newest part of the history that is rendered; older messages stay folded.</summary>
+    private IReadOnlyList<ChatMessage> RenderedMessages =>
+        _foldedCount == 0 ? _messages : _messages.GetRange(_foldedCount, _messages.Count - _foldedCount);
+
+    /// <summary>Pauses auto-fold while Quick Look is open so its origin thumbnail stays in the timeline.</summary>
+    public bool IsAutoFoldSuspended { get; set; }
+
+    private void RestartAutoFoldTimer()
+    {
+        _autoFoldTimer?.Stop();
+        if (!_isAtBottom || TimelineScrollPolicy.ComputeFoldedCount(_messages.Count) <= _foldedCount)
+        {
+            return;
+        }
+
+        if (_autoFoldTimer is null)
+        {
+            _autoFoldTimer = DispatcherQueue.CreateTimer();
+            _autoFoldTimer.Interval = TimeSpan.FromSeconds(TimelineScrollPolicy.FoldIdleDelaySeconds);
+            _autoFoldTimer.IsRepeating = false;
+            _autoFoldTimer.Tick += (_, _) => FoldOlderMessages();
+        }
+
+        _autoFoldTimer.Start();
+    }
+
+    private void FoldOlderMessages()
+    {
+        if (!IsLoaded || !_isAtBottom)
+        {
+            return;
+        }
+
+        if (IsAutoFoldSuspended || _draggingPhotoStacks.Count > 0 || _inspectedMessageId is not null)
+        {
+            RestartAutoFoldTimer();
+            return;
+        }
+
+        int target = TimelineScrollPolicy.ComputeFoldedCount(_messages.Count);
+        int removeCount = target - _foldedCount;
+        if (removeCount <= 0 || _renderedEntries.Count != _messages.Count - _foldedCount)
+        {
+            return;
+        }
+
+        // Drop the oldest rows directly so the visible tail keeps its elements and decoded images.
+        for (int i = 0; i < removeCount; i++)
+        {
+            RemoveEntryVisuals(0);
+        }
+
+        _lastRenderedSnapshots = _lastRenderedSnapshots.Skip(removeCount).ToArray();
+        _foldedCount = target;
+        SyncMessageListIncremental(animateLastMessage: false);
+        UpdateShowEarlierVisual();
+        ScrollToBottom(disableAnimation: true);
+    }
+
+    private void ShowEarlierButton_Click(object sender, RoutedEventArgs e)
+    {
+        int target = TimelineScrollPolicy.RevealOlder(_foldedCount);
+        int insertCount = _foldedCount - target;
+        if (insertCount <= 0)
+        {
+            return;
+        }
+
+        double distanceFromBottom = MessagesScrollViewer.ScrollableHeight - MessagesScrollViewer.VerticalOffset;
+        _foldedCount = target;
+
+        if (_renderedEntries.Count == _messages.Count - target - insertCount)
+        {
+            TimelineRenderContext context = CaptureRenderContext();
+            IReadOnlyList<TimelineRowSnapshot> snapshots =
+                TimelineDiffPlanner.BuildSnapshots(RenderedMessages, context, CaptureDeliveryOverrides());
+            IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
+            AvatarLoadScope loadScope = _readReceiptLoadScope ?? ResetReadReceiptLoadScope();
+            DateTimeOffset now = DateTimeOffset.Now;
+            for (int i = 0; i < insertCount; i++)
+            {
+                InsertEntryVisuals(
+                    i,
+                    BuildRenderedEntry(snapshots[i], snapshots, i, context.IsRightToLeft, now, watermarkMap, loadScope));
+            }
+
+            _lastRenderedSnapshots = snapshots.Take(insertCount).Concat(_lastRenderedSnapshots).ToArray();
+        }
+
+        SyncMessageListIncremental(animateLastMessage: false);
+        UpdateShowEarlierVisual();
+
+        // Keep the message under the button where it was instead of jumping to the new top.
+        MessagesScrollViewer.UpdateLayout();
+        MessagesScrollViewer.ChangeView(
+            null,
+            Math.Max(0.0, MessagesScrollViewer.ScrollableHeight - distanceFromBottom),
+            null,
+            disableAnimation: true);
+        RestartAutoFoldTimer();
+    }
+
+    private void UpdateShowEarlierVisual()
+    {
+        ShowEarlierButton.Visibility = _foldedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ShowEarlierText.Text = $"Show earlier messages ({_foldedCount})";
+    }
+
     private void SyncMessageListIncremental(bool animateLastMessage)
     {
         TimelineRenderContext nextContext = CaptureRenderContext();
         IReadOnlyList<TimelineRowSnapshot> nextSnapshots =
-            TimelineDiffPlanner.BuildSnapshots(_messages, nextContext, CaptureDeliveryOverrides());
+            TimelineDiffPlanner.BuildSnapshots(RenderedMessages, nextContext, CaptureDeliveryOverrides());
 
         if (_renderedEntries.Count != _lastRenderedSnapshots.Count)
         {
@@ -1452,6 +1648,11 @@ public sealed partial class MessagesPane : UserControl
             _swipeTimestampTransforms.Remove(entry.SwipeTimestampTransform);
         }
 
+        if (entry.TextElement is not null && ReferenceEquals(_activeSelectionTextElement, entry.TextElement))
+        {
+            _activeSelectionTextElement = null;
+        }
+
         if (entry.PhotoStack is PhotoStackControl stack)
         {
             bool hadFocus = _focusedPhotoStacks.Count > 0;
@@ -1490,7 +1691,7 @@ public sealed partial class MessagesPane : UserControl
 
         DateTimeOffset now = DateTimeOffset.Now;
         IReadOnlyList<TimelineRowSnapshot> snapshots =
-            TimelineDiffPlanner.BuildSnapshots(_messages, context, CaptureDeliveryOverrides());
+            TimelineDiffPlanner.BuildSnapshots(RenderedMessages, context, CaptureDeliveryOverrides());
         IReadOnlyDictionary<string, IReadOnlyList<MessageReader>> watermarkMap = BuildWatermarkMap();
         AvatarLoadScope loadScope = ResetReadReceiptLoadScope();
 
@@ -1639,51 +1840,38 @@ public sealed partial class MessagesPane : UserControl
         bool isFailed = deliveryState == ChatMessageDeliveryState.Failed;
         bool isSent = deliveryState == ChatMessageDeliveryState.Sent && !message.IsSystem;
 
-        // Vertical stack for bubble + optional Photo Stack + optional watermark / delivery receipt row.
+        // Vertical stack for optional Photo Stack + bubble (images above text) + optional watermark / delivery receipt row.
         var contentStack = new StackPanel
         {
             Spacing = 4,
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
         };
 
+        UIElement? bubbleTextElement = null;
+        string? GetRowSelectedText() => GetSelectedText(bubbleTextElement);
+
         if (isSent)
         {
-            contentStack.ContextFlyout = BuildMessageContextMenu(message);
+            contentStack.ContextFlyout = BuildMessageContextMenu(message, GetRowSelectedText);
         }
 
         bool tailOnRight = isRtl ? !isLocal : isLocal;
+        bool isDeleted = message.DeletedAt is not null;
+        EmojiOnlyMessageKind emojiKind = hasText
+            ? EmojiOnlyMessageClassifier.Classify(
+                message.Body,
+                isDeleted: isDeleted,
+                hasAttachments: hasAttachments,
+                isFailed: isFailed)
+            : EmojiOnlyMessageKind.Standard;
+        bool isEmojiOnly = emojiKind != EmojiOnlyMessageKind.Standard;
+
         double topMargin = position is BubbleGroupPosition.First or BubbleGroupPosition.Single ? 2.0 : 0.0;
         double bottomMargin = position is BubbleGroupPosition.Last or BubbleGroupPosition.Single ? 9.0 : 0.0;
-
-        if (hasText)
+        if (isEmojiOnly)
         {
-            BubbleCornerRadii radii = BubbleGroupingHelper.ResolveCornerRadii(position, isLocal, isRtl);
-            bool showTail = BubbleGroupingHelper.ShouldShowTail(position, hasTrailingAttachments: hasAttachments);
-            bool isMentionHighlighted = !isLocal
-                && !isFailed
-                && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
-
-            FrameworkElement bubbleElement = CreateBubbleElement(
-                message.Body,
-                radii,
-                showTail,
-                tailOnRight,
-                isLocal,
-                isFailed,
-                isMentionHighlighted: isMentionHighlighted,
-                mentionIdentities: message.MentionIdentities,
-                mentionAll: !IsDirectConversation && message.MentionAll);
-            if (isLocal && !showTail)
-            {
-                bubbleElement.Shadow = new ThemeShadow();
-                bubbleElement.Translation = new System.Numerics.Vector3(0, 0, 6);
-            }
-            if (isSent)
-            {
-                bubbleElement.ContextFlyout = BuildMessageContextMenu(message);
-            }
-
-            contentStack.Children.Add(bubbleElement);
+            topMargin = Math.Max(topMargin, EmojiOnlyMessageClassifier.VerticalSpacing);
+            bottomMargin = Math.Max(bottomMargin, EmojiOnlyMessageClassifier.VerticalSpacing);
         }
 
         if (hasAttachments)
@@ -1706,11 +1894,11 @@ public sealed partial class MessagesPane : UserControl
                     OriginalAttachmentBytesProvider,
                     LoadLiveVideoFileAsync,
                     ShouldMuteLivePhotoByDefault,
-                    RetentionPolicyProvider);
+                    RetentionPolicyProvider,
+                    _attachmentDimensions);
                 photoStack.AttachQuickLookFrameStore(_quickLookFrameStore, ResolveMessagesScrollViewportRect);
-                bool showSingleImageTail = attachmentIds!.Count == 1
-                    && string.IsNullOrEmpty(message.Body)
-                    && position is BubbleGroupPosition.Single or BubbleGroupPosition.Last;
+                bool showSingleImageTail = BubbleGroupingHelper.ShouldShowSingleImageTail(
+                    position, message.Body, attachmentIds!.Count);
                 photoStack.SetShowSingleImageTail(showSingleImageTail, isPhysicalRight: tailOnRight);
                 photoStack.GalleryRequested += PhotoStack_GalleryRequested;
                 photoStack.MediaFocusChanged += PhotoStack_MediaFocusChanged;
@@ -1731,6 +1919,65 @@ public sealed partial class MessagesPane : UserControl
                     : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0);
                 contentStack.Children.Add(unjoinedPlaceholder);
             }
+        }
+
+        if (hasText)
+        {
+            FrameworkElement bubbleElement;
+            if (isEmojiOnly)
+            {
+                // Bubbleless emoji-only rendering: zero fill, border, tail, ThemeShadow, or shaders.
+                double emojiFontSize = EmojiOnlyMessageClassifier.GetFontSize(emojiKind);
+                var emojiText = new TextBlock
+                {
+                    Text = EmojiOnlyMessageClassifier.NormalizeForDisplay(message.Body),
+                    FontSize = emojiFontSize,
+                    Foreground = _primaryTextBrush,
+                    TextWrapping = TextWrapping.Wrap,
+                    TextAlignment = isLocal ? TextAlignment.Right : TextAlignment.Left,
+                    HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+                    IsTextSelectionEnabled = true,
+                    SelectionFlyout = null,
+                    IsColorFontEnabled = true,
+                    Margin = tailOnRight
+                        ? new Thickness(0, 0, IMessageBubbleMetrics.TailWidth, 0)
+                        : new Thickness(IMessageBubbleMetrics.TailWidth, 0, 0, 0),
+                };
+                AutomationProperties.SetName(emojiText, message.Body);
+                AttachMessageSelectionGuards(emojiText);
+                bubbleTextElement = emojiText;
+                bubbleElement = emojiText;
+            }
+            else
+            {
+                bool showTail = BubbleGroupingHelper.ShouldShowTail(position);
+                bool isMentionHighlighted = !isLocal
+                    && !isFailed
+                    && MentionMatcher.IsMentioningUser(message, _localIdentity, IsDirectConversation);
+                MenuFlyout? textContextFlyout = isSent
+                    ? BuildMessageContextMenu(message, GetRowSelectedText)
+                    : null;
+
+                bubbleElement = CreateBubbleElement(
+                    message.Body,
+                    showTail,
+                    tailOnRight,
+                    isLocal,
+                    isFailed,
+                    out UIElement textElement,
+                    isMentionHighlighted: isMentionHighlighted,
+                    mentionIdentities: message.MentionIdentities,
+                    mentionAll: !IsDirectConversation && message.MentionAll,
+                    textContextFlyout: textContextFlyout);
+                bubbleTextElement = textElement;
+            }
+            if (isSent)
+            {
+                bubbleElement.ContextFlyout = BuildMessageContextMenu(message, GetRowSelectedText);
+            }
+
+            entry.TextElement = bubbleTextElement;
+            contentStack.Children.Add(bubbleElement);
         }
 
         // Localized (edited) / (已编辑) caption (flat secondary text, zero per-row shaders).
@@ -1801,7 +2048,6 @@ public sealed partial class MessagesPane : UserControl
         {
             Text = WorkspaceFormatting.FormatChatTimestamp(message.SentAt),
             FontSize = 10,
-            FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
             VerticalAlignment = VerticalAlignment.Bottom,
             Opacity = 0.0,
@@ -1864,7 +2110,14 @@ public sealed partial class MessagesPane : UserControl
 
         // Bound the Auto column on its first measure, before the row has an ActualWidth.
         ResizeBubble(Math.Max(180, MessagesListPanel.ActualWidth - 48));
-        rowGrid.SizeChanged += (_, args) => ResizeBubble(args.NewSize.Width);
+        rowGrid.SizeChanged += (_, args) =>
+        {
+            // A reflow changes only the height; resizing again then would undo the hover width.
+            if (args.NewSize.Width != args.PreviousSize.Width)
+            {
+                ResizeBubble(args.NewSize.Width);
+            }
+        };
         rowGrid.PointerEntered += (_, _) =>
         {
             hovering = true;
@@ -2016,22 +2269,23 @@ public sealed partial class MessagesPane : UserControl
 
     private FrameworkElement CreateBubbleElement(
         string body,
-        BubbleCornerRadii radii,
         bool showTail,
         bool tailOnRight,
         bool isLocal,
         bool isFailed,
+        out UIElement textElement,
         bool isFriend = false,
         bool isPrivateMessage = false,
         bool isMentionHighlighted = false,
         IReadOnlyList<string>? mentionIdentities = null,
-        bool mentionAll = false)
+        bool mentionAll = false,
+        MenuFlyout? textContextFlyout = null)
     {
-        (Brush bubbleBg, SolidColorBrush bubbleBorder) = isMentionHighlighted
-            ? ((Brush)_mentionBubbleWashBrush, _mentionBubbleBorderBrush)
-            : ResolveBubblePalette(isLocal, isFriend, isPrivateMessage, isFailed);
+        (SolidColorBrush Background, SolidColorBrush Border)? tint = isMentionHighlighted
+            ? (_mentionBubbleWashBrush, _mentionBubbleBorderBrush)
+            : ResolveBubbleTint(isFriend, isPrivateMessage, isFailed);
         bool useWhiteText = isLocal && !isFailed && !isFriend && !isPrivateMessage;
-        SolidColorBrush fgBrush = useWhiteText ? _whiteBrush : _primaryTextBrush;
+        SolidColorBrush fgBrush = useWhiteText ? _whiteBrush : (tint is null ? _incomingTextBrush : _primaryTextBrush);
         SolidColorBrush linkBrush = useWhiteText ? _whiteBrush : _linkIncomingBrush;
 
         UIElement textContent = BuildRichOrPlainText(
@@ -2040,7 +2294,9 @@ public sealed partial class MessagesPane : UserControl
             linkBrush,
             isOutgoingBlue: useWhiteText,
             mentionIdentities: mentionIdentities,
-            mentionAll: mentionAll);
+            mentionAll: mentionAll,
+            textContextFlyout: textContextFlyout);
+        textElement = textContent;
 
         if (isMentionHighlighted)
         {
@@ -2056,86 +2312,47 @@ public sealed partial class MessagesPane : UserControl
                 VerticalAlignment = VerticalAlignment.Stretch,
             };
             Grid.SetColumn(accentBar, 0);
-            if (textContent is FrameworkElement textElement)
+            if (textContent is FrameworkElement textFe)
             {
-                Grid.SetColumn(textElement, 1);
+                Grid.SetColumn(textFe, 1);
             }
             accentRow.Children.Add(accentBar);
             accentRow.Children.Add(textContent);
             textContent = accentRow;
         }
 
-        // Spine alignment: always reserve TailWidth gutter on the sender edge.
+        // Spine alignment: always reserve the tail gutter on the sender edge. The tail draws into it.
         double tailGutter = IMessageBubbleMetrics.TailWidth;
-
-        if (!showTail)
+        var surface = new MacSurface
         {
-            return new Border
-            {
-                HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-                CornerRadius = new CornerRadius(radii.TopLeft, radii.TopRight, radii.BottomRight, radii.BottomLeft),
-                Padding = new Thickness(14, 8, 14, 8),
-                Margin = tailOnRight
-                    ? new Thickness(0, 0, tailGutter, 0)
-                    : new Thickness(tailGutter, 0, 0, 0),
-                Background = bubbleBg,
-                BorderBrush = bubbleBorder,
-                BorderThickness = new Thickness(1),
-                Child = textContent,
-            };
+            Tail = !showTail ? MacBubbleTail.None : tailOnRight ? MacBubbleTail.Right : MacBubbleTail.Left,
+        };
+        if (tint is { } colors)
+        {
+            surface.Radius = IMessageBubbleMetrics.OuterCornerRadius;
+            surface.Fill = colors.Background;
+            surface.Stroke = colors.Border;
+        }
+        else
+        {
+            surface.Style = (Style)Application.Current.Resources[
+                isLocal ? "MacOutgoingSurfaceStyle" : "MacIncomingSurfaceStyle"];
         }
 
-        var tailPath = new Microsoft.UI.Xaml.Shapes.Path
+        // The transparent background keeps the whole bubble clickable for its context menu.
+        return new Grid
         {
-            Fill = bubbleBg,
-            Stroke = bubbleBorder,
-            StrokeThickness = 1.0,
-            IsHitTestVisible = false,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-        };
-
-        var bodyPadding = new Border
-        {
-            Padding = tailOnRight
-                ? new Thickness(14, 8, 14 + tailGutter, 8)
-                : new Thickness(14 + tailGutter, 8, 14, 8),
-            Child = textContent,
-        };
-
-        var container = new Grid
-        {
+            Background = _transparentBrush,
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-        };
-        // The path follows the measured text. Keeping it out of measure prevents its
-        // stroke from growing the grid on every SizeChanged and blocking reflow.
-        var tailLayer = new Canvas { IsHitTestVisible = false };
-        tailLayer.Children.Add(tailPath);
-        container.Children.Add(tailLayer);
-        container.Children.Add(bodyPadding);
-
-        double lastW = -1.0;
-        double lastH = -1.0;
-        container.SizeChanged += (_, args) =>
-        {
-            double w = args.NewSize.Width;
-            double h = args.NewSize.Height;
-            if (!double.IsFinite(w) || !double.IsFinite(h) || w <= 0 || h <= 0)
+            Margin = tailOnRight
+                ? new Thickness(0, 0, tailGutter, 0)
+                : new Thickness(tailGutter, 0, 0, 0),
+            Children =
             {
-                return;
-            }
-
-            if (Math.Abs(w - lastW) < 0.5 && Math.Abs(h - lastH) < 0.5)
-            {
-                return;
-            }
-
-            lastW = w;
-            lastH = h;
-            tailPath.Data = BuildBubbleTailGeometry(w, h, radii, tailOnRight);
+                surface,
+                new Border { Padding = new Thickness(14, 9, 14, 9), Child = textContent },
+            },
         };
-
-        return container;
     }
 
     private UIElement BuildRichOrPlainText(
@@ -2144,7 +2361,8 @@ public sealed partial class MessagesPane : UserControl
         SolidColorBrush linkBrush,
         bool isOutgoingBlue = false,
         IReadOnlyList<string>? mentionIdentities = null,
-        bool mentionAll = false)
+        bool mentionAll = false,
+        MenuFlyout? textContextFlyout = null)
     {
         bool hasUrls = HttpUrlRegex.IsMatch(body);
         IReadOnlyList<MentionSegment> mentionSegments = MentionTokenizer.Tokenize(body, mentionIdentities, mentionAll);
@@ -2152,23 +2370,34 @@ public sealed partial class MessagesPane : UserControl
 
         if (!hasUrls && !hasMentions)
         {
-            return new TextBlock
+            var plain = new TextBlock
             {
                 Text = body,
-                FontSize = 14,
+                FontSize = 13,
+                LineHeight = 17,
+                CharacterSpacing = -8,
                 Foreground = fgBrush,
                 TextWrapping = TextWrapping.Wrap,
                 IsTextSelectionEnabled = true,
+                SelectionFlyout = null,
+                ContextFlyout = textContextFlyout,
             };
+            AttachMessageSelectionGuards(plain);
+            return plain;
         }
 
         var rich = new RichTextBlock
         {
-            FontSize = 14,
+            FontSize = 13,
+            LineHeight = 17,
+            CharacterSpacing = -8,
             Foreground = fgBrush,
             TextWrapping = TextWrapping.Wrap,
             IsTextSelectionEnabled = true,
+            SelectionFlyout = null,
+            ContextFlyout = textContextFlyout,
         };
+        AttachMessageSelectionGuards(rich);
         var paragraph = new Paragraph();
 
         foreach (MentionSegment segment in mentionSegments)
@@ -2213,8 +2442,12 @@ public sealed partial class MessagesPane : UserControl
                 string targetIdentity = segment.Identity!;
                 bool isSelfTarget = !string.IsNullOrWhiteSpace(_localIdentity)
                     && string.Equals(targetIdentity, _localIdentity, StringComparison.Ordinal);
-                AutomationProperties.SetName(pill, $"Mention {targetIdentity}");
-                ToolTipService.SetToolTip(pill, isSelfTarget ? $"@{targetIdentity} (you)" : $"@{targetIdentity} — Click to message");
+                string? targetHandle = ResolvedIdentitySummary.ResolvePreferredHandle(username: null, targetIdentity);
+                string tooltipLabel = targetHandle is not null
+                    ? $"@{targetHandle}"
+                    : DirectMessageDisplayHelper.ResolveTitle(DirectPeerDisplayNameProvider?.Invoke(targetIdentity), username: null, targetIdentity);
+                AutomationProperties.SetName(pill, $"Mention {tooltipLabel}");
+                ToolTipService.SetToolTip(pill, isSelfTarget ? $"{tooltipLabel} (you)" : $"{tooltipLabel} — Click to message");
                 pill.Tapped += (_, args) =>
                 {
                     args.Handled = true;
@@ -2286,7 +2519,10 @@ public sealed partial class MessagesPane : UserControl
     {
         MentionCandidate? candidate = MentionCandidatesProvider?.Invoke()
             .FirstOrDefault(c => !c.IsAll && string.Equals(c.Identity, targetIdentity, StringComparison.Ordinal));
-        string displayName = candidate?.DisplayName ?? targetIdentity;
+        string displayName = DirectMessageDisplayHelper.ResolveTitle(
+            candidate?.DisplayName ?? DirectPeerDisplayNameProvider?.Invoke(targetIdentity),
+            username: null,
+            targetIdentity);
         bool isOnline = candidate?.IsOnline == true || candidate?.IsInActiveChannel == true;
         (byte r, byte g, byte b) = AvatarFallbackStyle.GetColorForSeed(targetIdentity);
 
@@ -2317,7 +2553,7 @@ public sealed partial class MessagesPane : UserControl
             Children =
             {
                 new TextBlock { Text = displayName, FontSize = 13, FontWeight = FontWeights.SemiBold, Foreground = _primaryTextBrush },
-                new TextBlock { Text = $"@{targetIdentity} · {(isOnline ? "Online" : "Offline")}", FontSize = 11, Foreground = _mutedTextBrush },
+                new TextBlock { Text = DirectMessageDisplayHelper.ResolveSubtitle(username: null, targetIdentity, isOnline), FontSize = 11, Foreground = _mutedTextBrush },
             },
         });
 
@@ -2342,102 +2578,6 @@ public sealed partial class MessagesPane : UserControl
         content.Children.Add(dmButton);
         flyout.Content = content;
         flyout.ShowAt(anchor);
-    }
-
-    /// <summary>
-    /// Builds the exact iMessage curved Bézier bubble + tail path geometry matching
-    /// <c>docs/ui-reference/imessage-chat/README.md</c>, mirrored for left-edge or RTL bubbles.
-    /// </summary>
-    private static PathGeometry BuildBubbleTailGeometry(
-        double totalWidth,
-        double totalHeight,
-        BubbleCornerRadii radii,
-        bool tailOnRight)
-    {
-        double tailW = IMessageBubbleMetrics.TailWidth;
-        double tailH = IMessageBubbleMetrics.TailHeight;
-        double w = Math.Max(totalWidth, tailW * 2 + 16.0);
-        double h = Math.Max(totalHeight, tailH + 12.0);
-        double bodyW = w - tailW;
-
-        double maxR = Math.Min(bodyW, h) * 0.5;
-        // Build in canonical right-tail space; mirror horizontally if tailOnRight is false.
-        double tl = Math.Clamp(tailOnRight ? radii.TopLeft : radii.TopRight, 0.0, maxR);
-        double tr = Math.Clamp(tailOnRight ? radii.TopRight : radii.TopLeft, 0.0, maxR);
-        double br = Math.Clamp(tailOnRight ? radii.BottomRight : radii.BottomLeft, 0.0, maxR);
-        double bl = Math.Clamp(tailOnRight ? radii.BottomLeft : radii.BottomRight, 0.0, maxR);
-
-        global::Windows.Foundation.Point Pt(double x, double y) =>
-            new(tailOnRight ? x : w - x, y);
-
-        const double minX = 0.5;
-        double maxX = bodyW;
-        const double minY = 0.5;
-        double maxY = h - 0.5;
-        double tailStartY = Math.Max(minY + tr, maxY - tailH);
-        double bottomJoinX = Math.Max(minX + bl, maxX - Math.Max(br, tailW + 7.0));
-
-        var figure = new PathFigure
-        {
-            StartPoint = Pt(minX + tl, minY),
-            IsClosed = true,
-            IsFilled = true,
-        };
-
-        // Top edge -> top-right corner
-        figure.Segments.Add(new LineSegment { Point = Pt(maxX - tr, minY) });
-        figure.Segments.Add(new QuadraticBezierSegment
-        {
-            Point1 = Pt(maxX, minY),
-            Point2 = Pt(maxX, minY + tr),
-        });
-
-        // Right edge down to tail start
-        figure.Segments.Add(new LineSegment { Point = Pt(maxX, tailStartY) });
-
-        // Outer sweep to curved tail tip
-        figure.Segments.Add(new BezierSegment
-        {
-            Point1 = Pt(maxX, maxY - tailH * 0.42),
-            Point2 = Pt(maxX + tailW * 0.48, maxY - tailH * 0.14),
-            Point3 = Pt(maxX + tailW, maxY - 0.5),
-        });
-
-        // Concave inner return from tip
-        figure.Segments.Add(new BezierSegment
-        {
-            Point1 = Pt(maxX + tailW * 0.48, maxY + 0.35),
-            Point2 = Pt(maxX + tailW * 0.04, maxY - 0.85),
-            Point3 = Pt(maxX - 1.6, maxY - 2.6),
-        });
-
-        // Smooth roll onto bottom baseline
-        figure.Segments.Add(new BezierSegment
-        {
-            Point1 = Pt(maxX - 4.2, maxY - 0.15),
-            Point2 = Pt(bottomJoinX + (maxX - bottomJoinX) * 0.45, maxY),
-            Point3 = Pt(bottomJoinX, maxY),
-        });
-
-        // Bottom edge -> bottom-left corner
-        figure.Segments.Add(new LineSegment { Point = Pt(minX + bl, maxY) });
-        figure.Segments.Add(new QuadraticBezierSegment
-        {
-            Point1 = Pt(minX, maxY),
-            Point2 = Pt(minX, maxY - bl),
-        });
-
-        // Left edge -> top-left corner
-        figure.Segments.Add(new LineSegment { Point = Pt(minX, minY + tl) });
-        figure.Segments.Add(new QuadraticBezierSegment
-        {
-            Point1 = Pt(minX, minY),
-            Point2 = Pt(minX + tl, minY),
-        });
-
-        var geometry = new PathGeometry();
-        geometry.Figures.Add(figure);
-        return geometry;
     }
 
     /// <summary>
@@ -2494,9 +2634,56 @@ public sealed partial class MessagesPane : UserControl
         SyncOpenInspectorIfPresent();
     }
 
-    private MenuFlyout BuildMessageContextMenu(ChatMessage message)
+    private MenuFlyout BuildMessageContextMenu(
+        ChatMessage message,
+        Func<string?>? getSelectedText = null)
     {
         var menu = new MenuFlyout();
+
+        MessageCopyAction initialAction = MessageCopyActionPolicy.Resolve(
+            message,
+            selectedText: null,
+            isChinese: IsChineseUiCulture());
+
+        MenuFlyoutItem? copyItem = null;
+        MenuFlyoutSeparator? copySeparator = null;
+        MessageCopyAction? openedCopyAction = null;
+        bool isMenuOpen = false;
+
+        if (initialAction.Kind != MessageCopyActionKind.None)
+        {
+            copyItem = new MenuFlyoutItem
+            {
+                Text = initialAction.Label,
+                Icon = new FontIcon { Glyph = "\uE8C8" },
+            };
+            copyItem.Click += (_, _) =>
+            {
+                // Always re-read live selection on click; if dismissing the MenuFlyout
+                // cleared SelectedText while clicking "Copy Selected Text", retain the
+                // exact action resolved during Opening for this popup cycle.
+                string? liveSelection = getSelectedText?.Invoke();
+                bool isChinese = IsChineseUiCulture();
+                MessageCopyAction action = openedCopyAction switch
+                {
+                    { Kind: MessageCopyActionKind.CopySelectedText } opened =>
+                        !string.IsNullOrEmpty(liveSelection)
+                            ? MessageCopyActionPolicy.Resolve(message, liveSelection, isChinese)
+                            : opened,
+                    { Kind: MessageCopyActionKind.CopyMessage } opened => opened,
+                    _ => MessageCopyActionPolicy.Resolve(message, liveSelection, isChinese),
+                };
+                openedCopyAction = null;
+                if (action.Kind != MessageCopyActionKind.None)
+                {
+                    CopyTextToClipboard(action.Text);
+                }
+            };
+            menu.Items.Add(copyItem);
+
+            copySeparator = new MenuFlyoutSeparator();
+            menu.Items.Add(copySeparator);
+        }
 
         bool isOwnEditable = !message.IsSystem
             && message.DeletedAt is null
@@ -2525,7 +2712,134 @@ public sealed partial class MessagesPane : UserControl
             OpenReaderInspector(message, anchor);
         };
         menu.Items.Add(item);
+
+        if (copyItem is not null && copySeparator is not null)
+        {
+            menu.Opening += (_, _) =>
+            {
+                isMenuOpen = true;
+                string? liveSelection = getSelectedText?.Invoke();
+                MessageCopyAction action = MessageCopyActionPolicy.Resolve(
+                    message,
+                    liveSelection,
+                    IsChineseUiCulture());
+                openedCopyAction = action;
+                if (action.Kind == MessageCopyActionKind.None)
+                {
+                    copyItem.Visibility = Visibility.Collapsed;
+                    copySeparator.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    copyItem.Text = action.Label;
+                    copyItem.Visibility = Visibility.Visible;
+                    copySeparator.Visibility = menu.Items.Count > 2
+                        ? Visibility.Visible
+                        : Visibility.Collapsed;
+                }
+            };
+            menu.Closed += (_, _) =>
+            {
+                isMenuOpen = false;
+                // Defer clearing so Click handlers dispatched right after Closed still
+                // see the action resolved for this popup cycle if dismissal cleared selection.
+                if (DispatcherQueue is { } queue)
+                {
+                    queue.TryEnqueue(() =>
+                    {
+                        if (!isMenuOpen)
+                        {
+                            openedCopyAction = null;
+                        }
+                    });
+                }
+            };
+        }
+
         return menu;
+    }
+
+    private static string? GetSelectedText(UIElement? textElement) => textElement switch
+    {
+        TextBlock tb => string.IsNullOrEmpty(tb.SelectedText) ? null : tb.SelectedText,
+        RichTextBlock rtb => string.IsNullOrEmpty(rtb.SelectedText) ? null : rtb.SelectedText,
+        _ => null,
+    };
+
+    private void AttachMessageSelectionGuards(UIElement textElement)
+    {
+        if (textElement is TextBlock tb)
+        {
+            tb.SelectionChanged += (_, _) => HandleMessageTextSelectionChanged(tb);
+            tb.PointerPressed += MessageText_PointerPressed;
+        }
+        else if (textElement is RichTextBlock rtb)
+        {
+            rtb.SelectionChanged += (_, _) => HandleMessageTextSelectionChanged(rtb);
+            rtb.PointerPressed += MessageText_PointerPressed;
+        }
+    }
+
+    private void HandleMessageTextSelectionChanged(UIElement source)
+    {
+        string? selected = GetSelectedText(source);
+        if (!string.IsNullOrEmpty(selected))
+        {
+            UIElement? previous = _activeSelectionTextElement;
+            _activeSelectionTextElement = source;
+            if (previous is not null && !ReferenceEquals(previous, source))
+            {
+                ClearTextSelection(previous);
+            }
+        }
+        else if (ReferenceEquals(_activeSelectionTextElement, source))
+        {
+            _activeSelectionTextElement = null;
+        }
+    }
+
+    private static void ClearTextSelection(UIElement element)
+    {
+        try
+        {
+            if (element is TextBlock { IsLoaded: true, ContentStart: { } tbStart } tb)
+            {
+                tb.Select(tbStart, tbStart);
+            }
+            else if (element is RichTextBlock { IsLoaded: true, ContentStart: { } rtbStart } rtb)
+            {
+                rtb.Select(rtbStart, rtbStart);
+            }
+        }
+        catch
+        {
+            // Element may already be detached or unloaded during channel switches/reflow.
+        }
+    }
+
+    private static void MessageText_PointerPressed(object sender, PointerRoutedEventArgs e)
+    {
+        // Stop secondary-button pointer routing from disturbing selection or bubbling to
+        // BlankArea_PointerPressed while allowing high-level ContextRequested/ContextFlyout.
+        if (sender is UIElement element
+            && e.GetCurrentPoint(element).Properties.IsRightButtonPressed)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private static void CopyTextToClipboard(string text)
+    {
+        try
+        {
+            var package = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+            package.SetText(text);
+            global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(package);
+        }
+        catch
+        {
+            // Clipboard access can fail in restricted/headless sessions; ignore gracefully.
+        }
     }
 
     private FrameworkElement GetPreferredInspectorAnchor(ChatMessage message)
@@ -2900,7 +3214,6 @@ public sealed partial class MessagesPane : UserControl
         {
             Text = timestampLabel,
             FontSize = 10,
-            FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -2925,6 +3238,7 @@ public sealed partial class MessagesPane : UserControl
 
     private Button CreateSenderHeader(ChatMessage message, bool isLocal)
     {
+        const double SenderPillHeight = 30.0; // 24 px avatar plus a 3 px inset, as on macOS.
         const double borderThickness = 1.0;
         string displayName = string.IsNullOrWhiteSpace(message.SenderDisplayName)
             ? message.SenderIdentity
@@ -2932,7 +3246,7 @@ public sealed partial class MessagesPane : UserControl
         string initial = WorkspaceFormatting.GetAvatarInitial(message.SenderDisplayName, message.SenderIdentity);
 
         ConcentricSenderPillMetrics metrics = ConcentricSenderPillMath.Compute(
-            contentHeight: ConcentricSenderPillMath.DefaultContentHeight,
+            contentHeight: SenderPillHeight,
             uniformInset: ConcentricSenderPillMath.DefaultUniformInset,
             borderThickness: borderThickness,
             trailingPadding: ConcentricSenderPillMath.DefaultTrailingPadding);
@@ -2949,9 +3263,9 @@ public sealed partial class MessagesPane : UserControl
             Child = new TextBlock
             {
                 Text = initial,
-                FontSize = 10,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = isLocal ? _localSenderBrush : _primaryTextBrush,
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Foreground = _whiteBrush,
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
             },
@@ -2960,9 +3274,9 @@ public sealed partial class MessagesPane : UserControl
         var nameText = new TextBlock
         {
             Text = displayName,
-            FontSize = 11,
+            FontSize = 12,
             FontWeight = FontWeights.SemiBold,
-            Foreground = isLocal ? _localSenderBrush : _mutedTextBrush,
+            Foreground = isLocal ? _localSenderBrush : _primaryTextBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
 
@@ -2970,7 +3284,6 @@ public sealed partial class MessagesPane : UserControl
         {
             Text = WorkspaceFormatting.FormatChatTimestamp(message.SentAt),
             FontSize = 10,
-            FontFamily = _monoFontFamily,
             Foreground = _tertiaryTextBrush,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -3023,41 +3336,40 @@ public sealed partial class MessagesPane : UserControl
         senderMenu.Items.Add(dmItem);
         pill.ContextFlyout = senderMenu;
 
-        // Keep avatar diameter (D = H - 2p) and capsule corner radius (R = H / 2) strictly concentric under DPI/font scaling.
-        pill.SizeChanged += (_, args) =>
+        // Grow the capsule and avatar with the text (font scaling). Never size them from the measured capsule:
+        // at 150% display scale, pixel rounding makes it slightly taller than its parts, so each layout pass
+        // would grow the avatar again until WinUI stops the app with a LayoutCycleException.
+        void FitToText()
         {
-            if (args.NewSize.Height <= 0)
-            {
-                return;
-            }
-
             ConcentricSenderPillMetrics scaled = ConcentricSenderPillMath.Compute(
-                contentHeight: args.NewSize.Height,
+                contentHeight: ConcentricSenderPillMath.HeightForText(
+                    Math.Max(nameText.ActualHeight, timeText.ActualHeight), SenderPillHeight),
                 uniformInset: ConcentricSenderPillMath.DefaultUniformInset,
                 borderThickness: borderThickness,
                 trailingPadding: ConcentricSenderPillMath.DefaultTrailingPadding);
-            if (Math.Abs(pill.CornerRadius.TopLeft - scaled.CornerRadius) > 0.25)
-            {
-                pill.CornerRadius = new CornerRadius(scaled.CornerRadius);
-            }
-
             if (Math.Abs(avatar.Width - scaled.AvatarDiameter) > 0.25)
             {
+                pill.MinHeight = scaled.OuterHeight;
+                pill.CornerRadius = new CornerRadius(scaled.CornerRadius);
                 avatar.Width = scaled.AvatarDiameter;
                 avatar.Height = scaled.AvatarDiameter;
                 avatar.CornerRadius = new CornerRadius(scaled.AvatarRadius);
             }
-        };
+        }
+
+        nameText.SizeChanged += (_, _) => FitToText();
+        timeText.SizeChanged += (_, _) => FitToText();
 
         var headerButton = new Button
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            Margin = new Thickness(isLocal ? 0 : IMessageBubbleMetrics.TailWidth, 6, isLocal ? IMessageBubbleMetrics.TailWidth : 0, 2),
+            Margin = new Thickness(0, 6, 0, 4),
             Padding = new Thickness(0),
             MinWidth = 0,
             MinHeight = 0,
             BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(metrics.CornerRadius),
+            FontFamily = FontFamily,
             Content = pill,
         };
         ReaderAvatarStackHelper.ApplyTransparentButtonResources(headerButton, _isLightTheme);
@@ -3072,8 +3384,8 @@ public sealed partial class MessagesPane : UserControl
         return headerButton;
     }
 
-    private (Brush Background, SolidColorBrush Border) ResolveBubblePalette(
-        bool isLocal,
+    /// <summary>Special bubble colors, or null for the shared incoming and outgoing surfaces.</summary>
+    private (SolidColorBrush Background, SolidColorBrush Border)? ResolveBubbleTint(
         bool isFriend = false,
         bool isPrivateMessage = false,
         bool isFailed = false)
@@ -3093,9 +3405,7 @@ public sealed partial class MessagesPane : UserControl
             return (_friendBubbleBg, _friendBubbleBorder);
         }
 
-        return isLocal
-            ? (_localBubbleBg, _localBubbleBorder)
-            : (_remoteBubbleBg, _remoteBubbleBorder);
+        return null;
     }
 
     private void UpdateTypingIndicatorVisual()
@@ -3615,17 +3925,9 @@ public sealed partial class MessagesPane : UserControl
         {
             ComposerTextBox.PlaceholderText = _placeholderOverride;
         }
-        else if (_isConnected)
-        {
-            ComposerTextBox.PlaceholderText = string.IsNullOrEmpty(_channelName)
-                ? "Type a message..."
-                : $"Message #{_channelName} (Shift+Enter for newline)";
-        }
         else
         {
-            ComposerTextBox.PlaceholderText = string.IsNullOrEmpty(_channelName)
-                ? "Join a channel to send messages..."
-                : $"Join #{_channelName} to send messages...";
+            ComposerTextBox.PlaceholderText = ComposerLayoutHelper.FormatPlaceholder(_isConnected, _channelName);
         }
 
         UpdateSendButtonEnabled();
@@ -3637,18 +3939,23 @@ public sealed partial class MessagesPane : UserControl
             ComposerTextBox.Text,
             _pendingAttachments.Count);
         bool hasText = !string.IsNullOrWhiteSpace(ComposerTextBox.Text);
-        bool hasReadyAttachments = _pendingAttachments.Any(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null);
+        AttachmentUploadTarget? currentTarget = CaptureCurrentUploadTarget();
+        bool hasReadyAttachments = _pendingAttachments.Any(p =>
+            p.State == PendingAttachmentState.Ready
+            && p.Uploaded is not null
+            && currentTarget is { } activeTarget
+            && p.Target.Matches(activeTarget));
         bool hasInFlight = _pendingAttachments.Any(p => p.State is PendingAttachmentState.Compressing or PendingAttachmentState.Uploading);
         bool editingHasAttachments = _editingMessage?.AttachmentIds is { Count: > 0 };
         bool enabled = _isConnected && !hasInFlight && (hasText || hasReadyAttachments || editingHasAttachments);
 
         SendButton.IsEnabled = enabled;
-        SendButton.Background = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
-        SendButton.BorderBrush = enabled ? _sendEnabledBorder : _composerDisabledButtonBorder;
+        SendButtonSurface.Fill = enabled ? _sendEnabledBg : _composerDisabledButtonBg;
+        SendButtonSurface.Stroke = enabled ? _sendEnabledBorder : _composerDisabledButtonBorder;
         SendButtonIcon.Foreground = enabled ? _whiteBrush : _tertiaryTextBrush;
 
         double trailing = ComposerLayoutHelper.GetFieldTrailingPadding(shouldShow);
-        ComposerFieldBorder.Padding = new Thickness(ComposerLayoutHelper.TrailingInsetWhenHidden, 1, trailing, 1);
+        ComposerInputRow.Padding = new Thickness(ComposerLayoutHelper.TrailingInsetWhenHidden, 0, trailing, 0);
 
         if (shouldShow != _sendButtonShown)
         {
@@ -3718,7 +4025,11 @@ public sealed partial class MessagesPane : UserControl
 
     private void UpdateJumpToLatestVisual()
     {
-        bool shouldShow = !_isAtBottom && _messages.Count > 0;
+        double distanceFromBottom = MessagesScrollViewer.ScrollableHeight - MessagesScrollViewer.VerticalOffset;
+        bool shouldShow = !_isAtBottom
+            && !_isScrollingToBottom
+            && !_pendingScrollToBottom
+            && TimelineScrollPolicy.ShouldShowJumpButton(distanceFromBottom, _messages.Count);
         JumpToLatestHost.Visibility = shouldShow ? Visibility.Visible : Visibility.Collapsed;
 
         if (!shouldShow)
@@ -3746,6 +4057,10 @@ public sealed partial class MessagesPane : UserControl
         if (_pendingScrollToBottom)
         {
             ApplyPendingScrollToBottom(_scrollAnchorGeneration);
+        }
+        else
+        {
+            UpdateJumpToLatestVisual();
         }
     }
 
@@ -3792,11 +4107,12 @@ public sealed partial class MessagesPane : UserControl
         }
 
         _pendingScrollToBottom = false;
-        MessagesScrollViewer.ChangeView(
+        bool scrollStarted = MessagesScrollViewer.ChangeView(
             null,
             MessagesScrollViewer.ScrollableHeight,
             null,
             disableAnimation: _pendingScrollDisableAnimation);
+        _isScrollingToBottom = scrollStarted && !_pendingScrollDisableAnimation;
         MessagesListPanel.Opacity = 1.0;
         _isAtBottom = true;
         _unreadCount = 0;
@@ -3896,10 +4212,37 @@ public sealed partial class MessagesPane : UserControl
             return;
         }
 
-        List<string> readyIds = _pendingAttachments
-            .Where(p => p.State == PendingAttachmentState.Ready && p.Uploaded is not null)
-            .Select(p => p.Uploaded!.Id)
-            .ToList();
+        AttachmentUploadTarget? currentTarget = CaptureCurrentUploadTarget();
+        bool hasMismatchedReady = false;
+        var readyIds = new List<string>();
+        foreach (PendingAttachmentItem item in _pendingAttachments)
+        {
+            if (item.State != PendingAttachmentState.Ready || item.Uploaded is null)
+            {
+                continue;
+            }
+
+            if (currentTarget is { } activeTarget && item.Target.Matches(activeTarget))
+            {
+                readyIds.Add(item.Uploaded.Id);
+            }
+            else
+            {
+                hasMismatchedReady = true;
+            }
+        }
+
+        if (hasMismatchedReady)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment target changed",
+                "An image was uploaded for a different conversation and was not sent.",
+                isWarning: true);
+            if (readyIds.Count == 0 && string.IsNullOrEmpty(trimmed))
+            {
+                return;
+            }
+        }
 
         if (string.IsNullOrEmpty(trimmed) && readyIds.Count == 0)
         {
@@ -3946,16 +4289,63 @@ public sealed partial class MessagesPane : UserControl
         }
     }
 
+    private void RaiseAttachmentFeedback(string title, string message, bool isWarning) =>
+        FeedbackRequested?.Invoke(this, new ComposerFeedbackEventArgs(title, message, IsWarning: isWarning));
+
+    private AttachmentUploadTarget? CaptureCurrentUploadTarget()
+    {
+        if (IsDirectConversation)
+        {
+            string? peer = ReadReceiptPolicy.NonEmptyTrimmed(DirectPeerIdentity);
+            return peer is null ? null : AttachmentUploadTarget.ForDirect(peer);
+        }
+
+        string? channelId = ReadReceiptPolicy.NonEmptyTrimmed(_activeChannelId);
+        return channelId is null ? null : AttachmentUploadTarget.ForChannel(channelId);
+    }
+
+    private bool IsUploadTargetCurrent(AttachmentUploadTarget target) =>
+        target.IsValid
+        && CaptureCurrentUploadTarget() is { } current
+        && current.Matches(target);
+
     private async void AttachImageButton_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isConnected || _pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        if (!_isConnected)
         {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Join a channel before attaching images.",
+                isWarning: true);
+            return;
+        }
+
+        if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
             return;
         }
 
         nint hwnd = WindowHandleProvider?.Invoke() ?? 0;
         if (hwnd == 0)
         {
+            RaiseAttachmentFeedback(
+                "Cannot open image picker",
+                "The window handle is unavailable. Please try again or paste an image.",
+                isWarning: false);
+            return;
+        }
+
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
+        if (target is null)
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Select an active channel or direct message before attaching images.",
+                isWarning: true);
             return;
         }
 
@@ -3976,25 +4366,64 @@ public sealed partial class MessagesPane : UserControl
             IReadOnlyList<global::Windows.Storage.StorageFile>? files = await picker.PickMultipleFilesAsync();
             if (files is { Count: > 0 })
             {
-                await EnqueueStorageFilesAsync(files);
+                if (!IsUploadTargetCurrent(target.Value))
+                {
+                    return;
+                }
+
+                await EnqueueStorageFilesAsync(files, target.Value);
             }
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // Picker cancellation or restricted environment; ignore gracefully.
+            // User dismissed the picker.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not open image picker",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Unable to open the image picker."),
+                isWarning: false);
         }
     }
 
     private async void PlusSendFileMenuItem_Click(object sender, RoutedEventArgs e)
     {
-        if (!_isConnected || _pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        if (!_isConnected)
         {
+            RaiseAttachmentFeedback(
+                "Cannot attach file",
+                "Join a channel before attaching images.",
+                isWarning: true);
+            return;
+        }
+
+        if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
             return;
         }
 
         nint hwnd = WindowHandleProvider?.Invoke() ?? 0;
         if (hwnd == 0)
         {
+            RaiseAttachmentFeedback(
+                "Cannot open file picker",
+                "The window handle is unavailable. Please try again or paste an image.",
+                isWarning: false);
+            return;
+        }
+
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
+        if (target is null)
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach file",
+                "Select an active channel or direct message before attaching images.",
+                isWarning: true);
             return;
         }
 
@@ -4009,7 +4438,7 @@ public sealed partial class MessagesPane : UserControl
             InitializeWithWindow.Initialize(picker, hwnd);
 
             IReadOnlyList<global::Windows.Storage.StorageFile>? files = await picker.PickMultipleFilesAsync();
-            if (files is not { Count: > 0 })
+            if (files is not { Count: > 0 } || !IsUploadTargetCurrent(target.Value))
             {
                 return;
             }
@@ -4030,22 +4459,27 @@ public sealed partial class MessagesPane : UserControl
 
             if (unsupportedCount > 0)
             {
-                FeedbackRequested?.Invoke(
-                    this,
-                    new ComposerFeedbackEventArgs(
-                        "Unsupported file type",
-                        "Only PNG, JPEG, GIF, and WebP image files are currently supported for upload.",
-                        IsWarning: false));
+                RaiseAttachmentFeedback(
+                    "Unsupported file type",
+                    "Only PNG, JPEG, GIF, and WebP image files are currently supported for upload.",
+                    isWarning: false);
             }
 
             if (supportedImages.Count > 0)
             {
-                await EnqueueStorageFilesAsync(supportedImages);
+                await EnqueueStorageFilesAsync(supportedImages, target.Value);
             }
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // Picker cancellation or restricted environment; ignore gracefully.
+            // User dismissed the picker.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not open file picker",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Unable to open the file picker."),
+                isWarning: false);
         }
     }
 
@@ -4083,8 +4517,31 @@ public sealed partial class MessagesPane : UserControl
     private async void PaneRootGrid_Drop(object sender, DragEventArgs e)
     {
         DropOverlay.Visibility = Visibility.Collapsed;
-        if (!_isConnected || !e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        if (!_isConnected)
         {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Join a channel before dropping images.",
+                isWarning: true);
+            return;
+        }
+
+        if (!e.DataView.Contains(global::Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach dropped item",
+                "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                isWarning: true);
+            return;
+        }
+
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
+        if (target is null)
+        {
+            RaiseAttachmentFeedback(
+                "Cannot attach image",
+                "Select an active channel or direct message before attaching images.",
+                isWarning: true);
             return;
         }
 
@@ -4092,15 +4549,33 @@ public sealed partial class MessagesPane : UserControl
         try
         {
             IReadOnlyList<global::Windows.Storage.IStorageItem> items = await e.DataView.GetStorageItemsAsync();
-            var files = items.OfType<global::Windows.Storage.StorageFile>().ToList();
-            if (files.Count > 0)
+            if (!IsUploadTargetCurrent(target.Value))
             {
-                await EnqueueStorageFilesAsync(files);
+                return;
             }
+
+            var files = items.OfType<global::Windows.Storage.StorageFile>().ToList();
+            if (files.Count == 0)
+            {
+                RaiseAttachmentFeedback(
+                    "Cannot attach dropped item",
+                    "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                    isWarning: true);
+                return;
+            }
+
+            await EnqueueStorageFilesAsync(files, target.Value);
         }
-        catch (Exception)
+        catch (OperationCanceledException)
         {
-            // Ignore unreadable drop items.
+            // Drop operation cancelled.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not read dropped image",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "The dropped file could not be read."),
+                isWarning: false);
         }
         finally
         {
@@ -4114,6 +4589,7 @@ public sealed partial class MessagesPane : UserControl
         bool hasStorageItems,
         bool hasText)
     {
+        AttachmentUploadTarget? target = CaptureCurrentUploadTarget();
         try
         {
             IReadOnlyList<global::Windows.Storage.StorageFile>? storageFiles = null;
@@ -4138,41 +4614,72 @@ public sealed partial class MessagesPane : UserControl
             {
                 case ClipboardPasteDecision.AttachBitmap:
                 {
+                    if (target is null)
+                    {
+                        RaiseAttachmentFeedback(
+                            "Cannot paste image",
+                            "Select an active channel or direct message before pasting images.",
+                            isWarning: true);
+                        break;
+                    }
+
                     global::Windows.Storage.Streams.RandomAccessStreamReference bitmapRef = await content.GetBitmapAsync();
                     using global::Windows.Storage.Streams.IRandomAccessStreamWithContentType stream = await bitmapRef.OpenReadAsync();
                     byte[] bytes = await ReadStreamBoundedAsync(stream, MaxRawFileBytes);
-                    if (bytes.Length > 0)
+                    if (!IsUploadTargetCurrent(target.Value))
                     {
-                        EnqueuePendingImage(bytes, $"paste-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png");
+                        break;
                     }
 
+                    if (bytes.Length == 0)
+                    {
+                        RaiseAttachmentFeedback(
+                            "Cannot paste image",
+                            "The clipboard image was empty.",
+                            isWarning: false);
+                        break;
+                    }
+
+                    EnqueuePendingImage(bytes, $"paste-{DateTimeOffset.Now:yyyyMMdd-HHmmss}.png", target.Value);
                     break;
                 }
 
                 case ClipboardPasteDecision.AttachImageFiles:
-                    if (storageFiles is { Count: > 0 })
+                    if (target is null)
                     {
-                        await EnqueueStorageFilesAsync(storageFiles);
+                        RaiseAttachmentFeedback(
+                            "Cannot paste image",
+                            "Select an active channel or direct message before pasting images.",
+                            isWarning: true);
+                        break;
+                    }
+
+                    if (storageFiles is { Count: > 0 } && IsUploadTargetCurrent(target.Value))
+                    {
+                        await EnqueueStorageFilesAsync(storageFiles, target.Value);
                     }
 
                     break;
 
                 case ClipboardPasteDecision.RejectDisconnected:
-                    FeedbackRequested?.Invoke(
-                        this,
-                        new ComposerFeedbackEventArgs(
-                            "Cannot paste image",
-                            "Join a channel before pasting images.",
-                            IsWarning: true));
+                    RaiseAttachmentFeedback(
+                        "Cannot paste image",
+                        "Join a channel before pasting images.",
+                        isWarning: true);
                     break;
 
                 case ClipboardPasteDecision.RejectOverLimit:
-                    FeedbackRequested?.Invoke(
-                        this,
-                        new ComposerFeedbackEventArgs(
-                            "Attachment limit reached",
-                            $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
-                            IsWarning: true));
+                    RaiseAttachmentFeedback(
+                        "Attachment limit reached",
+                        $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                        isWarning: true);
+                    break;
+
+                case ClipboardPasteDecision.RejectNoSupportedImage:
+                    RaiseAttachmentFeedback(
+                        "Unsupported file type",
+                        "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                        isWarning: false);
                     break;
 
                 case ClipboardPasteDecision.PasteTextNormally:
@@ -4185,9 +4692,23 @@ public sealed partial class MessagesPane : UserControl
                     break;
             }
         }
-        catch (Exception)
+        catch (FileSizeLimitExceededException)
         {
-            // Clipboard access can fail in restricted/headless sessions; never leak paths or secrets.
+            RaiseAttachmentFeedback(
+                "Image too large",
+                $"The clipboard image exceeds the {AttachmentUploadLimits.FormatFileSize(MaxRawFileBytes)} local size limit.",
+                isWarning: false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Paste cancelled.
+        }
+        catch (Exception ex)
+        {
+            RaiseAttachmentFeedback(
+                "Could not paste image",
+                MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "The clipboard image could not be read."),
+                isWarning: false);
         }
     }
 
@@ -4208,35 +4729,49 @@ public sealed partial class MessagesPane : UserControl
         UpdateSendButtonEnabled();
     }
 
-    private async Task EnqueueStorageFilesAsync(IReadOnlyList<global::Windows.Storage.StorageFile> files)
+    private async Task EnqueueStorageFilesAsync(
+        IReadOnlyList<global::Windows.Storage.StorageFile> files,
+        AttachmentUploadTarget expectedTarget)
     {
-        int remaining = AttachmentUploadLimits.MaxAttachmentsPerMessage - _pendingAttachments.Count;
-        if (remaining <= 0)
+        if (!IsUploadTargetCurrent(expectedTarget))
         {
-            FeedbackRequested?.Invoke(
-                this,
-                new ComposerFeedbackEventArgs(
-                    "Attachment limit reached",
-                    $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
-                    IsWarning: true));
             return;
         }
 
+        int remaining = AttachmentUploadLimits.MaxAttachmentsPerMessage - _pendingAttachments.Count;
+        if (remaining <= 0)
+        {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
+            return;
+        }
+
+        int unsupportedCount = 0;
+        int oversizedCount = 0;
+        int unreadableCount = 0;
+        int emptyCount = 0;
+
         foreach (global::Windows.Storage.StorageFile file in files)
         {
+            if (!IsUploadTargetCurrent(expectedTarget))
+            {
+                return;
+            }
+
             if (remaining <= 0)
             {
-                FeedbackRequested?.Invoke(
-                    this,
-                    new ComposerFeedbackEventArgs(
-                        "Attachment limit reached",
-                        $"Only the first {AttachmentUploadLimits.MaxAttachmentsPerMessage} images were attached.",
-                        IsWarning: true));
+                RaiseAttachmentFeedback(
+                    "Attachment limit reached",
+                    $"Only the first {AttachmentUploadLimits.MaxAttachmentsPerMessage} images were attached.",
+                    isWarning: true);
                 break;
             }
 
             if (!ClipboardPasteRouter.IsAllowedImageFileName(file.Name))
             {
+                unsupportedCount++;
                 continue;
             }
 
@@ -4244,16 +4779,61 @@ public sealed partial class MessagesPane : UserControl
             {
                 using global::Windows.Storage.Streams.IRandomAccessStreamWithContentType stream = await file.OpenReadAsync();
                 byte[] bytes = await ReadStreamBoundedAsync(stream, MaxRawFileBytes);
-                if (bytes.Length > 0)
+                if (!IsUploadTargetCurrent(expectedTarget))
                 {
-                    EnqueuePendingImage(bytes, file.Name);
-                    remaining--;
+                    return;
                 }
+
+                if (bytes.Length == 0)
+                {
+                    emptyCount++;
+                    continue;
+                }
+
+                EnqueuePendingImage(bytes, file.Name, expectedTarget);
+                remaining--;
+            }
+            catch (FileSizeLimitExceededException)
+            {
+                oversizedCount++;
             }
             catch (Exception)
             {
-                // Skip unreadable or oversized files without exposing local file paths.
+                // Never expose local file paths or raw filenames in error feedback.
+                unreadableCount++;
             }
+        }
+
+        if (unsupportedCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Unsupported file type",
+                "Only PNG, JPEG, GIF, and WebP image files are supported.",
+                isWarning: false);
+        }
+
+        if (oversizedCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Image too large",
+                $"Skipped {oversizedCount} {(oversizedCount == 1 ? "image that exceeds" : "images that exceed")} the {AttachmentUploadLimits.FormatFileSize(MaxRawFileBytes)} local size limit.",
+                isWarning: false);
+        }
+
+        if (unreadableCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Could not read image",
+                $"Skipped {unreadableCount} unreadable {(unreadableCount == 1 ? "file" : "files")}. Check file permissions and try again.",
+                isWarning: false);
+        }
+
+        if (emptyCount > 0)
+        {
+            RaiseAttachmentFeedback(
+                "Empty image file",
+                $"Skipped {emptyCount} empty {(emptyCount == 1 ? "file" : "files")}.",
+                isWarning: false);
         }
     }
 
@@ -4278,7 +4858,7 @@ public sealed partial class MessagesPane : UserControl
             total += read;
             if (total > maxBytes)
             {
-                throw new InvalidDataException("Image file exceeds local processing size limit.");
+                throw new FileSizeLimitExceededException();
             }
 
             output.Write(buffer, 0, read);
@@ -4287,10 +4867,19 @@ public sealed partial class MessagesPane : UserControl
         return output.ToArray();
     }
 
-    private void EnqueuePendingImage(byte[] rawBytes, string fileName)
+    private void EnqueuePendingImage(byte[] rawBytes, string fileName, AttachmentUploadTarget target)
     {
+        if (!target.IsValid || !IsUploadTargetCurrent(target))
+        {
+            return;
+        }
+
         if (_pendingAttachments.Count >= AttachmentUploadLimits.MaxAttachmentsPerMessage)
         {
+            RaiseAttachmentFeedback(
+                "Attachment limit reached",
+                $"You can attach up to {AttachmentUploadLimits.MaxAttachmentsPerMessage} images per message.",
+                isWarning: true);
             return;
         }
 
@@ -4298,6 +4887,7 @@ public sealed partial class MessagesPane : UserControl
         {
             RawBytes = rawBytes,
             FileName = string.IsNullOrWhiteSpace(fileName) ? "image.jpg" : fileName,
+            Target = target,
             State = PendingAttachmentState.Compressing,
         };
 
@@ -4309,6 +4899,16 @@ public sealed partial class MessagesPane : UserControl
 
     private async Task ProcessPendingAttachmentAsync(PendingAttachmentItem item)
     {
+        if (!IsUploadTargetCurrent(item.Target))
+        {
+            RemovePendingAttachment(item);
+            RaiseAttachmentFeedback(
+                "Attachment target changed",
+                "The conversation changed before this image could be uploaded.",
+                isWarning: true);
+            return;
+        }
+
         CancelPendingItem(item);
         var cts = new CancellationTokenSource();
         item.Cts = cts;
@@ -4324,7 +4924,7 @@ public sealed partial class MessagesPane : UserControl
                 item.RawBytes,
                 item.FileName,
                 cancellationToken: cts.Token);
-            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item))
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item) || !IsUploadTargetCurrent(item.Target))
             {
                 return;
             }
@@ -4338,7 +4938,7 @@ public sealed partial class MessagesPane : UserControl
                 // Preview decode failure shouldn't block upload if image already compressed cleanly.
             }
 
-            Func<byte[], string, string, CancellationToken, Task<AttachmentResponse>>? uploader = UploadAttachmentAsync;
+            Func<byte[], string, string, AttachmentUploadTarget, CancellationToken, Task<AttachmentResponse>>? uploader = UploadAttachmentAsync;
             if (uploader is null)
             {
                 throw new InvalidOperationException("Attachment uploader is not configured.");
@@ -4352,8 +4952,9 @@ public sealed partial class MessagesPane : UserControl
                 compressed.Data,
                 compressed.MimeType,
                 compressed.FileName,
+                item.Target,
                 cts.Token);
-            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item))
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item) || !IsUploadTargetCurrent(item.Target))
             {
                 return;
             }
@@ -4367,13 +4968,15 @@ public sealed partial class MessagesPane : UserControl
         }
         catch (Exception ex)
         {
-            if (!_pendingAttachments.Contains(item))
+            if (cts.IsCancellationRequested || !_pendingAttachments.Contains(item) || !IsUploadTargetCurrent(item.Target))
             {
                 return;
             }
 
+            string reason = MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Image upload failed.");
             item.State = PendingAttachmentState.Failed;
-            item.ErrorMessage = ex.Message;
+            item.ErrorMessage = reason;
+            RaiseAttachmentFeedback("Image upload failed", reason, isWarning: false);
         }
         finally
         {
@@ -4395,18 +4998,50 @@ public sealed partial class MessagesPane : UserControl
         if (_pendingAttachments.Count == 0)
         {
             PendingAttachmentsStrip.Visibility = Visibility.Collapsed;
+            PendingAttachmentsDivider.Visibility = Visibility.Collapsed;
             PendingStripEdgeOverlay.HasContent = false;
             return;
         }
 
         PendingAttachmentsStrip.Visibility = Visibility.Visible;
+        PendingAttachmentsDivider.Visibility = Visibility.Visible;
         PendingStripEdgeOverlay.HasContent = true;
         foreach (PendingAttachmentItem item in _pendingAttachments)
         {
             PendingAttachmentsPanel.Children.Add(CreatePendingThumbnailTile(item));
+            if (item.State == PendingAttachmentState.Failed)
+            {
+                PendingAttachmentsPanel.Children.Add(CreatePendingErrorCaption(item));
+            }
         }
 
         PendingStripEdgeOverlay.Refresh();
+    }
+
+    private Border CreatePendingErrorCaption(PendingAttachmentItem item)
+    {
+        string reason = string.IsNullOrWhiteSpace(item.ErrorMessage)
+            ? "Image upload failed."
+            : item.ErrorMessage;
+        return new Border
+        {
+            MaxWidth = 220,
+            Padding = new Thickness(8, 5, 8, 5),
+            CornerRadius = new CornerRadius(8),
+            Background = _failedBubbleBg,
+            BorderBrush = _failedBubbleBorder,
+            BorderThickness = new Thickness(1),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = reason,
+                FontSize = 11,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                MaxLines = 3,
+                Foreground = _failedCaptionBrush,
+            },
+        };
     }
 
     private Grid CreatePendingThumbnailTile(PendingAttachmentItem item)
@@ -4478,6 +5113,27 @@ public sealed partial class MessagesPane : UserControl
         }
         else if (item.State == PendingAttachmentState.Failed)
         {
+            var retryContent = new StackPanel
+            {
+                Spacing = 2,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            retryContent.Children.Add(new FontIcon
+            {
+                Glyph = "\uE72C",
+                FontSize = 14,
+                Foreground = _whiteBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            });
+            retryContent.Children.Add(new TextBlock
+            {
+                Text = "Retry",
+                FontSize = 9,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = _whiteBrush,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            });
             var retryButton = new Button
             {
                 Padding = new Thickness(0),
@@ -4485,21 +5141,13 @@ public sealed partial class MessagesPane : UserControl
                 Background = _failedOverlayBg,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 VerticalAlignment = VerticalAlignment.Stretch,
-                Content = new FontIcon
-                {
-                    Glyph = "\uE72C",
-                    FontSize = 16,
-                    Foreground = _whiteBrush,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center,
-                },
+                Content = retryContent,
             };
-            ToolTipService.SetToolTip(
-                retryButton,
-                string.IsNullOrWhiteSpace(item.ErrorMessage)
-                    ? "Upload failed — click to retry"
-                    : $"{item.ErrorMessage} — click to retry");
-            AutomationProperties.SetName(retryButton, "Retry attachment upload");
+            string tooltipReason = string.IsNullOrWhiteSpace(item.ErrorMessage)
+                ? "Image upload failed."
+                : item.ErrorMessage;
+            ToolTipService.SetToolTip(retryButton, $"{tooltipReason} Click to retry.");
+            AutomationProperties.SetName(retryButton, $"Retry attachment upload. {tooltipReason}");
             retryButton.Click += (_, _) => _ = ProcessPendingAttachmentAsync(item);
             innerGrid.Children.Add(retryButton);
         }
@@ -4564,7 +5212,12 @@ public sealed partial class MessagesPane : UserControl
     {
         CancelPendingHoverTimestamp();
         double distanceFromBottom = MessagesScrollViewer.ScrollableHeight - MessagesScrollViewer.VerticalOffset;
-        _isAtBottom = distanceFromBottom <= AutoScrollThresholdPx;
+        _isAtBottom = TimelineScrollPolicy.IsLockedToBottom(distanceFromBottom);
+        if (_isAtBottom || !e.IsIntermediate)
+        {
+            _isScrollingToBottom = false;
+        }
+
         if (_isAtBottom)
         {
             _unreadCount = 0;
@@ -4576,12 +5229,14 @@ public sealed partial class MessagesPane : UserControl
 
         UpdateJumpToLatestVisual();
         MessagesEdgeOverlay.Refresh();
+        RestartAutoFoldTimer();
     }
 
     private void JumpToLatestButton_Click(object sender, RoutedEventArgs e)
     {
         _unreadCount = 0;
         ScrollToBottom(disableAnimation: !_animationsEnabled);
+        UpdateJumpToLatestVisual();
     }
 
     private void ComposerTextBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -4591,8 +5246,12 @@ public sealed partial class MessagesPane : UserControl
         EnsureTypingEmitter().OnTextChanged(GetCurrentTypingTarget(), ComposerTextBox.Text);
     }
 
+    private void ComposerTextBox_GotFocus(object sender, RoutedEventArgs e) =>
+        ComposerFocusRing.Visibility = Visibility.Visible;
+
     private void ComposerTextBox_LostFocus(object sender, RoutedEventArgs e)
     {
+        ComposerFocusRing.Visibility = Visibility.Collapsed;
         _typingEmitter?.OnLostFocus();
     }
 
@@ -4769,10 +5428,11 @@ public sealed partial class MessagesPane : UserControl
         _highlightedMessageId = null;
     }
 
+    private static bool IsChineseUiCulture() =>
+        CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+
     private static string LocalizeUi(string en, string zhHans) =>
-        CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase)
-            ? zhHans
-            : en;
+        IsChineseUiCulture() ? zhHans : en;
 
     private void ComposerTextBox_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
@@ -4907,9 +5567,12 @@ public sealed partial class MessagesPane : UserControl
                         return;
                     }
                 }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    // Ignore clipboard errors in restricted sessions.
+                    RaiseAttachmentFeedback(
+                        "Could not paste from clipboard",
+                        MumboSessionStore.FormatAttachmentUploadFailureMessage(ex, "Clipboard access failed."),
+                        isWarning: false);
                 }
             }
         }
@@ -4943,6 +5606,19 @@ public sealed partial class MessagesPane : UserControl
 
         double bottomOffset = e.NewSize.Height + MentionUiTokens.PopoverBottomSpacing;
         MentionAutocompleteBorder.Margin = new Thickness(14, 0, 14, bottomOffset);
+
+        // The composer grows with attachments and multi-line text: keep the jump button above the
+        // capsule and the last message clear of it.
+        double fadeHeight = ComposerOverlayBorder.Padding.Top;
+        JumpToLatestHost.Margin = new Thickness(
+            0, 0, 0, e.NewSize.Height - fadeHeight + TimelineScrollPolicy.JumpButtonBottomSpacing);
+        Thickness timelinePadding = TimelineStack.Padding;
+        timelinePadding.Bottom = e.NewSize.Height + TimelineScrollPolicy.JumpButtonBottomSpacing;
+        TimelineStack.Padding = timelinePadding;
+        if (_isAtBottom && _messages.Count > 0)
+        {
+            ScrollToBottom(disableAnimation: true);
+        }
     }
 
     private void ScrollSelectedMentionIntoView()
@@ -5108,6 +5784,7 @@ public sealed partial class MessagesPane : UserControl
             }
             else
             {
+                string? candidateHandle = ResolvedIdentitySummary.ResolvePreferredHandle(username: null, candidate.Identity);
                 var nameRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
                 nameRow.Children.Add(new TextBlock
                 {
@@ -5117,13 +5794,16 @@ public sealed partial class MessagesPane : UserControl
                     Foreground = _primaryTextBrush,
                     TextTrimming = TextTrimming.CharacterEllipsis,
                 });
-                nameRow.Children.Add(new TextBlock
+                if (candidateHandle is not null)
                 {
-                    Text = $"@{candidate.Identity}",
-                    FontSize = 11,
-                    Foreground = _mutedTextBrush,
-                    VerticalAlignment = VerticalAlignment.Center,
-                });
+                    nameRow.Children.Add(new TextBlock
+                    {
+                        Text = $"@{candidateHandle}",
+                        FontSize = 11,
+                        Foreground = _mutedTextBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                    });
+                }
                 labelStack.Children.Add(nameRow);
             }
 
@@ -5165,9 +5845,14 @@ public sealed partial class MessagesPane : UserControl
                 Child = rowGrid,
             };
 
+            string? a11yHandle = candidate.IsAll
+                ? null
+                : ResolvedIdentitySummary.ResolvePreferredHandle(username: null, candidate.Identity);
             string a11y = candidate.IsAll
                 ? "Mention everyone (@all)"
-                : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{candidate.Identity}, In channel" : $"{candidate.DisplayName}, @{candidate.Identity}");
+                : a11yHandle is not null
+                    ? (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, @{a11yHandle}, In channel" : $"{candidate.DisplayName}, @{a11yHandle}")
+                    : (candidate.IsInActiveChannel ? $"{candidate.DisplayName}, In channel" : candidate.DisplayName);
             AutomationProperties.SetName(row, a11y);
 
             int capturedIndex = i;

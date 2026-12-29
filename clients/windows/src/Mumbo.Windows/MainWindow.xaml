@@ -17,11 +17,13 @@
                 <ResourceDictionary.ThemeDictionaries>
                     <ResourceDictionary x:Key="Light">
                         <SolidColorBrush x:Key="ConversationCanvas" Color="#FFFFFFFF" />
-                        <SolidColorBrush x:Key="SidebarSurface" Color="#FFEAEAEC" />
+                        <SolidColorBrush x:Key="SidebarSurface" Color="#FFEDEDED" />
+                        <SolidColorBrush x:Key="SidebarDivider" Color="#FFD3D3D3" />
                     </ResourceDictionary>
                     <ResourceDictionary x:Key="Default">
                         <SolidColorBrush x:Key="ConversationCanvas" Color="#FF1E1E1E" />
-                        <SolidColorBrush x:Key="SidebarSurface" Color="#FF262628" />
+                        <SolidColorBrush x:Key="SidebarSurface" Color="#FF262627" />
+                        <SolidColorBrush x:Key="SidebarDivider" Color="#FF000000" />
                     </ResourceDictionary>
                 </ResourceDictionary.ThemeDictionaries>
             </ResourceDictionary>
@@ -136,29 +138,13 @@
                         <Border x:Name="ToolbarControlPill"
                                 Height="36"
                                 CornerRadius="18"
-                                Background="{ThemeResource NeoGlassCardBrush}"
-                                BorderBrush="{ThemeResource NeoGlassBorderBrush}"
+                                Background="{ThemeResource NeoLiquidGlassStaticFallbackBrush}"
+                                BorderBrush="{ThemeResource NeoLiquidGlassBorderBrush}"
                                 BorderThickness="1"
                                 VerticalAlignment="Center">
                             <StackPanel Orientation="Horizontal"
                                         Spacing="0"
                                         VerticalAlignment="Center">
-                                <ToggleButton x:Name="MuteButton"
-                                              Width="36"
-                                              Height="36"
-                                              MinWidth="36"
-                                              MinHeight="36"
-                                              Padding="0"
-                                              CornerRadius="18"
-                                              Background="Transparent"
-                                              BorderThickness="0"
-                                              ToolTipService.ToolTip="Mute / Unmute microphone"
-                                              Click="MuteButton_Click">
-                                    <FontIcon x:Name="MuteIcon"
-                                              Glyph="&#xE720;"
-                                              FontSize="17" />
-                                </ToggleButton>
-
                                 <ToggleButton x:Name="DeafenButton"
                                               Width="36"
                                               Height="36"
@@ -172,6 +158,22 @@
                                               Click="DeafenButton_Click">
                                     <FontIcon x:Name="DeafenIcon"
                                               Glyph="&#xE767;"
+                                              FontSize="17" />
+                                </ToggleButton>
+
+                                <ToggleButton x:Name="MuteButton"
+                                              Width="36"
+                                              Height="36"
+                                              MinWidth="36"
+                                              MinHeight="36"
+                                              Padding="0"
+                                              CornerRadius="18"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              ToolTipService.ToolTip="Mute / Unmute microphone"
+                                              Click="MuteButton_Click">
+                                    <FontIcon x:Name="MuteIcon"
+                                              Glyph="&#xE720;"
                                               FontSize="17" />
                                 </ToggleButton>
 
@@ -190,26 +192,31 @@
                                         Click="LeaveVoiceButton_Click">
                                     <FontIcon Glyph="&#xE778;"
                                               FontSize="17"
-                                              Foreground="{ThemeResource NeoSemanticRedBrush}" />
+                                              Foreground="{ThemeResource NeoHangupRedBrush}" />
                                 </Button>
                             </StackPanel>
                         </Border>
                     </StackPanel>
                 </Grid>
 
-                <!-- Hairline Channel Switch Progress Bar (2.5px, Apple benchmark) -->
-                <ProgressBar x:Name="SwitchProgressBar"
-                             Height="2.5"
-                             MinHeight="2.5"
-                             Minimum="0"
-                             Maximum="100"
-                             Value="0"
-                             CornerRadius="0"
-                             IsIndeterminate="False"
-                             Foreground="{ThemeResource NeoSemanticBlueBrush}"
-                             Background="#29FFFFFF"
-                             Visibility="Collapsed"
-                             AutomationProperties.Name="Channel switch progress" />
+                <!-- Hairline Channel Switch Progress Bar (2.5px, GPU-composited ScaleX, Apple benchmark) -->
+                <Border x:Name="SwitchProgressBar"
+                        Height="2.5"
+                        MinHeight="2.5"
+                        HorizontalAlignment="Stretch"
+                        Background="#29FFFFFF"
+                        Visibility="Collapsed"
+                        AutomationProperties.Name="Channel switch progress">
+                    <Border x:Name="SwitchProgressFill"
+                            HorizontalAlignment="Stretch"
+                            VerticalAlignment="Stretch"
+                            Background="{ThemeResource NeoSemanticBlueBrush}"
+                            RenderTransformOrigin="0,0.5">
+                        <Border.RenderTransform>
+                            <ScaleTransform x:Name="SwitchProgressScaleTransform" ScaleX="0" />
+                        </Border.RenderTransform>
+                    </Border>
+                </Border>
 
                 <!-- Translucent Channel Switch Phase Status Capsule (Apple benchmark) -->
                 <Grid x:Name="SwitchStatusCapsuleHost"
@@ -223,8 +230,8 @@
                             VerticalAlignment="Center"
                             CornerRadius="12"
                             Padding="10,5"
-                            Background="{ThemeResource NeoGlassCardBrush}"
-                            BorderBrush="{ThemeResource NeoGlassBorderBrush}"
+                            Background="{ThemeResource NeoLiquidGlassOverlayFallbackBrush}"
+                            BorderBrush="{ThemeResource NeoLiquidGlassBorderBrush}"
                             BorderThickness="1">
                         <StackPanel Orientation="Horizontal"
                                     Spacing="6"
@@ -386,11 +393,12 @@
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <views:ChannelTreePane x:Name="ChannelTreePane" />
-                        <Border Grid.Row="1" BorderThickness="0,1,0,0" Padding="10,5"
+                        <Border Grid.Row="1" BorderThickness="0,1,0,0" Padding="10,6"
                                 BorderBrush="{ThemeResource NeoSubtleBorderBrush}">
-                            <Grid ColumnSpacing="6" RowSpacing="2">
+                            <Grid ColumnSpacing="6" RowSpacing="3">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <Grid.RowDefinitions>
@@ -402,14 +410,45 @@
                                         <ColumnDefinition Width="Auto" />
                                         <ColumnDefinition Width="*" />
                                     </Grid.ColumnDefinitions>
-                                    <FontIcon Glyph="&#xE77B;" FontSize="11" />
+                                    <FontIcon x:Name="SidebarAuthStatusIcon" Glyph="&#xE77B;" FontSize="11" />
                                     <TextBlock x:Name="ConnectionStatusText" Grid.Column="1" FontSize="12"
                                                FontFamily="{StaticResource NeoMonoFontFamily}" TextTrimming="CharacterEllipsis" />
                                 </Grid>
-                                <Button Grid.Column="1" HorizontalAlignment="Right" Background="Transparent"
-                                        Padding="4" BorderThickness="0" Click="DisconnectButton_Click"
-                                        ToolTipService.ToolTip="Disconnect from Server" AutomationProperties.Name="Disconnect from Server">
-                                    <FontIcon Glyph="&#xE7E8;" FontSize="12" />
+                                <Button x:Name="SidebarSignInButton"
+                                        Grid.Column="1"
+                                        Visibility="Collapsed"
+                                        Padding="7,2"
+                                        MinHeight="22"
+                                        CornerRadius="6"
+                                        FontSize="11"
+                                        FontWeight="SemiBold"
+                                        Background="{ThemeResource NeoSemanticBlueBrush}"
+                                        Foreground="White"
+                                        BorderThickness="0"
+                                        Content="Sign In"
+                                        AutomationProperties.Name="Sign In"
+                                        ToolTipService.ToolTip="Sign In or Create Account"
+                                        Click="SidebarSignInButton_Click" />
+                                <Button x:Name="SidebarDisconnectButton"
+                                        Grid.Column="2"
+                                        HorizontalAlignment="Right"
+                                        Background="Transparent"
+                                        Padding="6,2"
+                                        MinWidth="28"
+                                        MinHeight="22"
+                                        CornerRadius="6"
+                                        BorderThickness="0"
+                                        Click="DisconnectButton_Click"
+                                        ToolTipService.ToolTip="Disconnect from Server"
+                                        AutomationProperties.Name="Leave Server">
+                                    <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                        <FontIcon Glyph="&#xF3B1;" FontSize="11" VerticalAlignment="Center" />
+                                        <TextBlock x:Name="SidebarDisconnectButtonText"
+                                                   Text="Leave"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
                                 </Button>
                                 <Grid Grid.Row="1" ColumnSpacing="5" VerticalAlignment="Center">
                                     <Grid.ColumnDefinitions>
@@ -420,7 +459,8 @@
                                     <TextBlock x:Name="BottomChannelNameText" Grid.Column="1" FontSize="11"
                                                FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
                                 </Grid>
-                                <Button x:Name="LatencyPillButton" Grid.Row="1" Grid.Column="1" Padding="3,2"
+                                <Button x:Name="LatencyPillButton" Grid.Row="1" Grid.Column="1" Grid.ColumnSpan="2"
+                                        HorizontalAlignment="Right" Padding="3,2"
                                         Background="Transparent" BorderThickness="0" Click="StatsButton_Click"
                                         ToolTipService.ToolTip="View connection statistics and WebRTC QoS">
                                     <StackPanel Orientation="Horizontal" Spacing="4">
@@ -435,7 +475,7 @@
                     <Border x:Name="SplitDivider"
                             Grid.Column="1"
                             Width="1"
-                            Background="{ThemeResource NeoSubtleBorderBrush}" />
+                            Background="{ThemeResource SidebarDivider}" />
 
                     <Grid x:Name="DetailPaneGrid"
                           Grid.Column="2">

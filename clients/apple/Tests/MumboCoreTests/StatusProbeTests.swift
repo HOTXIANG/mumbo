@@ -134,4 +134,78 @@ final class StatusProbeTests: XCTestCase {
         XCTAssertEqual(result.status.maxUsers, 20)
         XCTAssertGreaterThanOrEqual(result.rttMs, 0)
     }
+
+    func testProbeHealthzAndHealthzHeadersCachePolicyTimeoutAndZeroAuth() async throws {
+        var capturedRequests: [URLRequest] = []
+        let cookieStorage = HTTPCookieStorage.shared
+        let testCookie = HTTPCookie(properties: [
+            .domain: "mumbo.example.com",
+            .path: "/",
+            .name: "mumbo_session",
+            .value: "secret-cookie-value"
+        ])!
+        cookieStorage.setCookie(testCookie)
+        defer { cookieStorage.deleteCookie(testCookie) }
+
+        StatusStubURLProtocol.handler = { req in
+            capturedRequests.append(req)
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json", "Cache-Control": "no-store"]
+            )!
+            return (resp, Data(#"{"status":"ok"}"#.utf8))
+        }
+
+        let client = makeClient()
+        let probe = try await client.probeHealthz()
+        XCTAssertGreaterThanOrEqual(probe.rttMs, 0)
+        XCTAssertFalse(probe.isReusedConnection)
+        XCTAssertNil(probe.handshakeMs)
+
+        let customProbe = try await client.probeHealthz(timeoutInterval: 1.25)
+        XCTAssertGreaterThanOrEqual(customProbe.rttMs, 0)
+
+        let legacy = try await client.healthz()
+        XCTAssertEqual(legacy.status, "ok")
+
+        XCTAssertEqual(capturedRequests.count, 3)
+        for (index, req) in capturedRequests.enumerated() {
+            XCTAssertEqual(req.httpMethod, "GET")
+            XCTAssertEqual(req.url?.path, "/healthz")
+            XCTAssertEqual(req.cachePolicy, .reloadIgnoringLocalCacheData)
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Cache-Control"), "no-cache")
+            XCTAssertEqual(req.value(forHTTPHeaderField: "Accept"), "application/json")
+            XCTAssertEqual(req.timeoutInterval, index == 1 ? 1.25 : 2.5, accuracy: 0.001)
+            XCTAssertFalse(req.httpShouldHandleCookies)
+            XCTAssertNil(req.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertNil(req.value(forHTTPHeaderField: "Cookie"))
+        }
+    }
+
+    func testProbeHealthzRejectsNonJSONResponse() async {
+        StatusStubURLProtocol.handler = { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "text/html"]
+            )!
+            return (resp, Data("<html>captive portal</html>".utf8))
+        }
+
+        do {
+            _ = try await makeClient().probeHealthz()
+            XCTFail("Expected decoding failure for non-JSON /healthz response")
+        } catch let error as MumboAPIError {
+            if case .decodingFailed = error {
+                // Expected.
+            } else {
+                XCTFail("Expected decodingFailed, got \(error)")
+            }
+        } catch {
+            XCTFail("Expected MumboAPIError.decodingFailed, got \(error)")
+        }
+    }
 }

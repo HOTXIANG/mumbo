@@ -70,6 +70,7 @@ class LiveStageViewModelTest {
         viewModel = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
     }
 
@@ -227,6 +228,7 @@ class LiveStageViewModelTest {
         val vm4 = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         store.put("live-test", vm4)
         vm4.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)

@@ -3,10 +3,13 @@ package com.mumbo.android
 import android.Manifest
 import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -15,6 +18,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -28,10 +34,14 @@ import com.mumbo.core.voice.VoiceNotificationActionListener
 import com.mumbo.feature.channels.AndroidImageCompressor
 import com.mumbo.feature.channels.ChannelSessionViewModel
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.camera.Camera2LivePhotoController
+import com.mumbo.feature.channels.camera.CameraTempFilePolicy
 import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
+import com.mumbo.feature.channels.ui.MobileCameraOverlay
 import com.mumbo.feature.channels.ui.PasteClassification
 import com.mumbo.feature.channels.ui.ServerListScreen
+import com.mumbo.feature.channels.ui.SessionScreenTransition
 import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -52,6 +62,7 @@ class MainActivity : ComponentActivity() {
             currentVersionCode = versionCode,
             preferredAbi = preferredAbi,
             updatesCacheDir = app.apkInstallHelper.updatesCacheDir,
+            sessionCredentialStore = app.sessionCredentialStore,
         )
     }
 
@@ -59,6 +70,21 @@ class MainActivity : ComponentActivity() {
     private var pendingProjectionGrant: android.content.Intent? = null
     private var notificationActionListener: VoiceNotificationActionListener? = null
     private var projectionStartedListener: (() -> Unit)? = null
+    private var showCameraOverlay by mutableStateOf(false)
+    private var cameraPermissionGranted by mutableStateOf(false)
+    private var cameraPermissionDenied by mutableStateOf(false)
+    private var micPermissionGranted by mutableStateOf(false)
+
+    private val cameraPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions(),
+    ) { grants ->
+        val camGranted = grants[Manifest.permission.CAMERA] == true || hasCameraPermission()
+        val micGranted = grants[Manifest.permission.RECORD_AUDIO] == true || hasRecordAudioPermission()
+        cameraPermissionGranted = camGranted
+        cameraPermissionDenied = !camGranted
+        micPermissionGranted = micGranted
+        showCameraOverlay = true
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -229,219 +255,278 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (state.activeBookmark == null) {
-                    ServerListScreen(
-                        state = state,
-                        onConnectServer = viewModel::connectToServer,
-                        onAddServer = viewModel::addBookmark,
-                        onRemoveServer = viewModel::removeBookmark,
-                        onDismissFeedback = viewModel::dismissFeedback,
-                        onTransmitModeChange = viewModel::setTransmitMode,
-                        onVadModeChange = viewModel::updateVadDetectionMode,
-                        onVadThresholdsChange = viewModel::updateVadThresholds,
-                        onSilenceHoldChange = viewModel::updateSilenceHoldMs,
-                        onMicVolumeChange = viewModel::updateMicVolume,
-                        onStereoInputChange = viewModel::setStereoInput,
-                        onSelectAudioDevice = viewModel::selectAudioDevice,
-                        onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
-                        localInputMonitorFlow = viewModel.localInputMonitor,
-                        onOpenUpdateSheet = viewModel::openUpdateSheet,
-                        onDismissUpdateSheet = viewModel::dismissUpdateSheet,
-                        onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
-                        onDownloadUpdate = viewModel::downloadAvailableUpdate,
-                        onCancelUpdateDownload = viewModel::cancelUpdateDownload,
-                        onInstallUpdate = ::launchVerifiedApkInstall,
-                        onSkipUpdateVersion = viewModel::skipAvailableUpdate,
-                        onClearSkippedUpdateVersion = viewModel::clearSkippedUpdateVersion,
-                        onUpdateChannelChange = viewModel::setUpdateChannel,
-                        onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdatesEnabled,
-                        onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
-                        onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
-                        onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
-                    )
-                } else {
-                    ChannelTreeScreen(
-                        state = state,
-                        onBack = viewModel::disconnectFromServer,
-                        onRefresh = viewModel::refreshChannels,
-                        onSearchQueryChange = viewModel::updateSearchQuery,
-                        onRequestJoinChannel = ::requestJoinChannelWithPermission,
-                        onLeaveChannel = viewModel::leaveChannel,
-                        onRetryChannelSwitch = viewModel::retryChannelSwitch,
-                        onDismissChannelSwitch = viewModel::dismissChannelSwitch,
-                        onCreateChannel = { parentId, name, description ->
-                            viewModel.createChannel(
-                                parentId = parentId,
-                                name = name,
-                                description = description,
-                            )
-                        },
-                        onCreateChannelWithNodes = { parentId, name, description, voiceNodeId, streamNodeId ->
-                            viewModel.createChannel(
-                                parentId = parentId,
-                                name = name,
-                                description = description,
-                                voiceNodeId = voiceNodeId,
-                                streamNodeId = streamNodeId,
-                            )
-                        },
-                        onRetrySplitStream = viewModel::retrySplitStreamConnection,
-                        onDeleteChannel = viewModel::deleteChannel,
-                        onToggleMute = viewModel::toggleMute,
-                        onToggleDeafen = viewModel::toggleDeafen,
-                        onTransmitModeChange = viewModel::setTransmitMode,
-                        onPttPressedChange = viewModel::setPttPressed,
-                        onSelectAudioDevice = viewModel::selectAudioDevice,
-                        onOpenGoLive = { viewModel.openGoLiveSheet() },
-                        onCloseGoLive = viewModel::closeGoLiveSheet,
-                        onGoLiveTabChange = viewModel::setGoLiveTab,
-                        onScreenSharePresetChange = viewModel::setScreenSharePreset,
-                        onRequestScreenShare = ::requestScreenShareCapture,
-                        onStopScreenShare = ::stopScreenShareAndDowngradeFgs,
-                        onCreateWhipIngress = viewModel::createWhipIngress,
-                        onResetWhipIngress = viewModel::resetWhipIngress,
-                        onStopWhipIngress = viewModel::stopWhipIngress,
-                        onWhipStreamKeyCopied = viewModel::markWhipStreamKeyCopied,
-                        onWatchStream = viewModel::watchStream,
-                        onStopWatchingStream = viewModel::stopWatchingStream,
-                        onStreamVolumeChange = viewModel::setStreamAudioVolume,
-                        onStreamMuteChange = viewModel::setStreamAudioMuted,
-                        createVideoRendererView = { ctx -> app.voiceTransport.createVideoRendererView(ctx) },
-                        bindVideoRenderer = { sid, view -> app.voiceTransport.bindVideoRenderer(sid, view) },
-                        releaseVideoRendererView = { view -> app.voiceTransport.releaseVideoRendererView(view) },
-                        onSelectTab = viewModel::setActiveTab,
-                        onSendChatMessage = { body -> viewModel.sendChatMessage(body) },
-                        onSendChatMessageWithMentions = { body, mentions, mentionAll ->
-                            viewModel.sendChatMessage(body, mentions, mentionAll)
-                        },
-                        onOpenDirectConversation = { peerIdentity, displayName ->
-                            viewModel.openDirectConversation(peerIdentity, displayName)
-                        },
-                        onCloseDirectConversation = viewModel::closeDirectConversation,
-                        onSendDirectMessage = { body, mentions ->
-                            viewModel.sendDirectMessage(body, mentions)
-                        },
-                        onEditChatMessage = { channelId, messageId, body, mentions, mentionAll, onResult ->
-                            viewModel.editChannelMessage(
-                                channelId = channelId,
-                                messageId = messageId,
-                                rawBody = body,
-                                mentionIdentities = mentions,
-                                mentionAll = mentionAll,
-                                onResult = onResult,
-                            )
-                        },
-                        onEditDirectMessage = { peerIdentity, messageId, body, mentions, onResult ->
-                            viewModel.editDirectMessage(
-                                peerIdentity = peerIdentity,
-                                messageId = messageId,
-                                rawBody = body,
-                                mentionIdentities = mentions,
-                                onResult = onResult,
-                            )
-                        },
-                        onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
-                        onSetNotifyChatMention = viewModel::setNotifyChatMention,
-                        onToggleIgnoreUser = viewModel::toggleIgnoreUser,
-                        onComposerTypingChanged = { text, isDirect, targetId, isFocused ->
-                            viewModel.onComposerTypingChanged(text, isDirect, targetId, isFocused)
-                        },
-                        onComposerTypingStopped = viewModel::onComposerTypingStopped,
-                        onPickImages = {
-                            pickImagesLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                            )
-                        },
-                        onPickFile = {
-                            pickFileLauncher.launch(arrayOf("*/*"))
-                        },
-                        onPrefetchOriginal = viewModel::prefetchAttachmentOriginal,
-                        originalStatesById = originalStates,
-                        onEnqueueEagerOriginals = viewModel::enqueueEagerOriginals,
-                        onEnqueueOriginal = viewModel::enqueueOriginalDownload,
-                        onRetryOriginal = viewModel::retryOriginalDownload,
-                        loadLiveVideoFile = viewModel::loadLiveVideoFile,
-                        onAttachmentExpired = viewModel::markAttachmentExpired,
-                        onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
-                        localInputMonitorFlow = viewModel.localInputMonitor,
-                        speakingStateFlow = viewModel.speakingState,
-                        onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
-                        onPasteImage = { uri ->
-                            lifecycleScope.launch {
-                                val mimeType = withContext(Dispatchers.IO) {
-                                    runCatching { contentResolver.getType(uri) }.getOrNull()
-                                }
-                                when (IMessageChatPresentation.classifyPasteContent(uri.scheme, mimeType)) {
-                                    PasteClassification.ALLOW_IMAGE -> {
-                                        try {
-                                            val source = AndroidImageCompressor.readUriBytes(
-                                                contentResolver = contentResolver,
-                                                uri = uri,
-                                                maxReadBytes = IMessageChatPresentation.MAX_PASTE_BYTES,
-                                            )
-                                            viewModel.addPendingImage(
-                                                rawBytes = source.bytes,
-                                                displayName = source.displayName,
-                                                mimeType = source.mimeType,
-                                            )
-                                        } catch (cancel: CancellationException) {
-                                            throw cancel
-                                        } catch (err: Throwable) {
+                SessionScreenTransition(isConnected = state.activeBookmark != null) { isConnected ->
+                    if (!isConnected) {
+                        ServerListScreen(
+                            state = state,
+                            onConnectServer = { bookmark -> viewModel.connectToServer(bookmark) },
+                            onAddServer = { name, baseUrl, identity, displayName ->
+                                viewModel.addBookmark(name, baseUrl, identity, displayName)
+                            },
+                            onRemoveServer = viewModel::removeBookmark,
+                            onDismissFeedback = viewModel::dismissFeedback,
+                            onTransmitModeChange = viewModel::setTransmitMode,
+                            onVadModeChange = viewModel::updateVadDetectionMode,
+                            onVadThresholdsChange = viewModel::updateVadThresholds,
+                            onSilenceHoldChange = viewModel::updateSilenceHoldMs,
+                            onMicVolumeChange = viewModel::updateMicVolume,
+                            onStereoInputChange = viewModel::setStereoInput,
+                            onSelectAudioDevice = viewModel::selectAudioDevice,
+                            onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                            localInputMonitorFlow = viewModel.localInputMonitor,
+                            onOpenUpdateSheet = viewModel::openUpdateSheet,
+                            onDismissUpdateSheet = viewModel::dismissUpdateSheet,
+                            onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                            onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                            onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                            onInstallUpdate = ::launchVerifiedApkInstall,
+                            onSkipUpdateVersion = viewModel::skipAvailableUpdate,
+                            onClearSkippedUpdateVersion = viewModel::clearSkippedUpdateVersion,
+                            onUpdateChannelChange = viewModel::setUpdateChannel,
+                            onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdatesEnabled,
+                            onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
+                            onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
+                            onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
+                            onRefreshServerStatuses = { viewModel.refreshServerStatuses(force = true) },
+                            onQuickConnectUrlChanged = viewModel::probeQuickConnectUrl,
+                            onServerHubForegroundChanged = viewModel::setServerHubForeground,
+                            onConnectServerWithAuth = { bookmark, password, remember ->
+                                viewModel.connectToServer(
+                                    bookmark = bookmark,
+                                    accountPassword = password,
+                                    rememberPassword = remember,
+                                )
+                            },
+                            onAddServerFull = viewModel::addBookmark,
+                            onSignOutServer = viewModel::logoutServerCredentials,
+                            onSubmitAccountPasswordPrompt = viewModel::submitAccountPasswordPrompt,
+                            onDismissAccountPasswordPrompt = viewModel::dismissAccountPasswordPrompt,
+                        )
+                    } else {
+                        ChannelTreeScreen(
+                            state = state,
+                            onBack = viewModel::disconnectFromServer,
+                            onRefresh = viewModel::refreshChannels,
+                            onSearchQueryChange = viewModel::updateSearchQuery,
+                            onRequestJoinChannel = ::requestJoinChannelWithPermission,
+                            onLeaveChannel = viewModel::leaveChannel,
+                            onRetryChannelSwitch = viewModel::retryChannelSwitch,
+                            onDismissChannelSwitch = viewModel::dismissChannelSwitch,
+                            onCreateChannel = { parentId, name, description ->
+                                viewModel.createChannel(
+                                    parentId = parentId,
+                                    name = name,
+                                    description = description,
+                                )
+                            },
+                            onCreateChannelWithNodes = { parentId, name, description, voiceNodeId, streamNodeId ->
+                                viewModel.createChannel(
+                                    parentId = parentId,
+                                    name = name,
+                                    description = description,
+                                    voiceNodeId = voiceNodeId,
+                                    streamNodeId = streamNodeId,
+                                )
+                            },
+                            onRetrySplitStream = viewModel::retrySplitStreamConnection,
+                            onDeleteChannel = viewModel::deleteChannel,
+                            onToggleMute = viewModel::toggleMute,
+                            onToggleDeafen = viewModel::toggleDeafen,
+                            onTransmitModeChange = viewModel::setTransmitMode,
+                            onPttPressedChange = viewModel::setPttPressed,
+                            onSelectAudioDevice = viewModel::selectAudioDevice,
+                            onOpenGoLive = { viewModel.openGoLiveSheet() },
+                            onCloseGoLive = viewModel::closeGoLiveSheet,
+                            onGoLiveTabChange = viewModel::setGoLiveTab,
+                            onScreenSharePresetChange = viewModel::setScreenSharePreset,
+                            onRequestScreenShare = ::requestScreenShareCapture,
+                            onStopScreenShare = ::stopScreenShareAndDowngradeFgs,
+                            onCreateWhipIngress = viewModel::createWhipIngress,
+                            onResetWhipIngress = viewModel::resetWhipIngress,
+                            onStopWhipIngress = viewModel::stopWhipIngress,
+                            onWhipStreamKeyCopied = viewModel::markWhipStreamKeyCopied,
+                            onWatchStream = viewModel::watchStream,
+                            onStopWatchingStream = viewModel::stopWatchingStream,
+                            onStreamVolumeChange = viewModel::setStreamAudioVolume,
+                            onStreamMuteChange = viewModel::setStreamAudioMuted,
+                            createVideoRendererView = { ctx -> app.voiceTransport.createVideoRendererView(ctx) },
+                            bindVideoRenderer = { sid, view -> app.voiceTransport.bindVideoRenderer(sid, view) },
+                            releaseVideoRendererView = { view -> app.voiceTransport.releaseVideoRendererView(view) },
+                            onSelectTab = viewModel::setActiveTab,
+                            onSendChatMessage = { body -> viewModel.sendChatMessage(body) },
+                            onSendChatMessageWithMentions = { body, mentions, mentionAll ->
+                                viewModel.sendChatMessage(body, mentions, mentionAll)
+                            },
+                            onOpenDirectConversation = { peerIdentity, displayName ->
+                                viewModel.openDirectConversation(peerIdentity, displayName)
+                            },
+                            onCloseDirectConversation = viewModel::closeDirectConversation,
+                            onSendDirectMessage = { body, mentions ->
+                                viewModel.sendDirectMessage(body, mentions)
+                            },
+                            onEditChatMessage = { channelId, messageId, body, mentions, mentionAll, onResult ->
+                                viewModel.editChannelMessage(
+                                    channelId = channelId,
+                                    messageId = messageId,
+                                    rawBody = body,
+                                    mentionIdentities = mentions,
+                                    mentionAll = mentionAll,
+                                    onResult = onResult,
+                                )
+                            },
+                            onEditDirectMessage = { peerIdentity, messageId, body, mentions, onResult ->
+                                viewModel.editDirectMessage(
+                                    peerIdentity = peerIdentity,
+                                    messageId = messageId,
+                                    rawBody = body,
+                                    mentionIdentities = mentions,
+                                    onResult = onResult,
+                                )
+                            },
+                            onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
+                            onSetNotifyChatMention = viewModel::setNotifyChatMention,
+                            onToggleIgnoreUser = viewModel::toggleIgnoreUser,
+                            onComposerTypingChanged = { text, isDirect, targetId, isFocused ->
+                                viewModel.onComposerTypingChanged(text, isDirect, targetId, isFocused)
+                            },
+                            onComposerTypingStopped = viewModel::onComposerTypingStopped,
+                            onPickImages = {
+                                pickImagesLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            },
+                            onPickFile = {
+                                pickFileLauncher.launch(arrayOf("*/*"))
+                            },
+                            onTakePhoto = ::openComposerCamera,
+                            onPrefetchOriginal = viewModel::prefetchAttachmentOriginal,
+                            originalStatesById = originalStates,
+                            onEnqueueEagerOriginals = viewModel::enqueueEagerOriginals,
+                            onEnqueueOriginal = viewModel::enqueueOriginalDownload,
+                            onRetryOriginal = viewModel::retryOriginalDownload,
+                            loadLiveVideoFile = viewModel::loadLiveVideoFile,
+                            onAttachmentExpired = viewModel::markAttachmentExpired,
+                            onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
+                            localInputMonitorFlow = viewModel.localInputMonitor,
+                            speakingStateFlow = viewModel.speakingState,
+                            serverRttMsFlow = viewModel.inChannelServerRttMs,
+                            channelSwitchStateFlow = viewModel.channelSwitchState,
+                            onReportLatestRead = { viewModel.reportLatestChannelReadIfVisible() },
+                            onPasteImage = { uri ->
+                                lifecycleScope.launch {
+                                    val mimeType = withContext(Dispatchers.IO) {
+                                        runCatching { contentResolver.getType(uri) }.getOrNull()
+                                    }
+                                    when (IMessageChatPresentation.classifyPasteContent(uri.scheme, mimeType)) {
+                                        PasteClassification.ALLOW_IMAGE -> {
+                                            try {
+                                                val source = AndroidImageCompressor.readUriBytes(
+                                                    contentResolver = contentResolver,
+                                                    uri = uri,
+                                                    maxReadBytes = IMessageChatPresentation.MAX_PASTE_BYTES,
+                                                )
+                                                viewModel.addPendingImage(
+                                                    rawBytes = source.bytes,
+                                                    displayName = source.displayName,
+                                                    mimeType = source.mimeType,
+                                                )
+                                            } catch (cancel: CancellationException) {
+                                                throw cancel
+                                            } catch (err: Throwable) {
+                                                viewModel.reportAttachmentError(
+                                                    err.message ?: "Unable to read pasted image.",
+                                                )
+                                            }
+                                        }
+
+                                        PasteClassification.REJECT_SCHEME -> {
                                             viewModel.reportAttachmentError(
-                                                err.message ?: "Unable to read pasted image.",
+                                                "Only content:// image pastes are supported.",
+                                            )
+                                        }
+
+                                        PasteClassification.REJECT_UNSUPPORTED_MIME -> {
+                                            viewModel.reportAttachmentError(
+                                                "Unsupported image format. Paste PNG, JPEG, WebP, or GIF.",
                                             )
                                         }
                                     }
-
-                                    PasteClassification.REJECT_SCHEME -> {
-                                        viewModel.reportAttachmentError(
-                                            "Only content:// image pastes are supported.",
-                                        )
-                                    }
-
-                                    PasteClassification.REJECT_UNSUPPORTED_MIME -> {
-                                        viewModel.reportAttachmentError(
-                                            "Unsupported image format. Paste PNG, JPEG, WebP, or GIF.",
-                                        )
-                                    }
                                 }
-                            }
-                        },
-                        onPasteError = viewModel::reportAttachmentError,
-                        onRemovePendingAttachment = viewModel::removePendingAttachment,
-                        onRetryPendingAttachment = viewModel::retryPendingAttachment,
-                        loadAttachmentBytes = viewModel::loadAttachmentBytes,
-                        onDismissFeedback = viewModel::dismissFeedback,
-                        onVadModeChange = viewModel::updateVadDetectionMode,
-                        onVadThresholdsChange = viewModel::updateVadThresholds,
-                        onSilenceHoldChange = viewModel::updateSilenceHoldMs,
-                        onMicVolumeChange = viewModel::updateMicVolume,
-                        onStereoInputChange = viewModel::setStereoInput,
-                        onUserVolumeChange = viewModel::setUserVolume,
-                        onUserLocalMuteChange = viewModel::setUserLocallyMuted,
-                        onResetUserAudio = viewModel::resetUserAudio,
-                        onMoveParticipant = { sourceChannelId, targetChannelId, identity ->
-                            viewModel.moveParticipant(
-                                sourceChannelId = sourceChannelId,
-                                targetChannelId = targetChannelId,
-                                identity = identity,
+                            },
+                            onPasteError = viewModel::reportAttachmentError,
+                            onRemovePendingAttachment = viewModel::removePendingAttachment,
+                            onRetryPendingAttachment = viewModel::retryPendingAttachment,
+                            loadAttachmentBytes = viewModel::loadAttachmentBytes,
+                            loadUserProfile = viewModel::loadUserProfile,
+                            loadUserAvatar = viewModel::loadUserAvatar,
+                            onDismissFeedback = viewModel::dismissFeedback,
+                            onVadModeChange = viewModel::updateVadDetectionMode,
+                            onVadThresholdsChange = viewModel::updateVadThresholds,
+                            onSilenceHoldChange = viewModel::updateSilenceHoldMs,
+                            onMicVolumeChange = viewModel::updateMicVolume,
+                            onStereoInputChange = viewModel::setStereoInput,
+                            onUserVolumeChange = viewModel::setUserVolume,
+                            onUserLocalMuteChange = viewModel::setUserLocallyMuted,
+                            onResetUserAudio = viewModel::resetUserAudio,
+                            onMoveParticipant = { sourceChannelId, targetChannelId, identity ->
+                                viewModel.moveParticipant(
+                                    sourceChannelId = sourceChannelId,
+                                    targetChannelId = targetChannelId,
+                                    identity = identity,
+                                )
+                            },
+                            onSubmitMovePassword = viewModel::submitMovePassword,
+                            onDismissMovePasswordPrompt = viewModel::dismissMovePasswordPrompt,
+                            onOpenUpdateSheet = viewModel::openUpdateSheet,
+                            onDismissUpdateSheet = viewModel::dismissUpdateSheet,
+                            onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
+                            onDownloadUpdate = viewModel::downloadAvailableUpdate,
+                            onCancelUpdateDownload = viewModel::cancelUpdateDownload,
+                            onInstallUpdate = ::launchVerifiedApkInstall,
+                            onSkipUpdateVersion = viewModel::skipAvailableUpdate,
+                            onClearSkippedUpdateVersion = viewModel::clearSkippedUpdateVersion,
+                            onUpdateChannelChange = viewModel::setUpdateChannel,
+                            onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdatesEnabled,
+                            onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
+                            onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
+                            onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
+                            onOpenAccountAuth = viewModel::openAccountAuthSheet,
+                            onDismissAccountAuth = viewModel::dismissAccountAuthSheet,
+                            onClearAccountAuthError = viewModel::clearAccountAuthError,
+                            onSubmitAccountAuth = { request -> viewModel.authenticateSession(request) },
+                            onSubmitAccountAuthWithOptions = { request, remember ->
+                                viewModel.authenticateSession(request, remember)
+                            },
+                            onSignOutAccount = { viewModel.logoutAuthSession(keepConnectedAsGuest = false) },
+                            onFeedbackAction = viewModel::handleFeedbackAction,
+                        )
+                    }
+                }
+
+                if (showCameraOverlay) {
+                    val hasCameraHardware = remember(showCameraOverlay) {
+                        Camera2LivePhotoController.hasAnyCamera(this@MainActivity)
+                    }
+                    MobileCameraOverlay(
+                        hasCameraPermission = cameraPermissionGranted,
+                        isCameraPermissionDenied = cameraPermissionDenied,
+                        hasMicPermission = micPermissionGranted,
+                        isInVoiceCall = state.connectionState is VoiceConnectionState.Connected,
+                        isDeafened = state.isDeafened,
+                        hasCameraHardware = hasCameraHardware,
+                        onOpenSettings = ::openAppDetailsSettings,
+                        onDismiss = { showCameraOverlay = false },
+                        onConfirmPhoto = { stillBytes, displayName, liveVideoFile, isLivePhoto ->
+                            showCameraOverlay = false
+                            viewModel.stageCapturedPhoto(
+                                stillBytes = stillBytes,
+                                displayName = displayName,
+                                mimeType = "image/jpeg",
+                                liveVideoFile = liveVideoFile,
+                                isLivePhoto = isLivePhoto,
+                                captureDir = CameraTempFilePolicy.resolveCaptureDirectory(cacheDir),
                             )
                         },
-                        onSubmitMovePassword = viewModel::submitMovePassword,
-                        onDismissMovePasswordPrompt = viewModel::dismissMovePasswordPrompt,
-                        onOpenUpdateSheet = viewModel::openUpdateSheet,
-                        onDismissUpdateSheet = viewModel::dismissUpdateSheet,
-                        onCheckForUpdates = { viewModel.checkForUpdates(manual = true) },
-                        onDownloadUpdate = viewModel::downloadAvailableUpdate,
-                        onCancelUpdateDownload = viewModel::cancelUpdateDownload,
-                        onInstallUpdate = ::launchVerifiedApkInstall,
-                        onSkipUpdateVersion = viewModel::skipAvailableUpdate,
-                        onClearSkippedUpdateVersion = viewModel::clearSkippedUpdateVersion,
-                        onUpdateChannelChange = viewModel::setUpdateChannel,
-                        onAutoCheckUpdatesChange = viewModel::setAutoCheckUpdatesEnabled,
-                        onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
-                        onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
-                        onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
                     )
                 }
             }
@@ -452,15 +537,23 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as MumboApplication
         viewModel.setCanRequestPackageInstalls(app.apkInstallHelper.canRequestPackageInstalls())
+        cameraPermissionGranted = hasCameraPermission()
+        micPermissionGranted = hasRecordAudioPermission()
+        if (cameraPermissionGranted) {
+            cameraPermissionDenied = false
+        }
+        viewModel.setAppForeground(true)
     }
 
     override fun onPause() {
         viewModel.releasePtt()
+        viewModel.setAppForeground(false)
         super.onPause()
     }
 
     override fun onStop() {
         viewModel.releasePtt()
+        viewModel.setAppForeground(false)
         super.onStop()
     }
 
@@ -562,6 +655,53 @@ class MainActivity : ComponentActivity() {
             is ApkInstallLaunchResult.Failed -> {
                 viewModel.reportUpdateInstallError(result.message)
             }
+        }
+    }
+
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun hasRecordAudioPermission(): Boolean =
+        ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO,
+        ) == PackageManager.PERMISSION_GRANTED
+
+    private fun openComposerCamera() {
+        cameraPermissionGranted = hasCameraPermission()
+        micPermissionGranted = hasRecordAudioPermission()
+        if (!Camera2LivePhotoController.hasAnyCamera(this)) {
+            cameraPermissionDenied = false
+            showCameraOverlay = true
+            return
+        }
+        if (cameraPermissionGranted) {
+            cameraPermissionDenied = false
+            showCameraOverlay = true
+            return
+        }
+        val inVoiceCall = viewModel.uiState.value.connectionState is VoiceConnectionState.Connected
+        val requested = buildList {
+            add(Manifest.permission.CAMERA)
+            // Never request microphone permission while an active VoIP call is running;
+            // denying RECORD_AUDIO never blocks photo or video-only Live Photo capture.
+            if (!inVoiceCall && !micPermissionGranted) {
+                add(Manifest.permission.RECORD_AUDIO)
+            }
+        }
+        cameraPermissionLauncher.launch(requested.toTypedArray())
+    }
+
+    private fun openAppDetailsSettings() {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        )
+        runCatching { startActivity(intent) }.onFailure {
+            viewModel.reportAttachmentError("Unable to open app settings on this device.")
         }
     }
 

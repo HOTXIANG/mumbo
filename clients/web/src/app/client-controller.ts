@@ -8,6 +8,8 @@ import {
   ATTACHMENT_UPLOAD_LIMITS,
   BoundedAttachmentObjectUrlCache,
   DEFAULT_MAX_CONCURRENT_EAGER_DOWNLOADS,
+  DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+  DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
   EagerOriginalDownloadQueue,
   MumboAPIClient,
   MumboAPIError,
@@ -23,8 +25,10 @@ import {
   isAllowedAttachmentMimeType,
   isAllowedLiveVideoMimeType,
   isAttachmentExpiredError,
+  isDirectMessageAccountRequiredError,
   isStreamNotSplitError,
   isValidAttachmentId,
+  mapAccountAuthErrorMessage,
   redactMediaErrorMessage,
   redactSecretsFromError,
   resolveLocalSpeakingState,
@@ -32,8 +36,12 @@ import {
   validateAttachmentIds,
 } from "../index.ts";
 import type {
+  AccountAuthMode,
   AttachmentDownloadResult,
   AttachmentVariant,
+  AuthMeResponse,
+  AuthSessionRequest,
+  AuthUser,
   Channel,
   JoinTokenResponse,
   LiveKitExtendedSnapshot,
@@ -71,6 +79,7 @@ import {
   CHAT_OPTIMISTIC_TIMEOUT_MS,
   DEFAULT_MAX_CONCURRENT_STREAMS,
   DEFAULT_MIXER_TRACKS,
+  CHANNEL_SWITCH_PROGRESS,
   INITIAL_CHANNEL_SWITCH_STATE,
   INITIAL_WEB_APP_STATE,
   TOAST_CHAT_DURATION_MS,
@@ -78,13 +87,16 @@ import {
   applyPublicEvent,
   applyReadCursorUpdatedEvent,
   applyTypingUpdatedEvent,
+  areChannelSwitchStatesEqual,
+  areSpeakingStatesEqual,
+  buildAccountSummary,
   buildHistorySenderNames,
   buildLegacyTypingNamesByChannel,
   clampSilenceHoldMs,
   clampVadThresholds,
   clearTypingForMessage,
-  areSpeakingStatesEqual,
   clearMessageTokenCache,
+  clearPersistedAuthSession,
   dedupeAndMergeMessages,
   describeMoveError,
   detectPreferredLocale,
@@ -95,20 +107,28 @@ import {
   getMessageEditLabels,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
+  isAuthTokenExpiringSoon,
+  isInternalUserId,
   isLocalMicPreviewStructuralChange,
   isMessageEditableByUser,
+  isSignedInToAccount,
   isSystemDefaultDeviceId,
   isUnchangedMessageEdit,
   loadAudioPreferences,
+  loadPersistedAuthSession,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
   nextTypingExpiryMs,
+  normalizePreconnectServerUrl,
+  preferredDisplayLabel,
   pruneExpiredTyping,
+  resolveEffectiveLocalIdentity,
   resolveSelectedDeviceId,
   sanitizeIdentity,
   sanitizeSwitchErrorMessage,
   saveAudioPreferences,
   saveMentionPreferences,
+  savePersistedAuthSession,
   shouldAdvanceReadCursor,
   shouldFallbackToAdminMove,
   snapVolumeGain,
@@ -124,6 +144,7 @@ import { sanitizeMentionIdentities } from "../attachments.ts";
 import { TypingComposerEmitter } from "./imessage.ts";
 import type { TypingStopReason, TypingTarget } from "./imessage.ts";
 import type {
+  AccountSummary,
   AudioPreferencesState,
   ChannelSwitchState,
   ChatMessageEntry,
@@ -134,10 +155,13 @@ import type {
   MixerTrackId,
   MixerTrackState,
   PendingAttachmentState,
+  PreconnectAuthMode,
+  PreconnectServerStatus,
   PreferencesTab,
   SpeakingStateSnapshot,
   StorageLike,
   ThemePreference,
+  ToastActionKind,
   ToastNotice,
   ToastTone,
   WebAppViewState,
@@ -174,12 +198,18 @@ export interface MumboWebClientControllerOptions {
   localMicPreview?: LocalMicPreviewController;
   localMicPreviewDeps?: LocalMicPreviewDeps;
   storage?: StorageLike | null;
+  sessionStorage?: StorageLike | null;
   createObjectUrl?: (blob: Blob) => string;
   revokeObjectUrl?: (url: string) => void;
   attachmentCacheMaxBytes?: number;
   attachmentCacheMaxEntries?: number;
   maxConcurrentEagerDownloads?: number;
   readCursorDebounceMs?: number;
+  serverRttPollIntervalMs?: number;
+  preconnectStatusPollIntervalMs?: number;
+  probeTimeoutMs?: number;
+  preconnectRecoveryCooldownMs?: number;
+  nowMs?: () => number;
   updateFetchImpl?: typeof fetch;
   currentWebVersion?: string;
   reloadPage?: () => void;
@@ -207,6 +237,13 @@ export interface JoinTimingDiagnostics {
   totalReadyMs?: number;
 }
 
+export interface AccountLoginCredentials {
+  username: string;
+  password: string;
+  displayName?: string;
+  keepSignedIn?: boolean;
+}
+
 export interface ConnectToServerOptions {
   /**
    * Optional explicit auto-join target (e.g. saved, invite, or root channel).
@@ -214,6 +251,11 @@ export interface ConnectToServerOptions {
    * without touching the microphone; cold-start idle browsing omits this.
    */
   autoJoinChannelId?: string | null;
+  /**
+   * Optional pre-connect account credentials (`mode: "local_login"`).
+   * Authenticated before any speculative join token, channel list, or join call.
+   */
+  accountCredentials?: AccountLoginCredentials;
 }
 
 const SPECULATIVE_TOKEN_TTL_MS = 10_000;
@@ -223,11 +265,40 @@ interface SpeculativeTokenEntry {
   channelId: string;
   identity: string;
   displayName: string;
+  bearerToken: string | null;
   createdAtMs: number;
   promise: Promise<JoinTokenResponse | null>;
 }
 
 export const DEFAULT_READ_CURSOR_DEBOUNCE_MS = 350;
+export const CHANNEL_SWITCH_IDLE_RESET_MS = 280;
+export const POST_JOIN_REFRESH_DEFER_MS = 280;
+export const PRECONNECT_STATUS_DEBOUNCE_MS = 350;
+export const PRECONNECT_STATUS_POLL_INTERVAL_MS = 30_000;
+export const PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS = 60_000;
+export const SERVER_RTT_POLL_INTERVAL_MS = 1_000;
+export const SERVER_RTT_PROBE_TIMEOUT_MS = 2_500;
+export const PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS = 5_000;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "name" in err &&
+    (err as { name?: unknown }).name === "AbortError"
+  );
+}
+
+interface ActiveAuthSession {
+  user: AuthUser;
+  accessToken: string;
+  accessExpiresAt: string;
+  refreshToken: string;
+  refreshExpiresAt: string;
+  familyId: string;
+  authMethod: string;
+  canonicalServerUrl: string;
+}
 
 export class MumboWebClientController {
   private readonly transport: LiveKitWebVoiceTransport;
@@ -241,9 +312,18 @@ export class MumboWebClientController {
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
   private readonly localMicPreview: LocalMicPreviewController;
   private readonly storage: StorageLike | null | undefined;
+  private readonly sessionStorage: StorageLike | null | undefined;
   private readonly listeners = new Set<(state: WebAppViewState) => void>();
   private readonly micPreviewListeners = new Set<(preview: LocalMicPreviewState) => void>();
   private readonly speakingListeners = new Set<(speaking: SpeakingStateSnapshot) => void>();
+  private readonly serverRttListeners = new Set<(rttMs: number | null) => void>();
+  private readonly channelSwitchListeners = new Set<(sw: ChannelSwitchState) => void>();
+  private readonly serverRttPollIntervalMs: number;
+  private readonly preconnectStatusPollIntervalMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly preconnectRecoveryCooldownMs: number;
+  private readonly nowMs: () => number;
+  private readonly rttNowMs: () => number;
   private lastEmittedSpeakingState: SpeakingStateSnapshot = {
     activeSpeakerIds: [],
     isLocalSpeaking: false,
@@ -285,6 +365,12 @@ export class MumboWebClientController {
 
   private api: MumboAPIClient | null = null;
   private activeJoinToken: string | null = null;
+  private activeJoinTokenIdentity: string | null = null;
+  /** Active auth session; persisted strictly to `sessionStorage` only when opted in (never `localStorage`, never raw passwords). */
+  private activeAuthSession: ActiveAuthSession | null = null;
+  private guestIdentityBeforeSignIn: string | null = null;
+  private authOperationGeneration = 0;
+  private sessionPersistenceGen = 0;
   private adminBearerToken: string | null = null;
   private activeEventStreamToken: string | null = null;
   private eventStream: MumboEventStreamClient | null = null;
@@ -324,6 +410,8 @@ export class MumboWebClientController {
   private sessionConnectClaimGen = 0;
   private channelSwitchAbort: AbortController | null = null;
   private channelSwitchResetTimer: ReturnType<typeof setTimeout> | null = null;
+  private channelSwitchProgressTimer: ReturnType<typeof setInterval> | null = null;
+  private postJoinRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private loopbackGen = 0;
   private nextToastId = 1;
   private nextMsgSeq = 1;
@@ -343,6 +431,28 @@ export class MumboWebClientController {
   private updateCheckAbort: AbortController | null = null;
   private updateCheckGen = 0;
   private deferredUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectPollingActive = false;
+  private preconnectProbeGen = 0;
+  private preconnectHealthProbeGen = 0;
+  private preconnectStatusLoopGen = 0;
+  private preconnectHealthLoopGen = 0;
+  private preconnectDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectHealthTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectAbort: AbortController | null = null;
+  private preconnectHealthAbort: AbortController | null = null;
+  private preconnectInflightStatusUrl: string | null = null;
+  private preconnectInflightHealthUrl: string | null = null;
+  private preconnectLastAttemptAtMs: number | null = null;
+  private preconnectBackoffUrl: string | null = null;
+  private preconnectBackoffUntilMs = 0;
+  private readonly preconnectRecoveryCooldownByUrl = new Map<string, number>();
+  private readonly preconnectPendingRecoveryUrls = new Set<string>();
+  private serverRttLoopGen = 0;
+  private serverRttTimer: ReturnType<typeof setTimeout> | null = null;
+  private serverRttAbort: AbortController | null = null;
+  private serverRttInflight = false;
+  private visibilityChangeHandler?: () => void;
   private readonly typingEmitter: TypingComposerEmitter;
 
   constructor(options: MumboWebClientControllerOptions) {
@@ -370,6 +480,37 @@ export class MumboWebClientController {
       });
     this.updateNow = options.updateNow ?? (() => new Date());
     this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
+    this.serverRttPollIntervalMs =
+      typeof options.serverRttPollIntervalMs === "number" &&
+      Number.isFinite(options.serverRttPollIntervalMs) &&
+      options.serverRttPollIntervalMs >= 0
+        ? options.serverRttPollIntervalMs
+        : SERVER_RTT_POLL_INTERVAL_MS;
+    this.preconnectStatusPollIntervalMs =
+      typeof options.preconnectStatusPollIntervalMs === "number" &&
+      Number.isFinite(options.preconnectStatusPollIntervalMs) &&
+      options.preconnectStatusPollIntervalMs >= 0
+        ? options.preconnectStatusPollIntervalMs
+        : PRECONNECT_STATUS_POLL_INTERVAL_MS;
+    this.probeTimeoutMs =
+      typeof options.probeTimeoutMs === "number" &&
+      Number.isFinite(options.probeTimeoutMs) &&
+      options.probeTimeoutMs > 0
+        ? options.probeTimeoutMs
+        : SERVER_RTT_PROBE_TIMEOUT_MS;
+    this.preconnectRecoveryCooldownMs =
+      typeof options.preconnectRecoveryCooldownMs === "number" &&
+      Number.isFinite(options.preconnectRecoveryCooldownMs) &&
+      options.preconnectRecoveryCooldownMs >= 0
+        ? options.preconnectRecoveryCooldownMs
+        : PRECONNECT_RECOVERY_STATUS_COOLDOWN_MS;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.rttNowMs =
+      options.nowMs ??
+      (() =>
+        typeof performance !== "undefined" && typeof performance.now === "function"
+          ? performance.now()
+          : Date.now());
     this.createObjectUrl =
       options.createObjectUrl ??
       ((blob: Blob) => {
@@ -403,7 +544,7 @@ export class MumboWebClientController {
         return (
           this.attachmentCache.get({
             serverUrl: this.state.serverUrl,
-            identity: this.state.identity,
+            identity: this.effectiveLocalIdentity(),
             attachmentId,
             variant: "original",
           })?.objectUrl ?? null
@@ -442,6 +583,7 @@ export class MumboWebClientController {
     this.mcpBridge = new MumboWebClientMCPBridge({ platform: "web" });
     this.localLoopback = new WebAudioLocalLoopbackEngine();
     this.storage = options.storage;
+    this.sessionStorage = options.sessionStorage;
     const initialAudioPrefs = loadAudioPreferences(this.storage);
     const initialMentionPrefs = loadMentionPreferences(this.storage);
     const initialUpdatePrefs = loadUpdatePreferences(this.storage);
@@ -489,6 +631,12 @@ export class MumboWebClientController {
       window.addEventListener("pagehide", this.unloadHandler);
       window.addEventListener("beforeunload", this.unloadHandler);
     }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      this.visibilityChangeHandler = () => {
+        this.handleVisibilityChange();
+      };
+      document.addEventListener("visibilitychange", this.visibilityChangeHandler);
+    }
 
     if (options.attachMcpBridge) {
       this.mcpBridge.attachGlobalDebugBridge();
@@ -507,6 +655,7 @@ export class MumboWebClientController {
         };
       }
     }
+    this.hydrateSavedSessionForCurrentServer();
 
     this.unsubSession = this.session.subscribe((snap) => {
       this.handleSessionSnapshot(snap);
@@ -631,6 +780,40 @@ export class MumboWebClientController {
     };
   }
 
+  getServerRttMs(): number | null {
+    return this.state.serverRttMs;
+  }
+
+  subscribeServerRtt(listener: (rttMs: number | null) => void): () => void {
+    this.serverRttListeners.add(listener);
+    listener(this.state.serverRttMs);
+    return () => {
+      this.serverRttListeners.delete(listener);
+    };
+  }
+
+  getChannelSwitchState(): ChannelSwitchState {
+    return this.state.channelSwitch;
+  }
+
+  subscribeChannelSwitch(listener: (sw: ChannelSwitchState) => void): () => void {
+    this.channelSwitchListeners.add(listener);
+    listener(this.state.channelSwitch);
+    return () => {
+      this.channelSwitchListeners.delete(listener);
+    };
+  }
+
+  private emitServerRtt(rttMs: number | null): void {
+    if (Object.is(this.state.serverRttMs, rttMs)) return;
+    // High-frequency 1 Hz RTT tick: update backing state silently without
+    // notifying top-level controller.subscribe listeners.
+    this.state = { ...this.state, serverRttMs: rttMs };
+    for (const listener of this.serverRttListeners) {
+      listener(rttMs);
+    }
+  }
+
   get lastJoinTiming(): JoinTimingDiagnostics | null {
     return this.getLastJoinTiming();
   }
@@ -673,6 +856,703 @@ export class MumboWebClientController {
 
   setTheme(theme: ThemePreference): void {
     this.patch({ theme });
+  }
+
+  openAccountAuthModal(initialMode?: AccountAuthMode): void {
+    this.patch({
+      accountAuthModalOpen: true,
+      accountAuthInitialMode: initialMode ?? null,
+    });
+  }
+
+  closeAccountAuthModal(): void {
+    if (!this.state.accountAuthModalOpen && this.state.accountAuthInitialMode === null) return;
+    this.patch({
+      accountAuthModalOpen: false,
+      accountAuthInitialMode: null,
+    });
+  }
+
+  private canonicalAuthServerKey(rawUrl: string): string {
+    return normalizePreconnectServerUrl(rawUrl) ?? rawUrl.trim().replace(/\/+$/, "").toLowerCase();
+  }
+
+  private loadPersistedSessionForUrl(canonicalServerUrl: string): ActiveAuthSession | null {
+    const saved = loadPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+    if (!saved) return null;
+    return {
+      user: saved.user,
+      accessToken: saved.access_token,
+      accessExpiresAt: saved.access_expires_at,
+      refreshToken: saved.refresh_token,
+      refreshExpiresAt: saved.refresh_expires_at,
+      familyId: saved.family_id,
+      authMethod: saved.auth_method,
+      canonicalServerUrl: saved.canonical_server_url,
+    };
+  }
+
+  private persistSessionIfAllowed(
+    session: ActiveAuthSession,
+    expectedPersistGen: number,
+  ): boolean {
+    if (
+      this.disposed ||
+      expectedPersistGen !== this.sessionPersistenceGen ||
+      !this.state.keepSignedInThisSession ||
+      this.isGuestAuthSession(session)
+    ) {
+      return false;
+    }
+    return savePersistedAuthSession(
+      {
+        canonical_server_url: session.canonicalServerUrl,
+        user: session.user,
+        access_token: session.accessToken,
+        access_expires_at: session.accessExpiresAt,
+        refresh_token: session.refreshToken,
+        refresh_expires_at: session.refreshExpiresAt,
+        family_id: session.familyId,
+        auth_method: session.authMethod,
+      },
+      this.sessionStorage,
+    );
+  }
+
+  private hydrateSavedSessionForCurrentServer(): void {
+    const canonicalServerUrl = this.canonicalAuthServerKey(this.state.serverUrl);
+    const saved = canonicalServerUrl ? this.loadPersistedSessionForUrl(canonicalServerUrl) : null;
+    const summary = saved ? buildAccountSummary(saved.user, saved.authMethod) : null;
+    this.state = {
+      ...this.state,
+      restoredAccountSummary: summary,
+      keepSignedInThisSession: summary !== null,
+    };
+  }
+
+  setPreconnectAuthMode(mode: PreconnectAuthMode): void {
+    if (this.state.preconnectAuthMode === mode) return;
+    this.patch({ preconnectAuthMode: mode, serverError: null });
+  }
+
+  setKeepSignedInThisSession(enabled: boolean): void {
+    const next = Boolean(enabled);
+    const persistGen = ++this.sessionPersistenceGen;
+    const canonicalServerUrl = this.canonicalAuthServerKey(this.state.serverUrl);
+    if (!next) {
+      if (canonicalServerUrl) {
+        clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+      }
+      this.patch({
+        keepSignedInThisSession: false,
+        ...(!this.state.serverConnected ? { restoredAccountSummary: null } : {}),
+      });
+      return;
+    }
+    this.patch({ keepSignedInThisSession: true });
+    if (this.state.serverConnected) {
+      const session = this.getActiveServerScopedAuthSession();
+      if (session && !this.isGuestAuthSession(session)) {
+        const persisted = this.persistSessionIfAllowed(session, persistGen);
+        if (persisted) {
+          this.patch({
+            restoredAccountSummary: buildAccountSummary(session.user, session.authMethod),
+          });
+        }
+      }
+    }
+  }
+
+  async connectWithAccount(
+    credentials: AccountLoginCredentials,
+    rawServerUrl?: string,
+    options?: Omit<ConnectToServerOptions, "accountCredentials">,
+  ): Promise<boolean> {
+    return this.connectToServer(rawServerUrl, {
+      ...options,
+      accountCredentials: credentials,
+    });
+  }
+
+  private getActiveServerScopedAuthSession(): ActiveAuthSession | null {
+    const session = this.activeAuthSession;
+    if (!session) return null;
+    if (session.canonicalServerUrl !== this.canonicalAuthServerKey(this.state.serverUrl)) {
+      return null;
+    }
+    return session;
+  }
+
+  private isGuestAuthSession(session: ActiveAuthSession): boolean {
+    return (
+      session.user.provider.trim().toLowerCase() === "guest" ||
+      session.authMethod.trim().toLowerCase() === "guest"
+    );
+  }
+
+  private effectiveLocalIdentity(): string {
+    return resolveEffectiveLocalIdentity({
+      activeJoinTokenIdentity: this.activeJoinTokenIdentity,
+      accountSummary: this.state.accountSummary,
+      identity: this.state.identity,
+      hasActiveJoinToken: this.activeJoinToken !== null,
+    });
+  }
+
+  private effectiveLocalDisplayName(): string {
+    const summary = this.state.accountSummary;
+    if (isSignedInToAccount(summary) && summary) {
+      return preferredDisplayLabel({
+        displayName: !isInternalUserId(summary.display_name)
+          ? summary.display_name
+          : this.state.displayName,
+        username: summary.username,
+        userId: summary.user_id,
+        isGuest: false,
+      });
+    }
+    return preferredDisplayLabel({
+      displayName: this.state.displayName,
+      userId: this.effectiveLocalIdentity() || "local-user",
+      isGuest: true,
+    });
+  }
+
+  private setActiveJoinToken(token: string | null, identity?: string | null): void {
+    const normalizedToken = token?.trim() || null;
+    const changed = this.activeJoinToken !== normalizedToken;
+    this.activeJoinToken = normalizedToken;
+    let nextIdentity = this.activeJoinTokenIdentity;
+    if (normalizedToken === null) {
+      nextIdentity = null;
+    } else if (identity !== undefined) {
+      nextIdentity = identity?.trim() || null;
+    } else if (changed) {
+      nextIdentity = null;
+    }
+    this.activeJoinTokenIdentity = nextIdentity;
+    if (this.state.activeJoinTokenIdentity !== nextIdentity) {
+      this.patch({ activeJoinTokenIdentity: nextIdentity });
+    }
+  }
+
+  private clearActiveAuthSession(options?: {
+    bumpGeneration?: boolean;
+    restoreGuestIdentity?: boolean;
+  }): void {
+    if (options?.bumpGeneration !== false) {
+      this.authOperationGeneration += 1;
+    }
+    this.activeAuthSession = null;
+    const restoredGuestIdentity =
+      options?.restoreGuestIdentity && this.guestIdentityBeforeSignIn !== null
+        ? this.guestIdentityBeforeSignIn
+        : null;
+    this.guestIdentityBeforeSignIn = null;
+    const partial: Partial<WebAppViewState> = {};
+    let needsPatch = false;
+    if (this.state.accountSummary !== null) {
+      partial.accountSummary = null;
+      needsPatch = true;
+    }
+    if (this.state.directMessageRequiresAccount) {
+      partial.directMessageRequiresAccount = false;
+      needsPatch = true;
+    }
+    if (this.state.accountAuthModalOpen || this.state.accountAuthInitialMode !== null) {
+      partial.accountAuthModalOpen = false;
+      partial.accountAuthInitialMode = null;
+      needsPatch = true;
+    }
+    if (restoredGuestIdentity !== null && this.state.identity !== restoredGuestIdentity) {
+      partial.identity = restoredGuestIdentity;
+      needsPatch = true;
+    }
+    if (needsPatch) {
+      this.patch(partial);
+    }
+  }
+
+  /**
+   * Authenticates via `POST /api/v1/auth/session` and holds returned tokens strictly in memory.
+   * Guarded by `(authOperationGeneration, sessionScopeGeneration, serverUrl, disposed)` so
+   * stale responses after server switch, disconnect, logout, or dispose never revive a session.
+   * When connected to a channel, immediately re-mints the join token with `Authorization: Bearer`,
+   * rebinds SSE/LiveKit, updates `effectiveLocalIdentity`, and reloads DM conversations.
+   * If re-mint fails, clears the stale Guest join token binding and never reuses it to refresh DMs.
+   */
+  async authenticateSession(request: AuthSessionRequest): Promise<AccountSummary> {
+    const api = this.api;
+    if (!api || !this.state.serverConnected) {
+      throw new MumboAPIError(0, "not_connected", "Connect to a Mumbo server first.");
+    }
+    const expectedAuthGen = ++this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const canonicalServerUrl = this.canonicalAuthServerKey(expectedServerUrl);
+
+    const res = await api.createAuthSession(request);
+    if (
+      this.disposed ||
+      expectedAuthGen !== this.authOperationGeneration ||
+      expectedScope !== this.sessionScopeGeneration ||
+      expectedServerUrl !== this.state.serverUrl ||
+      !this.state.serverConnected
+    ) {
+      throw new MumboAPIError(0, "stale_session", "Session changed before sign-in completed.");
+    }
+
+    const summary = buildAccountSummary(res.user, res.auth_method);
+    const wasSignedIn = isSignedInToAccount(this.state.accountSummary);
+    if (!wasSignedIn && !summary.is_guest && this.guestIdentityBeforeSignIn === null) {
+      this.guestIdentityBeforeSignIn = this.state.identity;
+    }
+
+    this.activeAuthSession = {
+      user: res.user,
+      accessToken: res.access_token,
+      accessExpiresAt: res.access_expires_at,
+      refreshToken: res.refresh_token,
+      refreshExpiresAt: res.refresh_expires_at,
+      familyId: res.family_id,
+      authMethod: res.auth_method,
+      canonicalServerUrl,
+    };
+    const persisted = this.persistSessionIfAllowed(this.activeAuthSession, expectedPersistGen);
+
+    const prevJoinedChannelId = this.state.joinedChannelId;
+    const prevJoinToken = this.activeJoinToken;
+    const prevJoinTokenIdentity = this.activeJoinTokenIdentity;
+    const prevActiveDirectPeer = this.state.activeDirectPeer;
+    const prevActiveDirectPeerDisplayName = this.state.activeDirectPeerDisplayName;
+    const preservedPeer =
+      prevActiveDirectPeer && prevActiveDirectPeer !== res.user.user_id
+        ? prevActiveDirectPeer
+        : null;
+    const preservedPeerName = preservedPeer ? prevActiveDirectPeerDisplayName : null;
+    const postAuthScope = ++this.sessionScopeGeneration;
+    this.speculativeToken = null;
+    this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
+    this.channelSwitchGen += 1;
+    this.channelSwitchAbort?.abort();
+    this.channelSwitchAbort = null;
+
+    this.clearReadReceiptAndSyncState(false);
+    this.patch({
+      accountSummary: summary,
+      ...(persisted ? { restoredAccountSummary: summary } : {}),
+      directMessageRequiresAccount: summary.is_guest
+        ? this.state.directMessageRequiresAccount
+        : false,
+      accountAuthModalOpen: false,
+      accountAuthInitialMode: null,
+      activeDirectPeer: preservedPeer,
+      activeDirectPeerDisplayName: preservedPeerName,
+      ...(!summary.is_guest ? { identity: res.user.user_id } : {}),
+    });
+
+    const isStillCurrent = () =>
+      !this.disposed &&
+      expectedAuthGen === this.authOperationGeneration &&
+      postAuthScope === this.sessionScopeGeneration &&
+      expectedServerUrl === this.state.serverUrl &&
+      this.state.serverConnected &&
+      this.activeAuthSession?.accessToken === res.access_token;
+
+    if (prevJoinedChannelId) {
+      const displayName = summary.is_guest
+        ? preferredDisplayLabel({
+            displayName: !isInternalUserId(res.user.display_name)
+              ? res.user.display_name
+              : this.state.displayName,
+            username: res.user.username,
+            userId: res.user.user_id,
+            isGuest: true,
+          })
+        : preferredDisplayLabel({
+            displayName: !isInternalUserId(res.user.display_name)
+              ? res.user.display_name
+              : this.state.displayName,
+            username: res.user.username,
+            userId: res.user.user_id,
+            isGuest: false,
+          });
+      let join: JoinTokenResponse;
+      try {
+        join = await api.requestJoinToken(
+          prevJoinedChannelId,
+          {
+            identity: res.user.user_id,
+            display_name: displayName,
+          },
+          res.access_token,
+        );
+      } catch (err) {
+        if (!isStillCurrent()) return summary;
+        // Never retain or reuse a stale Guest join token after a failed authenticated re-mint.
+        this.stopEventStream();
+        this.clearStreamHandlers();
+        this.clearSplitStreamSessionState();
+        this.clearAttachmentSessionState(false);
+        this.setActiveJoinToken(null);
+        this.patch({
+          joinedChannelId: null,
+          joinedRoomName: null,
+          eventStreamState: "closed",
+          e2eeEnabled: false,
+          activeVoiceNodeId: null,
+          activeVoiceNodeRegion: null,
+          activeStreamNodeId: null,
+          activeStreamNodeRegion: null,
+          activeLiveRoomName: null,
+          isStreamRoomSplit: false,
+          splitStreamStatus: "disconnected",
+          splitStreamError: null,
+        });
+        await this.session.disconnect().catch(() => undefined);
+        await this.localMicPreview.resumeFromVoiceCall().catch(() => undefined);
+        if (isStillCurrent()) {
+          const detail = sanitizeSwitchErrorMessage(
+            err instanceof Error ? err.message : "Unable to refresh channel session.",
+            [res.access_token, res.refresh_token, prevJoinToken],
+          );
+          this.pushToast("error", "Channel re-join failed", detail);
+        }
+        return summary;
+      }
+
+      if (!isStillCurrent()) return summary;
+
+      const needsRoomRebind =
+        join.token !== prevJoinToken || join.identity !== prevJoinTokenIdentity;
+      if (needsRoomRebind) {
+        this.clearStreamHandlers();
+        await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
+        if (!isStillCurrent()) return summary;
+        this.registerChatStreamHandlers(join.channel_id);
+        try {
+          await this.session.connect(join);
+        } catch (err) {
+          if (!isStillCurrent()) {
+            await this.session.disconnect().catch(() => undefined);
+            return summary;
+          }
+          this.stopEventStream();
+          this.clearStreamHandlers();
+          this.clearSplitStreamSessionState();
+          this.clearAttachmentSessionState(false);
+          this.setActiveJoinToken(null);
+          this.patch({
+            joinedChannelId: null,
+            joinedRoomName: null,
+            eventStreamState: "closed",
+            e2eeEnabled: false,
+            activeVoiceNodeId: null,
+            activeVoiceNodeRegion: null,
+            activeStreamNodeId: null,
+            activeStreamNodeRegion: null,
+            activeLiveRoomName: null,
+            isStreamRoomSplit: false,
+            splitStreamStatus: "disconnected",
+            splitStreamError: null,
+          });
+          await this.localMicPreview.resumeFromVoiceCall().catch(() => undefined);
+          const detail = sanitizeSwitchErrorMessage(
+            err instanceof Error ? err.message : "Unable to reconnect voice session.",
+            [res.access_token, res.refresh_token, prevJoinToken, join.token],
+          );
+          this.pushToast("error", "Voice reconnect failed", detail);
+          return summary;
+        }
+        if (!isStillCurrent()) {
+          await this.session.disconnect().catch(() => undefined);
+          return summary;
+        }
+      }
+
+      this.clearAttachmentSessionState(false);
+      this.setActiveJoinToken(join.token, join.identity);
+      const isSplit = Boolean(join.stream_split);
+      this.patch({
+        joinedChannelId: join.channel_id,
+        joinedRoomName: join.room_name,
+        e2eeEnabled: Boolean(join.e2ee_enabled),
+        activeVoiceNodeId: join.voice_node_id?.trim() || null,
+        activeVoiceNodeRegion: join.voice_node_region?.trim() || null,
+        activeStreamNodeId: join.stream_node_id?.trim() || null,
+        activeStreamNodeRegion: join.stream_node_region?.trim() || null,
+        activeLiveRoomName: isSplit
+          ? join.live_room_name?.trim() || `mumbo-live-${join.channel_id}`
+          : null,
+        isStreamRoomSplit: isSplit,
+        splitStreamStatus: "disconnected",
+        splitStreamError: null,
+        ...(!summary.is_guest ? { identity: join.identity } : {}),
+      });
+      this.startEventStream(expectedServerUrl, join.token);
+      void this.refreshDirectConversations();
+      if (preservedPeer) {
+        void this.loadDirectMessages(preservedPeer);
+      }
+      void this.loadChannelHistory(join.channel_id);
+      void this.refreshChannelReadCursors(join.channel_id);
+      void this.refreshServerData();
+    } else {
+      this.setActiveJoinToken(null);
+      void this.refreshServerData();
+    }
+
+    if (isStillCurrent()) {
+      this.pushToast("success", "Signed in", summary.display_name);
+    }
+    return summary;
+  }
+
+  /**
+   * Validates the in-memory access token via `GET /api/v1/auth/me` with generation,
+   * server URL, and token guards so stale results never resurrect a cleared session.
+   */
+  async verifyAuthSession(): Promise<AuthMeResponse | null> {
+    const api = this.api;
+    const session = this.getActiveServerScopedAuthSession();
+    if (!api || !session || !this.state.serverConnected) return null;
+    const expectedAuthGen = ++this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedAccessToken = session.accessToken;
+    try {
+      const me = await api.getAuthMe(expectedAccessToken);
+      if (
+        this.disposed ||
+        expectedAuthGen !== this.authOperationGeneration ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        this.activeAuthSession?.accessToken !== expectedAccessToken
+      ) {
+        return null;
+      }
+      const nextSession: ActiveAuthSession = {
+        ...session,
+        user: me.user,
+        accessExpiresAt: me.access_expires_at,
+        familyId: me.family_id,
+        authMethod: me.auth_method,
+      };
+      this.activeAuthSession = nextSession;
+      const summary = buildAccountSummary(me.user, me.auth_method);
+      const persisted = this.persistSessionIfAllowed(nextSession, expectedPersistGen);
+      this.patch({
+        accountSummary: summary,
+        ...(persisted ? { restoredAccountSummary: summary } : {}),
+      });
+      return me;
+    } catch (err) {
+      if (
+        this.disposed ||
+        expectedAuthGen !== this.authOperationGeneration ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        this.activeAuthSession?.accessToken !== expectedAccessToken
+      ) {
+        return null;
+      }
+      if (err instanceof MumboAPIError && (err.status === 401 || err.status === 403)) {
+        clearPersistedAuthSession(session.canonicalServerUrl, this.sessionStorage);
+        this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
+        this.patch({ restoredAccountSummary: null, keepSignedInThisSession: false });
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Rotates the in-memory auth session via `POST /api/v1/auth/refresh` with generation,
+   * server URL, and refresh-token guards.
+   */
+  async refreshAuthSession(): Promise<AccountSummary | null> {
+    const api = this.api;
+    const session = this.getActiveServerScopedAuthSession();
+    if (!api || !session || !this.state.serverConnected) return null;
+    const expectedAuthGen = ++this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedRefreshToken = session.refreshToken;
+    const canonicalServerUrl = session.canonicalServerUrl;
+    try {
+      const res = await api.refreshAuthSession({ refresh_token: expectedRefreshToken });
+      if (
+        this.disposed ||
+        expectedAuthGen !== this.authOperationGeneration ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        this.activeAuthSession?.refreshToken !== expectedRefreshToken
+      ) {
+        return null;
+      }
+      const nextSession: ActiveAuthSession = {
+        user: res.user,
+        accessToken: res.access_token,
+        accessExpiresAt: res.access_expires_at,
+        refreshToken: res.refresh_token,
+        refreshExpiresAt: res.refresh_expires_at,
+        familyId: res.family_id,
+        authMethod: res.auth_method,
+        canonicalServerUrl,
+      };
+      this.activeAuthSession = nextSession;
+      const persisted = this.persistSessionIfAllowed(nextSession, expectedPersistGen);
+      const summary = buildAccountSummary(res.user, res.auth_method);
+      this.patch({
+        accountSummary: summary,
+        ...(persisted ? { restoredAccountSummary: summary } : {}),
+      });
+      return summary;
+    } catch (err) {
+      if (
+        this.disposed ||
+        expectedAuthGen !== this.authOperationGeneration ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        this.activeAuthSession?.refreshToken !== expectedRefreshToken
+      ) {
+        return null;
+      }
+      if (err instanceof MumboAPIError && (err.status === 401 || err.status === 403)) {
+        clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+        this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
+        this.patch({ restoredAccountSummary: null, keepSignedInThisSession: false });
+      }
+      return null;
+    }
+  }
+
+  /**
+   * Signs out immediately in memory (bumping generations to discard any in-flight auth/refresh),
+   * calls `POST /api/v1/auth/logout` best-effort with captured tokens, disconnects any active
+   * account voice session, and restores the prior Guest identity so subsequent Guest joins do
+   * not send a reserved `usr_...` identifier.
+   */
+  async logoutAuthSession(): Promise<void> {
+    const serverUrl = this.state.serverUrl;
+    const canonicalServerUrl = this.canonicalAuthServerKey(serverUrl);
+    const storedSession = canonicalServerUrl
+      ? this.loadPersistedSessionForUrl(canonicalServerUrl)
+      : null;
+    const api = this.api;
+    const session = this.activeAuthSession ?? storedSession;
+    const hadVoiceChannel = this.state.joinedChannelId !== null;
+    const wasServerConnected = this.state.serverConnected;
+    const wasServerConnecting = this.state.serverConnecting;
+    const expectedAuthGen = ++this.authOperationGeneration;
+    this.sessionPersistenceGen += 1;
+    this.sessionScopeGeneration += 1;
+    if (wasServerConnecting) {
+      this.serverConnectGen += 1;
+    }
+    this.speculativeToken = null;
+    this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
+    this.channelSwitchGen += 1;
+    this.sessionConnectClaimGen = 0;
+    this.channelSwitchAbort?.abort();
+    this.channelSwitchAbort = null;
+
+    if (canonicalServerUrl) {
+      clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+    }
+
+    if (wasServerConnecting && !wasServerConnected) {
+      this.api = null;
+    }
+
+    this.stopEventStream();
+    this.clearAllTyping(true);
+    this.clearReadReceiptAndSyncState(false);
+    this.clearAttachmentSessionState(false);
+    this.setActiveJoinToken(null);
+    this.clearActiveAuthSession({ bumpGeneration: false, restoreGuestIdentity: true });
+    this.patch({
+      restoredAccountSummary: null,
+      keepSignedInThisSession: false,
+      ...(wasServerConnecting ? { serverConnecting: false } : {}),
+    });
+    if (wasServerConnecting && !wasServerConnected) {
+      this.startPreconnectStatusPolling({ immediate: false });
+    }
+
+    if (hadVoiceChannel) {
+      await this.stopLoopback();
+      await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
+      await this.teardownSplitStreamRoom();
+      this.clearStreamHandlers();
+      try {
+        await this.session.disconnect();
+      } catch {
+        // Ignore teardown errors during logout.
+      }
+      this.mcpBridge.setMediaQoS(null);
+      this.rawActiveSpeakerIds = [];
+      this.patch({
+        joinedChannelId: null,
+        joinedRoomName: null,
+        eventStreamState: "closed",
+        channelSwitch: {
+          ...INITIAL_CHANNEL_SWITCH_STATE,
+          generation: this.channelSwitchGen,
+        },
+        e2eeEnabled: false,
+        qos: null,
+        connectionQuality: "unknown",
+        activeSpeakerIds: [],
+        isLocalSpeaking: false,
+        localGateOpen: false,
+        isRecording: false,
+        activeVoiceNodeId: null,
+        activeVoiceNodeRegion: null,
+        activeStreamNodeId: null,
+        activeStreamNodeRegion: null,
+        activeLiveRoomName: null,
+        isStreamRoomSplit: false,
+        splitStreamStatus: "disconnected",
+        splitStreamError: null,
+      });
+      await this.localMicPreview.resumeFromVoiceCall().catch(() => undefined);
+    }
+
+    const revokeApi =
+      api ??
+      (session &&
+      (session.canonicalServerUrl.startsWith("http://") ||
+        session.canonicalServerUrl.startsWith("https://"))
+        ? new MumboAPIClient(session.canonicalServerUrl, this.fetchImpl)
+        : null);
+    if (revokeApi && session) {
+      await revokeApi
+        .logoutAuthSession(
+          session.refreshToken ? { refresh_token: session.refreshToken } : {},
+          session.accessToken,
+        )
+        .catch(() => undefined);
+    }
+
+    if (
+      !this.disposed &&
+      expectedAuthGen === this.authOperationGeneration &&
+      this.state.serverUrl === serverUrl
+    ) {
+      if (wasServerConnected && this.state.serverConnected) {
+        if (hadVoiceChannel && serverUrl) {
+          this.startEventStream(serverUrl, null);
+        }
+        this.pushToast("info", "Signed out");
+      } else if (session) {
+        this.pushToast("info", "Signed out");
+      }
+    }
   }
 
   openPreferences(tab: PreferencesTab = "general"): void {
@@ -1071,7 +1951,775 @@ export class MumboWebClientController {
   }
 
   setServerUrl(serverUrl: string): void {
-    this.patch({ serverUrl, serverError: null });
+    const prevNormalized = normalizePreconnectServerUrl(this.state.serverUrl);
+    const nextNormalized = normalizePreconnectServerUrl(serverUrl);
+    const urlChanged = prevNormalized !== nextNormalized;
+
+    if (urlChanged || nextNormalized === null) {
+      this.cancelPreconnectProbe();
+      if (nextNormalized !== this.preconnectBackoffUrl) {
+        this.preconnectBackoffUrl = null;
+        this.preconnectBackoffUntilMs = 0;
+      }
+      this.preconnectLastAttemptAtMs = null;
+      const saved =
+        !this.state.serverConnected && nextNormalized !== null
+          ? this.loadPersistedSessionForUrl(nextNormalized)
+          : null;
+      const restoredAccountSummary = saved
+        ? buildAccountSummary(saved.user, saved.authMethod)
+        : null;
+      this.patch({
+        serverUrl,
+        serverError: null,
+        preconnectStatus: null,
+        ...(!this.state.serverConnected
+          ? {
+              restoredAccountSummary,
+              keepSignedInThisSession: restoredAccountSummary !== null,
+            }
+          : {}),
+      });
+    } else {
+      this.patch({ serverUrl, serverError: null });
+    }
+
+    if (
+      !this.disposed &&
+      !this.state.serverConnected &&
+      !this.state.serverConnecting &&
+      !this.isDocumentHidden() &&
+      nextNormalized !== null &&
+      (urlChanged ||
+        (this.state.preconnectStatus === null &&
+          this.preconnectInflightStatusUrl !== nextNormalized &&
+          this.preconnectInflightHealthUrl !== nextNormalized))
+    ) {
+      this.schedulePreconnectDebounce();
+    }
+  }
+
+  private isDocumentHidden(): boolean {
+    if (typeof document === "undefined") return false;
+    return document.hidden === true || document.visibilityState === "hidden";
+  }
+
+  private canPollPreconnect(): boolean {
+    return (
+      !this.disposed &&
+      !this.state.serverConnected &&
+      !this.state.serverConnecting &&
+      !this.isDocumentHidden()
+    );
+  }
+
+  private canPollServerRtt(): boolean {
+    return (
+      !this.disposed &&
+      this.state.serverConnected &&
+      this.api !== null &&
+      normalizePreconnectServerUrl(this.state.serverUrl) !== null &&
+      !this.isDocumentHidden()
+    );
+  }
+
+  private runTimedProbe<T>(
+    abort: AbortController,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): { promise: Promise<T>; isTimedOut: () => boolean; clear: () => void } {
+    let timedOut = false;
+    let settled = false;
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+    const onExternalAbort = () => {
+      clear();
+    };
+    const clear = () => {
+      if (timeoutTimer !== null) {
+        clearTimeout(timeoutTimer);
+        timeoutTimer = null;
+      }
+      abort.signal.removeEventListener("abort", onExternalAbort);
+    };
+    if (!abort.signal.aborted) {
+      abort.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const promise = new Promise<T>((resolve, reject) => {
+      if (!abort.signal.aborted) {
+        timeoutTimer = setTimeout(() => {
+          timeoutTimer = null;
+          if (settled || abort.signal.aborted) return;
+          timedOut = true;
+          abort.abort();
+          const err = new Error(`Probe timed out after ${this.probeTimeoutMs}ms`);
+          err.name = "TimeoutError";
+          reject(err);
+        }, this.probeTimeoutMs);
+      }
+
+      work(abort.signal).then(
+        (value) => {
+          settled = true;
+          clear();
+          resolve(value);
+        },
+        (err) => {
+          settled = true;
+          clear();
+          reject(err);
+        },
+      );
+    });
+    return { promise, isTimedOut: () => timedOut, clear };
+  }
+
+  private clearPreconnectStatusTimer(): void {
+    if (this.preconnectStatusTimer !== null) {
+      clearTimeout(this.preconnectStatusTimer);
+      this.preconnectStatusTimer = null;
+    }
+  }
+
+  private clearPreconnectHealthTimer(): void {
+    if (this.preconnectHealthTimer !== null) {
+      clearTimeout(this.preconnectHealthTimer);
+      this.preconnectHealthTimer = null;
+    }
+  }
+
+  private cancelPreconnectProbe(): void {
+    this.preconnectProbeGen += 1;
+    this.preconnectHealthProbeGen += 1;
+    this.preconnectStatusLoopGen += 1;
+    this.preconnectHealthLoopGen += 1;
+    if (this.preconnectDebounceTimer !== null) {
+      clearTimeout(this.preconnectDebounceTimer);
+      this.preconnectDebounceTimer = null;
+    }
+    this.clearPreconnectStatusTimer();
+    this.clearPreconnectHealthTimer();
+    this.preconnectAbort?.abort();
+    this.preconnectAbort = null;
+    this.preconnectInflightStatusUrl = null;
+    this.preconnectHealthAbort?.abort();
+    this.preconnectHealthAbort = null;
+    this.preconnectInflightHealthUrl = null;
+    this.preconnectPendingRecoveryUrls.clear();
+  }
+
+  private schedulePreconnectDebounce(): void {
+    if (this.preconnectDebounceTimer !== null) {
+      clearTimeout(this.preconnectDebounceTimer);
+    }
+    this.preconnectDebounceTimer = setTimeout(() => {
+      this.preconnectDebounceTimer = null;
+      void this.refreshPreconnectStatus({ silent: false });
+    }, PRECONNECT_STATUS_DEBOUNCE_MS);
+  }
+
+  private scheduleNextPreconnectStatusTick(loopGen: number, delayMs: number): void {
+    this.clearPreconnectStatusTimer();
+    if (
+      !this.preconnectPollingActive ||
+      loopGen !== this.preconnectStatusLoopGen ||
+      !this.canPollPreconnect()
+    ) {
+      return;
+    }
+    if (normalizePreconnectServerUrl(this.state.serverUrl) === null) {
+      return;
+    }
+    this.preconnectStatusTimer = setTimeout(() => {
+      this.preconnectStatusTimer = null;
+      if (
+        !this.preconnectPollingActive ||
+        loopGen !== this.preconnectStatusLoopGen ||
+        !this.canPollPreconnect()
+      ) {
+        return;
+      }
+      void this.runPreconnectStatusLoopTick(loopGen);
+    }, Math.max(0, delayMs));
+  }
+
+  private async runPreconnectStatusLoopTick(loopGen: number): Promise<void> {
+    try {
+      await this.refreshPreconnectStatus({ silent: true });
+    } finally {
+      if (
+        this.preconnectPollingActive &&
+        loopGen === this.preconnectStatusLoopGen &&
+        this.canPollPreconnect()
+      ) {
+        this.scheduleNextPreconnectStatusTick(loopGen, this.preconnectStatusPollIntervalMs);
+      }
+    }
+  }
+
+  private scheduleNextPreconnectHealthTick(loopGen: number, delayMs: number): void {
+    this.clearPreconnectHealthTimer();
+    if (
+      !this.preconnectPollingActive ||
+      loopGen !== this.preconnectHealthLoopGen ||
+      !this.canPollPreconnect()
+    ) {
+      return;
+    }
+    if (normalizePreconnectServerUrl(this.state.serverUrl) === null) {
+      return;
+    }
+    this.preconnectHealthTimer = setTimeout(() => {
+      this.preconnectHealthTimer = null;
+      if (
+        !this.preconnectPollingActive ||
+        loopGen !== this.preconnectHealthLoopGen ||
+        !this.canPollPreconnect()
+      ) {
+        return;
+      }
+      void this.runPreconnectHealthLoopTick(loopGen);
+    }, Math.max(0, delayMs));
+  }
+
+  private async runPreconnectHealthLoopTick(loopGen: number): Promise<void> {
+    try {
+      await this.probePreconnectHealthzOnce();
+    } finally {
+      if (
+        this.preconnectPollingActive &&
+        loopGen === this.preconnectHealthLoopGen &&
+        this.canPollPreconnect()
+      ) {
+        this.scheduleNextPreconnectHealthTick(loopGen, this.serverRttPollIntervalMs);
+      }
+    }
+  }
+
+  private handleVisibilityChange(): void {
+    if (this.disposed) return;
+    if (this.isDocumentHidden()) {
+      this.stopPreconnectStatusPolling();
+      this.stopServerRttPolling();
+      return;
+    }
+    if (this.state.serverConnected) {
+      this.startServerRttPolling({ immediate: true });
+      return;
+    }
+    if (this.state.serverConnecting) {
+      return;
+    }
+    const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    const now = this.nowMs();
+    const elapsedMs =
+      this.preconnectLastAttemptAtMs === null ? Number.POSITIVE_INFINITY : now - this.preconnectLastAttemptAtMs;
+    const stale =
+      elapsedMs >= this.preconnectStatusPollIntervalMs ||
+      this.state.preconnectStatus === null ||
+      this.state.preconnectStatus.url !== normalizedUrl;
+    if (stale) {
+      this.startPreconnectStatusPolling({ immediate: true });
+    } else {
+      const remainingStatusMs = Math.max(0, this.preconnectStatusPollIntervalMs - elapsedMs);
+      this.startPreconnectStatusPolling({
+        immediate: false,
+        immediateHealth: true,
+        statusDelayMs: remainingStatusMs,
+      });
+    }
+  }
+
+  startPreconnectStatusPolling(options?: {
+    immediate?: boolean;
+    immediateHealth?: boolean;
+    statusDelayMs?: number;
+  }): void {
+    if (!this.canPollPreconnect()) {
+      return;
+    }
+    const wasActive = this.preconnectPollingActive;
+    this.preconnectPollingActive = true;
+    const immediateStatus = options?.immediate !== false;
+    const immediateHealth = options?.immediateHealth === true;
+    const statusDelayMs = options?.statusDelayMs ?? this.preconnectStatusPollIntervalMs;
+
+    if (
+      !wasActive ||
+      immediateStatus ||
+      (this.preconnectStatusTimer === null && this.preconnectInflightStatusUrl === null)
+    ) {
+      const statusLoopGen = ++this.preconnectStatusLoopGen;
+      if (immediateStatus) {
+        void this.runPreconnectStatusLoopTick(statusLoopGen);
+      } else {
+        this.scheduleNextPreconnectStatusTick(statusLoopGen, statusDelayMs);
+      }
+    }
+    if (
+      !wasActive ||
+      immediateHealth ||
+      (this.preconnectHealthTimer === null && this.preconnectInflightHealthUrl === null)
+    ) {
+      const healthLoopGen = ++this.preconnectHealthLoopGen;
+      if (immediateHealth && !immediateStatus) {
+        void this.runPreconnectHealthLoopTick(healthLoopGen);
+      } else {
+        this.scheduleNextPreconnectHealthTick(healthLoopGen, this.serverRttPollIntervalMs);
+      }
+    }
+  }
+
+  stopPreconnectStatusPolling(): void {
+    this.preconnectPollingActive = false;
+    this.cancelPreconnectProbe();
+  }
+
+  private async probePreconnectHealthzOnce(): Promise<void> {
+    if (!this.canPollPreconnect()) {
+      return;
+    }
+    const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    if (!normalizedUrl) {
+      return;
+    }
+    // Deduplicate canonical URL: skip redundant /healthz when a /healthz or /api/v1/status
+    // request is already in flight for the exact same canonical endpoint.
+    if (
+      this.preconnectInflightHealthUrl === normalizedUrl ||
+      this.preconnectInflightStatusUrl === normalizedUrl
+    ) {
+      return;
+    }
+
+    const gen = ++this.preconnectHealthProbeGen;
+    this.preconnectHealthAbort?.abort();
+    const abort = new AbortController();
+    this.preconnectHealthAbort = abort;
+    this.preconnectInflightHealthUrl = normalizedUrl;
+
+    const startMs = this.rttNowMs();
+    const timed = this.runTimedProbe(abort, (signal) =>
+      new MumboAPIClient(normalizedUrl, this.fetchImpl).probeHealthz(signal),
+    );
+
+    try {
+      await timed.promise;
+      if (
+        gen !== this.preconnectHealthProbeGen ||
+        abort.signal.aborted ||
+        !this.canPollPreconnect() ||
+        normalizePreconnectServerUrl(this.state.serverUrl) !== normalizedUrl
+      ) {
+        return;
+      }
+      const rttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
+      const now = this.nowMs();
+      const prev = this.state.preconnectStatus;
+      const sameUrl = prev !== null && prev.url === normalizedUrl;
+      const wasFailed = sameUrl && prev.failed === true;
+      const keepProbing = sameUrl ? prev.probing : false;
+      const backoffActive =
+        this.preconnectBackoffUrl === normalizedUrl && now < this.preconnectBackoffUntilMs;
+
+      if (backoffActive) {
+        const nextStatus: PreconnectServerStatus = {
+          url: normalizedUrl,
+          rttMs,
+          activeUsers: null,
+          maxUsers: null,
+          probing: keepProbing,
+          failed: true,
+          rateLimited: true,
+        };
+        if (
+          !sameUrl ||
+          prev.rttMs !== nextStatus.rttMs ||
+          prev.activeUsers !== nextStatus.activeUsers ||
+          prev.maxUsers !== nextStatus.maxUsers ||
+          prev.probing !== nextStatus.probing ||
+          prev.failed !== nextStatus.failed ||
+          prev.rateLimited !== nextStatus.rateLimited
+        ) {
+          this.patch({ preconnectStatus: nextStatus });
+        }
+        return;
+      }
+
+      const nextStatus: PreconnectServerStatus = {
+        url: normalizedUrl,
+        rttMs,
+        activeUsers: sameUrl && !prev.failed ? prev.activeUsers : null,
+        maxUsers: sameUrl && !prev.failed ? prev.maxUsers : null,
+        probing: keepProbing,
+        failed: false,
+        rateLimited: false,
+      };
+      if (
+        !sameUrl ||
+        prev.rttMs !== nextStatus.rttMs ||
+        prev.activeUsers !== nextStatus.activeUsers ||
+        prev.maxUsers !== nextStatus.maxUsers ||
+        prev.probing !== nextStatus.probing ||
+        prev.failed !== nextStatus.failed ||
+        prev.rateLimited !== nextStatus.rateLimited
+      ) {
+        this.patch({ preconnectStatus: nextStatus });
+      }
+
+      if (wasFailed || this.preconnectPendingRecoveryUrls.has(normalizedUrl)) {
+        const lastRecoveryAt = this.preconnectRecoveryCooldownByUrl.get(normalizedUrl);
+        if (
+          lastRecoveryAt === undefined ||
+          now - lastRecoveryAt >= this.preconnectRecoveryCooldownMs
+        ) {
+          this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+          this.preconnectRecoveryCooldownByUrl.set(normalizedUrl, now);
+          if (this.preconnectInflightStatusUrl !== normalizedUrl) {
+            void this.refreshPreconnectStatus({ silent: true });
+          }
+        } else {
+          this.preconnectPendingRecoveryUrls.add(normalizedUrl);
+        }
+      }
+    } catch (err) {
+      if (
+        gen !== this.preconnectHealthProbeGen ||
+        !this.canPollPreconnect() ||
+        normalizePreconnectServerUrl(this.state.serverUrl) !== normalizedUrl ||
+        (!timed.isTimedOut() && (abort.signal.aborted || isAbortError(err)))
+      ) {
+        return;
+      }
+      const prev = this.state.preconnectStatus;
+      const sameUrl = prev !== null && prev.url === normalizedUrl;
+      const keepProbing = sameUrl ? prev.probing : false;
+      this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+      const rateLimited =
+        err instanceof MumboAPIError && err.status === 429
+          ? true
+          : this.preconnectBackoffUrl === normalizedUrl &&
+            this.nowMs() < this.preconnectBackoffUntilMs;
+      const nextStatus: PreconnectServerStatus = {
+        url: normalizedUrl,
+        rttMs: null,
+        activeUsers: null,
+        maxUsers: null,
+        probing: keepProbing,
+        failed: true,
+        rateLimited,
+      };
+      if (
+        !sameUrl ||
+        prev.rttMs !== nextStatus.rttMs ||
+        prev.activeUsers !== nextStatus.activeUsers ||
+        prev.maxUsers !== nextStatus.maxUsers ||
+        prev.probing !== nextStatus.probing ||
+        prev.failed !== nextStatus.failed ||
+        prev.rateLimited !== nextStatus.rateLimited
+      ) {
+        this.patch({ preconnectStatus: nextStatus });
+      }
+    } finally {
+      timed.clear();
+      if (this.preconnectHealthAbort === abort) {
+        this.preconnectHealthAbort = null;
+      }
+      if (this.preconnectInflightHealthUrl === normalizedUrl && gen === this.preconnectHealthProbeGen) {
+        this.preconnectInflightHealthUrl = null;
+      }
+    }
+  }
+
+  async refreshPreconnectStatus(options?: { force?: boolean; silent?: boolean }): Promise<void> {
+    const force = options?.force === true;
+    const silent = options?.silent === true && !force;
+    if (this.disposed || this.state.serverConnected || this.state.serverConnecting) {
+      return;
+    }
+    if (!force && this.isDocumentHidden()) {
+      return;
+    }
+
+    const normalizedUrl = normalizePreconnectServerUrl(this.state.serverUrl);
+    if (!normalizedUrl) {
+      this.cancelPreconnectProbe();
+      if (this.state.preconnectStatus !== null) {
+        this.patch({ preconnectStatus: null });
+      }
+      return;
+    }
+
+    const now = this.nowMs();
+    if (
+      !force &&
+      this.preconnectBackoffUrl === normalizedUrl &&
+      now < this.preconnectBackoffUntilMs
+    ) {
+      return;
+    }
+    if (!force && this.preconnectInflightStatusUrl === normalizedUrl) {
+      return;
+    }
+
+    if (this.preconnectDebounceTimer !== null) {
+      clearTimeout(this.preconnectDebounceTimer);
+      this.preconnectDebounceTimer = null;
+    }
+
+    if (force) {
+      this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+      this.preconnectHealthProbeGen += 1;
+      this.preconnectHealthAbort?.abort();
+      this.preconnectHealthAbort = null;
+      this.preconnectInflightHealthUrl = null;
+    }
+
+    const gen = ++this.preconnectProbeGen;
+    this.preconnectAbort?.abort();
+    const abort = new AbortController();
+    this.preconnectAbort = abort;
+    this.preconnectInflightStatusUrl = normalizedUrl;
+    this.preconnectLastAttemptAtMs = now;
+
+    const prev = this.state.preconnectStatus;
+    const sameUrl = prev !== null && prev.url === normalizedUrl;
+    const hasExistingState = sameUrl && (prev.rttMs !== null || prev.failed === true);
+    const shouldShowSpinner = force || !silent || !hasExistingState;
+
+    if (shouldShowSpinner) {
+      const nextProbingStatus: PreconnectServerStatus = sameUrl
+        ? { ...prev, probing: true }
+        : {
+            url: normalizedUrl,
+            rttMs: null,
+            activeUsers: null,
+            maxUsers: null,
+            probing: true,
+            failed: false,
+            rateLimited: false,
+          };
+      this.patch({ preconnectStatus: nextProbingStatus });
+    }
+
+    const startMs = this.rttNowMs();
+    const timed = this.runTimedProbe(abort, (signal) =>
+      new MumboAPIClient(normalizedUrl, this.fetchImpl).getPublicStatus(signal),
+    );
+    try {
+      const status = await timed.promise;
+      if (
+        gen !== this.preconnectProbeGen ||
+        abort.signal.aborted ||
+        this.disposed ||
+        this.state.serverConnected ||
+        this.state.serverConnecting
+      ) {
+        return;
+      }
+      const rttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
+      const activeUsers =
+        typeof status.active_users === "number" &&
+        Number.isFinite(status.active_users) &&
+        status.active_users >= 0
+          ? Math.floor(status.active_users)
+          : null;
+      const maxUsers =
+        typeof status.max_users === "number" &&
+        Number.isFinite(status.max_users) &&
+        status.max_users >= 0
+          ? Math.floor(status.max_users)
+          : null;
+      if (this.preconnectBackoffUrl === normalizedUrl) {
+        this.preconnectBackoffUrl = null;
+        this.preconnectBackoffUntilMs = 0;
+      }
+      this.preconnectPendingRecoveryUrls.delete(normalizedUrl);
+      this.patch({
+        preconnectStatus: {
+          url: normalizedUrl,
+          rttMs,
+          activeUsers,
+          maxUsers,
+          probing: false,
+          failed: false,
+          rateLimited: false,
+        },
+      });
+    } catch (err) {
+      if (
+        gen !== this.preconnectProbeGen ||
+        this.disposed ||
+        this.state.serverConnected ||
+        this.state.serverConnecting ||
+        (!timed.isTimedOut() && (abort.signal.aborted || isAbortError(err)))
+      ) {
+        return;
+      }
+      if (err instanceof MumboAPIError && err.status === 429) {
+        const retryAfterMs =
+          typeof err.retryAfterSeconds === "number" &&
+          Number.isFinite(err.retryAfterSeconds) &&
+          err.retryAfterSeconds > 0
+            ? Math.max(1_000, Math.min(300_000, Math.round(err.retryAfterSeconds * 1_000)))
+            : PRECONNECT_STATUS_RATE_LIMIT_BACKOFF_MS;
+        this.preconnectBackoffUrl = normalizedUrl;
+        this.preconnectBackoffUntilMs = this.nowMs() + retryAfterMs;
+        this.patch({
+          preconnectStatus: {
+            url: normalizedUrl,
+            rttMs: null,
+            activeUsers: null,
+            maxUsers: null,
+            probing: false,
+            failed: true,
+            rateLimited: true,
+          },
+        });
+        return;
+      }
+      this.patch({
+        preconnectStatus: {
+          url: normalizedUrl,
+          rttMs: null,
+          activeUsers: null,
+          maxUsers: null,
+          probing: false,
+          failed: true,
+          rateLimited: false,
+        },
+      });
+    } finally {
+      timed.clear();
+      if (this.preconnectAbort === abort) {
+        this.preconnectAbort = null;
+      }
+      if (this.preconnectInflightStatusUrl === normalizedUrl && gen === this.preconnectProbeGen) {
+        this.preconnectInflightStatusUrl = null;
+      }
+      if (
+        gen === this.preconnectProbeGen &&
+        this.preconnectPollingActive &&
+        this.canPollPreconnect() &&
+        normalizePreconnectServerUrl(this.state.serverUrl) === normalizedUrl
+      ) {
+        this.scheduleNextPreconnectStatusTick(
+          this.preconnectStatusLoopGen,
+          this.preconnectStatusPollIntervalMs,
+        );
+        if (this.preconnectHealthTimer === null && this.preconnectInflightHealthUrl === null) {
+          this.scheduleNextPreconnectHealthTick(
+            this.preconnectHealthLoopGen,
+            this.serverRttPollIntervalMs,
+          );
+        }
+      }
+    }
+  }
+
+  private startServerRttPolling(options?: { immediate?: boolean }): void {
+    this.stopServerRttPolling();
+    if (!this.canPollServerRtt()) {
+      return;
+    }
+    const api = this.api!;
+    const expectedServerUrl = normalizePreconnectServerUrl(this.state.serverUrl)!;
+    const loopGen = ++this.serverRttLoopGen;
+    const scopeGen = this.sessionScopeGeneration;
+    const connectGen = this.serverConnectGen;
+    if (options?.immediate) {
+      void this.runServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+    } else {
+      this.scheduleNextServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+    }
+  }
+
+  private stopServerRttPolling(): void {
+    this.serverRttLoopGen += 1;
+    if (this.serverRttTimer !== null) {
+      clearTimeout(this.serverRttTimer);
+      this.serverRttTimer = null;
+    }
+    this.serverRttAbort?.abort();
+    this.serverRttAbort = null;
+    this.serverRttInflight = false;
+  }
+
+  private scheduleNextServerRttTick(
+    loopGen: number,
+    scopeGen: number,
+    connectGen: number,
+    expectedServerUrl: string,
+    api: MumboAPIClient,
+  ): void {
+    if (this.serverRttTimer !== null) {
+      clearTimeout(this.serverRttTimer);
+      this.serverRttTimer = null;
+    }
+    if (
+      loopGen !== this.serverRttLoopGen ||
+      scopeGen !== this.sessionScopeGeneration ||
+      connectGen !== this.serverConnectGen ||
+      !this.canPollServerRtt() ||
+      this.api !== api ||
+      normalizePreconnectServerUrl(this.state.serverUrl) !== expectedServerUrl
+    ) {
+      return;
+    }
+    this.serverRttTimer = setTimeout(() => {
+      this.serverRttTimer = null;
+      void this.runServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+    }, this.serverRttPollIntervalMs);
+  }
+
+  private async runServerRttTick(
+    loopGen: number,
+    scopeGen: number,
+    connectGen: number,
+    expectedServerUrl: string,
+    api: MumboAPIClient,
+  ): Promise<void> {
+    const isStale = () =>
+      this.disposed ||
+      loopGen !== this.serverRttLoopGen ||
+      scopeGen !== this.sessionScopeGeneration ||
+      connectGen !== this.serverConnectGen ||
+      !this.state.serverConnected ||
+      this.api !== api ||
+      normalizePreconnectServerUrl(this.state.serverUrl) !== expectedServerUrl ||
+      this.isDocumentHidden();
+
+    if (isStale() || this.serverRttInflight) {
+      return;
+    }
+
+    const abort = new AbortController();
+    this.serverRttAbort = abort;
+    this.serverRttInflight = true;
+    const startMs = this.rttNowMs();
+    const timed = this.runTimedProbe(abort, (signal) => api.probeHealthz(signal));
+    try {
+      await timed.promise;
+      if (isStale() || abort.signal.aborted) {
+        return;
+      }
+      const rttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
+      this.emitServerRtt(rttMs);
+    } catch (err) {
+      if (isStale() || (!timed.isTimedOut() && (abort.signal.aborted || isAbortError(err)))) {
+        return;
+      }
+      this.emitServerRtt(null);
+    } finally {
+      timed.clear();
+      if (this.serverRttAbort === abort) {
+        this.serverRttAbort = null;
+      }
+      if (loopGen === this.serverRttLoopGen) {
+        this.serverRttInflight = false;
+        if (!isStale()) {
+          this.scheduleNextServerRttTick(loopGen, scopeGen, connectGen, expectedServerUrl, api);
+        }
+      }
+    }
   }
 
   setDisplayName(displayName: string): void {
@@ -1082,6 +2730,8 @@ export class MumboWebClientController {
     const changed = identity !== this.state.identity;
     if (changed) {
       this.sessionScopeGeneration += 1;
+      this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: false });
+      this.stopServerRttPolling();
       this.adminBearerToken = null;
       this.clearReadReceiptAndSyncState(true);
       this.clearAttachmentSessionState(true);
@@ -1090,6 +2740,9 @@ export class MumboWebClientController {
         this.stopEventStream();
       }
       this.patch({ identity, serverError: null, canModerateParticipants: false });
+      if (this.state.serverConnected) {
+        this.startServerRttPolling({ immediate: false });
+      }
       return;
     }
     this.patch({ identity, serverError: null });
@@ -1122,7 +2775,8 @@ export class MumboWebClientController {
 
   setUserIgnored(identity: string, ignored: boolean): void {
     const trimmed = identity.trim();
-    if (!trimmed || trimmed === this.state.identity) return;
+    const selfId = this.effectiveLocalIdentity();
+    if (!trimmed || trimmed === selfId) return;
     const current = new Set(this.state.ignoredIdentities);
     if (ignored) {
       current.add(trimmed);
@@ -1147,16 +2801,22 @@ export class MumboWebClientController {
   openDirectMessage(peerIdentity: string, displayName?: string): void {
     const trimmedPeer = peerIdentity.trim();
     if (!trimmedPeer) return;
-    if (this.state.identity && trimmedPeer === this.state.identity) return;
+    const selfId = this.effectiveLocalIdentity();
+    if (selfId && trimmedPeer === selfId) return;
     if (this.state.activeDirectPeer !== trimmedPeer) {
       this.typingEmitter.stop("switch");
     }
-    const resolvedName =
+    const rawCandidate =
       displayName?.trim() ||
       this.state.directConversations.find((c) => c.peer_identity === trimmedPeer)
         ?.peer_display_name ||
       this.state.participants.find((p) => p.identity === trimmedPeer)?.display_name ||
-      trimmedPeer;
+      "";
+    const resolvedName = preferredDisplayLabel({
+      displayName: rawCandidate,
+      userId: trimmedPeer,
+      isGuest: !isInternalUserId(trimmedPeer),
+    });
 
     const nextUnreadByPeer = { ...this.state.unreadCountByPeer, [trimmedPeer]: 0 };
     const nextConversations = this.state.directConversations.map((c) =>
@@ -1250,7 +2910,13 @@ export class MumboWebClientController {
     this.patch({ toasts: this.state.toasts.filter((t) => t.id !== id) });
   }
 
-  pushToast(tone: ToastTone, title: string, detail?: string, durationMs?: number): void {
+  pushToast(
+    tone: ToastTone,
+    title: string,
+    detail?: string,
+    durationMs?: number,
+    action?: { actionLabel: string; actionKind: ToastActionKind },
+  ): void {
     const id = `toast-${this.nextToastId++}`;
     const timeout = durationMs ?? TOAST_SYSTEM_DURATION_MS;
     const notice: ToastNotice = {
@@ -1260,6 +2926,7 @@ export class MumboWebClientController {
       detail,
       createdAtMs: Date.now(),
       durationMs: timeout,
+      ...(action ? { actionLabel: action.actionLabel, actionKind: action.actionKind } : {}),
     };
     const nextToasts = [...this.state.toasts.slice(-3), notice];
     this.patch({ toasts: nextToasts });
@@ -1290,11 +2957,14 @@ export class MumboWebClientController {
       return false;
     }
 
+    this.stopPreconnectStatusPolling();
+    this.stopServerRttPolling();
     const gen = ++this.serverConnectGen;
     this.sessionScopeGeneration += 1;
     this.speculativeToken = null;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
+    this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: true });
     this.adminBearerToken = null;
     this.clearReadReceiptAndSyncState(true);
     this.clearAttachmentSessionState(true);
@@ -1308,7 +2978,17 @@ export class MumboWebClientController {
       }
     }
     if (gen !== this.serverConnectGen || this.disposed) return false;
-    this.api = new MumboAPIClient(serverUrl, this.fetchImpl);
+    const canonicalServerUrl = this.canonicalAuthServerKey(serverUrl);
+    const api = new MumboAPIClient(serverUrl, this.fetchImpl);
+    this.api = api;
+    const expectedAuthGen = this.authOperationGeneration;
+    const expectedPersistGen = this.sessionPersistenceGen;
+    const expectedScope = this.sessionScopeGeneration;
+    const accountCredentials = options?.accountCredentials;
+    const savedSession = accountCredentials
+      ? null
+      : this.loadPersistedSessionForUrl(canonicalServerUrl);
+
     this.patch({
       serverUrl,
       serverConnecting: true,
@@ -1316,19 +2996,176 @@ export class MumboWebClientController {
       canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
+      restoredAccountSummary: savedSession
+        ? buildAccountSummary(savedSession.user, savedSession.authMethod)
+        : null,
+      keepSignedInThisSession: accountCredentials
+        ? Boolean(accountCredentials.keepSignedIn)
+        : savedSession !== null,
     });
 
+    const isConnectStillCurrent = () =>
+      !this.disposed &&
+      gen === this.serverConnectGen &&
+      expectedAuthGen === this.authOperationGeneration &&
+      expectedScope === this.sessionScopeGeneration;
+
+    // Pre-connect Account sign-in or opted-in sessionStorage restore/refresh MUST finish
+    // before any speculative join token, channel list, or join call (zero Guest flash / double-join).
+    if (accountCredentials) {
+      const cleanUsername = accountCredentials.username.trim().toLowerCase();
+      const cleanPassword = accountCredentials.password;
+      const cleanDisplayName = accountCredentials.displayName?.trim() ?? "";
+      if (!cleanUsername || !cleanPassword) {
+        this.api = null;
+        const persistedForTarget = this.loadPersistedSessionForUrl(canonicalServerUrl);
+        this.patch({
+          serverConnected: false,
+          serverConnecting: false,
+          serverError: "Enter your username and password to sign in.",
+          restoredAccountSummary: persistedForTarget
+            ? buildAccountSummary(persistedForTarget.user, persistedForTarget.authMethod)
+            : null,
+          keepSignedInThisSession: persistedForTarget !== null,
+        });
+        this.startPreconnectStatusPolling({ immediate: false });
+        return false;
+      }
+      try {
+        const res = await api.createAuthSession({
+          mode: "local_login",
+          username: cleanUsername,
+          password: cleanPassword,
+          ...(cleanDisplayName.length > 0 ? { display_name: cleanDisplayName } : {}),
+        });
+        if (!isConnectStillCurrent()) return false;
+        const summary = buildAccountSummary(res.user, res.auth_method);
+        if (!summary.is_guest && this.guestIdentityBeforeSignIn === null) {
+          this.guestIdentityBeforeSignIn = this.state.identity;
+        }
+        const nextSession: ActiveAuthSession = {
+          user: res.user,
+          accessToken: res.access_token,
+          accessExpiresAt: res.access_expires_at,
+          refreshToken: res.refresh_token,
+          refreshExpiresAt: res.refresh_expires_at,
+          familyId: res.family_id,
+          authMethod: res.auth_method,
+          canonicalServerUrl,
+        };
+        this.activeAuthSession = nextSession;
+        let persisted = false;
+        if (accountCredentials.keepSignedIn && !summary.is_guest) {
+          persisted = this.persistSessionIfAllowed(nextSession, expectedPersistGen);
+        } else if (expectedPersistGen === this.sessionPersistenceGen) {
+          clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+        }
+        this.patch({
+          accountSummary: summary,
+          restoredAccountSummary: persisted ? summary : null,
+          ...(!summary.is_guest ? { identity: res.user.user_id } : {}),
+        });
+      } catch (err) {
+        if (!isConnectStillCurrent()) return false;
+        this.api = null;
+        const persistedForTarget = this.loadPersistedSessionForUrl(canonicalServerUrl);
+        const message = mapAccountAuthErrorMessage(err);
+        this.patch({
+          serverConnected: false,
+          serverConnecting: false,
+          serverError: message,
+          restoredAccountSummary: persistedForTarget
+            ? buildAccountSummary(persistedForTarget.user, persistedForTarget.authMethod)
+            : null,
+          keepSignedInThisSession: persistedForTarget !== null,
+        });
+        this.startPreconnectStatusPolling({ immediate: false });
+        this.pushToast("error", "Sign-in failed", message);
+        return false;
+      }
+    } else if (savedSession) {
+      let restoredSession = savedSession;
+      if (
+        isAuthTokenExpiringSoon(
+          savedSession.accessToken,
+          savedSession.accessExpiresAt,
+          this.nowMs(),
+        )
+      ) {
+        try {
+          const refreshed = await api.refreshAuthSession({
+            refresh_token: savedSession.refreshToken,
+          });
+          if (!isConnectStillCurrent()) return false;
+          restoredSession = {
+            user: refreshed.user,
+            accessToken: refreshed.access_token,
+            accessExpiresAt: refreshed.access_expires_at,
+            refreshToken: refreshed.refresh_token,
+            refreshExpiresAt: refreshed.refresh_expires_at,
+            familyId: refreshed.family_id,
+            authMethod: refreshed.auth_method,
+            canonicalServerUrl,
+          };
+          this.persistSessionIfAllowed(restoredSession, expectedPersistGen);
+        } catch (err) {
+          if (!isConnectStillCurrent()) return false;
+          this.api = null;
+          if (err instanceof MumboAPIError && (err.status === 401 || err.status === 403)) {
+            clearPersistedAuthSession(canonicalServerUrl, this.sessionStorage);
+            this.patch({
+              serverConnected: false,
+              serverConnecting: false,
+              serverError: "Your session expired. Please sign in again.",
+              accountSummary: null,
+              restoredAccountSummary: null,
+              keepSignedInThisSession: false,
+              preconnectAuthMode: "account",
+            });
+            this.startPreconnectStatusPolling({ immediate: false });
+            this.pushToast("error", "Session expired", "Please sign in again.");
+            return false;
+          }
+          const detail = sanitizeSwitchErrorMessage(
+            err instanceof Error ? err.message : "Unable to refresh your session.",
+            [savedSession.accessToken, savedSession.refreshToken],
+          );
+          this.patch({
+            serverConnected: false,
+            serverConnecting: false,
+            serverError: detail,
+          });
+          this.startPreconnectStatusPolling({ immediate: false });
+          this.pushToast("error", "Session refresh failed", detail);
+          return false;
+        }
+      }
+      if (!isConnectStillCurrent()) return false;
+      const summary = buildAccountSummary(restoredSession.user, restoredSession.authMethod);
+      if (!summary.is_guest && this.guestIdentityBeforeSignIn === null) {
+        this.guestIdentityBeforeSignIn = this.state.identity;
+      }
+      this.activeAuthSession = restoredSession;
+      this.patch({
+        accountSummary: summary,
+        restoredAccountSummary:
+          expectedPersistGen === this.sessionPersistenceGen && this.state.keepSignedInThisSession
+            ? summary
+            : null,
+        ...(!summary.is_guest ? { identity: restoredSession.user.user_id } : {}),
+      });
+    }
+
     try {
-      const startMs = performance.now();
-      const expectedScope = this.sessionScopeGeneration;
+      const startMs = this.rttNowMs();
       const startEventSeq = this.eventSequenceApplied;
       let serverRttMs = 0;
 
-      const healthzPromise = this.api.healthz().then((res) => {
-        serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
+      const healthzPromise = api.probeHealthz().then((res) => {
+        serverRttMs = Math.max(0, Math.round(this.rttNowMs() - startMs));
         return res;
       });
-      const serverInfoPromise = this.api.getServerInfo().then((info) => {
+      const serverInfoPromise = api.getServerInfo().then((info) => {
         if (
           gen === this.serverConnectGen &&
           expectedScope === this.sessionScopeGeneration &&
@@ -1344,13 +3181,35 @@ export class MumboWebClientController {
 
       const rawAutoJoinTarget = options?.autoJoinChannelId?.trim() ?? "";
       if (rawAutoJoinTarget.length > 0) {
-        const specDisplayName = this.state.displayName.trim() || "Web Guest";
-        const specIdentity = this.state.identity.trim() || sanitizeIdentity(specDisplayName);
-        const specPromise = this.api
-          .requestJoinToken(rawAutoJoinTarget, {
-            identity: specIdentity,
-            display_name: specDisplayName,
-          })
+        const activeSession = this.getActiveServerScopedAuthSession();
+        const isSignedIn = Boolean(activeSession && !this.isGuestAuthSession(activeSession));
+        const specBearer = activeSession?.accessToken ?? null;
+        const specDisplayName = isSignedIn
+          ? preferredDisplayLabel({
+              displayName: !isInternalUserId(activeSession!.user.display_name)
+                ? activeSession!.user.display_name
+                : this.state.displayName,
+              username: activeSession!.user.username,
+              userId: activeSession!.user.user_id,
+              isGuest: false,
+            })
+          : preferredDisplayLabel({
+              displayName: this.state.displayName,
+              isGuest: true,
+              userId: "Web Guest",
+            });
+        const specIdentity = isSignedIn
+          ? activeSession!.user.user_id
+          : this.state.identity.trim() || sanitizeIdentity(specDisplayName);
+        const specPromise = api
+          .requestJoinToken(
+            rawAutoJoinTarget,
+            {
+              identity: specIdentity,
+              display_name: specDisplayName,
+            },
+            specBearer,
+          )
           .then((join) => {
             if (
               gen === this.serverConnectGen &&
@@ -1370,6 +3229,7 @@ export class MumboWebClientController {
           channelId: rawAutoJoinTarget,
           identity: specIdentity,
           displayName: specDisplayName,
+          bearerToken: specBearer,
           createdAtMs: Date.now(),
           promise: specPromise,
         };
@@ -1378,8 +3238,8 @@ export class MumboWebClientController {
       const [, serverInfo, channels, participants] = await Promise.all([
         healthzPromise,
         serverInfoPromise,
-        this.api.listChannels(this.activeJoinToken ?? undefined),
-        this.api.listPresence(),
+        api.listChannels(this.activeJoinToken ?? undefined),
+        api.listPresence(),
       ]);
       const serverConnectMs = Math.max(0, Math.round(performance.now() - startMs));
       if (
@@ -1420,19 +3280,34 @@ export class MumboWebClientController {
       }
 
       this.startEventStream(serverUrl, this.activeJoinToken);
+      this.startServerRttPolling({ immediate: false });
       this.pushToast("success", `Connected to ${serverInfo.name}`, `${channels.length} channels`);
 
       // If opened via invite URL with a target channel, auto-select it cleanly.
       // Cold-start never activates the microphone until the user clicks Join.
       return true;
     } catch (err) {
-      if (gen !== this.serverConnectGen || this.disposed) return false;
+      if (
+        gen !== this.serverConnectGen ||
+        expectedAuthGen !== this.authOperationGeneration ||
+        expectedScope !== this.sessionScopeGeneration ||
+        this.disposed
+      ) {
+        return false;
+      }
       const message = err instanceof Error ? err.message : "Failed to reach Mumbo server";
+      const persistedAfterFail = this.loadPersistedSessionForUrl(canonicalServerUrl);
+      this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: true });
       this.patch({
         serverConnected: false,
         serverConnecting: false,
         serverError: message,
+        restoredAccountSummary: persistedAfterFail
+          ? buildAccountSummary(persistedAfterFail.user, persistedAfterFail.authMethod)
+          : null,
+        keepSignedInThisSession: persistedAfterFail !== null,
       });
+      this.startPreconnectStatusPolling({ immediate: false });
       this.pushToast("error", "Connection failed", message);
       return false;
     }
@@ -1443,7 +3318,7 @@ export class MumboWebClientController {
     const gen = this.serverConnectGen;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
     const startEventSeq = this.eventSequenceApplied;
     try {
@@ -1456,7 +3331,7 @@ export class MumboWebClientController {
         gen !== this.serverConnectGen ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         expectedToken !== this.activeJoinToken ||
         this.disposed ||
         !this.state.serverConnected
@@ -1513,10 +3388,29 @@ export class MumboWebClientController {
       return false;
     }
     const displayName = this.state.displayName.trim() || "Web Guest";
-    const identity = this.state.identity.trim() || sanitizeIdentity(displayName);
+    const authSession = this.getActiveServerScopedAuthSession();
+    const isSignedInAccount = Boolean(authSession && !this.isGuestAuthSession(authSession));
+    const joinDisplayName = isSignedInAccount
+      ? preferredDisplayLabel({
+          displayName: !isInternalUserId(authSession!.user.display_name)
+            ? authSession!.user.display_name
+            : this.state.displayName,
+          username: authSession!.user.username,
+          userId: authSession!.user.user_id,
+          isGuest: false,
+        })
+      : preferredDisplayLabel({
+          displayName: this.state.displayName,
+          isGuest: true,
+          userId: "Web Guest",
+        });
+    const identity = isSignedInAccount
+      ? authSession!.user.user_id
+      : this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
     const targetChannelName = this.resolveChannelName(targetId);
 
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchAbort?.abort();
     const abortController = new AbortController();
     this.channelSwitchAbort = abortController;
@@ -1532,7 +3426,7 @@ export class MumboWebClientController {
         targetChannelId: targetId,
         targetChannelName,
         phase: "requesting_token",
-        progress: 0.15,
+        progress: CHANNEL_SWITCH_PROGRESS.requestingToken,
         errorMessage: null,
       },
     });
@@ -1552,7 +3446,7 @@ export class MumboWebClientController {
       })();
       const tokenStartMs = performance.now();
       const tokenPromise = this.raceWithAbort(
-        this.acquireJoinToken(targetId, identity, displayName),
+        this.acquireJoinToken(targetId, identity, joinDisplayName),
         abortController.signal,
       );
       let join: JoinTokenResponse;
@@ -1563,11 +3457,13 @@ export class MumboWebClientController {
         throw tokenErr;
       }
       const tokenMintMs = Math.max(0, Math.round(performance.now() - tokenStartMs));
+      this.advanceChannelSwitchProgress(gen, CHANNEL_SWITCH_PROGRESS.tokenReady);
       await preflightPromise;
       if (isStale()) {
         pendingToken = null;
         return false;
       }
+      this.advanceChannelSwitchProgress(gen, CHANNEL_SWITCH_PROGRESS.preflightReady);
 
       const nextTiming: JoinTimingDiagnostics = {
         ...(typeof this.joinTiming?.serverConnectMs === "number"
@@ -1595,9 +3491,10 @@ export class MumboWebClientController {
         targetChannelId: join.channel_id,
         targetChannelName: resolvedName,
         phase: "connecting_media",
-        progress: 0.55,
+        progress: CHANNEL_SWITCH_PROGRESS.connectingMedia,
         errorMessage: null,
       });
+      this.startChannelSwitchProgressSteps(gen);
 
       this.clearStreamHandlers();
       this.clearAttachmentSessionState(false);
@@ -1627,20 +3524,21 @@ export class MumboWebClientController {
         return false;
       }
 
+      this.stopChannelSwitchProgressSteps();
       const timeToEnterMs = Math.max(0, Math.round(performance.now() - joinStartMs));
       this.setChannelSwitchState({
         generation: gen,
         targetChannelId: join.channel_id,
         targetChannelName: resolvedName,
         phase: "finalizing",
-        progress: 0.9,
+        progress: CHANNEL_SWITCH_PROGRESS.finalizing,
         errorMessage: null,
       });
 
       // Keep the active join JWT strictly in memory for authenticated attachment,
       // read-receipt, and header-only Bearer SSE requests.
       const prevToken = this.activeJoinToken;
-      this.activeJoinToken = join.token;
+      this.setActiveJoinToken(join.token, join.identity);
       this.activeLiveTokenRole = null;
       if (this.state.serverUrl && (prevToken !== join.token || !this.eventStream)) {
         this.startEventStream(this.state.serverUrl, join.token);
@@ -1679,7 +3577,7 @@ export class MumboWebClientController {
           targetChannelId: join.channel_id,
           targetChannelName: resolvedName,
           phase: "ready",
-          progress: 1.0,
+          progress: CHANNEL_SWITCH_PROGRESS.ready,
           errorMessage: null,
         },
       });
@@ -1690,30 +3588,22 @@ export class MumboWebClientController {
       if (existingJoinedMsgs.length > 0) {
         this.enqueueEagerOriginalDownloads(collectNewestFirstAttachmentIds(existingJoinedMsgs));
       }
-      void this.refreshChannelLive(join.channel_id);
       void this.loadChannelHistory(join.channel_id);
-      void this.refreshChannelReadCursors(join.channel_id);
-      void this.refreshDirectConversations();
-      if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
-        void this.refreshChannelReadCursors(this.state.selectedChannelId);
-      }
-      this.reportLatestReadForChannel(join.channel_id);
-      if (this.state.selectedChannelId && this.state.selectedChannelId !== join.channel_id) {
-        this.reportLatestReadForChannel(this.state.selectedChannelId);
-      }
+      this.schedulePostJoinRefreshes(gen, join.channel_id, this.sessionScopeGeneration);
       return true;
     } catch (err) {
       if (isStale()) {
         pendingToken = null;
         return false;
       }
+      this.stopChannelSwitchProgressSteps();
       if (this.channelSwitchAbort === abortController) {
         this.channelSwitchAbort = null;
       }
       const tokenToRedact = pendingToken ?? this.activeJoinToken;
       if (replacedActiveSession || !this.state.joinedChannelId) {
         this.stopEventStream();
-        this.activeJoinToken = null;
+        this.setActiveJoinToken(null);
       }
       if (replacedActiveSession) {
         if (this.sessionConnectClaimGen === gen) {
@@ -1741,7 +3631,7 @@ export class MumboWebClientController {
         targetChannelId: targetId,
         targetChannelName,
         phase: "failed",
-        progress: 0.55,
+        progress: this.state.channelSwitch.progress,
         errorMessage: message,
       });
       this.pushToast("error", "Join failed", message);
@@ -1751,6 +3641,7 @@ export class MumboWebClientController {
 
   async leaveChannel(): Promise<void> {
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -1795,15 +3686,18 @@ export class MumboWebClientController {
 
   async disconnectServer(): Promise<void> {
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
     this.channelSwitchAbort = null;
-    await this.stopLoopback();
-    await this.localMicPreview.stopAll();
     this.serverConnectGen += 1;
     this.sessionScopeGeneration += 1;
+    this.authOperationGeneration += 1;
     this.speculativeToken = null;
+    await this.stopLoopback();
+    await this.localMicPreview.stopAll();
+    this.stopServerRttPolling();
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     await this.teardownSplitStreamRoom();
@@ -1818,6 +3712,15 @@ export class MumboWebClientController {
       // Ignore teardown errors.
     }
     this.api = null;
+    const canonicalServerUrl = this.canonicalAuthServerKey(this.state.serverUrl);
+    const persisted = canonicalServerUrl
+      ? this.loadPersistedSessionForUrl(canonicalServerUrl)
+      : null;
+    const restoredAccountSummary = persisted
+      ? buildAccountSummary(persisted.user, persisted.authMethod)
+      : null;
+    // Disconnect returns to WelcomeView WITHOUT clearing an opted-in sessionStorage session.
+    this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: true });
     this.adminBearerToken = null;
     this.mcpBridge.setMediaQoS(null);
     this.rawActiveSpeakerIds = [];
@@ -1826,6 +3729,9 @@ export class MumboWebClientController {
       serverConnecting: false,
       serverInfo: null,
       serverRttMs: null,
+      preconnectStatus: null,
+      restoredAccountSummary,
+      keepSignedInThisSession: restoredAccountSummary !== null,
       channels: [],
       participants: [],
       canModerateParticipants: false,
@@ -1849,6 +3755,7 @@ export class MumboWebClientController {
       connectionQuality: "unknown",
       eventStreamState: "closed",
     });
+    this.startPreconnectStatusPolling({ immediate: false });
   }
 
   async toggleMuted(): Promise<void> {
@@ -1951,8 +3858,8 @@ export class MumboWebClientController {
     const engine = this.serverLoopback!;
     let createdSessionId: string | null = null;
     try {
-      const displayName = this.state.displayName.trim() || "Web Guest";
-      const identity = this.state.identity.trim() || sanitizeIdentity(displayName);
+      const displayName = this.effectiveLocalDisplayName();
+      const identity = this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
       const session = await api.createLoopbackSession({
         identity,
         display_name: displayName,
@@ -2117,7 +4024,7 @@ export class MumboWebClientController {
       return { ok: false, error: "Participant is already in that channel." };
     }
 
-    const isSelf = Boolean(this.state.identity) && trimmedIdentity === this.state.identity;
+    const isSelf = Boolean(this.effectiveLocalIdentity()) && trimmedIdentity === this.effectiveLocalIdentity();
     if (isSelf) {
       const ok = await this.joinChannel(trimmedTarget);
       return ok ? { ok: true, mode: "self_join" } : { ok: false, mode: "self_join" };
@@ -2132,18 +4039,22 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
     const expectedAdminToken = this.adminBearerToken;
     const isSameScope = () =>
       !this.disposed &&
       expectedScope === this.sessionScopeGeneration &&
       expectedServerUrl === this.state.serverUrl &&
-      expectedIdentity === this.state.identity &&
+      expectedIdentity === this.effectiveLocalIdentity() &&
       expectedToken === this.activeJoinToken;
 
     const participant = this.state.participants.find((p) => p.identity === trimmedIdentity);
-    const displayName = participant?.display_name || trimmedIdentity;
+    const displayName = preferredDisplayLabel({
+      displayName: participant?.display_name,
+      userId: trimmedIdentity,
+      isGuest: !isInternalUserId(trimmedIdentity),
+    });
     const targetName = this.resolveChannelName(trimmedTarget);
     const sourceChannel = this.state.channels.find((c) => c.id === trimmedSource);
     const sourceRoomName = sourceChannel?.room_name || trimmedSource;
@@ -2292,13 +4203,13 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = token;
     const isSameScope = () =>
       !this.disposed &&
       expectedScope === this.sessionScopeGeneration &&
       expectedServerUrl === this.state.serverUrl &&
-      expectedIdentity === this.state.identity &&
+      expectedIdentity === this.effectiveLocalIdentity() &&
       expectedToken === this.activeJoinToken;
 
     try {
@@ -2590,7 +4501,7 @@ export class MumboWebClientController {
 
     const scope = {
       serverUrl: this.state.serverUrl,
-      identity: this.state.identity,
+      identity: this.effectiveLocalIdentity(),
       attachmentId,
       variant,
     };
@@ -2627,7 +4538,7 @@ export class MumboWebClientController {
           this.attachmentEpoch !== expectedEpoch ||
           this.activeJoinToken !== token ||
           this.state.serverUrl !== scope.serverUrl ||
-          this.state.identity !== scope.identity
+          this.effectiveLocalIdentity() !== scope.identity
         ) {
           return null;
         }
@@ -2647,7 +4558,7 @@ export class MumboWebClientController {
             this.attachmentEpoch !== expectedEpoch ||
             this.activeJoinToken !== token ||
             this.state.serverUrl !== scope.serverUrl ||
-            this.state.identity !== scope.identity ||
+            this.effectiveLocalIdentity() !== scope.identity ||
             fallback.status !== "ok"
           ) {
             return null;
@@ -2664,7 +4575,7 @@ export class MumboWebClientController {
           this.attachmentEpoch === expectedEpoch &&
           this.activeJoinToken === token &&
           this.state.serverUrl === scope.serverUrl &&
-          this.state.identity === scope.identity &&
+          this.effectiveLocalIdentity() === scope.identity &&
           isAttachmentExpiredError(err)
         ) {
           this.markAttachmentExpired(attachmentId);
@@ -2701,7 +4612,7 @@ export class MumboWebClientController {
       this.attachmentEpoch !== expectedEpoch ||
       this.activeJoinToken !== token ||
       this.state.serverUrl !== scope.serverUrl ||
-      this.state.identity !== scope.identity
+      this.effectiveLocalIdentity() !== scope.identity
     ) {
       this.safeRevokeObjectUrl(objectUrl);
       return null;
@@ -2725,12 +4636,12 @@ export class MumboWebClientController {
     this.liveVideoConsumerCounts.delete(
       buildAttachmentCacheKey({
         serverUrl: this.state.serverUrl,
-        identity: this.state.identity,
+        identity: this.effectiveLocalIdentity(),
         attachmentId,
         variant: "live_video",
       }),
     );
-    this.attachmentCache.deleteAllVariants(this.state.serverUrl, this.state.identity, attachmentId);
+    this.attachmentCache.deleteAllVariants(this.state.serverUrl, this.effectiveLocalIdentity(), attachmentId);
     this.prefetchedDimensionsById.delete(attachmentId);
     this.originalDownloadQueue.markExpired(attachmentId);
   }
@@ -2765,7 +4676,7 @@ export class MumboWebClientController {
     if (this.isLiveVideoBlockedByE2EE(attachmentId)) return null;
     const cacheKey = buildAttachmentCacheKey({
       serverUrl: this.state.serverUrl,
-      identity: this.state.identity,
+      identity: this.effectiveLocalIdentity(),
       attachmentId,
       variant: "live_video",
     });
@@ -2814,7 +4725,7 @@ export class MumboWebClientController {
 
     const expectedEpoch = this.attachmentEpoch;
     const expectedServer = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     try {
       const result = await api.downloadAttachment(attachmentId, {
         token,
@@ -2827,7 +4738,7 @@ export class MumboWebClientController {
         this.attachmentEpoch !== expectedEpoch ||
         this.activeJoinToken !== token ||
         this.state.serverUrl !== expectedServer ||
-        this.state.identity !== expectedIdentity ||
+        this.effectiveLocalIdentity() !== expectedIdentity ||
         result.status !== "ok"
       ) {
         return null;
@@ -2847,7 +4758,7 @@ export class MumboWebClientController {
         this.attachmentEpoch === expectedEpoch &&
         this.activeJoinToken === token &&
         this.state.serverUrl === expectedServer &&
-        this.state.identity === expectedIdentity &&
+        this.effectiveLocalIdentity() === expectedIdentity &&
         isAttachmentExpiredError(err)
       ) {
         this.markAttachmentExpired(attachmentId);
@@ -2864,7 +4775,7 @@ export class MumboWebClientController {
     if (!isValidAttachmentId(attachmentId)) return;
     const scope = {
       serverUrl: this.state.serverUrl,
-      identity: this.state.identity,
+      identity: this.effectiveLocalIdentity(),
       attachmentId,
       variant: "live_video" as const,
     };
@@ -2928,7 +4839,7 @@ export class MumboWebClientController {
     if (!isValidAttachmentId(attachmentId)) return null;
     const cached = this.attachmentCache.get({
       serverUrl: this.state.serverUrl,
-      identity: this.state.identity,
+      identity: this.effectiveLocalIdentity(),
       attachmentId,
       variant,
     });
@@ -3066,7 +4977,7 @@ export class MumboWebClientController {
     if (!api || !channelId.trim()) return false;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
     const startEventSeq = this.eventSequenceApplied;
     try {
@@ -3079,7 +4990,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         expectedToken !== this.activeJoinToken
       ) {
         return false;
@@ -3215,7 +5126,7 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
 
     const task = (async (): Promise<string | null> => {
@@ -3230,7 +5141,7 @@ export class MumboWebClientController {
           this.disposed ||
           expectedScope !== this.sessionScopeGeneration ||
           expectedServerUrl !== this.state.serverUrl ||
-          expectedIdentity !== this.state.identity ||
+          expectedIdentity !== this.effectiveLocalIdentity() ||
           expectedToken !== this.activeJoinToken
         ) {
           return null;
@@ -3274,7 +5185,7 @@ export class MumboWebClientController {
           this.disposed ||
           expectedScope !== this.sessionScopeGeneration ||
           expectedServerUrl !== this.state.serverUrl ||
-          expectedIdentity !== this.state.identity ||
+          expectedIdentity !== this.effectiveLocalIdentity() ||
           expectedToken !== this.activeJoinToken
         ) {
           return null;
@@ -3305,7 +5216,7 @@ export class MumboWebClientController {
     if (!api || !token || !channelId.trim()) return false;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const startEventSeq = this.eventSequenceApplied;
     try {
       const res = await api.getChannelReadCursors(channelId, token);
@@ -3313,7 +5224,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         token !== this.activeJoinToken ||
         this.eventSequenceApplied !== startEventSeq
       ) {
@@ -3351,7 +5262,7 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
 
     const timer = setTimeout(() => {
@@ -3383,7 +5294,7 @@ export class MumboWebClientController {
       !this.api ||
       expectedScope !== this.sessionScopeGeneration ||
       expectedServerUrl !== this.state.serverUrl ||
-      expectedIdentity !== this.state.identity ||
+      expectedIdentity !== this.effectiveLocalIdentity() ||
       expectedToken !== this.activeJoinToken
     ) {
       return;
@@ -3409,7 +5320,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         expectedToken !== this.activeJoinToken
       ) {
         return;
@@ -3449,7 +5360,7 @@ export class MumboWebClientController {
     if (!api || !token) return false;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const startMutationGen = this.directConversationsMutationGeneration;
     try {
       const res = await api.listDirectConversations({
@@ -3460,7 +5371,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         token !== this.activeJoinToken
       ) {
         return false;
@@ -3492,7 +5403,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         token !== this.activeJoinToken
       ) {
         return false;
@@ -3521,7 +5432,7 @@ export class MumboWebClientController {
     if (!prevEntry) {
       return { ok: false, error: labels.editFailedTitle };
     }
-    if (!isMessageEditableByUser(prevEntry, this.state.identity)) {
+    if (!isMessageEditableByUser(prevEntry, this.effectiveLocalIdentity())) {
       this.pushToast("error", labels.editFailedTitle, labels.editForbiddenDetail);
       return { ok: false, error: labels.editForbiddenDetail, status: 403 };
     }
@@ -3577,7 +5488,7 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
 
     this.patch({
       messagesByChannel: {
@@ -3603,7 +5514,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity
+        expectedIdentity !== this.effectiveLocalIdentity()
       ) {
         return { ok: true };
       }
@@ -3651,7 +5562,7 @@ export class MumboWebClientController {
         !this.disposed &&
         expectedScope === this.sessionScopeGeneration &&
         expectedServerUrl === this.state.serverUrl &&
-        expectedIdentity === this.state.identity
+        expectedIdentity === this.effectiveLocalIdentity()
       ) {
         const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
         const rolledBack = currentList.map((m) =>
@@ -3693,7 +5604,7 @@ export class MumboWebClientController {
     if (!prevEntry) {
       return { ok: false, error: labels.editFailedTitle };
     }
-    if (!isMessageEditableByUser(prevEntry, this.state.identity)) {
+    if (!isMessageEditableByUser(prevEntry, this.effectiveLocalIdentity())) {
       this.pushToast("error", labels.editFailedTitle, labels.editForbiddenDetail);
       return { ok: false, error: labels.editForbiddenDetail, status: 403 };
     }
@@ -3713,7 +5624,7 @@ export class MumboWebClientController {
     }
 
     const knownIds = new Set<string>([trimmedPeer]);
-    if (this.state.identity) knownIds.add(this.state.identity);
+    if (this.effectiveLocalIdentity()) knownIds.add(this.effectiveLocalIdentity());
     for (const p of this.state.participants) {
       if (p.identity) knownIds.add(p.identity);
     }
@@ -3743,7 +5654,7 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
 
     this.patch({
       directMessagesByPeer: {
@@ -3768,7 +5679,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity
+        expectedIdentity !== this.effectiveLocalIdentity()
       ) {
         return { ok: true };
       }
@@ -3816,7 +5727,7 @@ export class MumboWebClientController {
         !this.disposed &&
         expectedScope === this.sessionScopeGeneration &&
         expectedServerUrl === this.state.serverUrl &&
-        expectedIdentity === this.state.identity
+        expectedIdentity === this.effectiveLocalIdentity()
       ) {
         const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
         const rolledBack = currentList.map((m) =>
@@ -3849,7 +5760,8 @@ export class MumboWebClientController {
     const trimmedPeer = peerIdentity.trim();
     const body = rawBody.trim();
     if (!trimmedPeer) return false;
-    if (this.state.identity && trimmedPeer === this.state.identity) return false;
+    const localSelfId = this.effectiveLocalIdentity();
+    if (localSelfId && trimmedPeer === localSelfId) return false;
 
     const api = this.api;
     const token = this.activeJoinToken;
@@ -3881,8 +5793,8 @@ export class MumboWebClientController {
     const mentionIdentities = sanitizeMentionIdentities(explicitMentionIdentities);
     const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
-    const senderId = this.state.identity || "local-user";
-    const senderName = this.state.displayName || senderId;
+    const senderId = this.effectiveLocalIdentity() || "local-user";
+    const senderName = this.effectiveLocalDisplayName();
 
     const entry: ChatMessageEntry = {
       id: msgId,
@@ -3917,7 +5829,7 @@ export class MumboWebClientController {
         entry,
         trimmedPeer,
         {
-          localIdentity: this.state.identity,
+          localIdentity: this.effectiveLocalIdentity(),
           peerDisplayName,
           incrementUnread: false,
         },
@@ -3930,13 +5842,13 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = token;
     const isSameScope = () =>
       !this.disposed &&
       expectedScope === this.sessionScopeGeneration &&
       expectedServerUrl === this.state.serverUrl &&
-      expectedIdentity === this.state.identity &&
+      expectedIdentity === this.effectiveLocalIdentity() &&
       expectedToken === this.activeJoinToken;
 
     try {
@@ -3968,7 +5880,7 @@ export class MumboWebClientController {
           canonical,
           trimmedPeer,
           {
-            localIdentity: this.state.identity,
+            localIdentity: this.effectiveLocalIdentity(),
             peerDisplayName,
             incrementUnread: false,
           },
@@ -3978,9 +5890,42 @@ export class MumboWebClientController {
       if (!explicitAttachmentIds && !retryMessageId && attachmentIds.length > 0) {
         this.clearUploadedPendingAttachments(scopeKey, attachmentIds);
       }
+      if (this.state.directMessageRequiresAccount) {
+        this.patch({ directMessageRequiresAccount: false });
+      }
       return true;
-    } catch {
+    } catch (err) {
       if (!isSameScope()) {
+        return false;
+      }
+      if (isDirectMessageAccountRequiredError(err)) {
+        const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+        const nextList = currentList.map((m) =>
+          m.id === msgId || m.clientMsgId === msgId
+            ? {
+                ...m,
+                status: "failed" as const,
+                errorMessage: DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+              }
+            : m,
+        );
+        this.patch({
+          directMessageRequiresAccount: true,
+          directMessagesByPeer: {
+            ...this.state.directMessagesByPeer,
+            [trimmedPeer]: nextList,
+          },
+        });
+        this.pushToast(
+          "error",
+          DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
+          DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+          TOAST_CHAT_DURATION_MS,
+          {
+            actionLabel: "Sign In",
+            actionKind: "open_account_auth",
+          },
+        );
         return false;
       }
       // Generic message only — zero DM content, peer identity, cursor, or token leakage.
@@ -4011,7 +5956,7 @@ export class MumboWebClientController {
     if (!api || !token || !trimmedPeer) return false;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const startEventSeq = this.eventSequenceApplied;
     try {
       const res = await api.listDirectMessages(trimmedPeer, {
@@ -4023,7 +5968,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         token !== this.activeJoinToken
       ) {
         return false;
@@ -4115,7 +6060,7 @@ export class MumboWebClientController {
     if (!api || !token || !trimmedPeer) return false;
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const startEventSeq = this.eventSequenceApplied;
     try {
       const res = await api.getDirectReadCursor(trimmedPeer, token);
@@ -4123,7 +6068,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         token !== this.activeJoinToken ||
         this.eventSequenceApplied !== startEventSeq
       ) {
@@ -4209,7 +6154,7 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
 
     const timer = setTimeout(() => {
@@ -4241,7 +6186,7 @@ export class MumboWebClientController {
       !this.api ||
       expectedScope !== this.sessionScopeGeneration ||
       expectedServerUrl !== this.state.serverUrl ||
-      expectedIdentity !== this.state.identity ||
+      expectedIdentity !== this.effectiveLocalIdentity() ||
       expectedToken !== this.activeJoinToken
     ) {
       return;
@@ -4257,7 +6202,7 @@ export class MumboWebClientController {
         this.disposed ||
         expectedScope !== this.sessionScopeGeneration ||
         expectedServerUrl !== this.state.serverUrl ||
-        expectedIdentity !== this.state.identity ||
+        expectedIdentity !== this.effectiveLocalIdentity() ||
         expectedToken !== this.activeJoinToken
       ) {
         return;
@@ -4376,8 +6321,8 @@ export class MumboWebClientController {
 
     const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
-    const senderId = this.state.identity || "local-user";
-    const senderName = this.state.displayName || senderId;
+    const senderId = this.effectiveLocalIdentity() || "local-user";
+    const senderName = this.effectiveLocalDisplayName();
 
     const entry: ChatMessageEntry = {
       id: msgId,
@@ -4421,13 +6366,13 @@ export class MumboWebClientController {
 
     const expectedScope = this.sessionScopeGeneration;
     const expectedServerUrl = this.state.serverUrl;
-    const expectedIdentity = this.state.identity;
+    const expectedIdentity = this.effectiveLocalIdentity();
     const expectedToken = this.activeJoinToken;
     const isSameScope = () =>
       !this.disposed &&
       expectedScope === this.sessionScopeGeneration &&
       expectedServerUrl === this.state.serverUrl &&
-      expectedIdentity === this.state.identity &&
+      expectedIdentity === this.effectiveLocalIdentity() &&
       expectedToken === this.activeJoinToken;
 
     try {
@@ -5307,8 +7252,20 @@ export class MumboWebClientController {
       window.removeEventListener("beforeunload", this.unloadHandler);
       this.unloadHandler = undefined;
     }
+    if (
+      this.visibilityChangeHandler &&
+      typeof document !== "undefined" &&
+      typeof document.removeEventListener === "function"
+    ) {
+      document.removeEventListener("visibilitychange", this.visibilityChangeHandler);
+      this.visibilityChangeHandler = undefined;
+    }
+    this.stopPreconnectStatusPolling();
+    this.stopServerRttPolling();
+    this.preconnectRecoveryCooldownByUrl.clear();
     void this.stopLoopback();
     this.clearChannelSwitchResetTimer();
+    this.clearPostJoinRefreshTimer();
     if (this.deferredUpdateTimer !== null) {
       clearTimeout(this.deferredUpdateTimer);
       this.deferredUpdateTimer = null;
@@ -5323,6 +7280,7 @@ export class MumboWebClientController {
     this.speculativeToken = null;
     this.stopEventStream();
     this.wipeEphemeralWhipSession();
+    this.clearActiveAuthSession({ bumpGeneration: true, restoreGuestIdentity: false });
     this.clearStreamHandlers();
     this.clearAllTyping(false);
     this.clearReadReceiptAndSyncState(true);
@@ -5343,6 +7301,8 @@ export class MumboWebClientController {
     this.listeners.clear();
     this.micPreviewListeners.clear();
     this.speakingListeners.clear();
+    this.serverRttListeners.clear();
+    this.channelSwitchListeners.clear();
   }
 
   private pickInitialChannel(channels: readonly Channel[]): string | null {
@@ -5420,7 +7380,7 @@ export class MumboWebClientController {
       this.state.participants,
       event,
       this.state.liveStreamsByChannel,
-      this.state.identity,
+      this.effectiveLocalIdentity(),
     );
     const activeChannelStillExists =
       this.state.selectedChannelId === null ||
@@ -5486,11 +7446,12 @@ export class MumboWebClientController {
         typingChanged = true;
       }
 
-      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      const localIdentity = this.effectiveLocalIdentity();
+      const isSelf = Boolean(localIdentity) && entry.senderId === localIdentity;
       const isFocused =
         this.state.activeDirectPeer === null && this.state.selectedChannelId === channelId;
       const isIgnored = this.state.ignoredIdentities.includes(entry.senderId);
-      const isMention = isMessageMentioningUser(entry, this.state.identity, {
+      const isMention = isMessageMentioningUser(entry, localIdentity, {
         ignoredIdentities: this.state.ignoredIdentities,
       });
 
@@ -5543,7 +7504,8 @@ export class MumboWebClientController {
 
     if (next.directMessageUpdated) {
       const { peerIdentity, entry } = next.directMessageUpdated;
-      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      const localIdentity = this.effectiveLocalIdentity();
+      const isSelf = Boolean(localIdentity) && entry.senderId === localIdentity;
       const isIgnored = !isSelf && this.state.ignoredIdentities.includes(entry.senderId);
       if (!isIgnored) {
         const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
@@ -5566,7 +7528,8 @@ export class MumboWebClientController {
 
     if (next.directMessageCreated) {
       const { peerIdentity, entry } = next.directMessageCreated;
-      const isSelf = Boolean(this.state.identity) && entry.senderId === this.state.identity;
+      const localIdentity = this.effectiveLocalIdentity();
+      const isSelf = Boolean(localIdentity) && entry.senderId === localIdentity;
       const isIgnored = !isSelf && this.state.ignoredIdentities.includes(entry.senderId);
       const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
       const alreadyExists = existing.some(
@@ -5604,7 +7567,7 @@ export class MumboWebClientController {
           entry,
           peerIdentity,
           {
-            localIdentity: this.state.identity,
+            localIdentity: this.effectiveLocalIdentity(),
             peerDisplayName,
             incrementUnread: shouldIncrementUnread,
           },
@@ -5626,7 +7589,7 @@ export class MumboWebClientController {
     if (next.readCursorUpdated) {
       const applied = applyReadCursorUpdatedEvent({
         payload: next.readCursorUpdated,
-        localIdentity: this.state.identity,
+        localIdentity: this.effectiveLocalIdentity(),
         readCursorsByChannel: nextReadCursorsByChannel,
         directReadCursorsByPeer: nextDirectReadCursorsByPeer,
         directPeerReceiptsByPeer: nextDirectPeerReceiptsByPeer,
@@ -5641,7 +7604,7 @@ export class MumboWebClientController {
         nextUnreadByPeer = applied.unreadCountByPeer;
         if (
           next.readCursorUpdated.scope === "direct" &&
-          next.readCursorUpdated.identity === this.state.identity &&
+          next.readCursorUpdated.identity === this.effectiveLocalIdentity() &&
           next.readCursorUpdated.peer_identity
         ) {
           const peerId = next.readCursorUpdated.peer_identity;
@@ -5662,7 +7625,7 @@ export class MumboWebClientController {
           : (tp.channel_id ? (nextMessagesByChannel[tp.channel_id.trim()] ?? []) : []);
       const appliedTyping = applyTypingUpdatedEvent({
         payload: tp,
-        localIdentity: this.state.identity,
+        localIdentity: this.effectiveLocalIdentity(),
         ignoredIdentities: this.state.ignoredIdentities,
         typingByChannel: nextTypingByChannel,
         typingByDirectPeer: nextTypingByDirectPeer,
@@ -5722,7 +7685,7 @@ export class MumboWebClientController {
 
     if (
       next.directMessageCreated &&
-      next.directMessageCreated.entry.senderId !== this.state.identity &&
+      next.directMessageCreated.entry.senderId !== this.effectiveLocalIdentity() &&
       this.state.activeDirectPeer === next.directMessageCreated.peerIdentity &&
       this.activeJoinToken &&
       !this.state.ignoredIdentities.includes(next.directMessageCreated.entry.senderId)
@@ -5747,7 +7710,7 @@ export class MumboWebClientController {
 
     if (
       next.messageCreated &&
-      next.messageCreated.entry.senderId !== this.state.identity &&
+      next.messageCreated.entry.senderId !== this.effectiveLocalIdentity() &&
       this.state.activeDirectPeer === null &&
       this.state.selectedChannelId === next.messageCreated.channelId &&
       this.activeJoinToken
@@ -5813,7 +7776,7 @@ export class MumboWebClientController {
     speakerIds: readonly string[],
     isLocalSpeaking: boolean,
   ): string[] {
-    const localId = this.state.identity;
+    const localId = this.effectiveLocalIdentity();
     const filtered = localId
       ? speakerIds.filter((id) => id !== localId)
       : [...speakerIds];
@@ -5921,13 +7884,20 @@ export class MumboWebClientController {
     identity: string,
     displayName: string,
   ): Promise<JoinTokenResponse> {
+    const authSession = this.getActiveServerScopedAuthSession();
+    const bearerToken = authSession?.accessToken ?? null;
+    const effectiveIdentity =
+      authSession && !this.isGuestAuthSession(authSession)
+        ? authSession.user.user_id
+        : identity;
     const spec = this.speculativeToken;
     if (
       spec &&
       spec.serverConnectGen === this.serverConnectGen &&
       spec.channelId === targetId &&
-      spec.identity === identity &&
+      spec.identity === effectiveIdentity &&
       spec.displayName === displayName &&
+      spec.bearerToken === bearerToken &&
       Date.now() - spec.createdAtMs <= SPECULATIVE_TOKEN_TTL_MS
     ) {
       this.speculativeToken = null;
@@ -5938,10 +7908,14 @@ export class MumboWebClientController {
     } else if (spec && Date.now() - spec.createdAtMs > SPECULATIVE_TOKEN_TTL_MS) {
       this.speculativeToken = null;
     }
-    return this.api!.requestJoinToken(targetId, {
-      identity,
-      display_name: displayName,
-    });
+    return this.api!.requestJoinToken(
+      targetId,
+      {
+        identity: effectiveIdentity,
+        display_name: displayName,
+      },
+      bearerToken,
+    );
   }
 
   private registerChatStreamHandlers(channelId: string): void {
@@ -5986,7 +7960,11 @@ export class MumboWebClientController {
         // Always attribute sender using SFU-verified participantInfo.identity.
         const verifiedSenderId = participantInfo.identity || "unknown";
         const participant = this.findParticipant(verifiedSenderId);
-        const senderName = participant?.display_name || verifiedSenderId;
+        const senderName = preferredDisplayLabel({
+          displayName: participant?.display_name,
+          userId: verifiedSenderId,
+          isGuest: !isInternalUserId(verifiedSenderId),
+        });
         const knownIds = this.state.participants.map((p) => p.identity);
         const verifiedMentions = extractMentionsFromBody(body, [...knownIds, ...mentionIdentities], false);
         const finalMentionIds =
@@ -6013,11 +7991,12 @@ export class MumboWebClientController {
         if (attachmentIds.length > 0 && this.activeJoinToken) {
           this.enqueueEagerOriginalDownloads(attachmentIds);
         }
-        const isSelf = verifiedSenderId === this.state.identity;
+        const localIdentity = this.effectiveLocalIdentity();
+        const isSelf = verifiedSenderId === localIdentity;
         const isFocused =
           this.state.activeDirectPeer === null && this.state.selectedChannelId === channelId;
         const isIgnored = this.state.ignoredIdentities.includes(verifiedSenderId);
-        const isMention = isMessageMentioningUser(incomingEntry, this.state.identity, {
+        const isMention = isMessageMentioningUser(incomingEntry, localIdentity, {
           ignoredIdentities: this.state.ignoredIdentities,
         });
         if (!isSelf && !alreadyExists && !isFocused && !isIgnored) {
@@ -6219,7 +8198,8 @@ export class MumboWebClientController {
       this.typingEmitter.stop("switch");
       return;
     }
-    if (isDirect && this.state.identity && trimmedTarget === this.state.identity) {
+    const selfId = this.effectiveLocalIdentity();
+    if (isDirect && selfId && trimmedTarget === selfId) {
       this.typingEmitter.stop("switch");
       return;
     }
@@ -6239,7 +8219,7 @@ export class MumboWebClientController {
   private dispatchComposerTyping(target: TypingTarget, isTyping: boolean): void {
     const api = this.api;
     const token = this.activeJoinToken;
-    const selfId = this.state.identity;
+    const selfId = this.effectiveLocalIdentity();
     if (this.disposed || !api || !token || !this.state.serverConnected) {
       return;
     }
@@ -6336,7 +8316,7 @@ export class MumboWebClientController {
   }
 
   private clearAttachmentSessionState(clearMetadata: boolean): void {
-    this.activeJoinToken = null;
+    this.setActiveJoinToken(null);
     this.attachmentEpoch += 1;
     if (clearMetadata) {
       this.originalDownloadQueue.clearForServerSwitch();
@@ -6403,10 +8383,94 @@ export class MumboWebClientController {
   }
 
   private setChannelSwitchState(channelSwitch: ChannelSwitchState): void {
-    this.patch({ channelSwitch });
+    if (areChannelSwitchStatesEqual(this.state.channelSwitch, channelSwitch)) {
+      return;
+    }
+    // Keep controller.getState().channelSwitch fresh without notifying top-level
+    // App / ChannelTreePane / ChatPane subscribers on progress ticks or switch phases.
+    this.state = { ...this.state, channelSwitch };
+    for (const listener of this.channelSwitchListeners) {
+      listener(channelSwitch);
+    }
+  }
+
+  /** Raises progress for the active switch; never lowers it or touches a newer switch. */
+  private advanceChannelSwitchProgress(generation: number, progress: number): void {
+    const current = this.state.channelSwitch;
+    if (
+      this.disposed ||
+      generation !== this.channelSwitchGen ||
+      current.generation !== generation ||
+      (current.phase !== "requesting_token" && current.phase !== "connecting_media") ||
+      progress <= current.progress
+    ) {
+      return;
+    }
+    this.setChannelSwitchState({ ...current, progress });
+  }
+
+  private startChannelSwitchProgressSteps(generation: number): void {
+    this.stopChannelSwitchProgressSteps();
+    let step = 0;
+    this.channelSwitchProgressTimer = setInterval(() => {
+      const next = CHANNEL_SWITCH_PROGRESS.connectingSteps[step];
+      step += 1;
+      if (next === undefined || generation !== this.channelSwitchGen || this.disposed) {
+        this.stopChannelSwitchProgressSteps();
+        return;
+      }
+      this.advanceChannelSwitchProgress(generation, next);
+    }, CHANNEL_SWITCH_PROGRESS.connectingStepIntervalMs);
+  }
+
+  private stopChannelSwitchProgressSteps(): void {
+    if (this.channelSwitchProgressTimer !== null) {
+      clearInterval(this.channelSwitchProgressTimer);
+      this.channelSwitchProgressTimer = null;
+    }
+  }
+
+  private clearPostJoinRefreshTimer(): void {
+    if (this.postJoinRefreshTimer !== null) {
+      clearTimeout(this.postJoinRefreshTimer);
+      this.postJoinRefreshTimer = null;
+    }
+  }
+
+  private schedulePostJoinRefreshes(
+    generation: number,
+    joinedChannelId: string,
+    scopeGen: number,
+  ): void {
+    this.clearPostJoinRefreshTimer();
+    this.postJoinRefreshTimer = setTimeout(() => {
+      this.postJoinRefreshTimer = null;
+      if (
+        this.disposed ||
+        generation !== this.channelSwitchGen ||
+        scopeGen !== this.sessionScopeGeneration ||
+        !this.api ||
+        !this.state.serverConnected ||
+        this.state.joinedChannelId !== joinedChannelId
+      ) {
+        return;
+      }
+      void this.refreshChannelLive(joinedChannelId);
+      void this.refreshChannelReadCursors(joinedChannelId);
+      void this.refreshDirectConversations();
+      const selectedChannelId = this.state.selectedChannelId;
+      if (selectedChannelId && selectedChannelId !== joinedChannelId) {
+        void this.refreshChannelReadCursors(selectedChannelId);
+      }
+      this.reportLatestReadForChannel(joinedChannelId);
+      if (selectedChannelId && selectedChannelId !== joinedChannelId) {
+        this.reportLatestReadForChannel(selectedChannelId);
+      }
+    }, POST_JOIN_REFRESH_DEFER_MS);
   }
 
   private clearChannelSwitchResetTimer(): void {
+    this.stopChannelSwitchProgressSteps();
     if (this.channelSwitchResetTimer !== null) {
       clearTimeout(this.channelSwitchResetTimer);
       this.channelSwitchResetTimer = null;
@@ -6424,7 +8488,7 @@ export class MumboWebClientController {
           generation,
         });
       }
-    }, 280);
+    }, CHANNEL_SWITCH_IDLE_RESET_MS);
   }
 
   private raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -6450,16 +8514,60 @@ export class MumboWebClientController {
   }
 
   private patch(partial: Partial<WebAppViewState>): void {
+    const keys = Object.keys(partial) as Array<keyof WebAppViewState>;
+    if (keys.length === 0) return;
+
     const prevState = this.state;
-    const nextState = { ...prevState, ...partial };
+    const hasChannelSwitch = "channelSwitch" in partial && partial.channelSwitch !== undefined;
+    const channelSwitchChanged =
+      hasChannelSwitch &&
+      !areChannelSwitchStatesEqual(prevState.channelSwitch, partial.channelSwitch!);
+
+    const hasServerRtt = "serverRttMs" in partial;
+    const serverRttChanged =
+      hasServerRtt && !Object.is(prevState.serverRttMs, partial.serverRttMs);
+
+    const speakingTouched =
+      "activeSpeakerIds" in partial ||
+      "isLocalSpeaking" in partial ||
+      "localGateOpen" in partial;
+    const nextSpeaking: SpeakingStateSnapshot = speakingTouched
+      ? {
+          activeSpeakerIds: partial.activeSpeakerIds ?? prevState.activeSpeakerIds,
+          isLocalSpeaking: partial.isLocalSpeaking ?? prevState.isLocalSpeaking,
+          localGateOpen: partial.localGateOpen ?? prevState.localGateOpen,
+        }
+      : this.lastEmittedSpeakingState;
+    const speakingChanged =
+      speakingTouched &&
+      !areSpeakingStatesEqual(this.lastEmittedSpeakingState, nextSpeaking);
+
+    let hasTopLevelChange = false;
+    for (const key of keys) {
+      if (
+        key === "activeSpeakerIds" ||
+        key === "isLocalSpeaking" ||
+        key === "localGateOpen" ||
+        key === "channelSwitch"
+      ) {
+        continue;
+      }
+      if (!Object.is(prevState[key], partial[key])) {
+        hasTopLevelChange = true;
+        break;
+      }
+    }
+
+    if (!hasTopLevelChange && !channelSwitchChanged && !serverRttChanged && !speakingChanged) {
+      return;
+    }
+
+    const nextState: WebAppViewState = { ...prevState, ...partial };
+    if (hasChannelSwitch && !channelSwitchChanged) {
+      nextState.channelSwitch = prevState.channelSwitch;
+    }
     this.state = nextState;
 
-    const nextSpeaking: SpeakingStateSnapshot = {
-      activeSpeakerIds: nextState.activeSpeakerIds,
-      isLocalSpeaking: nextState.isLocalSpeaking,
-      localGateOpen: nextState.localGateOpen,
-    };
-    const speakingChanged = !areSpeakingStatesEqual(this.lastEmittedSpeakingState, nextSpeaking);
     if (speakingChanged) {
       this.lastEmittedSpeakingState = nextSpeaking;
       for (const listener of this.speakingListeners) {
@@ -6467,22 +8575,19 @@ export class MumboWebClientController {
       }
     }
 
-    let hasNonSpeakingChange = false;
-    for (const key of Object.keys(partial) as Array<keyof WebAppViewState>) {
-      if (
-        key === "activeSpeakerIds" ||
-        key === "isLocalSpeaking" ||
-        key === "localGateOpen"
-      ) {
-        continue;
-      }
-      if (!Object.is(prevState[key], partial[key])) {
-        hasNonSpeakingChange = true;
-        break;
+    if (serverRttChanged) {
+      for (const listener of this.serverRttListeners) {
+        listener(nextState.serverRttMs);
       }
     }
 
-    if (hasNonSpeakingChange) {
+    if (channelSwitchChanged) {
+      for (const listener of this.channelSwitchListeners) {
+        listener(nextState.channelSwitch);
+      }
+    }
+
+    if (hasTopLevelChange) {
       for (const listener of this.listeners) {
         listener(this.state);
       }

@@ -1,6 +1,5 @@
 package com.mumbo.feature.channels.ui
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ExpandMore
@@ -35,14 +33,14 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SheetValue
@@ -171,6 +169,16 @@ fun MentionAutocompleteOverlay(
                 } else {
                     Color.Transparent
                 }
+                val candidateHandle = preferredDisplayHandle(
+                    username = candidate.alias,
+                    userId = candidate.identity,
+                )
+                val candidateLabel = preferredDisplayLabel(
+                    displayName = candidate.displayName,
+                    username = candidate.alias,
+                    userId = candidate.identity,
+                    isGuest = !candidate.identity.startsWith("usr_"),
+                )
                 val a11yText = if (candidate.isAll) {
                     if (isChinese) "提及所有人（@所有人）" else "Mention everyone (@all)"
                 } else {
@@ -179,7 +187,11 @@ fun MentionAutocompleteOverlay(
                     } else {
                         ""
                     }
-                    "${candidate.displayName}, @${candidate.identity}$presenceHint"
+                    if (candidateHandle != null) {
+                        "$candidateLabel, @$candidateHandle$presenceHint"
+                    } else {
+                        "$candidateLabel$presenceHint"
+                    }
                 }
 
                 Row(
@@ -251,20 +263,22 @@ fun MentionAutocompleteOverlay(
                             modifier = Modifier.weight(1f),
                         ) {
                             Text(
-                                text = candidate.displayName,
+                                text = candidateLabel,
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
                                 color = palette.labelPrimary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            Text(
-                                text = "@${candidate.identity}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = palette.labelSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            if (candidateHandle != null) {
+                                Text(
+                                    text = "@$candidateHandle",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = palette.labelSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                         if (candidate.isInActiveChannel) {
                             Box(
@@ -466,7 +480,12 @@ fun DirectMessageSection(
                 val selfId = localIdentity?.trim().orEmpty()
                 for (conversation in conversations) {
                     val peerId = conversation.peerIdentity
-                    val peerName = conversation.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: peerId
+                    val peerName = preferredDisplayLabel(
+                        displayName = conversation.peerDisplayName,
+                        username = null,
+                        userId = peerId,
+                        isGuest = !peerId.startsWith("usr_"),
+                    )
                     val isSelected = activeDirectPeer == peerId
                     val isOnline = isPeerOnlineLookup(peerId)
                     val unread = unreadCountLookup(peerId)
@@ -629,8 +648,18 @@ fun DirectMessageHeader(
                     loadAvatar = loadAvatar,
                 )
                 Column(modifier = Modifier.weight(1f)) {
+                    val resolvedPeerName = preferredDisplayLabel(
+                        displayName = peerDisplayName,
+                        username = null,
+                        userId = peerIdentity,
+                        isGuest = !peerIdentity.startsWith("usr_"),
+                    )
+                    val peerHandle = preferredDisplayHandle(
+                        username = null,
+                        userId = peerIdentity,
+                    )
                     Text(
-                        text = peerDisplayName,
+                        text = resolvedPeerName,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = palette.labelPrimary,
@@ -638,7 +667,7 @@ fun DirectMessageHeader(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "@$peerIdentity · $statusText",
+                        text = if (peerHandle != null) "@$peerHandle · $statusText" else statusText,
                         style = MaterialTheme.typography.labelSmall,
                         color = palette.labelSecondary,
                         maxLines = 1,
@@ -802,6 +831,7 @@ fun NewDirectMessageSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         Column(
             modifier = Modifier
@@ -886,6 +916,21 @@ fun NewDirectMessageSheet(
                         } else {
                             ""
                         }
+                        val personLabel = preferredDisplayLabel(
+                            displayName = person.displayName,
+                            username = null,
+                            userId = person.identity,
+                            isGuest = !person.identity.startsWith("usr_"),
+                        )
+                        val personHandle = preferredDisplayHandle(
+                            username = null,
+                            userId = person.identity,
+                        )
+                        val personA11y = if (personHandle != null) {
+                            "$personLabel, @$personHandle, $statusText$ignoredText"
+                        } else {
+                            "$personLabel, $statusText$ignoredText"
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -896,12 +941,12 @@ fun NewDirectMessageSheet(
                                 .clickable { onSelectPerson(person) }
                                 .padding(horizontal = 8.dp, vertical = 6.dp)
                                 .clearAndSetSemantics {
-                                    contentDescription = "${person.displayName}, @${person.identity}, $statusText$ignoredText"
+                                    contentDescription = personA11y
                                 },
                         ) {
                             DirectAvatarWithPresence(
                                 identity = person.identity,
-                                displayName = person.displayName,
+                                displayName = personLabel,
                                 size = DirectMessageTokens.PickerAvatarSize,
                                 isOnline = person.isOnline,
                                 ringColor = palette.secondaryBackground,
@@ -911,20 +956,22 @@ fun NewDirectMessageSheet(
                             )
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = person.displayName,
+                                    text = personLabel,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.Medium,
                                     color = palette.labelPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                Text(
-                                    text = "@${person.identity}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = palette.labelSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                if (personHandle != null) {
+                                    Text(
+                                        text = "@$personHandle",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.labelSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                             if (person.isIgnored) {
                                 Surface(
@@ -941,126 +988,6 @@ fun NewDirectMessageSheet(
                                 }
                             }
                         }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Lightweight profile sheet opened when tapping an inline `@user` mention pill.
- * Provides `"Message"` / `"私聊"` entrypoint and `"Ignore"` / `"Unignore"` toggle.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-fun MentionProfileSheet(
-    identity: String,
-    displayName: String,
-    isSelf: Boolean,
-    isIgnored: Boolean,
-    isOnline: Boolean,
-    onStartDirectMessage: () -> Unit,
-    onToggleIgnore: () -> Unit,
-    onDismiss: () -> Unit,
-    isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
-    loadAvatar: (suspend (userId: String, knownEtag: String?) -> ByteArray?)? = null,
-) {
-    val palette = rememberNeoMumblePalette()
-    val reducedTransparency = LocalReducedTransparency.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val isExpanded = sheetState.currentValue == SheetValue.Expanded ||
-        sheetState.targetValue == SheetValue.Expanded
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        shape = mochiSheetShape(),
-        containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
-        contentColor = palette.labelPrimary,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                DirectAvatarWithPresence(
-                    identity = identity,
-                    displayName = displayName,
-                    size = 52.dp,
-                    isOnline = isOnline,
-                    ringColor = palette.secondaryBackground,
-                    loadAvatar = loadAvatar,
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = palette.labelPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "@$identity",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.labelSecondary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (!isSelf) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Button(
-                        onClick = {
-                            onDismiss()
-                            onStartDirectMessage()
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = palette.accentBlue,
-                            contentColor = Color.White,
-                        ),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.Message,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = if (isChinese) "私聊" else "Message")
-                    }
-                    OutlinedButton(
-                        onClick = onToggleIgnore,
-                        border = BorderStroke(1.dp, palette.glassBorder),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Block,
-                            contentDescription = null,
-                            tint = if (isIgnored) palette.warningOrange else palette.labelPrimary,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isIgnored) {
-                                if (isChinese) "取消忽略" else "Unignore"
-                            } else {
-                                if (isChinese) "忽略" else "Ignore"
-                            },
-                            color = if (isIgnored) palette.warningOrange else palette.labelPrimary,
-                        )
                     }
                 }
             }
@@ -1092,6 +1019,7 @@ fun NotificationPreferencesSheet(
         shape = mochiSheetShape(),
         containerColor = mochiSheetContainerColor(palette, isExpanded = isExpanded, reducedTransparency = reducedTransparency),
         contentColor = palette.labelPrimary,
+        scrimColor = palette.sheetScrim,
     ) {
         Column(
             modifier = Modifier

@@ -104,14 +104,14 @@ public enum ChannelSwitchPresentation {
     }
 }
 
-/// Hairline (`2.5 pt`) animated progress indicator overlaid on the channel voice header bar.
+/// Hairline (`2.5 pt`) GPU-composited progress indicator overlaid on the channel voice header bar.
 /// Falls back to deterministic direct fill and opacity-only transitions when Reduce Motion is enabled.
 public struct ChannelSwitchProgressBar: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
     public let transition: ChannelSwitchTransition
-    @State private var shimmerPhase: CGFloat = -1.0
+    @State private var shimmerPhase: CGFloat = 0.0
 
     public init(transition: ChannelSwitchTransition) {
         self.transition = transition
@@ -124,38 +124,29 @@ public struct ChannelSwitchProgressBar: View {
         let trackOpacity = colorScheme == .light
             ? ChannelSwitchVisualTokens.progressTrackOpacityLight
             : ChannelSwitchVisualTokens.progressTrackOpacityDark
+        let showShimmer = ChannelSwitchPresentation.shouldAnimateShimmer(for: transition, reduceMotion: reduceMotion)
 
-        GeometryReader { proxy in
-            let totalWidth = max(0, proxy.size.width)
-            let fillWidth = totalWidth * CGFloat(progress)
-            let shimmerWidth = max(24, totalWidth * ChannelSwitchVisualTokens.shimmerWidthFraction)
+        ZStack(alignment: .leading) {
+            Capsule(style: .continuous)
+                .fill(Color.primary.opacity(trackOpacity))
 
-            ZStack(alignment: .leading) {
-                Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(trackOpacity))
-
-                Capsule(style: .continuous)
-                    .fill(tint)
-                    .frame(width: fillWidth)
-                    .overlay(alignment: .leading) {
-                        if ChannelSwitchPresentation.shouldAnimateShimmer(for: transition, reduceMotion: reduceMotion),
-                           fillWidth > 0 {
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .clear, location: 0.0),
-                                    .init(color: .white.opacity(ChannelSwitchVisualTokens.shimmerPeakOpacity), location: 0.5),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .leading,
-                                endPoint: .trailing
-                            )
-                            .frame(width: shimmerWidth)
-                            .offset(x: shimmerPhase * max(fillWidth, shimmerWidth))
-                            .mask(Capsule(style: .continuous).frame(width: fillWidth))
-                        }
+            Capsule(style: .continuous)
+                .fill(tint)
+                .overlay {
+                    if showShimmer {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .white.opacity(ChannelSwitchVisualTokens.shimmerPeakOpacity), location: 0.5),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: UnitPoint(x: shimmerPhase - ChannelSwitchVisualTokens.shimmerWidthFraction, y: 0.5),
+                            endPoint: UnitPoint(x: shimmerPhase, y: 0.5)
+                        )
                     }
-                    .clipShape(Capsule(style: .continuous))
-            }
+                }
+                .clipShape(Capsule(style: .continuous))
+                .scaleEffect(x: CGFloat(progress), y: 1.0, anchor: .leading)
         }
         .frame(height: ChannelSwitchVisualTokens.progressBarHeight)
         .opacity(isVisible ? 1.0 : 0.0)
@@ -186,12 +177,12 @@ public struct ChannelSwitchProgressBar: View {
 
     private func updateShimmerAnimation() {
         guard ChannelSwitchPresentation.shouldAnimateShimmer(for: transition, reduceMotion: reduceMotion) else {
-            shimmerPhase = -1.0
+            shimmerPhase = 0.0
             return
         }
-        shimmerPhase = -1.0
+        shimmerPhase = 0.0
         withAnimation(.linear(duration: ChannelSwitchVisualTokens.shimmerDuration).repeatForever(autoreverses: false)) {
-            shimmerPhase = 1.25
+            shimmerPhase = 1.0 + ChannelSwitchVisualTokens.shimmerWidthFraction
         }
     }
 }
@@ -324,5 +315,100 @@ public struct ChannelRowSwitchingIndicator: View {
         }
         .accessibilityLabel("Switching channel")
         .accessibilityValue("\(Int((progress * 100.0).rounded())) percent")
+    }
+}
+
+// MARK: - Leaf Observer Views (Isolated from MumboSessionStore)
+
+/// Leaf observer for the hairline channel switch progress bar.
+public struct LiveChannelSwitchProgressBar: View {
+    @ObservedObject public var switchStore: MumboChannelSwitchStore
+
+    public init(switchStore: MumboChannelSwitchStore) {
+        self.switchStore = switchStore
+    }
+
+    public var body: some View {
+        ChannelSwitchProgressBar(transition: switchStore.transition)
+    }
+}
+
+/// Leaf observer for the channel switch status capsule.
+public struct LiveChannelSwitchStatusCapsule: View {
+    @ObservedObject public var switchStore: MumboChannelSwitchStore
+    public let onRetry: (() -> Void)?
+    public let onDismiss: (() -> Void)?
+
+    public init(
+        switchStore: MumboChannelSwitchStore,
+        onRetry: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.switchStore = switchStore
+        self.onRetry = onRetry
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        ChannelSwitchStatusCapsule(
+            transition: switchStore.transition,
+            onRetry: onRetry,
+            onDismiss: onDismiss
+        )
+    }
+}
+
+/// Leaf observer wrapping the voice header status capsule and hairline progress bar.
+/// Encapsulates the `isIdle` check so `MumboRootView` never reads `switchStore.transition`.
+public struct LiveChannelSwitchHeaderOverlay: View {
+    @ObservedObject public var switchStore: MumboChannelSwitchStore
+    public let onRetry: (() -> Void)?
+    public let onDismiss: (() -> Void)?
+
+    public init(
+        switchStore: MumboChannelSwitchStore,
+        onRetry: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.switchStore = switchStore
+        self.onRetry = onRetry
+        self.onDismiss = onDismiss
+    }
+
+    public var body: some View {
+        if !switchStore.transition.isIdle {
+            HStack(spacing: 8) {
+                LiveChannelSwitchStatusCapsule(
+                    switchStore: switchStore,
+                    onRetry: onRetry,
+                    onDismiss: onDismiss
+                )
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .background(.regularMaterial)
+            .overlay(alignment: .bottom) {
+                LiveChannelSwitchProgressBar(switchStore: switchStore)
+            }
+        }
+    }
+}
+
+/// Leaf observer for a single channel row's switching progress ring.
+/// Prevents non-target rows and `ChannelTreeView` from re-diffing during switch milestones.
+public struct LiveChannelSwitchRowIndicator: View {
+    @ObservedObject public var switchStore: MumboChannelSwitchStore
+    public let channelID: String
+
+    public init(switchStore: MumboChannelSwitchStore, channelID: String) {
+        self.switchStore = switchStore
+        self.channelID = channelID
+    }
+
+    public var body: some View {
+        if switchStore.transition.isTargeting(channelID: channelID) {
+            ChannelRowSwitchingIndicator(progress: switchStore.transition.progress)
+        }
     }
 }

@@ -6,14 +6,16 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mumbo_core::{
-    ApiErrorEnvelope, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
-    JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse, ServerInfo,
+    ApiErrorEnvelope, AuthLogoutRequest, AuthMeResponse, AuthRefreshRequest, AuthSessionRequest,
+    AuthSessionResponse, Channel, ChannelsResponse, CreateChannelRequest, HealthResponse,
+    JoinTokenRequest, JoinTokenResponse, PresenceParticipant, PresenceResponse,
+    PublicStatusResponse, ServerInfo,
 };
 pub use mumbo_core::{
     SetTypingRequest, TypingStatusResponse, TypingUpdatedEvent, TypingUpdatedPayload,
@@ -51,6 +53,45 @@ pub struct ServerCapabilities {
     pub server_loopback_enabled: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retention_policy: Option<RetentionPolicyInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_local_accounts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_direct_messages: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admin_api_available: Option<bool>,
+}
+
+impl ServerCapabilities {
+    /// Returns the trimmed, lowercased `auth_mode` when present and non-empty.
+    pub fn normalized_auth_mode(&self) -> Option<String> {
+        self.auth_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+    }
+
+    /// Returns `true` only when the server explicitly advertises `allow_local_accounts: false`.
+    pub fn are_local_accounts_explicitly_disabled(&self) -> bool {
+        self.allow_local_accounts == Some(false)
+    }
+
+    /// Returns `true` only when the server explicitly advertises `guest_direct_messages: false`.
+    pub fn are_guest_direct_messages_explicitly_disabled(&self) -> bool {
+        self.guest_direct_messages == Some(false)
+    }
+
+    /// Returns `true` when `auth_mode` requires an invite code during local registration.
+    pub fn requires_invite_for_registration(&self) -> bool {
+        self.normalized_auth_mode().as_deref() == Some("invite_only")
+    }
+
+    /// Returns `true` when `auth_mode` requires a server passphrase during local registration.
+    pub fn requires_passphrase_for_registration(&self) -> bool {
+        self.normalized_auth_mode().as_deref() == Some("passphrase")
+    }
 }
 
 /// Request payload for `POST /api/v1/loopback/session`.
@@ -119,6 +160,323 @@ impl Default for ChannelCapabilities {
             allow_video: true,
         }
     }
+}
+
+fn normalize_node_id(value: Option<String>) -> Option<String> {
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Optional per-channel media node routing metadata parsed alongside
+/// [`Channel`] without modifying `mumbo_core::Channel`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelNodeRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+}
+
+impl ChannelNodeRouting {
+    /// Trims whitespace and converts empty strings to `None`.
+    pub fn normalized(self) -> Self {
+        Self {
+            voice_node_id: normalize_node_id(self.voice_node_id),
+            stream_node_id: normalize_node_id(self.stream_node_id),
+        }
+    }
+
+    /// Returns `true` when an explicit stream node differs from the voice node.
+    pub fn is_explicitly_split(&self) -> bool {
+        let Some(stream_id) = self
+            .stream_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let voice_id = self
+            .voice_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        Some(stream_id) != voice_id
+    }
+}
+
+/// Optional split-node routing metadata parsed alongside
+/// `mumbo_core::JoinTokenResponse` without modifying `mumbo-core`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinTokenNodeRouting {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    #[serde(default)]
+    pub stream_split: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_room_name: Option<String>,
+}
+
+impl JoinTokenNodeRouting {
+    /// Normalizes optional string fields (empty strings become `None`).
+    pub fn normalized(self) -> Self {
+        Self {
+            voice_node_id: normalize_node_id(self.voice_node_id),
+            voice_node_region: normalize_node_id(self.voice_node_region),
+            stream_node_id: normalize_node_id(self.stream_node_id),
+            stream_node_region: normalize_node_id(self.stream_node_region),
+            stream_split: self.stream_split,
+            live_room_name: normalize_node_id(self.live_room_name),
+        }
+    }
+}
+
+/// Role requested when minting a secondary Live-Stream room token via
+/// `POST /api/v1/channels/{id}/live/token`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStreamTokenRole {
+    #[default]
+    Viewer,
+    Broadcaster,
+}
+
+impl LiveStreamTokenRole {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Viewer => "viewer",
+            Self::Broadcaster => "broadcaster",
+        }
+    }
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/live/token`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveStreamTokenRequest {
+    pub role: LiveStreamTokenRole,
+}
+
+/// Response payload for `POST /api/v1/channels/{id}/live/token`
+/// (`LiveTokenResponse` in `protocol/openapi.yaml`).
+///
+/// Custom `Debug` redacts `token` and strips URL userinfo/query/fragment.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct LiveStreamTokenResponse {
+    pub url: String,
+    pub token: String,
+    pub channel_id: String,
+    pub room_name: String,
+    pub stream_node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    pub role: LiveStreamTokenRole,
+    pub identity: String,
+    pub display_name: String,
+    pub expires_at: String,
+    pub token_ttl_seconds: u64,
+    pub server_time: String,
+}
+
+impl fmt::Debug for LiveStreamTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiveStreamTokenResponse")
+            .field("url", &redact_url_for_debug(&self.url))
+            .field("token", &"[REDACTED]")
+            .field("channel_id", &self.channel_id)
+            .field("room_name", &self.room_name)
+            .field("stream_node_id", &self.stream_node_id)
+            .field("stream_node_region", &self.stream_node_region)
+            .field("role", &self.role)
+            .field("identity", &self.identity)
+            .field("display_name", &self.display_name)
+            .field("expires_at", &self.expires_at)
+            .field("token_ttl_seconds", &self.token_ttl_seconds)
+            .field("server_time", &self.server_time)
+            .finish()
+    }
+}
+
+/// Media node capability advertised by `GET /api/v1/admin/nodes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaNodeCapability {
+    Voice,
+    Stream,
+}
+
+/// Health probe status for a distributed media node.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaNodeHealthStatus {
+    #[default]
+    Unknown,
+    Healthy,
+    Degraded,
+    Unhealthy,
+}
+
+impl MediaNodeHealthStatus {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Unhealthy => "unhealthy",
+        }
+    }
+}
+
+/// Redacted media node entry returned by `GET /api/v1/admin/nodes`
+/// (`MediaNode` in `protocol/openapi.yaml`). Never contains `api_secret` or raw `api_key`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaNode {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    pub ws_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_whip_url: Option<String>,
+    #[serde(default)]
+    pub has_api_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key_hint: Option<String>,
+    #[serde(default)]
+    pub has_api_secret: bool,
+    #[serde(default)]
+    pub capabilities: Vec<MediaNodeCapability>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub max_rooms: i32,
+    #[serde(default)]
+    pub health_status: MediaNodeHealthStatus,
+    #[serde(default)]
+    pub health_latency_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_probe_at: Option<String>,
+    #[serde(default)]
+    pub voice_channel_count: i64,
+    #[serde(default)]
+    pub stream_channel_count: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+impl fmt::Debug for MediaNode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MediaNode")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("region", &self.region)
+            .field("ws_url", &redact_url_for_debug(&self.ws_url))
+            .field(
+                "api_url",
+                &self.api_url.as_deref().map(redact_url_for_debug),
+            )
+            .field(
+                "public_whip_url",
+                &self.public_whip_url.as_deref().map(redact_url_for_debug),
+            )
+            .field("has_api_key", &self.has_api_key)
+            .field("api_key_hint", &self.api_key_hint)
+            .field("has_api_secret", &self.has_api_secret)
+            .field("capabilities", &self.capabilities)
+            .field("enabled", &self.enabled)
+            .field("is_default", &self.is_default)
+            .field("priority", &self.priority)
+            .field("max_rooms", &self.max_rooms)
+            .field("health_status", &self.health_status)
+            .field("health_latency_ms", &self.health_latency_ms)
+            .field("last_probe_at", &self.last_probe_at)
+            .field("voice_channel_count", &self.voice_channel_count)
+            .field("stream_channel_count", &self.stream_channel_count)
+            .finish()
+    }
+}
+
+impl MediaNode {
+    pub fn supports_voice(&self) -> bool {
+        self.capabilities.contains(&MediaNodeCapability::Voice)
+    }
+
+    pub fn supports_stream(&self) -> bool {
+        self.capabilities.contains(&MediaNodeCapability::Stream)
+    }
+
+    /// Formats the Apple-aligned picker label (`name · region` with status suffix when degraded/unhealthy).
+    pub fn picker_label(&self) -> String {
+        let base = if self.region.trim().is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} · {}", self.name, self.region.trim())
+        };
+        match (self.enabled, self.health_status) {
+            (false, _) => format!("{base} (disabled)"),
+            (true, MediaNodeHealthStatus::Healthy) => base,
+            (true, status) if status != MediaNodeHealthStatus::Unknown => {
+                format!("{base} ({})", status.label())
+            }
+            (true, _) => base,
+        }
+    }
+}
+
+/// Response wrapper for `GET /api/v1/admin/nodes` (`MediaNodeListResponse`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaNodeListResponse {
+    #[serde(default)]
+    pub items: Vec<MediaNode>,
+}
+
+/// Extended `CreateChannelRequest` wrapper supporting optional media node
+/// bindings without modifying `mumbo_core::CreateChannelRequest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateChannelWithNodesRequest {
+    #[serde(flatten)]
+    pub base: CreateChannelRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+}
+
+impl CreateChannelWithNodesRequest {
+    pub fn normalized(mut self) -> Self {
+        self.voice_node_id = normalize_node_id(self.voice_node_id);
+        self.stream_node_id = normalize_node_id(self.stream_node_id);
+        self
+    }
+}
+
+/// Partial update payload matching `UpdateChannelRequest` in
+/// `protocol/openapi.yaml`. `Some("")` explicitly clears a node binding back
+/// to the default node; `None` leaves it unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateChannelRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
 }
 
 /// Caller effective permissions summary matching `protocol/openapi.yaml`,
@@ -224,6 +582,30 @@ pub fn is_move_permission_denied(err: &ApiError) -> bool {
     )
 }
 
+/// Returns `true` when `err` is `409 stream_not_split`.
+pub fn is_stream_not_split_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 409,
+            code,
+            ..
+        } if code == "stream_not_split"
+    )
+}
+
+/// Returns `true` when `err` is `409 e2ee_live_split_forbidden`.
+pub fn is_e2ee_live_split_forbidden_error(err: &ApiError) -> bool {
+    matches!(
+        err,
+        ApiError::Http {
+            status: 409,
+            code,
+            ..
+        } if code == "e2ee_live_split_forbidden"
+    )
+}
+
 /// Returns `true` when `err` indicates an expired attachment (`410 Gone` / `attachment_expired`).
 pub fn is_attachment_expired_error(err: &ApiError) -> bool {
     matches!(
@@ -250,6 +632,11 @@ pub fn channel_password_error(err: &ApiError) -> Option<ChannelPasswordError> {
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Bounded per-tick timeout for lightweight `GET /healthz` keep-alive probes.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const MAX_IDLE_CONNS_PER_HOST: usize = 4;
+const MAX_IDLE_HOSTS: usize = 32;
+const IDLE_CONN_TTL: Duration = Duration::from_secs(30);
 const PREWARM_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_SSE_READ_TIMEOUT: Duration = Duration::from_secs(35);
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -568,6 +955,14 @@ pub struct LiveStream {
 pub struct ChannelLiveResponse {
     pub channel_id: String,
     pub room_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_node_region: Option<String>,
+    #[serde(default)]
+    pub stream_split: bool,
     pub e2ee_enabled: bool,
     pub whip_available: bool,
     pub max_concurrent_streams: usize,
@@ -686,10 +1081,12 @@ pub enum DecodedSseEvent {
     ChannelCreated {
         channel: Channel,
         capabilities: ChannelCapabilities,
+        node_routing: ChannelNodeRouting,
     },
     ChannelUpdated {
         channel: Channel,
         capabilities: ChannelCapabilities,
+        node_routing: ChannelNodeRouting,
     },
     ChannelDeleted {
         channel_id: String,
@@ -902,15 +1299,21 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             let channel: Channel = serde_json::from_value(channel_val.clone()).ok()?;
             let capabilities: ChannelCapabilities =
                 serde_json::from_value(channel_val.clone()).unwrap_or_default();
+            let node_routing: ChannelNodeRouting =
+                serde_json::from_value::<ChannelNodeRouting>(channel_val.clone())
+                    .unwrap_or_default()
+                    .normalized();
             if event_type == SSE_EVENT_CHANNEL_CREATED {
                 Some(DecodedSseEvent::ChannelCreated {
                     channel,
                     capabilities,
+                    node_routing,
                 })
             } else {
                 Some(DecodedSseEvent::ChannelUpdated {
                     channel,
                     capabilities,
+                    node_routing,
                 })
             }
         }
@@ -1633,6 +2036,33 @@ impl fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
+/// Error returned by [`MumboApiClient::get_public_status_with_retry_info`],
+/// carrying an optional parsed HTTP `Retry-After` delay (seconds) on `429`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerProbeError {
+    pub error: ApiError,
+    pub retry_after_secs: Option<u64>,
+}
+
+impl fmt::Display for ServerProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+impl std::error::Error for ServerProbeError {}
+
+/// Parses a numeric `Retry-After` header value in seconds, clamped to `1..=3600`.
+/// Returns `None` for empty, zero, or non-numeric values so callers apply a safe
+/// default backoff instead of tight retries.
+pub(crate) fn parse_retry_after_secs(header: &str) -> Option<u64> {
+    let secs = header.trim().parse::<u64>().ok()?;
+    if secs == 0 {
+        return None;
+    }
+    Some(secs.min(3600))
+}
+
 /// Outgoing HTTP request descriptor passed to [`HttpTransport`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -1680,23 +2110,156 @@ pub trait HttpTransport: Send + Sync {
     fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError>;
 }
 
-/// Minimal zero-dependency HTTP/1.1 transport supporting `http://` URLs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    host: String,
+    port: u16,
+}
+
+struct PooledConnection {
+    reader: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct KeepAlivePool {
+    idle: HashMap<PoolKey, Vec<PooledConnection>>,
+}
+
+impl KeepAlivePool {
+    fn prune_expired(&mut self) {
+        self.idle.retain(|_, conns| {
+            conns.retain(|conn| conn.last_used.elapsed() <= IDLE_CONN_TTL);
+            !conns.is_empty()
+        });
+    }
+
+    fn take(&mut self, key: &PoolKey) -> Option<BufReader<TcpStream>> {
+        self.prune_expired();
+        let conns = self.idle.get_mut(key)?;
+        let conn = conns.pop()?;
+        if conns.is_empty() {
+            self.idle.remove(key);
+        }
+        Some(conn.reader)
+    }
+
+    fn put(&mut self, key: PoolKey, reader: BufReader<TcpStream>) {
+        if !reader.buffer().is_empty() {
+            return;
+        }
+        self.prune_expired();
+        if !self.idle.contains_key(&key) && self.idle.len() >= MAX_IDLE_HOSTS {
+            return;
+        }
+        let conns = self.idle.entry(key).or_default();
+        if conns.len() < MAX_IDLE_CONNS_PER_HOST {
+            conns.push(PooledConnection {
+                reader,
+                last_used: Instant::now(),
+            });
+        }
+    }
+}
+
+/// Minimal zero-dependency HTTP/1.1 transport supporting `http://` URLs with
+/// a bounded per-host keep-alive connection pool.
+#[derive(Clone)]
 pub struct StdHttpTransport {
     timeout: Duration,
+    pool: Arc<Mutex<KeepAlivePool>>,
+}
+
+impl fmt::Debug for StdHttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StdHttpTransport")
+            .field("timeout", &self.timeout)
+            .finish()
+    }
 }
 
 impl Default for StdHttpTransport {
     fn default() -> Self {
-        Self {
-            timeout: DEFAULT_TIMEOUT,
-        }
+        Self::new(DEFAULT_TIMEOUT)
     }
 }
 
 impl StdHttpTransport {
     pub fn new(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            pool: Arc::new(Mutex::new(KeepAlivePool::default())),
+        }
+    }
+
+    fn take_pooled(&self, key: &PoolKey) -> Option<BufReader<TcpStream>> {
+        self.pool.lock().ok().and_then(|mut pool| pool.take(key))
+    }
+
+    fn put_pooled(&self, key: PoolKey, reader: BufReader<TcpStream>) {
+        let _ = self.pool.lock().map(|mut pool| pool.put(key, reader));
+    }
+
+    fn connect_stream(&self, parsed: &ParsedUrl) -> Result<BufReader<TcpStream>, ApiError> {
+        let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
+        let mut addrs = addr_str
+            .to_socket_addrs()
+            .map_err(|err| ApiError::Transport(format!("resolve {addr_str}: {err}")))?;
+        let sock_addr = addrs
+            .next()
+            .ok_or_else(|| ApiError::Transport(format!("no addresses resolved for {addr_str}")))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, self.timeout)
+            .map_err(|err| ApiError::Transport(format!("connect {addr_str}: {err}")))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+        Ok(BufReader::new(stream))
+    }
+
+    fn send_once(
+        &self,
+        mut reader: BufReader<TcpStream>,
+        method: &str,
+        raw_headers: &str,
+        body: Option<&[u8]>,
+        max_bytes: usize,
+        allow_stale_retry: bool,
+    ) -> Result<(HttpResponse, bool, BufReader<TcpStream>), (ApiError, bool)> {
+        let _ = reader.get_ref().set_read_timeout(Some(self.timeout));
+        let _ = reader.get_ref().set_write_timeout(Some(self.timeout));
+
+        if let Err(err) = reader.get_mut().write_all(raw_headers.as_bytes()) {
+            let retry =
+                allow_stale_retry && is_idempotent_for_retry(method) && is_stale_write_error(&err);
+            return Err((
+                ApiError::Transport(format!("write request headers: {err}")),
+                retry,
+            ));
+        }
+        if let Some(payload) = body {
+            if let Err(err) = reader.get_mut().write_all(payload) {
+                let retry = allow_stale_retry
+                    && is_idempotent_for_retry(method)
+                    && is_stale_write_error(&err);
+                return Err((
+                    ApiError::Transport(format!("write request body: {err}")),
+                    retry,
+                ));
+            }
+        }
+        if let Err(err) = reader.get_mut().flush() {
+            let retry =
+                allow_stale_retry && is_idempotent_for_retry(method) && is_stale_write_error(&err);
+            return Err((ApiError::Transport(format!("flush request: {err}")), retry));
+        }
+
+        match read_http_response_from_reader(&mut reader, method, max_bytes) {
+            Ok((resp, keep_alive)) => Ok((resp, keep_alive, reader)),
+            Err(ReadResponseError::StaleConnection(err)) => {
+                let retry = allow_stale_retry && is_idempotent_for_retry(method);
+                Err((err, retry))
+            }
+            Err(ReadResponseError::Fatal(err)) => Err((err, false)),
+        }
     }
 }
 
@@ -1709,18 +2272,6 @@ impl HttpTransport for StdHttpTransport {
             )));
         }
         let parsed = ParsedUrl::parse(&request.url)?;
-        let addr_str = format!("{}:{}", parsed.connect_host(), parsed.port);
-        let mut addrs = addr_str
-            .to_socket_addrs()
-            .map_err(|err| ApiError::Transport(format!("resolve {addr_str}: {err}")))?;
-        let sock_addr = addrs
-            .next()
-            .ok_or_else(|| ApiError::Transport(format!("no addresses resolved for {addr_str}")))?;
-
-        let mut stream = TcpStream::connect_timeout(&sock_addr, self.timeout)
-            .map_err(|err| ApiError::Transport(format!("connect {addr_str}: {err}")))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
 
         let mut has_accept = false;
         let mut has_content_type = false;
@@ -1752,7 +2303,7 @@ impl HttpTransport for StdHttpTransport {
         }
 
         let mut raw = format!(
-            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
             request.method,
             parsed.path_and_query,
             parsed.host_header()
@@ -1771,34 +2322,388 @@ impl HttpTransport for StdHttpTransport {
         }
         raw.push_str("\r\n");
 
-        stream
-            .write_all(raw.as_bytes())
-            .map_err(|err| ApiError::Transport(format!("write request headers: {err}")))?;
-        if let Some(body) = &request.body {
-            stream
-                .write_all(body)
-                .map_err(|err| ApiError::Transport(format!("write request body: {err}")))?;
-        }
-        stream
-            .flush()
-            .map_err(|err| ApiError::Transport(format!("flush request: {err}")))?;
-
         let max_bytes = request
             .max_response_bytes
             .unwrap_or(MAX_RESPONSE_BYTES)
             .min(MAX_LIVE_VIDEO_DOWNLOAD_BYTES);
-        let mut buf = Vec::new();
-        stream
-            .take((max_bytes + 1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(|err| ApiError::Transport(format!("read response: {err}")))?;
-        if buf.len() > max_bytes {
-            return Err(ApiError::Transport(format!(
-                "response exceeded {max_bytes} byte safety limit"
-            )));
+        let key = PoolKey {
+            host: parsed.host.to_ascii_lowercase(),
+            port: parsed.port,
+        };
+
+        if let Some(pooled) = self.take_pooled(&key) {
+            match self.send_once(
+                pooled,
+                &request.method,
+                &raw,
+                request.body.as_deref(),
+                max_bytes,
+                true,
+            ) {
+                Ok((resp, keep_alive, reader)) => {
+                    if keep_alive {
+                        self.put_pooled(key, reader);
+                    }
+                    return Ok(resp);
+                }
+                Err((_, true)) => {
+                    // Server closed the idle keep-alive socket; fall back cleanly once.
+                }
+                Err((err, false)) => return Err(err),
+            }
         }
 
-        parse_http_response_with_limit(&buf, max_bytes)
+        let fresh = self.connect_stream(&parsed)?;
+        match self.send_once(
+            fresh,
+            &request.method,
+            &raw,
+            request.body.as_deref(),
+            max_bytes,
+            false,
+        ) {
+            Ok((resp, keep_alive, reader)) => {
+                if keep_alive {
+                    self.put_pooled(key, reader);
+                }
+                Ok(resp)
+            }
+            Err((err, _)) => Err(err),
+        }
+    }
+}
+
+fn is_idempotent_for_retry(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+}
+
+fn is_stale_write_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+fn is_stale_read_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
+enum ReadResponseError {
+    StaleConnection(ApiError),
+    Fatal(ApiError),
+}
+
+fn has_header_token(header_value: &str, token: &str) -> bool {
+    header_value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
+fn read_crlf_line_limited(
+    reader: &mut BufReader<TcpStream>,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, std::io::Error> {
+    let mut line = Vec::new();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if available.is_empty() {
+            if line.is_empty() {
+                return Ok(None);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF before CRLF line terminator",
+            ));
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if line.len().saturating_add(take) > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "HTTP header or chunk line exceeded safety limit",
+                ));
+            }
+            line.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            if line.ends_with(b"\r\n") {
+                line.truncate(line.len() - 2);
+                return Ok(Some(line));
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP line missing CR before LF",
+            ));
+        }
+        let len = available.len();
+        if line.len().saturating_add(len) > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP header or chunk line exceeded safety limit",
+            ));
+        }
+        line.extend_from_slice(available);
+        reader.consume(len);
+    }
+}
+
+fn read_http_response_from_reader(
+    reader: &mut BufReader<TcpStream>,
+    method: &str,
+    max_bytes: usize,
+) -> Result<(HttpResponse, bool), ReadResponseError> {
+    let mut header_bytes = 0usize;
+    let status_line_bytes = match read_crlf_line_limited(reader, MAX_SSE_HEADER_BYTES) {
+        Ok(Some(line)) => line,
+        Ok(None) => {
+            return Err(ReadResponseError::StaleConnection(ApiError::Transport(
+                "unexpected EOF before HTTP status line".to_string(),
+            )));
+        }
+        Err(err) => {
+            let api_err = ApiError::Transport(format!("read HTTP status line: {err}"));
+            return Err(if is_stale_read_error(&err) {
+                ReadResponseError::StaleConnection(api_err)
+            } else {
+                ReadResponseError::Fatal(api_err)
+            });
+        }
+    };
+    header_bytes = header_bytes.saturating_add(status_line_bytes.len() + 2);
+    let status_line = std::str::from_utf8(&status_line_bytes).map_err(|_| {
+        ReadResponseError::Fatal(ApiError::Transport(
+            "non-UTF-8 HTTP status line".to_string(),
+        ))
+    })?;
+
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().ok_or_else(|| {
+        ReadResponseError::Fatal(ApiError::Transport(format!(
+            "invalid HTTP status line: {status_line}"
+        )))
+    })?;
+    if proto != "HTTP/1.0" && proto != "HTTP/1.1" {
+        return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+            "unsupported HTTP protocol version in status line: {status_line}"
+        ))));
+    }
+    let status = parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|code| (100..=599).contains(code))
+        .ok_or_else(|| {
+            ReadResponseError::Fatal(ApiError::Transport(format!(
+                "invalid HTTP status line: {status_line}"
+            )))
+        })?;
+
+    let mut is_chunked = false;
+    let mut content_length: Option<usize> = None;
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
+    let mut headers = Vec::new();
+    loop {
+        let remaining = MAX_SSE_HEADER_BYTES.saturating_sub(header_bytes).max(2);
+        let line_bytes = match read_crlf_line_limited(reader, remaining) {
+            Ok(Some(line)) => line,
+            Ok(None) => {
+                return Err(ReadResponseError::Fatal(ApiError::Transport(
+                    "malformed HTTP response headers".to_string(),
+                )));
+            }
+            Err(err) => {
+                return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                    "read HTTP response headers: {err}"
+                ))));
+            }
+        };
+        header_bytes = header_bytes.saturating_add(line_bytes.len() + 2);
+        if line_bytes.is_empty() {
+            break;
+        }
+        if header_bytes > MAX_SSE_HEADER_BYTES {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(
+                "HTTP response headers exceeded safety limit".to_string(),
+            )));
+        }
+        let line = std::str::from_utf8(&line_bytes).map_err(|_| {
+            ReadResponseError::Fatal(ApiError::Transport(
+                "non-UTF-8 HTTP response headers".to_string(),
+            ))
+        })?;
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            headers.push((key.to_string(), val.to_string()));
+            if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                conn_close |= has_header_token(val, "close");
+                conn_keep_alive |= has_header_token(val, "keep-alive");
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                        "invalid Content-Length header: '{val}'"
+                    ))));
+                }
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    ReadResponseError::Fatal(ApiError::Transport(format!(
+                        "invalid Content-Length header: '{val}'"
+                    )))
+                })?;
+                if let Some(prev) = content_length {
+                    if prev != parsed {
+                        return Err(ReadResponseError::Fatal(ApiError::Transport(
+                            "conflicting Content-Length headers".to_string(),
+                        )));
+                    }
+                }
+                content_length = Some(parsed);
+            }
+        }
+    }
+
+    let ambiguous_framing = is_chunked && content_length.is_some();
+    let mut keep_alive = if proto == "HTTP/1.1" {
+        !conn_close
+    } else {
+        conn_keep_alive && !conn_close
+    };
+    if status < 200 || ambiguous_framing {
+        keep_alive = false;
+    }
+
+    let body = if method.eq_ignore_ascii_case("HEAD") || matches!(status, 204 | 304) {
+        Vec::new()
+    } else if is_chunked {
+        read_chunked_body_from_reader(reader, max_bytes).map_err(ReadResponseError::Fatal)?
+    } else if let Some(expected_len) = content_length {
+        if expected_len > max_bytes {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                "Content-Length exceeded {max_bytes} byte safety limit"
+            ))));
+        }
+        let mut body = Vec::new();
+        reader
+            .take(expected_len as u64)
+            .read_to_end(&mut body)
+            .map_err(|err| {
+                ReadResponseError::Fatal(ApiError::Transport(format!("read response body: {err}")))
+            })?;
+        if body.len() < expected_len {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                "truncated HTTP response body: expected {expected_len} bytes, got {}",
+                body.len()
+            ))));
+        }
+        body
+    } else {
+        keep_alive = false;
+        let mut body = Vec::new();
+        reader
+            .take((max_bytes + 1) as u64)
+            .read_to_end(&mut body)
+            .map_err(|err| {
+                ReadResponseError::Fatal(ApiError::Transport(format!("read response body: {err}")))
+            })?;
+        if body.len() > max_bytes {
+            return Err(ReadResponseError::Fatal(ApiError::Transport(format!(
+                "response body exceeded {max_bytes} byte safety limit"
+            ))));
+        }
+        body
+    };
+
+    Ok((
+        HttpResponse {
+            status,
+            headers,
+            body,
+        },
+        keep_alive,
+    ))
+}
+
+fn read_chunked_body_from_reader(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ApiError> {
+    let mut out = Vec::new();
+    loop {
+        let size_line_bytes = read_crlf_line_limited(reader, 4 * 1024)
+            .map_err(|err| ApiError::Transport(format!("read chunk size line: {err}")))?
+            .ok_or_else(|| {
+                ApiError::Transport("unexpected EOF before terminating zero chunk".to_string())
+            })?;
+        let size_line = std::str::from_utf8(&size_line_bytes)
+            .map_err(|_| ApiError::Transport("invalid UTF-8 chunk size".to_string()))?;
+        let hex = size_line.split(';').next().unwrap_or(size_line).trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ApiError::Transport(format!("invalid chunk size '{hex}'")));
+        }
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| ApiError::Transport(format!("invalid chunk size '{hex}'")))?;
+        if size == 0 {
+            let mut trailer_bytes = 0usize;
+            loop {
+                let remaining = MAX_SSE_HEADER_BYTES.saturating_sub(trailer_bytes).max(2);
+                let line = read_crlf_line_limited(reader, remaining)
+                    .map_err(|err| ApiError::Transport(format!("read chunk trailer: {err}")))?
+                    .ok_or_else(|| {
+                        ApiError::Transport(
+                            "missing trailing CRLF after terminating zero chunk".to_string(),
+                        )
+                    })?;
+                trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                if line.is_empty() {
+                    return Ok(out);
+                }
+                if trailer_bytes > MAX_SSE_HEADER_BYTES {
+                    return Err(ApiError::Transport(
+                        "chunk trailer headers exceeded safety limit".to_string(),
+                    ));
+                }
+            }
+        }
+        if out.len().saturating_add(size) > max_bytes {
+            return Err(ApiError::Transport(format!(
+                "chunked response exceeded {max_bytes} byte safety limit"
+            )));
+        }
+        let mut chunk = Vec::new();
+        reader
+            .take(size as u64)
+            .read_to_end(&mut chunk)
+            .map_err(|err| ApiError::Transport(format!("read chunk payload: {err}")))?;
+        if chunk.len() != size {
+            return Err(ApiError::Transport("truncated chunk payload".to_string()));
+        }
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|err| ApiError::Transport(format!("read chunk terminator: {err}")))?;
+        if &crlf != b"\r\n" {
+            return Err(ApiError::Transport(
+                "missing trailing CRLF after chunk payload".to_string(),
+            ));
+        }
+        out.extend_from_slice(&chunk);
     }
 }
 
@@ -1813,6 +2718,7 @@ pub struct MumboApiClient {
 pub struct ChannelsWithMetadata {
     pub channels: Vec<Channel>,
     pub capabilities: HashMap<String, ChannelCapabilities>,
+    pub node_routing: HashMap<String, ChannelNodeRouting>,
     pub read_summaries: HashMap<String, ChannelReadSummary>,
     pub move_permissions: HashMap<String, bool>,
 }
@@ -2078,6 +2984,73 @@ impl MumboApiClient {
         self.get_json("/healthz")
     }
 
+    /// Lightweight unauthenticated `GET /healthz` with `Cache-Control: no-cache`,
+    /// `Accept: application/json`, and zero `Authorization`, cookie, or identity headers.
+    pub fn health_no_cache(&self) -> Result<HealthResponse, ApiError> {
+        let resp = self.get_response_with_headers(
+            "/healthz",
+            &[
+                ("Cache-Control", "no-cache"),
+                ("Accept", "application/json"),
+            ],
+        )?;
+        decode_json_response(&resp)
+    }
+
+    /// Unauthenticated `GET /api/v1/status` with `Cache-Control: no-store`,
+    /// falling back to `GET /healthz` only on HTTP `404` (preserving
+    /// `active_users = None` and `max_users = None`).
+    pub fn get_public_status(&self) -> Result<PublicStatusResponse, ApiError> {
+        self.get_public_status_with_retry_info()
+            .map_err(|probe_err| probe_err.error)
+    }
+
+    /// Same as [`Self::get_public_status`], also preserving a parsed numeric
+    /// `Retry-After` delay (seconds) when the server returns HTTP `429`.
+    pub fn get_public_status_with_retry_info(
+        &self,
+    ) -> Result<PublicStatusResponse, ServerProbeError> {
+        let resp = self
+            .get_response_with_headers(
+                "/api/v1/status",
+                &[
+                    ("Cache-Control", "no-store"),
+                    ("Accept", "application/json"),
+                ],
+            )
+            .map_err(|error| ServerProbeError {
+                error,
+                retry_after_secs: None,
+            })?;
+        if resp.status == 404 {
+            let health = self.health().map_err(|error| ServerProbeError {
+                error,
+                retry_after_secs: None,
+            })?;
+            return Ok(PublicStatusResponse {
+                status: health.status,
+                version: String::new(),
+                channel_count: 0,
+                active_users: None,
+                max_users: None,
+                allow_anonymous: false,
+                server_loopback_enabled: None,
+                server_time: String::new(),
+            });
+        }
+        if resp.status == 429 {
+            let retry_after_secs = resp.header("Retry-After").and_then(parse_retry_after_secs);
+            return Err(ServerProbeError {
+                error: build_http_error_redacted(&resp, None),
+                retry_after_secs,
+            });
+        }
+        decode_json_response(&resp).map_err(|error| ServerProbeError {
+            error,
+            retry_after_secs: None,
+        })
+    }
+
     /// `GET /api/v1/server`
     pub fn server_info(&self) -> Result<ServerInfo, ApiError> {
         self.server_info_with_capabilities().map(|(info, _)| info)
@@ -2109,8 +3082,110 @@ impl MumboApiClient {
         let caps = ServerCapabilities {
             server_loopback_enabled: raw.get("server_loopback_enabled").and_then(|v| v.as_bool()),
             retention_policy,
+            auth_mode: raw
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            allow_local_accounts: raw.get("allow_local_accounts").and_then(|v| v.as_bool()),
+            guest_direct_messages: raw.get("guest_direct_messages").and_then(|v| v.as_bool()),
+            admin_api_available: raw.get("admin_api_available").and_then(|v| v.as_bool()),
         };
         Ok((info, caps))
+    }
+
+    /// `POST /api/v1/auth/session` (`Cache-Control: no-store`, redacts submitted secrets).
+    pub fn create_auth_session(
+        &self,
+        request: &AuthSessionRequest,
+    ) -> Result<AuthSessionResponse, ApiError> {
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode auth session request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/auth/session", self.base_url),
+            headers: vec![
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secrets(
+            &resp,
+            &[
+                request.password.as_deref(),
+                request.passphrase.as_deref(),
+                request.invite_code.as_deref(),
+            ],
+        )
+    }
+
+    /// `POST /api/v1/auth/refresh` (`Cache-Control: no-store`, redacts refresh token).
+    pub fn refresh_auth_session(
+        &self,
+        request: &AuthRefreshRequest,
+    ) -> Result<AuthSessionResponse, ApiError> {
+        if request.refresh_token.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "refresh token must not be empty".to_string(),
+            ));
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode auth refresh request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/auth/refresh", self.base_url),
+            headers: vec![
+                ("Cache-Control".to_string(), "no-store".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(request.refresh_token.as_str()))
+    }
+
+    /// `POST /api/v1/auth/logout` (`Cache-Control: no-store`, header-only Bearer auth).
+    pub fn logout_auth_session(
+        &self,
+        access_token: Option<&str>,
+        request: &AuthLogoutRequest,
+    ) -> Result<(), ApiError> {
+        let mut headers = vec![
+            ("Cache-Control".to_string(), "no-store".to_string()),
+            ("Content-Type".to_string(), "application/json".to_string()),
+        ];
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
+        }
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode auth logout request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/auth/logout", self.base_url),
+            headers,
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        ensure_success_with_secrets(&resp, &[access_token, request.refresh_token.as_deref()])
+    }
+
+    /// `GET /api/v1/auth/me` (`Cache-Control: no-store`, header-only Bearer auth).
+    pub fn auth_me(&self, access_token: &str) -> Result<AuthMeResponse, ApiError> {
+        let auth_header = build_bearer_header(access_token)?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/auth/me", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(access_token.trim()))
     }
 
     /// `POST /api/v1/loopback/session`
@@ -2182,6 +3257,7 @@ impl MumboApiClient {
 
         let mut channels = Vec::with_capacity(items.len());
         let mut capabilities = HashMap::with_capacity(items.len());
+        let mut node_routing = HashMap::with_capacity(items.len());
         let mut read_summaries = HashMap::with_capacity(items.len());
         let mut move_permissions = HashMap::with_capacity(items.len());
         for item in items {
@@ -2189,6 +3265,10 @@ impl MumboApiClient {
                 .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
             let caps: ChannelCapabilities =
                 serde_json::from_value(item.clone()).unwrap_or_default();
+            let routing: ChannelNodeRouting =
+                serde_json::from_value::<ChannelNodeRouting>(item.clone())
+                    .unwrap_or_default()
+                    .normalized();
             let summary: ChannelReadSummary =
                 serde_json::from_value(item.clone()).unwrap_or_default();
             let can_move = item
@@ -2197,6 +3277,7 @@ impl MumboApiClient {
                 .is_some_and(|p| p.can_move());
             move_permissions.insert(channel.id.clone(), can_move);
             capabilities.insert(channel.id.clone(), caps);
+            node_routing.insert(channel.id.clone(), routing);
             if summary.unread_count.is_some() || summary.last_read_message_id.is_some() {
                 read_summaries.insert(channel.id.clone(), summary);
             }
@@ -2205,6 +3286,7 @@ impl MumboApiClient {
         Ok(ChannelsWithMetadata {
             channels,
             capabilities,
+            node_routing,
             read_summaries,
             move_permissions,
         })
@@ -2229,6 +3311,117 @@ impl MumboApiClient {
         self.post_json("/api/v1/channels", request)
     }
 
+    /// `POST /api/v1/channels` with optional `voice_node_id` / `stream_node_id`
+    /// bindings (omitted when `None` or empty).
+    pub fn create_channel_with_nodes(
+        &self,
+        request: &CreateChannelWithNodesRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        if request.base.name.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel name must not be empty".to_string(),
+            ));
+        }
+        let normalized = request.clone().normalized();
+        let body = serde_json::to_vec(&normalized)
+            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest::new(
+            "POST",
+            format!("{}/api/v1/channels", self.base_url),
+            Some(body),
+        ))?;
+        let raw: serde_json::Value = decode_json_response(&resp)?;
+        let channel: Channel = serde_json::from_value(raw.clone())
+            .map_err(|err| ApiError::Json(format!("decode channel: {err}")))?;
+        let routing: ChannelNodeRouting = serde_json::from_value::<ChannelNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((channel, routing))
+    }
+
+    /// `PATCH /api/v1/channels/{id}` (session Bearer auth, `updateChannel`).
+    pub fn update_channel(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        request: &UpdateChannelRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        self.patch_channel_at("/api/v1/channels", channel_id, bearer_token, request)
+    }
+
+    /// `PATCH /api/v1/admin/channels/{id}` (admin/moderator Bearer auth, `adminUpdateChannel`).
+    pub fn admin_update_channel(
+        &self,
+        channel_id: &str,
+        admin_bearer_token: &str,
+        request: &UpdateChannelRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        self.patch_channel_at(
+            "/api/v1/admin/channels",
+            channel_id,
+            admin_bearer_token,
+            request,
+        )
+    }
+
+    fn patch_channel_at(
+        &self,
+        prefix: &str,
+        channel_id: &str,
+        bearer_token: &str,
+        request: &UpdateChannelRequest,
+    ) -> Result<(Channel, ChannelNodeRouting), ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(request)
+            .map_err(|err| ApiError::Json(format!("encode update channel request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PATCH".to_string(),
+            url: format!("{}{prefix}/{encoded}", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        let raw: serde_json::Value = decode_json_response_with_secret(&resp, Some(bearer_token))?;
+        let channel: Channel = serde_json::from_value(raw.clone()).map_err(|err| {
+            ApiError::Json(redact_error_message(
+                &format!("decode channel: {err}"),
+                Some(bearer_token),
+            ))
+        })?;
+        let routing: ChannelNodeRouting = serde_json::from_value::<ChannelNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((channel, routing))
+    }
+
+    /// `GET /api/v1/admin/nodes` (viewer+ admin Bearer auth, `adminListMediaNodes`).
+    pub fn admin_list_media_nodes(
+        &self,
+        admin_bearer_token: &str,
+    ) -> Result<Vec<MediaNode>, ApiError> {
+        let auth_header = build_bearer_header(admin_bearer_token)?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!("{}/api/v1/admin/nodes", self.base_url),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        let list: MediaNodeListResponse =
+            decode_json_response_with_secret(&resp, Some(admin_bearer_token))?;
+        Ok(list.items)
+    }
+
     /// `DELETE /api/v1/channels/{id}`
     pub fn delete_channel(&self, channel_id: &str) -> Result<(), ApiError> {
         let trimmed = channel_id.trim();
@@ -2251,8 +3444,9 @@ impl MumboApiClient {
         &self,
         channel_id: &str,
         request: &JoinTokenRequest,
+        auth_bearer_token: Option<&str>,
     ) -> Result<JoinTokenResponse, ApiError> {
-        self.request_join_token_with_timing(channel_id, request)
+        self.request_join_token_with_timing(channel_id, request, auth_bearer_token)
             .map(|(tok, _)| tok)
     }
 
@@ -2263,32 +3457,105 @@ impl MumboApiClient {
         &self,
         channel_id: &str,
         request: &JoinTokenRequest,
+        auth_bearer_token: Option<&str>,
     ) -> Result<(JoinTokenResponse, TokenServerTiming), ApiError> {
+        self.request_join_token_with_timing_and_routing(channel_id, request, auth_bearer_token)
+            .map(|(tok, _, timing)| (tok, timing))
+    }
+
+    /// `POST /api/v1/channels/{id}/token`, parsing optional split-node routing
+    /// metadata (with legacy single-node fallback) and numeric `Server-Timing`.
+    pub fn request_join_token_with_timing_and_routing(
+        &self,
+        channel_id: &str,
+        request: &JoinTokenRequest,
+        auth_bearer_token: Option<&str>,
+    ) -> Result<(JoinTokenResponse, JoinTokenNodeRouting, TokenServerTiming), ApiError> {
         let trimmed = channel_id.trim();
         if trimmed.is_empty() {
             return Err(ApiError::InvalidArgument(
                 "channel id must not be empty".to_string(),
             ));
         }
-        if request.identity.trim().is_empty() {
+        let bearer = auth_bearer_token.map(str::trim).filter(|s| !s.is_empty());
+        if bearer.is_none() && request.identity.trim().is_empty() {
             return Err(ApiError::InvalidArgument(
                 "identity must not be empty".to_string(),
             ));
         }
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+        ];
+        if let Some(tok) = bearer {
+            headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
+        }
         let encoded = percent_encode_path_segment(trimmed);
         let body = serde_json::to_vec(request)
-            .map_err(|err| ApiError::Json(format!("encode request: {err}")))?;
-        let resp = self.transport.send(&HttpRequest::new(
-            "POST",
-            format!("{}/api/v1/channels/{encoded}/token", self.base_url),
-            Some(body),
-        ))?;
+            .map_err(|_| ApiError::Json("encode join token request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/token", self.base_url),
+            headers,
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
         let timing = resp
             .header("server-timing")
             .map(parse_server_timing)
             .unwrap_or_default();
-        let token: JoinTokenResponse = decode_json_response(&resp)?;
-        Ok((token, timing))
+        let raw: serde_json::Value = decode_json_response_with_secrets(
+            &resp,
+            &[
+                bearer,
+                request.password.as_deref(),
+                request.passphrase.as_deref(),
+            ],
+        )?;
+        let token: JoinTokenResponse = serde_json::from_value(raw.clone()).map_err(|err| {
+            ApiError::Json(redact_error_message(
+                &format!("decode response: {err}"),
+                bearer,
+            ))
+        })?;
+        let routing: JoinTokenNodeRouting = serde_json::from_value::<JoinTokenNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((token, routing, timing))
+    }
+
+    /// `POST /api/v1/channels/{id}/live/token` (requires active voice join JWT).
+    /// Mints a scoped LiveKit token for a split channel's secondary Live-Stream room.
+    pub fn request_live_stream_token(
+        &self,
+        channel_id: &str,
+        bearer_token: &str,
+        role: LiveStreamTokenRole,
+    ) -> Result<LiveStreamTokenResponse, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(&LiveStreamTokenRequest { role })
+            .map_err(|err| ApiError::Json(format!("encode live token request: {err}")))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/live/token", self.base_url),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token)).map_err(|err| match err {
+            ApiError::Json(msg) => ApiError::Json(redact_error_message(&msg, Some(bearer_token))),
+            other => other,
+        })
     }
 
     /// `POST /api/v1/channels/{id}/participants/{identity}/move`
@@ -3429,12 +4696,21 @@ impl MumboApiClient {
         Ok(SseEventReader::from_reader(resp.reader, last_event_id))
     }
 
+    fn get_response_with_headers(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<HttpResponse, ApiError> {
+        let mut req = HttpRequest::new("GET", format!("{}{path}", self.base_url), None);
+        for (name, value) in headers {
+            req.headers
+                .push(((*name).to_string(), (*value).to_string()));
+        }
+        self.transport.send(&req)
+    }
+
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
-        let resp = self.transport.send(&HttpRequest::new(
-            "GET",
-            format!("{}{path}", self.base_url),
-            None,
-        ))?;
+        let resp = self.get_response_with_headers(path, &[])?;
         decode_json_response(&resp)
     }
 
@@ -3465,6 +4741,31 @@ fn ensure_success_with_secret(resp: &HttpResponse, secret: Option<&str>) -> Resu
     Err(build_http_error_redacted(resp, secret))
 }
 
+fn ensure_success_with_secrets(
+    resp: &HttpResponse,
+    secrets: &[Option<&str>],
+) -> Result<(), ApiError> {
+    if (200..300).contains(&resp.status) {
+        return Ok(());
+    }
+    let mut err = build_http_error_redacted(resp, None);
+    if let ApiError::Http {
+        ref mut message, ..
+    } = err
+    {
+        for secret in secrets.iter().flatten() {
+            if !secret.is_empty() {
+                *message = message.replace(secret, "[REDACTED]");
+            }
+            let trimmed = secret.trim();
+            if !trimmed.is_empty() && trimmed != *secret {
+                *message = message.replace(trimmed, "[REDACTED]");
+            }
+        }
+    }
+    Err(err)
+}
+
 fn decode_json_response<T: DeserializeOwned>(resp: &HttpResponse) -> Result<T, ApiError> {
     decode_json_response_with_secret(resp, None)
 }
@@ -3482,21 +4783,7 @@ fn decode_json_response_with_secrets<T: DeserializeOwned>(
     resp: &HttpResponse,
     secrets: &[Option<&str>],
 ) -> Result<T, ApiError> {
-    if !(200..300).contains(&resp.status) {
-        let mut err = build_http_error_redacted(resp, None);
-        if let ApiError::Http {
-            ref mut message, ..
-        } = err
-        {
-            for secret in secrets.iter().flatten() {
-                let trimmed = secret.trim();
-                if !trimmed.is_empty() {
-                    *message = message.replace(trimmed, "[REDACTED]");
-                }
-            }
-        }
-        return Err(err);
-    }
+    ensure_success_with_secrets(resp, secrets)?;
     serde_json::from_slice(&resp.body)
         .map_err(|err| ApiError::Json(format!("decode response: {err}")))
 }
@@ -3524,6 +4811,36 @@ fn build_http_error_redacted(resp: &HttpResponse, secret: Option<&str>) -> ApiEr
             redact_error_message(&fallback, secret)
         },
     }
+}
+
+/// Strips URL userinfo, query strings, fragments, and JWT-shaped tokens for
+/// safe `fmt::Debug` output.
+pub(crate) fn redact_url_for_debug(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_qf = trimmed
+        .split_once(['?', '#'])
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let cleaned = if let Some(scheme_idx) = without_qf.find("://") {
+        let after_scheme = scheme_idx + 3;
+        let auth_end = without_qf[after_scheme..]
+            .find('/')
+            .map(|off| after_scheme + off)
+            .unwrap_or(without_qf.len());
+        let authority = &without_qf[after_scheme..auth_end];
+        let host = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        let safe_path = redact_error_message(&without_qf[auth_end..], None);
+        format!("{}{}{}", &without_qf[..after_scheme], host, safe_path)
+    } else {
+        redact_error_message(without_qf, None)
+    };
+    cleaned
 }
 
 /// Redacts any echoed bearer token, `Bearer <token>` header fragment, or
@@ -3813,6 +5130,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, ApiError> {
     parse_http_response_with_limit(raw, MAX_RESPONSE_BYTES)
 }
 
+#[cfg(test)]
 fn parse_http_response_with_limit(raw: &[u8], max_bytes: usize) -> Result<HttpResponse, ApiError> {
     let header_end = raw
         .windows(4)
@@ -3912,6 +5230,7 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>, ApiError> {
     decode_chunked_body_with_limit(input, MAX_RESPONSE_BYTES)
 }
 
+#[cfg(test)]
 fn decode_chunked_body_with_limit(input: &[u8], max_bytes: usize) -> Result<Vec<u8>, ApiError> {
     let mut out = Vec::new();
     let mut pos = 0;
@@ -4079,6 +5398,7 @@ mod tests {
                     password: None,
                     passphrase: None,
                 },
+                None,
             )
             .unwrap();
         assert_eq!(token.room_name, "mumbo-gen");
@@ -4359,7 +5679,7 @@ mod tests {
 
         assert!(matches!(
             events.next_event().unwrap(),
-            Some(DecodedSseEvent::ChannelCreated { channel, capabilities })
+            Some(DecodedSseEvent::ChannelCreated { channel, capabilities, .. })
             if channel.id == "gen" && capabilities.e2ee_enabled && !capabilities.allow_screen_share
         ));
         assert_eq!(events.last_event_id(), Some("10"));
@@ -5422,6 +6742,7 @@ mod tests {
                     password: None,
                     passphrase: None,
                 },
+                None,
             )
             .expect("token with timing");
         assert_eq!(tok.token, "jwt-top-secret");
@@ -6005,5 +7326,730 @@ mod tests {
             Some(DecodedSseEvent::TypingUpdated { .. })
         ));
         assert_eq!(reader.last_event_id(), Some("10"));
+    }
+
+    #[test]
+    fn split_node_routing_and_live_token_redaction() {
+        let secret_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2VjcmV0c2ln";
+        let voice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJyb29tIjoibXVtYm8tYzEifQ.dm9pY2VzaWc";
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"channels":[
+                    {"id":"c1","parent_id":null,"name":"Stage","description":"","position":0,"max_users":0,"room_name":"mumbo-c1","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":"node-b"},
+                    {"id":"c2","parent_id":null,"name":"Legacy","description":"","position":1,"max_users":0,"room_name":"mumbo-c2","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z"}
+                ]}"#,
+            ),
+            json_response(
+                200,
+                r#"{"url":"wss://node-a.example.invalid","token":"vt-1","channel_id":"c1","room_name":"mumbo-c1","identity":"alice","display_name":"Alice","e2ee_enabled":false,"e2ee_mode":"none","voice_node_id":"node-a","voice_node_region":"us-west","stream_node_id":"node-b","stream_node_region":"eu-central","stream_split":true,"live_room_name":"mumbo-live-c1","expires_at":"2026-12-28T01:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"url":"wss://node-a.example.invalid","token":"vt-2","channel_id":"c2","room_name":"mumbo-c2","identity":"alice","display_name":"Alice","e2ee_enabled":false,"e2ee_mode":"none","expires_at":"2026-12-28T01:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                &format!(
+                    r#"{{"url":"wss://user:pass@node-b.example.invalid/rtc?access_token={secret_jwt}#frag","token":"{secret_jwt}","channel_id":"c1","room_name":"mumbo-live-c1","stream_node_id":"node-b","stream_node_region":"eu-central","role":"viewer","identity":"alice","display_name":"Alice","expires_at":"2026-12-28T01:00:00Z","token_ttl_seconds":3600,"server_time":"2026-12-28T00:00:00Z"}}"#
+                ),
+            ),
+            json_response(
+                409,
+                &format!(
+                    r#"{{"error":{{"code":"stream_not_split","message":"unsplit for Bearer {voice_jwt}"}}}}"#
+                ),
+            ),
+            json_response(
+                409,
+                r#"{"error":{"code":"e2ee_live_split_forbidden","message":"forbidden in E2EE"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone())
+            .expect("client");
+
+        let meta = client.list_channels_with_metadata(None).expect("channels");
+        let c1_route = meta.node_routing.get("c1").expect("c1 routing");
+        assert_eq!(c1_route.voice_node_id.as_deref(), Some("node-a"));
+        assert_eq!(c1_route.stream_node_id.as_deref(), Some("node-b"));
+        assert!(c1_route.is_explicitly_split());
+        let c2_route = meta.node_routing.get("c2").expect("c2 routing");
+        assert_eq!(c2_route.voice_node_id, None);
+        assert_eq!(c2_route.stream_node_id, None);
+        assert!(!c2_route.is_explicitly_split());
+
+        let (_, split_routing, _) = client
+            .request_join_token_with_timing_and_routing(
+                "c1",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                None,
+            )
+            .expect("split join token");
+        assert!(split_routing.stream_split);
+        assert_eq!(split_routing.voice_node_region.as_deref(), Some("us-west"));
+        assert_eq!(
+            split_routing.stream_node_region.as_deref(),
+            Some("eu-central")
+        );
+        assert_eq!(
+            split_routing.live_room_name.as_deref(),
+            Some("mumbo-live-c1")
+        );
+
+        let (_, legacy_routing, _) = client
+            .request_join_token_with_timing_and_routing(
+                "c2",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                None,
+            )
+            .expect("legacy join token");
+        assert!(!legacy_routing.stream_split);
+        assert_eq!(legacy_routing.live_room_name, None);
+
+        let live_tok = client
+            .request_live_stream_token("c1", voice_jwt, LiveStreamTokenRole::Viewer)
+            .expect("live token");
+        let dbg = format!("{live_tok:?}");
+        assert!(!dbg.contains(secret_jwt), "Debug leaked JWT: {dbg}");
+        assert!(!dbg.contains("user:pass"), "Debug leaked userinfo: {dbg}");
+        assert!(!dbg.contains("access_token"), "Debug leaked query: {dbg}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(dbg.contains("wss://node-b.example.invalid/rtc"));
+
+        let err_not_split = client
+            .request_live_stream_token("c2", voice_jwt, LiveStreamTokenRole::Viewer)
+            .expect_err("expected 409 stream_not_split");
+        assert!(is_stream_not_split_error(&err_not_split));
+        assert!(!err_not_split.to_string().contains(voice_jwt));
+
+        let err_e2ee = client
+            .request_live_stream_token("c1", voice_jwt, LiveStreamTokenRole::Broadcaster)
+            .expect_err("expected 409 e2ee_live_split_forbidden");
+        assert!(is_e2ee_live_split_forbidden_error(&err_e2ee));
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded[3].method, "POST");
+        assert!(recorded[3].url.ends_with("/api/v1/channels/c1/live/token"));
+        assert!(recorded[3]
+            .headers
+            .iter()
+            .any(|(k, v)| k == "Authorization" && v == &format!("Bearer {voice_jwt}")));
+    }
+
+    #[test]
+    fn admin_media_nodes_patch_and_create_with_nodes() {
+        let admin_tok = "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4ifQ.YWRtaW5zaWc";
+        let transport = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"items":[
+                    {"id":"node-a","name":"US West Voice","region":"us-west","ws_url":"wss://node-a.example.invalid?secret=abc","has_api_key":true,"api_key_hint":"dev...ey","has_api_secret":true,"capabilities":["voice"],"enabled":true,"is_default":true,"priority":10,"max_rooms":0,"health_status":"healthy","health_latency_ms":18,"created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:00:00Z"},
+                    {"id":"node-b","name":"EU Central Egress","region":"eu-central","ws_url":"wss://node-b.example.invalid","has_api_key":true,"has_api_secret":true,"capabilities":["stream"],"enabled":true,"is_default":false,"priority":20,"max_rooms":16,"health_status":"degraded","health_latency_ms":95,"created_at":"2026-12-28T00:00:00Z","updated_at":"2026-12-28T00:00:00Z"}
+                ]}"#,
+            ),
+            json_response(
+                200,
+                r#"{"id":"c1","parent_id":"root","name":"Stage","description":"","position":0,"max_users":0,"room_name":"mumbo-c1","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":""}"#,
+            ),
+            json_response(
+                201,
+                r#"{"id":"c3","parent_id":"root","name":"Watch","description":"","position":0,"max_users":0,"room_name":"mumbo-c3","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":"node-b"}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport.clone())
+            .expect("client");
+
+        let nodes = client
+            .admin_list_media_nodes(admin_tok)
+            .expect("list media nodes");
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].supports_voice());
+        assert!(!nodes[0].supports_stream());
+        assert_eq!(nodes[0].picker_label(), "US West Voice · us-west");
+        assert_eq!(
+            nodes[1].picker_label(),
+            "EU Central Egress · eu-central (degraded)"
+        );
+        let node_dbg = format!("{:?}", nodes[0]);
+        assert!(!node_dbg.contains("secret=abc"));
+
+        let (_, patched_routing) = client
+            .admin_update_channel(
+                "c1",
+                admin_tok,
+                &UpdateChannelRequest {
+                    name: None,
+                    description: None,
+                    voice_node_id: Some("node-a".to_string()),
+                    stream_node_id: Some(String::new()),
+                },
+            )
+            .expect("patch channel");
+        assert_eq!(patched_routing.voice_node_id.as_deref(), Some("node-a"));
+        assert_eq!(patched_routing.stream_node_id, None);
+
+        let (created, created_routing) = client
+            .create_channel_with_nodes(&CreateChannelWithNodesRequest {
+                base: CreateChannelRequest {
+                    parent_id: "root".to_string(),
+                    name: "Watch".to_string(),
+                    description: String::new(),
+                    position: 0,
+                    max_users: 0,
+                    temporary: false,
+                    password: None,
+                    allow_screen_share: true,
+                    allow_video: false,
+                    e2ee_enabled: false,
+                    e2ee_mode: "none".to_string(),
+                },
+                voice_node_id: Some("node-a".to_string()),
+                stream_node_id: Some("node-b".to_string()),
+            })
+            .expect("create with nodes");
+        assert_eq!(created.id, "c3");
+        assert!(created_routing.is_explicitly_split());
+
+        let recorded = transport.recorded();
+        assert_eq!(recorded[0].method, "GET");
+        assert!(recorded[0].url.ends_with("/api/v1/admin/nodes"));
+        assert_eq!(recorded[1].method, "PATCH");
+        assert!(recorded[1].url.ends_with("/api/v1/admin/channels/c1"));
+        let patch_body = String::from_utf8(recorded[1].body.clone().unwrap()).unwrap();
+        assert!(patch_body.contains(r#""stream_node_id":"""#));
+        assert!(!patch_body.contains(r#""name""#));
+    }
+
+    #[test]
+    fn get_public_status_headers_counts_fallback_and_rate_limit() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":3,"active_users":8,"max_users":64,"allow_anonymous":true,"server_loopback_enabled":true,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":1,"active_users":0,"max_users":0,"allow_anonymous":true,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_response(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":2,"allow_anonymous":false,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_response(404, r#"{"error":{"code":"not_found","message":"missing"}}"#),
+            json_response(200, r#"{"status":"ok"}"#),
+            HttpResponse {
+                status: 429,
+                headers: vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Retry-After".to_string(), "45".to_string()),
+                ],
+                body: br#"{"error":{"code":"rate_limited","message":"slow down"}}"#.to_vec(),
+            },
+            json_response(503, r#"{"error":{"code":"unavailable","message":"down"}}"#),
+        ]));
+
+        let client =
+            MumboApiClient::with_transport("http://demo.example.org/", mock.clone()).unwrap();
+
+        let full = client.get_public_status().expect("populated status");
+        assert_eq!(full.active_users, Some(8));
+        assert_eq!(full.max_users, Some(64));
+        assert_eq!(full.format_user_count().as_deref(), Some("8/64"));
+        assert!(!full.is_full());
+
+        let zero = client.get_public_status().expect("zero status");
+        assert_eq!(zero.active_users, Some(0));
+        assert_eq!(zero.max_users, Some(0));
+        assert_eq!(zero.format_user_count().as_deref(), Some("0"));
+
+        let hidden = client.get_public_status().expect("privacy status");
+        assert_eq!(hidden.active_users, None);
+        assert_eq!(hidden.max_users, None);
+        assert_eq!(hidden.format_user_count(), None);
+
+        let fallback = client.get_public_status().expect("404 healthz fallback");
+        assert_eq!(fallback.status, "ok");
+        assert_eq!(fallback.active_users, None);
+        assert_eq!(fallback.max_users, None);
+        assert_eq!(fallback.format_user_count(), None);
+
+        let err_429 = client
+            .get_public_status_with_retry_info()
+            .expect_err("429 error");
+        assert!(matches!(err_429.error, ApiError::Http { status: 429, .. }));
+        assert_eq!(err_429.retry_after_secs, Some(45));
+
+        let err_503 = client
+            .get_public_status()
+            .expect_err("503 does not fallback");
+        assert!(matches!(err_503, ApiError::Http { status: 503, .. }));
+
+        let recorded = mock.recorded();
+        assert_eq!(recorded.len(), 7);
+        for idx in [0usize, 1, 2, 3, 5, 6] {
+            assert_eq!(recorded[idx].method, "GET");
+            assert_eq!(recorded[idx].url, "http://demo.example.org/api/v1/status");
+            assert!(
+                recorded[idx]
+                    .headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"),
+                "missing Cache-Control: no-store on request {idx}"
+            );
+            assert!(
+                recorded[idx]
+                    .headers
+                    .iter()
+                    .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")),
+                "must not send Authorization header on request {idx}"
+            );
+        }
+        assert_eq!(recorded[4].url, "http://demo.example.org/healthz");
+        assert!(recorded[4]
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")));
+    }
+
+    #[test]
+    fn parse_retry_after_secs_clamps_and_rejects_invalid() {
+        assert_eq!(parse_retry_after_secs("30"), Some(30));
+        assert_eq!(parse_retry_after_secs(" 9999 "), Some(3600));
+        assert_eq!(parse_retry_after_secs("0"), None);
+        assert_eq!(parse_retry_after_secs("abc"), None);
+        assert_eq!(parse_retry_after_secs(""), None);
+    }
+
+    fn read_http_request_headers(reader: &mut std::io::BufReader<TcpStream>) -> Option<String> {
+        let mut req = String::new();
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) => return if req.is_empty() { None } else { Some(req) },
+                Ok(_) => {
+                    req.push_str(&line);
+                    if line == "\r\n" {
+                        return Some(req);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    #[test]
+    fn std_http_transport_reuses_keep_alive_and_sends_no_cache_healthz() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept single socket");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut writer = stream.try_clone().expect("clone writer");
+            let mut reader = std::io::BufReader::new(stream);
+            for i in 0..3 {
+                let req = read_http_request_headers(&mut reader).expect("request headers");
+                let lower = req.to_ascii_lowercase();
+                assert!(req.starts_with("GET /healthz HTTP/1.1\r\n"));
+                assert!(lower.contains("cache-control: no-cache\r\n"));
+                assert!(lower.contains("accept: application/json\r\n"));
+                assert!(lower.contains("connection: keep-alive\r\n"));
+                assert!(!lower.contains("authorization:"));
+                assert!(!lower.contains("cookie:"));
+                let body = r#"{"status":"ok"}"#;
+                let resp = if i < 2 {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                        body.len()
+                    )
+                };
+                writer.write_all(resp.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            }
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(DEFAULT_PROBE_TIMEOUT));
+        let client = MumboApiClient::with_transport(&format!("http://{addr}"), transport).unwrap();
+        for _ in 0..3 {
+            assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        }
+        server.join().unwrap();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn std_http_transport_reconnects_after_idle_close_and_connection_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let body = r#"{"status":"ok"}"#;
+            // Connection 1: keep-alive response, then server closes idle socket once signalled.
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r1 = std::io::BufReader::new(s1.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r1).expect("req 1");
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            let _ = close_rx.recv();
+            drop(r1);
+            drop(s1);
+
+            // Connection 2: transparent reconnect after idle close; replies Connection: close.
+            let (mut s2, _) = listener.accept().expect("accept 2");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r2 = std::io::BufReader::new(s2.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r2).expect("req 2");
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s2.flush().unwrap();
+            drop(r2);
+            drop(s2);
+
+            // Connection 3: fresh socket because conn 2 sent Connection: close.
+            let (mut s3, _) = listener.accept().expect("accept 3");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r3 = std::io::BufReader::new(s3.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r3).expect("req 3");
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s3.flush().unwrap();
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(DEFAULT_PROBE_TIMEOUT));
+        let client = MumboApiClient::with_transport(&format!("http://{addr}"), transport).unwrap();
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        close_tx.send(()).unwrap();
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+        server.join().unwrap();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn std_http_transport_enforces_bounded_timeout_without_retrying() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().expect("accept slow socket");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = done_rx.recv();
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(Duration::from_millis(80)));
+        let client = MumboApiClient::with_transport(&format!("http://{addr}"), transport).unwrap();
+        let started = Instant::now();
+        let err = client.health_no_cache().expect_err("expected timeout");
+        let elapsed = started.elapsed();
+        let _ = done_tx.send(());
+        server.join().unwrap();
+
+        assert!(matches!(err, ApiError::Transport(_)));
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "timeout took {elapsed:?}"
+        );
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn health_no_cache_rejects_https_without_tls_transport() {
+        let client = MumboApiClient::new("https://demo.example.org").unwrap();
+        assert!(matches!(
+            client.health_no_cache(),
+            Err(ApiError::UnsupportedScheme(ref s)) if s == "https"
+        ));
+    }
+
+    #[test]
+    fn std_http_transport_does_not_retry_non_idempotent_post_on_stale_keep_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let server = thread::spawn(move || {
+            let body = r#"{"status":"ok"}"#;
+            let (mut s1, _) = listener.accept().expect("accept 1");
+            accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut r1 = std::io::BufReader::new(s1.try_clone().unwrap());
+            let _ = read_http_request_headers(&mut r1).expect("GET request");
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s1.flush().unwrap();
+
+            let _ = close_rx.recv();
+            drop(r1);
+            drop(s1);
+            let _ = closed_tx.send(());
+
+            let _ = done_rx.recv();
+            listener
+                .set_nonblocking(true)
+                .expect("set nonblocking listener");
+            if listener.accept().is_ok() {
+                accepts_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let transport: Arc<dyn HttpTransport> =
+            Arc::new(StdHttpTransport::new(DEFAULT_PROBE_TIMEOUT));
+        let client =
+            MumboApiClient::with_transport(&format!("http://{addr}"), Arc::clone(&transport))
+                .unwrap();
+        assert_eq!(client.health_no_cache().unwrap().status, "ok");
+
+        close_tx.send(()).unwrap();
+        closed_rx.recv().unwrap();
+
+        let err = transport
+            .send(&HttpRequest::new(
+                "POST",
+                format!("http://{addr}/api/v1/channels"),
+                Some(br#"{"name":"dup"}"#.to_vec()),
+            ))
+            .expect_err("non-idempotent POST must not retry on stale socket");
+        assert!(matches!(err, ApiError::Transport(_)));
+
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
+        assert_eq!(accepts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn server_capabilities_parse_auth_and_admin_fields_and_default_to_none() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"name":"Legacy","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"Modern","version":"0.2.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1,"auth_mode":"invite_only","allow_local_accounts":false,"guest_direct_messages":false,"admin_api_available":false}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"NullFields","version":"0.2.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1,"auth_mode":null,"allow_local_accounts":"yes","guest_direct_messages":null,"admin_api_available":1}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+
+        let (_, legacy_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(legacy_caps.auth_mode, None);
+        assert_eq!(legacy_caps.allow_local_accounts, None);
+        assert_eq!(legacy_caps.guest_direct_messages, None);
+        assert_eq!(legacy_caps.admin_api_available, None);
+        assert!(!legacy_caps.are_local_accounts_explicitly_disabled());
+        assert!(!legacy_caps.are_guest_direct_messages_explicitly_disabled());
+
+        let (_, modern_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(modern_caps.auth_mode.as_deref(), Some("invite_only"));
+        assert_eq!(modern_caps.allow_local_accounts, Some(false));
+        assert_eq!(modern_caps.guest_direct_messages, Some(false));
+        assert_eq!(modern_caps.admin_api_available, Some(false));
+        assert!(modern_caps.are_local_accounts_explicitly_disabled());
+        assert!(modern_caps.are_guest_direct_messages_explicitly_disabled());
+        assert!(modern_caps.requires_invite_for_registration());
+
+        let (_, null_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(null_caps.auth_mode, None);
+        assert_eq!(null_caps.allow_local_accounts, None);
+        assert_eq!(null_caps.guest_direct_messages, None);
+        assert_eq!(null_caps.admin_api_available, None);
+    }
+
+    #[test]
+    fn auth_endpoints_enforce_no_store_header_bearer_and_secret_redaction() {
+        assert!(!is_idempotent_for_retry("POST"));
+        assert!(is_idempotent_for_retry("GET"));
+
+        let session_body = r#"{"user":{"user_id":"usr_alice","display_name":"Alice","username":"alice","provider":"local","created_at":"2026-12-29T00:00:00Z","updated_at":"2026-12-29T00:00:00Z","last_seen_at":"2026-12-29T00:00:00Z"},"access_token":"mbs_access_1","access_expires_at":"2026-12-29T01:00:00Z","refresh_token":"mbr_refresh_1","refresh_expires_at":"2027-01-28T00:00:00Z","family_id":"fam_1","auth_method":"local_login"}"#;
+        let me_body = r#"{"user":{"user_id":"usr_alice","display_name":"Alice","username":"alice","provider":"local","created_at":"2026-12-29T00:00:00Z","updated_at":"2026-12-29T00:00:00Z","last_seen_at":"2026-12-29T00:00:00Z"},"family_id":"fam_1","access_expires_at":"2026-12-29T01:00:00Z","auth_method":"local_login"}"#;
+        let join_body = r#"{"url":"ws://127.0.0.1:7880","token":"lk-jwt-1","channel_id":"gen","room_name":"mumbo-gen","identity":"usr_alice","display_name":"Alice","expires_at":"2026-12-29T01:00:00Z"}"#;
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(201, session_body),
+            json_response(200, me_body),
+            json_response(200, session_body),
+            json_response(200, join_body),
+            HttpResponse {
+                status: 204,
+                headers: Vec::new(),
+                body: Vec::new(),
+            },
+            json_response(
+                401,
+                r#"{"error":{"code":"invalid_credentials","message":"bad password=pw-secret invite=inv-secret pass=pp-secret"}}"#,
+            ),
+            json_response(
+                401,
+                r#"{"error":{"code":"unauthorized","message":"rejected Bearer mbs_access_err"}}"#,
+            ),
+        ]));
+        let transport: Arc<dyn HttpTransport> = Arc::clone(&mock) as Arc<dyn HttpTransport>;
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", transport).unwrap();
+
+        let created = client
+            .create_auth_session(&AuthSessionRequest {
+                mode: Some("local_login".to_string()),
+                username: Some("alice".to_string()),
+                password: Some("pw-secret".to_string()),
+                ..AuthSessionRequest::default()
+            })
+            .unwrap();
+        assert_eq!(created.user.user_id, "usr_alice");
+
+        let me = client.auth_me("mbs_access_1").unwrap();
+        assert_eq!(me.user.user_id, "usr_alice");
+
+        let refreshed = client
+            .refresh_auth_session(&AuthRefreshRequest {
+                refresh_token: "mbr_refresh_1".to_string(),
+            })
+            .unwrap();
+        assert_eq!(refreshed.family_id, "fam_1");
+
+        let (join, _, _) = client
+            .request_join_token_with_timing_and_routing(
+                "gen",
+                &JoinTokenRequest {
+                    identity: String::new(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                Some("mbs_access_1"),
+            )
+            .unwrap();
+        assert_eq!(join.identity, "usr_alice");
+
+        client
+            .logout_auth_session(
+                Some("mbs_access_1"),
+                &AuthLogoutRequest {
+                    refresh_token: Some("mbr_refresh_1".to_string()),
+                },
+            )
+            .unwrap();
+
+        let login_err = client
+            .create_auth_session(&AuthSessionRequest {
+                mode: Some("local_register".to_string()),
+                username: Some("alice".to_string()),
+                password: Some("pw-secret".to_string()),
+                invite_code: Some("inv-secret".to_string()),
+                passphrase: Some("pp-secret".to_string()),
+                display_name: None,
+            })
+            .unwrap_err();
+        let login_err_text = login_err.to_string();
+        for secret in ["pw-secret", "inv-secret", "pp-secret"] {
+            assert!(!login_err_text.contains(secret), "leaked {secret}");
+        }
+
+        let join_err = client
+            .request_join_token(
+                "gen",
+                &JoinTokenRequest {
+                    identity: String::new(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                Some("mbs_access_err"),
+            )
+            .unwrap_err();
+        assert!(!join_err.to_string().contains("mbs_access_err"));
+
+        let reqs = mock.recorded();
+        assert_eq!(reqs[0].method, "POST");
+        assert!(reqs[0].url.ends_with("/api/v1/auth/session"));
+        assert!(reqs[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+        assert_eq!(reqs[1].method, "GET");
+        assert!(reqs[1].url.ends_with("/api/v1/auth/me"));
+        assert!(!reqs[1].url.contains("mbs_access_1"));
+        assert!(reqs[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
+        assert_eq!(reqs[2].method, "POST");
+        assert!(reqs[2].url.ends_with("/api/v1/auth/refresh"));
+        assert_eq!(reqs[3].method, "POST");
+        assert!(reqs[3].url.ends_with("/api/v1/channels/gen/token"));
+        assert!(reqs[3]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
+        assert!(reqs[3]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+        assert_eq!(reqs[4].method, "POST");
+        assert!(reqs[4].url.ends_with("/api/v1/auth/logout"));
+        assert!(reqs[4]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
     }
 }

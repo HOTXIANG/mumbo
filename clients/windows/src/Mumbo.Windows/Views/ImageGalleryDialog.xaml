@@ -13,8 +13,8 @@
     PreviewKeyDown="ImageGalleryDialog_PreviewKeyDown">
 
     <ContentDialog.Resources>
-        <x:Double x:Key="ContentDialogMaxWidth">1400</x:Double>
-        <x:Double x:Key="ContentDialogMaxHeight">1000</x:Double>
+        <x:Double x:Key="ContentDialogMaxWidth">4096</x:Double>
+        <x:Double x:Key="ContentDialogMaxHeight">3072</x:Double>
         <Thickness x:Key="ContentDialogPadding">0</Thickness>
         <SolidColorBrush x:Key="ContentDialogBackground" Color="#FF000000" />
         <SolidColorBrush x:Key="ContentDialogTopOverlay" Color="#FF000000" />
@@ -186,6 +186,17 @@
                           HorizontalContentAlignment="Center"
                           VerticalContentAlignment="Center"
                           DoubleTapped="ImageStage_DoubleTapped">
+                <ScrollViewer.ContextFlyout>
+                    <MenuFlyout Opening="ImageContextFlyout_Opening">
+                        <MenuFlyoutItem x:Name="CopyImageMenuItem"
+                                        Text="Copy Image"
+                                        Click="CopyImageMenuItem_Click">
+                            <MenuFlyoutItem.Icon>
+                                <FontIcon Glyph="&#xE8C8;" />
+                            </MenuFlyoutItem.Icon>
+                        </MenuFlyoutItem>
+                    </MenuFlyout>
+                </ScrollViewer.ContextFlyout>
                 <Image x:Name="GalleryImage"
                        Stretch="Uniform"
                        HorizontalAlignment="Center"

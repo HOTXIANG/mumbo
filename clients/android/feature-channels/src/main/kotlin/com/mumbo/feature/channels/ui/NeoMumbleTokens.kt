@@ -3,11 +3,13 @@ package com.mumbo.feature.channels.ui
 import androidx.compose.animation.core.FiniteAnimationSpec
 import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.Dp
@@ -33,6 +35,11 @@ data class NeoMumblePalette(
     val glassBorder: Color,
     val glassShadow: Color,
     val glassShadowElevation: Dp,
+    val glassSpecularHighlight: Color = Color.White.copy(alpha = 0.85f),
+    val sheetScrim: Color = Color.Black.copy(alpha = 0.20f),
+    val outgoingBubbleShadow: Color = Color(0xFF0A84FF).copy(alpha = 0.26f),
+    val toastShadow: Color = Color.Black.copy(alpha = 0.14f),
+    val overPhotoChromeBg: Color = Color.Black.copy(alpha = 0.56f),
     val clearGlassSurface: Color,
     val clearGlassBorder: Color,
     val labelPrimary: Color,
@@ -49,6 +56,7 @@ data class NeoMumblePalette(
     val redGlassCapsule: Color,
     val activeChannelTint: Color,
     val activeChannelBorder: Color,
+    val activeChannelTitle: Color = Color(0xFF1B5E20),
     val userRowTint: Color,
     val userRowBorder: Color,
     val normalRowTint: Color,
@@ -103,9 +111,6 @@ data class NeoMumblePalette(
     val vadRed: Color,
     val vadYellow: Color,
     val vadGreen: Color,
-    val logoGlowPrimary: Color,
-    val logoGlowInner: Color,
-    val logoOuterShadow: Color,
     val pttStandby: Color,
     val pttActive: Color,
 )
@@ -137,7 +142,6 @@ object NeoMumbleTokens {
     const val SPLIT_ACTIVATE_WIDTH_DP = 626
 
     // Fixed radii & sizes (`design-tokens.md` §§1, 3, 4)
-    val WelcomeCardCornerRadius: Dp = 27.dp
     val ToastCornerRadius: Dp = 24.dp
     val VadSplashCornerRadius: Dp = 32.dp
     val VadMeterHeight: Dp = 24.dp
@@ -160,6 +164,11 @@ object NeoMumbleTokens {
     val ScrollEdgeHeight: Dp = 28.dp
     val ScrollEdgeMaxBlurDp: Dp = 12.dp
 
+    // Recalibrated Tier 1/2 Liquid Glass tokens (`docs/ui-reference/liquid-glass-materials/README.md` §§1.1-1.3)
+    val GlassSpecularStrokeWidth: Dp = 0.75.dp
+    const val GlassMinLightOpacity: Float = 0.76f
+    const val GlassMinDarkOpacity: Float = 0.72f
+
     // Unread circular badge minimum diameter (`docs/ui-reference/apple-native-parity/README.md` §1.9)
     val UnreadBadgeMinSize: Dp = 18.dp
     val UnreadBadgeWideHorizontalPadding: Dp = 5.dp
@@ -172,9 +181,9 @@ object NeoMumbleTokens {
     val ChatPendingTileMaxWidth: Dp = 84.dp
     val ChatPendingTileMaxHeight: Dp = 58.dp
     val ChatPendingTileCornerRadius: Dp = 12.dp
-    val ChatComposerControlSize: Dp = 34.dp
+    val ChatComposerControlSize: Dp = 36.dp
     val ChatComposerEmbeddedSendButtonSize: Dp = 28.dp
-    val ChatComposerFieldCornerRadius: Dp = 20.dp
+    val ChatComposerFieldCornerRadius: Dp = 18.dp
     val ChatOppositeBubbleMinSpacer: Dp = 48.dp
 
     // iMessage grouped bubbles, motion & Photo Stack metrics (`docs/ui-reference/imessage-chat/README.md`)
@@ -192,6 +201,8 @@ object NeoMumbleTokens {
     val IMessageTypingMiniAvatarRingWidth: Dp = 1.5.dp
     const val IMessageTypingMaxVisibleAvatars: Int = 3
     val IMessageScrollToBottomSize: Dp = 36.dp
+    val IMessageScrollToBottomGap: Dp = 12.dp
+
     const val IMessageStackMaxLayers: Int = 4
     val IMessageStackCornerRadius: Dp = 18.dp
     val IMessageStackCardMaxWidth: Dp = 248.dp
@@ -264,6 +275,15 @@ object NeoMumbleTokens {
         glassBorder = Color.White.copy(alpha = 0.14f),
         glassShadow = Color.Transparent,
         glassShadowElevation = 0.dp,
+        // Focused macOS #942 Dark top inner rim (~+47..+51 RGB lift over #2C2C2E/#3A3A3A).
+        glassSpecularHighlight = Color.White.copy(alpha = 0.24f),
+        // Measured #942 sheet scrim (parent dim ratio 0.833 => black @ 0.17).
+        sheetScrim = Color.Black.copy(alpha = 0.17f),
+        // Semantic Dark lift confirmed in #942 (outgoing blue bubble 0.22, Toast 0.30).
+        outgoingBubbleShadow = Color(0xFF0A84FF).copy(alpha = 0.22f),
+        toastShadow = Color.Black.copy(alpha = 0.30f),
+        // Zero-shader dark scrim guaranteeing >= 4.94:1 white text contrast even on #FFFFFF photos.
+        overPhotoChromeBg = Color.Black.copy(alpha = 0.56f),
         clearGlassSurface = Color(0xFF161618).copy(alpha = 0.92f),
         clearGlassBorder = Color.White.copy(alpha = 0.10f),
         labelPrimary = Color(0xFFFFFFFF),
@@ -280,8 +300,10 @@ object NeoMumbleTokens {
         warningYellow = Color(0xFFFFD60A),
         dangerRed = Color(0xFFFF453A),
         redGlassCapsule = Color(0xFFFF453A).copy(alpha = 0.24f),
-        activeChannelTint = Color(0xFF0A84FF).copy(alpha = 0.30f),
-        activeChannelBorder = Color(0xFF64D2FF).copy(alpha = 0.32f),
+        activeChannelTint = Color(0xFF0A84FF).copy(alpha = 0.38f),
+        activeChannelBorder = Color(0xFF64D2FF).copy(alpha = 0.42f),
+        // Matches focused macOS #942 joined channel text (#7FFFB8): 8.06:1 on active Dark row.
+        activeChannelTitle = Color(0xFF7FFFB8),
         userRowTint = Color(0xFF5E5CE6).copy(alpha = 0.42f),
         userRowBorder = Color(0xFFBF5AF2).copy(alpha = 0.32f),
         normalRowTint = Color(0xFF1C1C1E).copy(alpha = 0.92f),
@@ -306,7 +328,8 @@ object NeoMumbleTokens {
         chatBubbleFailedBorder = Color(0xFFFF453A).copy(alpha = 0.48f),
         chatGlassPillBackground = Color(0xFF2C2C2E).copy(alpha = 0.82f),
         chatGlassPillBorder = Color.White.copy(alpha = 0.12f),
-        imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.52f),
+        // White text on #000000 @ 0.56 over pure white photos = 4.94:1 (>= 4.5:1 WCAG AA).
+        imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.56f),
         imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
         expiredMediaBg = Color(0xFF292B30),
         expiredMediaBorder = Color.White.copy(alpha = 0.12f),
@@ -322,9 +345,6 @@ object NeoMumbleTokens {
         vadRed = Color(0xFFFF453A),
         vadYellow = Color(0xFFFFD60A),
         vadGreen = Color(0xFF30D158),
-        logoGlowPrimary = Color.White.copy(alpha = 0.18f),
-        logoGlowInner = Color.White.copy(alpha = 0.30f),
-        logoOuterShadow = Color.Black.copy(alpha = 0.22f),
         pttStandby = Color(0xFF0A84FF),
         pttActive = Color(0xFFFF453A),
     )
@@ -338,6 +358,13 @@ object NeoMumbleTokens {
         glassBorder = Color.Black.copy(alpha = 0.08f),
         glassShadow = Color.Black.copy(alpha = 0.10f),
         glassShadowElevation = 4.dp,
+        // Focused macOS #942 Light top inner rim (crisp white specular edge).
+        glassSpecularHighlight = Color.White.copy(alpha = 0.85f),
+        // Measured #942 sheet scrim (parent dim ratio 0.800 => black @ 0.20).
+        sheetScrim = Color.Black.copy(alpha = 0.20f),
+        outgoingBubbleShadow = Color(0xFF0A84FF).copy(alpha = 0.26f),
+        toastShadow = Color.Black.copy(alpha = 0.14f),
+        overPhotoChromeBg = Color.Black.copy(alpha = 0.56f),
         clearGlassSurface = Color.White.copy(alpha = 0.88f),
         clearGlassBorder = Color.Black.copy(alpha = 0.06f),
         labelPrimary = Color(0xFF000000),
@@ -356,6 +383,8 @@ object NeoMumbleTokens {
         redGlassCapsule = Color(0xFFFF3B30).copy(alpha = 0.16f),
         activeChannelTint = Color(0xFF007AFF).copy(alpha = 0.22f),
         activeChannelBorder = Color(0xFF007AFF).copy(alpha = 0.28f),
+        // WCAG AA green on Light active row (#BDD8F9): 5.36:1 (>= 4.5:1).
+        activeChannelTitle = Color(0xFF1B5E20),
         userRowTint = Color(0xFF5856D6).copy(alpha = 0.24f),
         userRowBorder = Color(0xFF5856D6).copy(alpha = 0.24f),
         normalRowTint = Color.White.copy(alpha = 0.95f),
@@ -371,7 +400,7 @@ object NeoMumbleTokens {
         chatBubbleOutgoingEnd = Color(0xFF0570F5),
         chatBubbleOutgoingBorder = Color.White.copy(alpha = 0.30f),
         chatBubbleIncomingGlass = Color(0xFFE9E9EC).copy(alpha = 0.88f),
-        chatBubbleIncomingBorder = Color.Black.copy(alpha = 0.07f),
+        chatBubbleIncomingBorder = Color.Black.copy(alpha = 0.08f),
         chatBubbleFriendTint = Color(0xFFFF2D55).copy(alpha = 0.13f),
         chatBubbleFriendBorder = Color(0xFFFF2D55).copy(alpha = 0.36f),
         chatBubblePmTint = Color(0xFFAF52DE).copy(alpha = 0.14f),
@@ -396,9 +425,6 @@ object NeoMumbleTokens {
         vadRed = Color(0xFFFF3B30),
         vadYellow = Color(0xFFFFCC00),
         vadGreen = Color(0xFF34C759),
-        logoGlowPrimary = Color(0xFF8C80FF).copy(alpha = 0.16f),
-        logoGlowInner = Color(0xFF8C80FF).copy(alpha = 0.30f),
-        logoOuterShadow = Color.Black.copy(alpha = 0.18f),
         pttStandby = Color(0xFF007AFF),
         pttActive = Color(0xFFFF3B30),
     )
@@ -486,6 +512,28 @@ fun Modifier.neoGlassShadow(
         shape = shape,
         ambientColor = palette.glassShadow,
         spotColor = palette.glassShadow,
+    )
+} else {
+    this
+}
+
+/**
+ * Zero-shader top specular rim replicating the focused macOS `#942` `0.75 pt` inner highlight
+ * (`#FFFFFF` Light / `white @ 0.24` Dark). Safe on API 24–36 and inside scrolling `LazyColumn` cards.
+ */
+fun Modifier.glassSpecularRim(
+    palette: NeoMumblePalette,
+    shape: Shape,
+    strokeWidth: Dp = NeoMumbleTokens.GlassSpecularStrokeWidth,
+    enabled: Boolean = true,
+): Modifier = if (enabled) {
+    this.border(
+        width = strokeWidth,
+        brush = Brush.verticalGradient(
+            0.0f to palette.glassSpecularHighlight,
+            0.45f to Color.Transparent,
+        ),
+        shape = shape,
     )
 } else {
     this

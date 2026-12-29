@@ -5,9 +5,12 @@ import SwiftUI
 #if os(macOS)
 import AppKit
 import Combine
+import Quartz
 #elseif os(iOS)
 import UIKit
 #endif
+
+extension LiveKitVideoViewFactory: LiveVideoViewProviding {}
 
 @main
 struct MumboApp: App {
@@ -17,6 +20,9 @@ struct MumboApp: App {
     #endif
     @StateObject private var store: MumboSessionStore
     private let videoViewProvider: any LiveVideoViewProviding
+    #if os(iOS)
+    private let voiceCallController: MumboVoiceCallController
+    #endif
     @StateObject private var preferences: MumboPreferencesStore
     @StateObject private var updateService: AppUpdateService
     @StateObject private var rackManager: AudioPluginRackManager
@@ -61,6 +67,7 @@ struct MumboApp: App {
             _rackManager = StateObject(wrappedValue: context.rackManager)
             self.videoViewProvider = context.videoViewProvider
             self.captureContext = context
+            MumboReferenceCaptureContext.activeLaunchContext = context
             NSApplication.shared.setActivationPolicy(.regular)
             NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
             return
@@ -98,6 +105,9 @@ struct MumboApp: App {
         )
         _rackManager = StateObject(wrappedValue: AudioPluginRackManager.shared)
         self.videoViewProvider = LiveKitVideoViewFactory(transport: transport)
+        #if os(iOS)
+        self.voiceCallController = MumboVoiceCallController(store: sessionStore, transport: transport)
+        #endif
         #if os(macOS)
         NSApplication.shared.setActivationPolicy(.regular)
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
@@ -148,7 +158,7 @@ struct MumboApp: App {
                 .onAppear {
                     #if os(macOS) && DEBUG
                     if let captureContext {
-                        NSApplication.shared.activate(ignoringOtherApps: true)
+                        captureContext.activateApplicationForCapture()
                         captureContext.startCaptureIfNeeded()
                         return
                     }
@@ -157,13 +167,6 @@ struct MumboApp: App {
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     bindNotificationsIfNeeded()
                     bootstrapAudioRackIfNeeded()
-                }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-                    appDelegate.markTerminating()
-                    rackManager.recordLifecycleState(.terminating)
-                    Task { @MainActor in
-                        await store.handleApplicationWillTerminate()
-                    }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { notification in
                     if let tab = notification.object as? MumboPreferencesTab {
@@ -363,6 +366,9 @@ struct MumboApp: App {
         let mcpServer = MumboClientMCPServer(session: controller)
         let bridge = MumboClientMCPHTTPBridge(server: mcpServer, port: port)
         debugMCPBridge = bridge
+        #if os(macOS)
+        appDelegate.registerDebugMCPBridge(bridge)
+        #endif
         Task {
             if let bound = try? await bridge.start() {
                 let msg = "[Mumbo] DEBUG MCP bridge listening on http://127.0.0.1:\(bound)/mcp\n"
@@ -516,90 +522,47 @@ private struct MumboAppCommands: Commands {
     }
 }
 
-extension LiveKitVideoViewFactory: LiveVideoViewProviding {}
-
-@MainActor
-private final class MumboMainWindowDelegateProxy: NSObject, NSWindowDelegate {
-    weak var forwardedDelegate: (any NSWindowDelegate)?
-    private let shouldHideOnClose: () -> Bool
-    private let onMainWindowCloseQuitsApp: () -> Bool
-    private let onWindowStateChanged: () -> Void
-
-    init(
-        forwardedDelegate: (any NSWindowDelegate)?,
-        shouldHideOnClose: @escaping () -> Bool,
-        onMainWindowCloseQuitsApp: @escaping () -> Bool,
-        onWindowStateChanged: @escaping () -> Void
-    ) {
-        self.forwardedDelegate = forwardedDelegate
-        self.shouldHideOnClose = shouldHideOnClose
-        self.onMainWindowCloseQuitsApp = onMainWindowCloseQuitsApp
-        self.onWindowStateChanged = onWindowStateChanged
-        super.init()
-    }
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        if shouldHideOnClose() {
-            sender.orderOut(nil)
-            onWindowStateChanged()
-            return false
-        }
-        if onMainWindowCloseQuitsApp() {
-            return false
-        }
-        return forwardedDelegate?.windowShouldClose?(sender) ?? true
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        forwardedDelegate?.windowWillClose?(notification)
-        onWindowStateChanged()
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        forwardedDelegate?.windowDidBecomeKey?(notification)
-        onWindowStateChanged()
-    }
-
-    func windowDidResignKey(_ notification: Notification) {
-        forwardedDelegate?.windowDidResignKey?(notification)
-        onWindowStateChanged()
-    }
-
-    func windowDidResize(_ notification: Notification) {
-        forwardedDelegate?.windowDidResize?(notification)
-    }
-
-    func windowDidMove(_ notification: Notification) {
-        forwardedDelegate?.windowDidMove?(notification)
-    }
-
-    func windowDidMiniaturize(_ notification: Notification) {
-        forwardedDelegate?.windowDidMiniaturize?(notification)
-        onWindowStateChanged()
-    }
-
-    func windowDidDeminiaturize(_ notification: Notification) {
-        forwardedDelegate?.windowDidDeminiaturize?(notification)
-        onWindowStateChanged()
-    }
-}
-
 @MainActor
 private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     private weak var boundStore: MumboSessionStore?
     private weak var notificationPresenter: MumboNotificationPresenter?
     private weak var mainWindow: NSWindow?
-    private var windowDelegateProxy: MumboMainWindowDelegateProxy?
+    private var mainWindowObserverTokens: [NSObjectProtocol] = []
     private var statusItem: NSStatusItem?
     private var cancellables: Set<AnyCancellable> = []
     private var lastSnapshot: MumboTrayMenuSnapshot?
     private var isTerminating: Bool = false
-    private var isGracefulQuitInProgress: Bool = false
-    private var hasCompletedGracefulTeardown: Bool = false
-    private var didReplyToTerminate: Bool = false
+    #if DEBUG
+    private var debugMCPBridge: MumboClientMCPHTTPBridge?
+    #endif
+
+    private lazy var terminationCoordinator = MumboMacTerminationCoordinator(
+        runSyncCleanup: { [weak self] in
+            MainActor.assumeIsolated {
+                self?.performSyncTerminationCleanup()
+            }
+        },
+        runAsyncTeardown: { [weak self] in
+            await self?.runSilentStoreTeardown()
+        },
+        replyToTerminate: {
+            DispatchQueue.main.async {
+                NSApp.reply(toApplicationShouldTerminate: true)
+            }
+        },
+        forceExit: {
+            _exit(0)
+        }
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
+        #if DEBUG
+        if let captureContext = MumboReferenceCaptureContext.activeLaunchContext {
+            captureContext.handleDidFinishLaunching()
+            return
+        }
+        #endif
         ensureStatusItem()
         refreshStatusItem()
     }
@@ -615,8 +578,11 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     func refreshApplicationActiveState() {
         guard let store = boundStore else { return }
         let isMainActive: Bool = {
-            guard NSApp.isActive, let window = mainWindow else { return false }
-            return window.isVisible && !window.isMiniaturized && window.isKeyWindow
+            guard NSApp.isActive,
+                  let window = mainWindow ?? NSApp.mainWindow ?? NSApp.keyWindow else {
+                return false
+            }
+            return window.isVisible && !window.isMiniaturized && (window.isMainWindow || window.isKeyWindow)
         }()
         store.setApplicationActive(isMainActive)
     }
@@ -626,53 +592,100 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if hasCompletedGracefulTeardown {
-            isTerminating = true
-            return .terminateNow
+        let needsTeardown: Bool
+        if let store = boundStore {
+            needsTeardown = store.isConnectedToServer
+                || store.isVoiceActive
+                || store.loopbackMode.isActive
+                || store.activeWhipSession != nil
+        } else {
+            needsTeardown = false
         }
-        guard !isGracefulQuitInProgress else {
+        switch terminationCoordinator.handleShouldTerminate(needsTeardown: needsTeardown) {
+        case .terminateNow:
+            return .terminateNow
+        case .terminateLater:
             return .terminateLater
         }
-        isGracefulQuitInProgress = true
-        isTerminating = true
-        AudioPluginRackManager.shared.recordLifecycleState(.terminating)
-
-        guard let store = boundStore else {
-            hasCompletedGracefulTeardown = true
-            return .terminateNow
-        }
-        let needsTeardown = store.isConnectedToServer || store.isVoiceActive || store.loopbackMode.isActive
-        guard needsTeardown else {
-            hasCompletedGracefulTeardown = true
-            return .terminateNow
-        }
-
-        beginGracefulTermination(store: store)
-        return .terminateLater
     }
 
-    private func beginGracefulTermination(store: MumboSessionStore) {
-        didReplyToTerminate = false
-        let finish: @MainActor () -> Void = { [weak self] in
-            guard let self, !self.didReplyToTerminate else { return }
-            self.didReplyToTerminate = true
-            self.hasCompletedGracefulTeardown = true
-            NSApp.reply(toApplicationShouldTerminate: true)
-        }
+    private func performSyncTerminationCleanup() {
+        cleanupUIAndDebugResources()
+        boundStore?.stopNetworkPathMonitoring()
+        boundStore?.ttsAnnouncer.stop()
+        closeAuxiliaryWindows()
+        AudioPluginRackManager.shared.recordLifecycleState(.terminating)
+    }
 
-        Task { @MainActor in
-            if store.isConnectedToServer {
-                await store.disconnectFromServer()
-            } else {
-                await store.handleApplicationWillTerminate()
+    private func runSilentStoreTeardown() async {
+        guard let store = boundStore else { return }
+        await store.handleApplicationWillTerminate()
+    }
+
+    private func cleanupUIAndDebugResources() {
+        isTerminating = true
+        removeMainWindowObservers()
+        cancellables.removeAll()
+        if let statusItem {
+            NSStatusBar.system.removeStatusItem(statusItem)
+            self.statusItem = nil
+        }
+        #if DEBUG
+        stopDebugMCPBridge()
+        #endif
+    }
+
+    private func closeAuxiliaryWindows() {
+        if QLPreviewPanel.sharedPreviewPanelExists() {
+            QLPreviewPanel.shared().orderOut(nil)
+        }
+        for window in NSApp.windows where window !== mainWindow {
+            if window.isKind(of: QLPreviewPanel.self) {
+                window.orderOut(nil)
+                continue
             }
-            finish()
+            if isAuxiliaryAppWindow(window), window.isVisible || window.isMiniaturized {
+                window.orderOut(nil)
+                window.close()
+            }
         }
+    }
 
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            finish()
+    private func isAuxiliaryAppWindow(_ window: NSWindow) -> Bool {
+        let identifier = window.identifier?.rawValue ?? ""
+        if identifier.contains(MumboWindowID.audioMixer) || window.title == "Audio Plugin Mixer" {
+            return true
         }
+        if identifier.contains("com_apple_SwiftUI_Settings_window") || identifier.contains("Settings") {
+            return true
+        }
+        if window.title == "Settings" || window.title.hasSuffix("Settings") || window.title.hasSuffix("Preferences") {
+            return window.canBecomeMain
+        }
+        return false
+    }
+
+    private func removeMainWindowObservers() {
+        for token in mainWindowObserverTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        mainWindowObserverTokens.removeAll()
+    }
+
+    private func handleMainWindowWillClose() {
+        #if DEBUG
+        if MumboReferenceCaptureContext.activeLaunchContext != nil {
+            return
+        }
+        #endif
+        refreshApplicationActiveState()
+        guard !isTerminating,
+              !terminationCoordinator.isTerminationInProgress,
+              MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed else {
+            return
+        }
+        closeAuxiliaryWindows()
+        NSApp.terminate(nil)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -680,17 +693,20 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        isTerminating = true
-        cancellables.removeAll()
-        if let statusItem {
-            NSStatusBar.system.removeStatusItem(statusItem)
-            self.statusItem = nil
-        }
+        terminationCoordinator.markWillTerminate()
+        cleanupUIAndDebugResources()
     }
 
-    func markTerminating() {
-        isTerminating = true
+    #if DEBUG
+    func registerDebugMCPBridge(_ bridge: MumboClientMCPHTTPBridge?) {
+        debugMCPBridge = bridge
     }
+
+    private func stopDebugMCPBridge() {
+        debugMCPBridge?.stop()
+        debugMCPBridge = nil
+    }
+    #endif
 
     func bind(store: MumboSessionStore, notificationPresenter: MumboNotificationPresenter? = nil) {
         if let notificationPresenter {
@@ -717,6 +733,7 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func syncDockBadge() {
+        guard !isTerminating else { return }
         let count = boundStore?.totalUnreadBadgeCount ?? 0
         if let presenter = notificationPresenter {
             Task { @MainActor in
@@ -728,35 +745,47 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func attachMainWindow(_ window: NSWindow) {
+        guard !isTerminating else { return }
+        if mainWindow === window && !mainWindowObserverTokens.isEmpty {
+            refreshApplicationActiveState()
+            return
+        }
+        removeMainWindowObservers()
         mainWindow = window
         window.tabbingMode = .disallowed
         window.setFrameAutosaveName(MumboWindowClosePolicy.mainWindowFrameAutosaveName)
-        if !(window.delegate is MumboMainWindowDelegateProxy) {
-            let proxy = MumboMainWindowDelegateProxy(
-                forwardedDelegate: window.delegate,
-                shouldHideOnClose: { [weak self] in
-                    guard let self else { return false }
-                    let action = MumboWindowClosePolicy.actionForMainWindowClose(
-                        isConnectedToServer: self.boundStore?.isConnectedToServer ?? false,
-                        isVoiceConnected: self.boundStore?.isVoiceActive ?? false,
-                        isTerminating: self.isTerminating
-                    )
-                    return action == .hideToTray
-                },
-                onMainWindowCloseQuitsApp: { [weak self] in
-                    guard let self, !self.isTerminating else { return false }
-                    guard MumboWindowClosePolicy.shouldTerminateAfterLastWindowClosed else { return false }
-                    DispatchQueue.main.async {
-                        NSApp.terminate(nil)
-                    }
-                    return true
-                },
-                onWindowStateChanged: { [weak self] in
+
+        let center = NotificationCenter.default
+        let willCloseToken = center.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleMainWindowWillClose()
+            }
+        }
+        mainWindowObserverTokens.append(willCloseToken)
+
+        let stateNotificationNames: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.didBecomeMainNotification,
+            NSWindow.didResignMainNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification
+        ]
+        for name in stateNotificationNames {
+            let token = center.addObserver(
+                forName: name,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
                     self?.refreshApplicationActiveState()
                 }
-            )
-            windowDelegateProxy = proxy
-            window.delegate = proxy
+            }
+            mainWindowObserverTokens.append(token)
         }
         refreshApplicationActiveState()
     }
@@ -784,6 +813,7 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func refreshStatusItem() {
+        guard !isTerminating else { return }
         ensureStatusItem()
         guard let statusItem else { return }
         let input = boundStore?.trayInput ?? MumboTrayInput()
@@ -909,7 +939,6 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
             reopenMainWindow()
             NotificationCenter.default.post(name: .mumboOpenPreferences, object: nil)
         case .quit:
-            isTerminating = true
             NSApp.terminate(nil)
         }
     }

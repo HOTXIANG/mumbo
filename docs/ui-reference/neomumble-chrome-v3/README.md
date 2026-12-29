@@ -8,14 +8,21 @@
 
 ## 1. Screenshots (Light & Dark Synthetic Captures, 2× Retina)
 
-| View / State | Light Mode | Dark Mode | Dimensions (pt) |
+| View / State | Light Mode | Dark Mode | Source / PNG (`px`, 2×) |
 | --- | :---: | :---: | :---: |
-| Sidebar chrome v3 (`ChannelTreeView` + revealed `Capsule()` search bar + icon-only red `phone.down.fill` hangup): bare talking `person.fill` silhouette glow (no circle background, no full-row green rectangle), circular avatar talking edge ring + soft glow, macOS drop-target channel highlight, and `#472` 3-button titlebar | ![Sidebar v3 Light](screenshots/macos-chrome-v3-sidebar-light.png) | ![Sidebar v3 Dark](screenshots/macos-chrome-v3-sidebar-dark.png) | `380 × 700` |
-| Component matrix v3: concentric sender header pills (`D = H - 2p`) across `20pt` / `24pt` / `32pt` / `40pt` heights, talking avatar vs. bare silhouette states (idle & talking), icon-only hangup vs. `#472` toolbar trio, hidden vs. revealed `Capsule()` search bar, and `MoveParticipantChannelPickerSheet` | ![Components v3 Light](screenshots/macos-chrome-v3-components-light.png) | ![Components v3 Dark](screenshots/macos-chrome-v3-components-dark.png) | `760 × 680` |
+| **Full-window baseline — Sidebar chrome v3** (`sidebar-search-revealed`): real `MumboApp` `NavigationSplitView` with revealed `Capsule()` search bar (`Filter channels or users`), `Maya` DM unread red `1` badge, `#Lobby (E2EE)` unread red `3` badge, `#Studio A` active, and concentric `Deafen \| Mute \| Leave` toolbar pill with icon-only red `phone.down.fill` hangup | ![Sidebar v3 Light](screenshots/macos-chrome-v3-sidebar-light.png) | ![Sidebar v3 Dark](screenshots/macos-chrome-v3-sidebar-dark.png) | `WindowGroup(Mumbo)/SidebarSearchRevealed` (`2200 × 1640` px) |
+| **Isolated micro-state matrix (`*-component-matrix-*` exception — does NOT replace full-window baselines):** concentric sender header pills (`D = H - 2p`) across `20pt` / `24pt` / `32pt` / `40pt` heights, talking avatar vs. bare silhouette states (idle & talking), icon-only hangup vs. `#472` toolbar trio, revealed `Capsule()` search bar, and `MoveParticipantChannelPickerSheet` (unmodified production components) | ![Components v3 Light](screenshots/macos-chrome-v3-components-light.png) | ![Components v3 Dark](screenshots/macos-chrome-v3-components-dark.png) | `*-component-matrix-*` exception from `#784` (`f71a7539`, `1520 × 1360` px) |
 
-> **Synthetic demo data & capture notes (zero real credentials / zero PII):**
-> - Captured at 2× Retina (`760 × 1400` and `1520 × 1360` px) on macOS `27.3.1` (`26C91`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`) using real `MumboAvatarView`, `MumboChatHeaderMetrics`, and `MoveParticipantChannelPickerSheet` components (zero `cacheDisplay` / unfocused bitmap fallback; active Liquid Glass and semantic accents enabled; losslessly optimized PNGs).
-> - All identities (`Maya`, `Alex`, `Sam`, `Jordan`), channels (`Lobby`, `Ops`, `Stage`), and procedural avatar images are 100% synthetic.
+### Capture Provenance & Parity Check (`#787`)
+
+- **Full-window baseline (`macos-chrome-v3-sidebar-{light,dark}.png`):**
+  - Real `MumboApp` scene: `WindowGroup(Mumbo)/SidebarSearchRevealed` (staged `MumboUIReferenceCapture.app`, `host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64).
+  - Reproducible command: `scripts/capture-macos-ui-reference.sh --scenario sidebar-search-revealed --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - Capture method: `/usr/sbin/screencapture -x -o -l <windowNumber>` via real WindowServer composition (zero `cacheDisplay` / `ImageRenderer` fallback).
+  - Assertions: light `windowNumber=31087`, `appIsActive=true`, `windowIsKey=true`, `883931` B; dark `windowNumber=31107`, `appIsActive=true`, `windowIsKey=true`, `857841` B.
+- **Component-matrix exception (`macos-chrome-v3-components-{light,dark}.png`):** Retained with its existing filename strictly under the narrow `*-component-matrix-*` exception (`docs/UI_DESIGN_RULES.md`) to preserve isolated micro-state comparisons (concentric pill heights, talking avatar states, and `MoveParticipantChannelPickerSheet`) rendered from unmodified production components in focused active key-window state under `#784` (`f71a7539`, `1520 × 1360` px). It does **not** replace the full-window `MumboApp` baseline above.
+- **Layout & control-placement parity check:** Visually inspected Light & Dark `sidebar-search-revealed` PNGs — active full-color red/yellow/green traffic lights, revealed `Capsule()` search bar aligned cleanly inside the sidebar with no clipping or scrollbar flash, unclipped `Deafen | Mute | Leave` Liquid Glass pill, red unread badges (`1` on DM, `3` on `#Lobby (E2EE)`), and authentic Liquid Glass translucency.
+- **Synthetic fixture attestation:** 100% synthetic identities (`Alex`, `Maya`, `Sam`, `Pat`, `Bob`, `Jordan`), channels (`Mumbo HQ`, `Studio A`, `Lobby (E2EE)`, `Lobby`, `Ops`, `Stage`), messages, and procedural PNG artwork. Zero real hosts, credentials, tokens, stream keys, local paths, or PII.
 
 ---
 

@@ -2,12 +2,38 @@ package com.mumbo.core.network
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
 // Control plane DTOs aligned with protocol/openapi.yaml.
 
 @Serializable
 data class HealthResponse(
     val status: String,
+)
+
+@Serializable
+data class PublicStatusResponse(
+    val status: String,
+    val version: String,
+    @SerialName("channel_count")
+    val channelCount: Int,
+    @SerialName("active_users")
+    val activeUsers: Int? = null,
+    @SerialName("max_users")
+    val maxUsers: Int? = null,
+    @SerialName("allow_anonymous")
+    val allowAnonymous: Boolean,
+    @SerialName("server_loopback_enabled")
+    val serverLoopbackEnabled: Boolean? = null,
+    @SerialName("server_time")
+    val serverTime: String,
 )
 
 @Serializable
@@ -36,6 +62,208 @@ data class ServerInfo(
     val mcpEndpoint: String? = null,
     @SerialName("retention_policy")
     val retentionPolicy: RetentionPolicyInfo? = null,
+    @SerialName("auth_mode")
+    val authMode: String? = null,
+    @SerialName("allow_local_accounts")
+    val allowLocalAccounts: Boolean? = null,
+    @SerialName("guest_direct_messages")
+    val guestDirectMessages: Boolean? = null,
+    @SerialName("admin_api_available")
+    val adminApiAvailable: Boolean? = null,
+) {
+    val normalizedAuthMode: String?
+        get() = authMode?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.isNotEmpty() }
+
+    val requiresPassphraseForAccountRegistration: Boolean
+        get() = normalizedAuthMode == "passphrase"
+
+    val requiresInviteForAccountRegistration: Boolean
+        get() = normalizedAuthMode == "invite_only"
+
+    val areLocalAccountsExplicitlyDisabled: Boolean
+        get() = allowLocalAccounts == false
+
+    val areGuestDirectMessagesExplicitlyDisabled: Boolean
+        get() = guestDirectMessages == false
+
+    val isAdminApiExplicitlyUnavailable: Boolean
+        get() = adminApiAvailable == false
+}
+
+// ---- Account Authentication & Capabilities (protocol/openapi.yaml) ----
+
+enum class AccountAuthMode(val wireValue: String, val displayTitle: String) {
+    LOCAL_LOGIN("local_login", "Sign In"),
+    LOCAL_REGISTER("local_register", "Create Account"),
+    INVITE("invite", "Invite Code"),
+    PASSPHRASE("passphrase", "Passphrase"),
+}
+
+/**
+ * Client-side input validation matching `server/internal/auth/service.go`
+ * (`validateUsername` and password rules).
+ */
+object AccountAuthValidation {
+    const val MIN_USERNAME_LENGTH = 3
+    const val MAX_USERNAME_LENGTH = 64
+    const val MIN_PASSWORD_LENGTH = 8
+    const val MAX_PASSWORD_LENGTH = 128
+
+    fun normalizedUsername(raw: String): String =
+        raw.trim().lowercase(java.util.Locale.ROOT)
+
+    fun validateUsername(raw: String): String? {
+        val normalized = normalizedUsername(raw)
+        if (normalized.length < MIN_USERNAME_LENGTH) {
+            return "Username must be at least 3 characters."
+        }
+        if (normalized.length > MAX_USERNAME_LENGTH) {
+            return "Username must be 64 characters or fewer."
+        }
+        for (ch in normalized) {
+            val isLowerAlpha = ch in 'a'..'z'
+            val isDigit = ch in '0'..'9'
+            val isAllowedPunct = ch == '_' || ch == '-' || ch == '.'
+            if (!isLowerAlpha && !isDigit && !isAllowedPunct) {
+                return "Username may only contain letters, numbers, '_', '-', and '.'."
+            }
+        }
+        return null
+    }
+
+    fun validateRegistrationPassword(raw: String): String? {
+        if (raw.length < MIN_PASSWORD_LENGTH) {
+            return "Password must be at least 8 characters."
+        }
+        if (raw.length > MAX_PASSWORD_LENGTH) {
+            return "Password must be 128 characters or fewer."
+        }
+        return null
+    }
+}
+
+/**
+ * Static, privacy-safe copy for account auth and guest DM access denial.
+ * Never echoes passwords, passphrases, invite codes, bearer tokens, peer IDs, or message bodies.
+ */
+object AccountAuthCopy {
+    const val DIRECT_MESSAGES_REQUIRE_ACCOUNT = "Direct messages require a signed-in account."
+    const val DIRECT_MESSAGE_FAILURE_REASON_SIGN_IN_REQUIRED = "Sign in required"
+}
+
+/**
+ * Maps `POST /api/v1/auth/session` and auth endpoint errors to static, secret-free messages.
+ */
+object AccountAuthErrorMapper {
+    fun userMessage(error: Throwable): String {
+        val httpError = error as? MumboApiException.HttpError
+            ?: return "Unable to reach the server. Please check your connection and try again."
+        return when (httpError.code.trim().lowercase(java.util.Locale.US)) {
+            "invalid_credentials" -> "Invalid username or password."
+            "username_taken" -> "That username is already taken."
+            "invalid_invite" -> "The invite code is invalid."
+            "invite_required" -> "An invite code is required for this server."
+            "invite_expired" -> "This invite code has expired."
+            "invite_revoked" -> "This invite code has been revoked."
+            "invite_exhausted" -> "This invite code has reached its usage limit."
+            "local_accounts_disabled" -> "Local accounts are disabled on this server."
+            "passphrase_required" -> "A server passphrase is required."
+            "invalid_passphrase" -> "The server passphrase is incorrect."
+            "invalid_request", "invalid_input" -> "Please check your details and try again."
+            "rate_limited" -> "Too many attempts. Please wait and try again."
+            "auth_unavailable" -> "Authentication is temporarily unavailable on this server."
+            "federation_not_implemented" -> "External sign-in is not supported on this server."
+            "refresh_token_reused", "session_revoked", "refresh_token_expired",
+            "invalid_refresh_token", "unauthorized",
+            -> "Your session has expired. Please sign in again."
+            else -> "Authentication failed (HTTP ${httpError.statusCode})."
+        }
+    }
+}
+
+@Serializable
+data class AuthUser(
+    @SerialName("user_id")
+    val userId: String,
+    @SerialName("display_name")
+    val displayName: String,
+    val username: String = "",
+    val provider: String = "guest",
+    @SerialName("created_at")
+    val createdAt: String = "",
+    @SerialName("updated_at")
+    val updatedAt: String = "",
+    @SerialName("last_seen_at")
+    val lastSeenAt: String = "",
+)
+
+@Serializable
+data class AuthSessionRequest(
+    val mode: String? = null,
+    @SerialName("display_name")
+    val displayName: String? = null,
+    val passphrase: String? = null,
+    @SerialName("invite_code")
+    val inviteCode: String? = null,
+    val username: String? = null,
+    val password: String? = null,
+) {
+    override fun toString(): String =
+        "AuthSessionRequest(mode=$mode, displayName=$displayName, username=$username, " +
+            "passphrase=${if (passphrase.isNullOrEmpty()) "null" else "<redacted>"}, " +
+            "inviteCode=${if (inviteCode.isNullOrEmpty()) "null" else "<redacted>"}, " +
+            "password=${if (password.isNullOrEmpty()) "null" else "<redacted>"})"
+}
+
+@Serializable
+data class AuthSessionResponse(
+    val user: AuthUser,
+    @SerialName("access_token")
+    val accessToken: String,
+    @SerialName("access_expires_at")
+    val accessExpiresAt: String,
+    @SerialName("refresh_token")
+    val refreshToken: String,
+    @SerialName("refresh_expires_at")
+    val refreshExpiresAt: String,
+    @SerialName("family_id")
+    val familyId: String,
+    @SerialName("auth_method")
+    val authMethod: String,
+) {
+    override fun toString(): String =
+        "AuthSessionResponse(userId=${user.userId}, provider=${user.provider}, " +
+            "authMethod=$authMethod, familyId=$familyId, accessExpiresAt=$accessExpiresAt, " +
+            "refreshExpiresAt=$refreshExpiresAt, accessToken=<redacted>, refreshToken=<redacted>)"
+}
+
+@Serializable
+data class AuthRefreshRequest(
+    @SerialName("refresh_token")
+    val refreshToken: String,
+) {
+    override fun toString(): String =
+        "AuthRefreshRequest(refreshToken=<redacted>)"
+}
+
+@Serializable
+data class AuthLogoutRequest(
+    @SerialName("refresh_token")
+    val refreshToken: String? = null,
+) {
+    override fun toString(): String =
+        "AuthLogoutRequest(refreshToken=${if (refreshToken.isNullOrEmpty()) "null" else "<redacted>"})"
+}
+
+@Serializable
+data class AuthMeResponse(
+    val user: AuthUser,
+    @SerialName("family_id")
+    val familyId: String,
+    @SerialName("access_expires_at")
+    val accessExpiresAt: String,
+    @SerialName("auth_method")
+    val authMethod: String,
 )
 
 @Serializable
@@ -1095,6 +1323,20 @@ data class MessageMutationResponse(
     val deduplicated: Boolean = false,
 )
 
+/** Public profile returned by `GET /api/v1/users/{id}/profile`. */
+@Serializable
+data class UserProfile(
+    @SerialName("user_id")
+    val userId: String,
+    @SerialName("display_name")
+    val displayName: String? = null,
+    val bio: String,
+    @SerialName("has_avatar")
+    val hasAvatar: Boolean,
+    @SerialName("avatar_etag")
+    val avatarEtag: String? = null,
+)
+
 @Serializable
 data class ReadCursorDto(
     val identity: String,
@@ -1334,7 +1576,98 @@ data class DirectMessageListResponse(
     override fun toString(): String = "DirectMessageListResponse(count=${messages.size}, hasMore=$hasMore, cursors=<redacted>)"
 }
 
+/**
+ * Resolves a human-readable display label that never leaks internal `usr_...` account IDs:
+ * 1. Trimmed [displayName] if non-empty and not starting with `"usr_"`;
+ * 2. Trimmed [username] (stripping leading `@`) if non-empty and not starting with `"usr_"`;
+ * 3. Trimmed [userId] strictly for Guests (or `"Guest"` when blank);
+ * 4. `"Member"` for non-guest accounts.
+ */
+fun preferredDisplayLabel(
+    displayName: String?,
+    username: String?,
+    userId: String?,
+    isGuest: Boolean,
+): String {
+    val cleanDisplay = displayName?.trim().orEmpty()
+    if (cleanDisplay.isNotEmpty() && !cleanDisplay.startsWith("usr_")) {
+        return cleanDisplay
+    }
+    val cleanUsername = normalizeHandleComponent(username)
+    if (cleanUsername != null) {
+        return cleanUsername
+    }
+    val cleanUserId = userId?.trim().orEmpty()
+    return if (isGuest) {
+        cleanUserId.ifEmpty { "Guest" }
+    } else {
+        "Member"
+    }
+}
+
+/**
+ * Resolves a human-readable handle (without leading `@`), returning `null` instead of
+ * exposing an internal `usr_...` identifier.
+ */
+fun preferredDisplayHandle(
+    username: String?,
+    userId: String?,
+): String? {
+    normalizeHandleComponent(username)?.let { return it }
+    val cleanUserId = userId?.trim().orEmpty()
+    if (cleanUserId.isEmpty() || cleanUserId.startsWith("usr_")) {
+        return null
+    }
+    return cleanUserId
+}
+
+private fun normalizeHandleComponent(raw: String?): String? {
+    var trimmed = raw?.trim().orEmpty()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("@")) {
+        trimmed = trimmed.drop(1).trim()
+    }
+    if (trimmed.isEmpty() || trimmed.startsWith("usr_")) return null
+    return trimmed
+}
+
+private val STRICT_ISO_UTC_REGEX = Regex(
+    "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:?\\d{2})$",
+)
+
+/**
+ * Parses an ISO-8601 timestamp into UTC epoch milliseconds without `java.time` (`minSdk = 24`).
+ * Returns `null` when missing, malformed, or unparseable so callers proactively refresh.
+ */
+fun parseIsoUtcMillis(raw: String?): Long? {
+    val cleaned = raw?.trim().orEmpty()
+    if (cleaned.isEmpty() || !STRICT_ISO_UTC_REGEX.matches(cleaned)) return null
+    return runCatching {
+        val normalized = cleaned
+            .replace(Regex("\\.\\d+(?=Z|[+-]\\d{2}:?\\d{2}$)"), "")
+            .replace(Regex("([+-]\\d{2}):(\\d{2})$"), "$1$2")
+        val pattern = if (normalized.endsWith("Z")) {
+            "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        } else {
+            "yyyy-MM-dd'T'HH:mm:ssZ"
+        }
+        SimpleDateFormat(pattern, Locale.US).apply {
+            isLenient = false
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.parse(normalized)?.time
+    }.getOrNull()
+}
+
 // Client-side bookmark model for saved Mumbo servers.
+
+@Serializable
+enum class BookmarkAuthMode(val wireValue: String, val displayTitle: String) {
+    @SerialName("guest")
+    GUEST("guest", "Guest"),
+
+    @SerialName("account")
+    ACCOUNT("account", "Account"),
+}
 
 @Serializable
 data class ServerBookmark(
@@ -1343,8 +1676,103 @@ data class ServerBookmark(
     val baseUrl: String,
     val identity: String,
     val displayName: String,
+    val authMode: BookmarkAuthMode = BookmarkAuthMode.GUEST,
+    val savedUsername: String? = null,
+    val rememberPassword: Boolean = false,
 ) {
+    val effectiveRememberPassword: Boolean
+        get() = authMode == BookmarkAuthMode.ACCOUNT && rememberPassword
+
+    val normalizedSavedUsername: String?
+        get() = savedUsername?.let(AccountAuthValidation::normalizedUsername)?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Returns a copy strictly free of passwords/tokens and with [rememberPassword] forced to `false`
+     * for safe bookmark JSON export and sharing.
+     */
+    fun sanitizedForExport(): ServerBookmark = copy(
+        savedUsername = savedUsername?.trim()?.takeIf { it.isNotEmpty() },
+        rememberPassword = false,
+    )
+
+    /**
+     * Ensures non-account bookmarks never carry remembered-password flags or stray usernames.
+     */
+    fun sanitizedForStorage(): ServerBookmark = if (authMode == BookmarkAuthMode.ACCOUNT) {
+        copy(
+            savedUsername = savedUsername?.let(AccountAuthValidation::normalizedUsername)?.takeIf { it.isNotEmpty() },
+            rememberPassword = rememberPassword && !savedUsername.isNullOrBlank(),
+        )
+    } else {
+        copy(
+            savedUsername = null,
+            rememberPassword = false,
+        )
+    }
+
     companion object {
+        private val FORBIDDEN_SECRET_KEYS = setOf(
+            "password",
+            "accountpassword",
+            "account_password",
+            "passphrase",
+            "serverpassphrase",
+            "server_passphrase",
+            "accesstoken",
+            "access_token",
+            "refreshtoken",
+            "refresh_token",
+            "token",
+            "secret",
+            "invitecode",
+            "invite_code",
+        )
+
+        /**
+         * Exports bookmarks as JSON with zero secrets and `rememberPassword = false` on every row.
+         */
+        fun exportBookmarksJson(
+            bookmarks: List<ServerBookmark>,
+            json: Json = MumboApiClient.defaultJson(),
+        ): String {
+            val sanitized = bookmarks.map { it.sanitizedForExport() }
+            return json.encodeToString(sanitized)
+        }
+
+        /**
+         * Imports bookmarks from JSON, rejecting any payload containing forbidden secret keys
+         * and forcing `rememberPassword = false` so imported bookmarks never assume local Keystore consent.
+         */
+        fun importBookmarksJson(
+            rawJson: String,
+            json: Json = MumboApiClient.defaultJson(),
+        ): List<ServerBookmark> {
+            val element = json.parseToJsonElement(rawJson)
+            require(element is JsonArray) { "Bookmark import JSON must be an array." }
+            rejectForbiddenSecretFields(element)
+            val decoded = json.decodeFromJsonElement(
+                kotlinx.serialization.builtins.ListSerializer(serializer()),
+                element,
+            )
+            return decoded.map { it.sanitizedForStorage().copy(rememberPassword = false) }
+        }
+
+        private fun rejectForbiddenSecretFields(element: JsonElement) {
+            when (element) {
+                is JsonObject -> {
+                    for ((key, value) in element) {
+                        val normalizedKey = key.trim().lowercase(Locale.ROOT)
+                        if (normalizedKey in FORBIDDEN_SECRET_KEYS) {
+                            throw IllegalArgumentException("Bookmark import contains forbidden secret field '$key'.")
+                        }
+                        rejectForbiddenSecretFields(value)
+                    }
+                }
+                is JsonArray -> element.forEach(::rejectForbiddenSecretFields)
+                else -> Unit
+            }
+        }
+
         /**
          * Default bookmark targeting a local `mumbo-server` instance from the Android emulator
          * (`10.0.2.2` maps to host loopback `127.0.0.1`). For physical devices using

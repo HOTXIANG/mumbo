@@ -534,5 +534,146 @@ final class MacReferenceScreenshotHarnessTests: XCTestCase {
         XCTAssertEqual(nonNilDeadlineCount, 2)
         XCTAssertEqual(updateWindowsCount, 2)
     }
+
+    // 10. Pre/post focus gate decisions enforce active+key+valid windowNumber and single bounded retry.
+    func testFocusGatePreAndPostCaptureDecisions() {
+        XCTAssertEqual(
+            MacReferenceFocusGate.evaluatePreCapture(appIsActive: true, windowIsKey: true, windowNumber: 12, hasRetried: false),
+            .pass
+        )
+        XCTAssertEqual(
+            MacReferenceFocusGate.evaluatePreCapture(appIsActive: false, windowIsKey: true, windowNumber: 12, hasRetried: false),
+            .retryOnce
+        )
+        if case .fail = MacReferenceFocusGate.evaluatePreCapture(appIsActive: false, windowIsKey: true, windowNumber: 12, hasRetried: true) {
+            // expected
+        } else {
+            XCTFail("Expected pre-capture gate to fail after retry when appIsActive is false.")
+        }
+        if case .fail = MacReferenceFocusGate.evaluatePreCapture(appIsActive: true, windowIsKey: false, windowNumber: 12, hasRetried: true) {
+            // expected
+        } else {
+            XCTFail("Expected pre-capture gate to fail after retry when windowIsKey is false.")
+        }
+        if case .fail = MacReferenceFocusGate.evaluatePreCapture(appIsActive: true, windowIsKey: true, windowNumber: 0, hasRetried: false) {
+            // expected
+        } else {
+            XCTFail("Expected pre-capture gate to fail immediately for invalid windowNumber.")
+        }
+
+        XCTAssertEqual(
+            MacReferenceFocusGate.evaluatePostCapture(appIsActive: true, windowIsKey: true, windowNumber: 12),
+            .pass
+        )
+        if case .fail = MacReferenceFocusGate.evaluatePostCapture(appIsActive: true, windowIsKey: false, windowNumber: 12) {
+            // expected
+        } else {
+            XCTFail("Expected post-capture gate to fail when windowIsKey drops during capture.")
+        }
+        if case .fail = MacReferenceFocusGate.evaluatePostCapture(appIsActive: false, windowIsKey: true, windowNumber: 12) {
+            // expected
+        } else {
+            XCTFail("Expected post-capture gate to fail when appIsActive drops during capture.")
+        }
+    }
+
+    // 11. Post-settle focus drop retries once; post-capture focus drop deletes written PNG and throws.
+    func testHarnessReacquiresFocusAfterSettleAndDeletesPNGOnPostCaptureDrop() throws {
+        let tempDir = try makeTempDir()
+
+        // 11a. Drops focus during settle, regains on bounded retry -> succeeds.
+        let retryURL = tempDir.appendingPathComponent("retried.png")
+        let retryProbe = MockFocusProbe(
+            windowNumber: 201,
+            focusSequence: [
+                (true, true),   // initial focus check passes
+                (false, false), // dropped during settle iteration 1
+                (true, true)    // regained on bounded retry
+            ]
+        )
+        let retryBackend = MockCaptureBackend()
+        let retryHarness = MacReferenceScreenshotHarness(
+            focusProbeFactory: { _ in retryProbe },
+            captureBackend: retryBackend
+        )
+        try retryHarness.capture(
+            Text("Retry"),
+            to: retryURL,
+            options: MacReferenceCaptureOptions(
+                size: NSSize(width: 160, height: 100),
+                scheme: .light,
+                focusTimeoutSeconds: 0.15,
+                pollIntervalSeconds: 0.05,
+                settleIterations: 1
+            )
+        )
+        XCTAssertEqual(retryBackend.callCount, 1)
+        XCTAssertEqual(
+            retryProbe.events.filter { $0 == "activateIgnoringOtherApps" }.count,
+            2
+        )
+
+        // 11b. Loses focus during capture -> deletes PNG and throws.
+        let postDropURL = tempDir.appendingPathComponent("post-drop.png")
+        let postDropProbe = MockFocusProbe(windowNumber: 202, focusSequence: [(true, true)])
+        let postDropBackend = MockCaptureBackend()
+        postDropBackend.handler = { _, url, _ in
+            try Data(repeating: 0x1, count: 4096).write(to: url)
+            postDropProbe.focusSequence = [(false, false)]
+            postDropProbe.currentIndex = 0
+        }
+        let postDropHarness = MacReferenceScreenshotHarness(
+            focusProbeFactory: { _ in postDropProbe },
+            captureBackend: postDropBackend
+        )
+        XCTAssertThrowsError(
+            try postDropHarness.capture(
+                Text("PostDrop"),
+                to: postDropURL,
+                options: MacReferenceCaptureOptions(
+                    size: NSSize(width: 160, height: 100),
+                    scheme: .dark,
+                    settleIterations: 0
+                )
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? MacReferenceCaptureError,
+                .windowFailedToGainFocus(
+                    windowNumber: 202,
+                    appIsActive: false,
+                    windowIsKey: false,
+                    timeoutSeconds: 2.0
+                )
+            )
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: postDropURL.path))
+    }
+
+    // 12. Watchdog fires exactly once after timeout with diagnostics, and never after cancel().
+    func testWatchdogTimeoutHelperLifecycle() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let watchdog = MacReferenceCaptureWatchdog(timeoutSeconds: 30.0, startedAt: start)
+        watchdog.update(didStartCapture: false, appIsActive: true, visibleWindows: ["Mumbo#42"])
+
+        XCTAssertNil(watchdog.consumeFireIfExpired(now: start.addingTimeInterval(29.9)))
+
+        let fired = watchdog.consumeFireIfExpired(now: start.addingTimeInterval(30.5))
+        XCTAssertEqual(
+            fired,
+            MacReferenceWatchdogDiagnostics(
+                timeoutSeconds: 30.0,
+                elapsedSeconds: 30.5,
+                didStartCapture: false,
+                appIsActive: true,
+                visibleWindows: ["Mumbo#42"]
+            )
+        )
+        XCTAssertNil(watchdog.consumeFireIfExpired(now: start.addingTimeInterval(60.0)))
+
+        let cancelled = MacReferenceCaptureWatchdog(timeoutSeconds: 10.0, startedAt: start)
+        cancelled.cancel()
+        XCTAssertNil(cancelled.consumeFireIfExpired(now: start.addingTimeInterval(99.0)))
+    }
 }
 #endif

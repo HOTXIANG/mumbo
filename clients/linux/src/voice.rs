@@ -14,12 +14,57 @@ pub use mumbo_voice::channel_switch::{
     ChannelSwitchTransitionSnapshot,
 };
 pub use mumbo_voice::{
-    clamp_loopback_gain, resolve_local_speaking, LiveVideoTrackOrigin, LiveVideoTrackSource,
-    LocalMicPreviewController, LocalSpeakingInputs, LoopbackMode, LoopbackState, LoopbackTelemetry,
-    ScreenAudioTrackSource, ScreenSharePreset, ServerLoopbackParams, LOOPBACK_DEFAULT_GAIN,
+    clamp_loopback_gain, linux_audio_role_env_vars, resolve_active_aec_mode,
+    resolve_local_speaking, ActiveAecMode, AudioRole, AudioRoleStatus, LiveVideoTrackOrigin,
+    LiveVideoTrackSource, LocalMicPreviewController, LocalSpeakingInputs, LoopbackMode,
+    LoopbackState, LoopbackTelemetry, ScreenAudioTrackSource, ScreenSharePreset,
+    ServerLoopbackParams, StreamRoomJoinParams, StreamRoomStatusSnapshot, LOOPBACK_DEFAULT_GAIN,
     MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
 use serde::{Deserialize, Serialize};
+
+/// Computes the Linux PulseAudio / PipeWire environment variable pairs from
+/// [`linux_audio_role_env_vars`] that are currently unset according to `is_set`.
+///
+/// Never overrides explicit user-supplied values (including `phone` or custom
+/// `PIPEWIRE_PROPS` strings).
+pub fn missing_linux_audio_role_env_vars<F>(
+    role: AudioRole,
+    mut is_set: F,
+) -> Vec<(&'static str, &'static str)>
+where
+    F: FnMut(&str) -> bool,
+{
+    linux_audio_role_env_vars(role)
+        .iter()
+        .copied()
+        .filter(|(key, _)| !is_set(key))
+        .collect()
+}
+
+/// Applies non-`phone` PulseAudio / PipeWire role environment variables at most
+/// once per process on Linux before the first `PlatformAudio::new()` call,
+/// strictly preserving explicit user environment overrides.
+///
+/// No-op on non-Linux platforms.
+pub fn ensure_linux_pre_adm_audio_role_env_once(role: AudioRole) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Once;
+        static APPLIED: Once = Once::new();
+        APPLIED.call_once(|| {
+            let missing =
+                missing_linux_audio_role_env_vars(role, |key| std::env::var_os(key).is_some());
+            for (key, value) in missing {
+                std::env::set_var(key, value);
+            }
+        });
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = role;
+    }
+}
 
 /// Metadata returned when polling an RGBA8888 video frame (`[R, G, B, A]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,6 +649,30 @@ pub trait VoiceTransport: Send {
         Ok(())
     }
 
+    /// Returns the configured desktop audio session role.
+    fn audio_role(&self) -> AudioRole {
+        AudioRole::NonDuckingMedia
+    }
+
+    /// Updates the desktop audio session role.
+    fn set_audio_role(&mut self, _role: AudioRole) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Returns a strictly redacted [`AudioRoleStatus`] snapshot.
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        let audio_role = self.audio_role();
+        AudioRoleStatus {
+            audio_role,
+            applied_mechanism: if audio_role == AudioRole::SystemCallMode {
+                "system_call_mode".to_string()
+            } else {
+                "uninitialized".to_string()
+            },
+            ..AudioRoleStatus::default()
+        }
+    }
+
     /// Prepares non-capturing audio preferences/quality state ahead of channel
     /// media connect (never opens microphone or capture hardware while idle).
     /// Returns elapsed duration in milliseconds.
@@ -685,6 +754,44 @@ pub trait VoiceTransport: Send {
     ) -> Result<(), VoiceError> {
         Ok(())
     }
+
+    /// Passes optional split-node routing metadata for the upcoming
+    /// [`connect`](Self::connect) or [`switch_channel_warm`](Self::switch_channel_warm)
+    /// call without altering `mumbo_core::JoinTokenResponse`.
+    fn set_join_node_routing(&mut self, _routing: &crate::api::JoinTokenNodeRouting) {}
+
+    /// Connects an independent secondary Live-Stream room on a split media node.
+    ///
+    /// Implementations must never start microphone capture on the secondary
+    /// stream room, must keep the primary voice session alive on failure, and
+    /// must scrub `params.token` on every exit path.
+    fn connect_stream_room(&mut self, mut params: StreamRoomJoinParams) -> Result<(), VoiceError> {
+        mumbo_voice::zeroize_string(&mut params.token);
+        Err(VoiceError::Transport(
+            "secondary stream room is not supported by this transport".to_string(),
+        ))
+    }
+
+    /// Disconnects the secondary Live-Stream room without disturbing primary voice.
+    fn disconnect_stream_room(&mut self) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Returns a strictly redacted status snapshot for the secondary Live-Stream room.
+    fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
+        StreamRoomStatusSnapshot::default()
+    }
+
+    /// Returns `true` when an independent secondary split Live-Stream room is connected.
+    fn is_stream_room_split(&self) -> bool {
+        let status = self.stream_room_status();
+        status.stream_split && matches!(status.state, mumbo_voice::VoiceConnectionState::Connected)
+    }
+
+    /// Returns the active secondary stream node region label, if available.
+    fn active_stream_node_region(&self) -> Option<String> {
+        self.stream_room_status().stream_node_region
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -704,6 +811,9 @@ pub struct MockVoiceTransport {
     target_bitrate_bps: Option<u64>,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    audio_role: AudioRole,
+    mock_audio_role_status: Option<AudioRoleStatus>,
+    mock_hardware_aec_available: bool,
     participants: Vec<ParticipantState>,
     loopback: mumbo_voice::LoopbackController,
     mic_preview: LocalMicPreviewController,
@@ -712,12 +822,21 @@ pub struct MockVoiceTransport {
     switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator,
     video_stage: mumbo_voice::VideoStageController,
     allow_screen_share: bool,
+    stream_room_status: StreamRoomStatusSnapshot,
+    active_stream_url: Option<String>,
+    pending_node_routing: Option<crate::api::JoinTokenNodeRouting>,
+    mock_stream_room_role: Option<String>,
+    mock_stream_room_fail_next: Option<String>,
+    stream_room_connect_count: u64,
+    stream_room_disconnect_count: u64,
+    stream_room_mic_capture_count: u64,
     warm_switch_count: u64,
     disconnect_count: u64,
     last_prep_ms: Option<u64>,
     last_media_connect_ms: Option<u64>,
     prep_call_count: u64,
     audio_quality_call_count: u64,
+    audio_role_call_count: u64,
 }
 
 impl Default for MockVoiceTransport {
@@ -737,6 +856,9 @@ impl Default for MockVoiceTransport {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
+            mock_audio_role_status: None,
+            mock_hardware_aec_available: false,
             participants: Vec::new(),
             loopback: mumbo_voice::LoopbackController::default(),
             mic_preview: LocalMicPreviewController::default(),
@@ -745,12 +867,21 @@ impl Default for MockVoiceTransport {
             switch_coordinator: mumbo_voice::channel_switch::ChannelSwitchCoordinator::new(),
             video_stage: mumbo_voice::VideoStageController::new(),
             allow_screen_share: false,
+            stream_room_status: StreamRoomStatusSnapshot::default(),
+            active_stream_url: None,
+            pending_node_routing: None,
+            mock_stream_room_role: None,
+            mock_stream_room_fail_next: None,
+            stream_room_connect_count: 0,
+            stream_room_disconnect_count: 0,
+            stream_room_mic_capture_count: 0,
             warm_switch_count: 0,
             disconnect_count: 0,
             last_prep_ms: None,
             last_media_connect_ms: None,
             prep_call_count: 0,
             audio_quality_call_count: 0,
+            audio_role_call_count: 0,
         }
     }
 }
@@ -769,6 +900,21 @@ impl MockVoiceTransport {
     /// Returns the number of `set_audio_quality` calls observed by this mock.
     pub fn audio_quality_call_count(&self) -> u64 {
         self.audio_quality_call_count
+    }
+
+    /// Returns the number of `set_audio_role` calls observed by this mock.
+    pub fn audio_role_call_count(&self) -> u64 {
+        self.audio_role_call_count
+    }
+
+    /// Overrides the [`AudioRoleStatus`] returned by this mock for offline UI/state tests.
+    pub fn set_mock_audio_role_status(&mut self, status: Option<AudioRoleStatus>) {
+        self.mock_audio_role_status = status;
+    }
+
+    /// Configures whether the mock backend reports hardware AEC support while connected.
+    pub fn set_mock_hardware_aec_available(&mut self, available: bool) {
+        self.mock_hardware_aec_available = available;
     }
 
     /// Seeds a remote video track into the offline mock video stage controller.
@@ -849,6 +995,48 @@ impl MockVoiceTransport {
     /// Returns the number of explicit full disconnects executed.
     pub fn disconnect_count(&self) -> u64 {
         self.disconnect_count
+    }
+
+    /// Returns the active primary voice server URL (for origin-check tests).
+    pub fn active_voice_url(&self) -> Option<&str> {
+        self.active_url.as_deref()
+    }
+
+    /// Returns the active secondary stream room URL (for split-node tests).
+    pub fn active_stream_url(&self) -> Option<&str> {
+        self.active_stream_url.as_deref()
+    }
+
+    /// Returns the active secondary stream room name, if connected.
+    pub fn active_stream_room_name(&self) -> Option<&str> {
+        self.stream_room_status.room_name.as_deref()
+    }
+
+    /// Returns the last role (`"viewer"` / `"broadcaster"`) connected on the stream room.
+    pub fn mock_stream_room_role(&self) -> Option<&str> {
+        self.mock_stream_room_role.as_deref()
+    }
+
+    /// Returns how many times the secondary stream room connected.
+    pub fn stream_room_connect_count(&self) -> u64 {
+        self.stream_room_connect_count
+    }
+
+    /// Returns how many times the secondary stream room was torn down.
+    pub fn stream_room_disconnect_count(&self) -> u64 {
+        self.stream_room_disconnect_count
+    }
+
+    /// Returns how many times microphone capture started on the secondary stream room
+    /// (invariant: always `0`).
+    pub fn stream_room_mic_capture_count(&self) -> u64 {
+        self.stream_room_mic_capture_count
+    }
+
+    /// Forces the next [`VoiceTransport::connect_stream_room`] call to fail with
+    /// `reason` without tearing down the primary voice room.
+    pub fn set_fail_next_stream_room_connect(&mut self, reason: Option<String>) {
+        self.mock_stream_room_fail_next = reason;
     }
 
     /// Injects a normalized local mic preview level for unit tests.
@@ -951,8 +1139,13 @@ impl VoiceTransport for MockVoiceTransport {
         self.mic_preview.force_stop();
         self.loopback.stop();
         let room_changed = self.active_room_name.as_deref() != Some(token.room_name.as_str());
-        if room_changed {
+        let origin_changed = self
+            .active_url
+            .as_deref()
+            .is_some_and(|cur| !is_same_server_origin(cur, &token.url));
+        if room_changed || origin_changed {
             self.video_stage.reset_session();
+            let _ = self.disconnect_stream_room();
         }
         self.allow_screen_share = token.allow_screen_share;
         self.connection_state = VoiceConnectionState::Connected {
@@ -984,6 +1177,8 @@ impl VoiceTransport for MockVoiceTransport {
 
     fn disconnect(&mut self) -> Result<(), VoiceError> {
         self.disconnect_count = self.disconnect_count.saturating_add(1);
+        let _ = self.disconnect_stream_room();
+        self.pending_node_routing = None;
         self.loopback.stop();
         self.video_stage.reset_session();
         self.allow_screen_share = false;
@@ -1041,7 +1236,7 @@ impl VoiceTransport for MockVoiceTransport {
         if !self.switch_coordinator.advance(
             generation,
             ChannelSwitchPhase::ConnectingMedia,
-            0.55,
+            crate::state::SWITCH_PROGRESS_CONNECTING,
             same_server,
         ) {
             return Ok(false);
@@ -1053,6 +1248,7 @@ impl VoiceTransport for MockVoiceTransport {
                 VoiceConnectionState::Connected { .. }
             )
         {
+            let _ = self.disconnect_stream_room();
             self.disconnect_count = self.disconnect_count.saturating_add(1);
         }
 
@@ -1061,7 +1257,7 @@ impl VoiceTransport for MockVoiceTransport {
         self.switch_coordinator.advance(
             generation,
             ChannelSwitchPhase::Finalizing,
-            0.90,
+            crate::state::SWITCH_PROGRESS_FINALIZING,
             same_server,
         );
         self.switch_coordinator.complete(generation, same_server);
@@ -1212,6 +1408,50 @@ impl VoiceTransport for MockVoiceTransport {
         Ok(())
     }
 
+    fn audio_role(&self) -> AudioRole {
+        self.audio_role
+    }
+
+    fn set_audio_role(&mut self, role: AudioRole) -> Result<(), VoiceError> {
+        self.audio_role_call_count = self.audio_role_call_count.saturating_add(1);
+        self.audio_role = role;
+        if let Some(ref mut status) = self.mock_audio_role_status {
+            status.audio_role = role;
+        }
+        Ok(())
+    }
+
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        if let Some(status) = &self.mock_audio_role_status {
+            return status.clone();
+        }
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        let effective_echo_cancellation = !self.hi_res_audio;
+        let active_aec_mode = if connected {
+            resolve_active_aec_mode(
+                effective_echo_cancellation,
+                self.mock_hardware_aec_available,
+            )
+        } else {
+            ActiveAecMode::None
+        };
+        AudioRoleStatus {
+            audio_role: self.audio_role,
+            applied_mechanism: if self.audio_role == AudioRole::SystemCallMode {
+                "system_call_mode".to_string()
+            } else {
+                "mock".to_string()
+            },
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode,
+            effective_echo_cancellation,
+        }
+    }
+
     fn prepare_audio_for_join(
         &mut self,
         target_bitrate_bps: Option<u64>,
@@ -1317,6 +1557,90 @@ impl VoiceTransport for MockVoiceTransport {
         self.gate_open = Some(gate_open);
         self.update_local_participant();
     }
+
+    fn set_join_node_routing(&mut self, routing: &crate::api::JoinTokenNodeRouting) {
+        self.pending_node_routing = Some(routing.clone().normalized());
+    }
+
+    fn connect_stream_room(&mut self, mut params: StreamRoomJoinParams) -> Result<(), VoiceError> {
+        let mut token = std::mem::take(&mut params.token);
+        let token_empty = token.trim().is_empty();
+        // Scrub the token before returning on every exit path.
+        mumbo_voice::zeroize_string(&mut token);
+        mumbo_voice::zeroize_string(&mut params.token);
+
+        if params.url.trim().is_empty() || token_empty || params.room_name.trim().is_empty() {
+            let reason = "stream room url, token, and room_name must be non-empty".to_string();
+            self.stream_room_status = StreamRoomStatusSnapshot {
+                state: mumbo_voice::VoiceConnectionState::Failed {
+                    reason: reason.clone(),
+                },
+                stream_split: true,
+                stream_node_id: params.stream_node_id,
+                stream_node_region: params.stream_node_region,
+                room_name: (!params.room_name.trim().is_empty()).then_some(params.room_name),
+                last_error: Some(reason.clone()),
+            };
+            return Err(VoiceError::InvalidToken(reason));
+        }
+
+        if let Some(raw_err) = self.mock_stream_room_fail_next.take() {
+            let sanitized = sanitize_switch_error(&raw_err);
+            self.stream_room_status = StreamRoomStatusSnapshot {
+                state: mumbo_voice::VoiceConnectionState::Failed {
+                    reason: sanitized.clone(),
+                },
+                stream_split: true,
+                stream_node_id: params.stream_node_id,
+                stream_node_region: params.stream_node_region,
+                room_name: Some(params.room_name),
+                last_error: Some(sanitized.clone()),
+            };
+            return Err(VoiceError::Transport(sanitized));
+        }
+
+        if self.active_stream_url.is_some()
+            || !matches!(
+                self.stream_room_status.state,
+                mumbo_voice::VoiceConnectionState::Disconnected
+            )
+        {
+            self.stream_room_disconnect_count = self.stream_room_disconnect_count.saturating_add(1);
+        }
+
+        // Secondary stream room never starts microphone capture.
+        self.active_stream_url = Some(params.url);
+        self.mock_stream_room_role = params.role;
+        self.stream_room_connect_count = self.stream_room_connect_count.saturating_add(1);
+        self.stream_room_status = StreamRoomStatusSnapshot {
+            state: mumbo_voice::VoiceConnectionState::Connected,
+            stream_split: true,
+            stream_node_id: params.stream_node_id,
+            stream_node_region: params.stream_node_region,
+            room_name: Some(params.room_name),
+            last_error: None,
+        };
+        Ok(())
+    }
+
+    fn disconnect_stream_room(&mut self) -> Result<(), VoiceError> {
+        let was_active = self.active_stream_url.is_some()
+            || !matches!(
+                self.stream_room_status.state,
+                mumbo_voice::VoiceConnectionState::Disconnected
+            );
+        if was_active {
+            self.stream_room_disconnect_count = self.stream_room_disconnect_count.saturating_add(1);
+        }
+        self.active_stream_url = None;
+        self.mock_stream_room_role = None;
+        self.stream_room_status = StreamRoomStatusSnapshot::default();
+        Ok(())
+    }
+
+    fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
+        self.stream_room_status.clone()
+    }
 }
 
 /// Name of the active compile-time voice backend.
@@ -1374,8 +1698,10 @@ pub struct DesktopVoiceAdapter {
     target_bitrate_bps: Option<u64>,
     hi_res_audio: bool,
     auto_gain_control: bool,
+    audio_role: AudioRole,
     last_prep_ms: Option<u64>,
     last_media_connect_ms: Option<u64>,
+    pending_node_routing: Option<crate::api::JoinTokenNodeRouting>,
     participants: Vec<ParticipantState>,
 }
 
@@ -1391,6 +1717,7 @@ impl fmt::Debug for DesktopVoiceAdapter {
             .field("is_muted", &self.is_muted)
             .field("is_deafened", &self.is_deafened)
             .field("is_transmitting", &self.is_transmitting)
+            .field("audio_role", &self.audio_role)
             .field("participant_count", &self.participants.len())
             .finish()
     }
@@ -1422,8 +1749,10 @@ impl DesktopVoiceAdapter {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
             last_prep_ms: None,
             last_media_connect_ms: None,
+            pending_node_routing: None,
             participants: Vec::new(),
         }
     }
@@ -1447,8 +1776,10 @@ impl DesktopVoiceAdapter {
             target_bitrate_bps: Some(mumbo_voice::DEFAULT_VOICE_BITRATE_BPS),
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
             last_prep_ms: None,
             last_media_connect_ms: None,
+            pending_node_routing: None,
             participants: Vec::new(),
         }
     }
@@ -1568,6 +1899,7 @@ impl DesktopVoiceAdapter {
         } else {
             token.display_name.clone()
         };
+        let routing = self.pending_node_routing.as_ref();
         let params = mumbo_voice::VoiceJoinParams {
             url: token.url.clone(),
             token: token.token.clone(),
@@ -1575,6 +1907,12 @@ impl DesktopVoiceAdapter {
             room_name: token.room_name.clone(),
             identity: token.identity.clone(),
             display_name,
+            voice_node_id: routing.and_then(|r| r.voice_node_id.clone()),
+            voice_node_region: routing.and_then(|r| r.voice_node_region.clone()),
+            stream_node_id: routing.and_then(|r| r.stream_node_id.clone()),
+            stream_node_region: routing.and_then(|r| r.stream_node_region.clone()),
+            stream_split: routing.is_some_and(|r| r.stream_split),
+            live_room_name: routing.and_then(|r| r.live_room_name.clone()),
         };
         let (audio_profile, audio_preset) = join_audio_policy(token);
         let options = mumbo_voice::VoiceMediaOptions {
@@ -1589,6 +1927,7 @@ impl DesktopVoiceAdapter {
             allow_video: token.allow_video,
             target_bitrate_bps: self.target_bitrate_bps,
             hi_res_audio: self.hi_res_audio,
+            audio_role: self.audio_role,
             ..mumbo_voice::VoiceMediaOptions::default()
         };
         (params, options)
@@ -1645,12 +1984,13 @@ impl VoiceTransport for DesktopVoiceAdapter {
             return Ok(());
         }
 
-        // Cross-server or non-connected transition: full cold teardown with
-        // E2EE key zeroization before connecting the new room.
+        // Cross-server or non-connected transition: full cold teardown of both
+        // voice and secondary stream rooms with E2EE key zeroization before connecting.
         if !matches!(
             self.inner.state(),
             mumbo_voice::VoiceConnectionState::Disconnected
         ) {
+            let _ = self.inner.disconnect_stream_room();
             match self.inner.disconnect() {
                 Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
                 Err(err) => return Err(map_livekit_voice_error(err)),
@@ -1678,15 +2018,24 @@ impl VoiceTransport for DesktopVoiceAdapter {
 
         // Short-circuit while idle so we never allocate a Tokio runtime just
         // to receive `NotConnected`.
+        let stream_active = !matches!(
+            self.inner.stream_room_status().state,
+            mumbo_voice::VoiceConnectionState::Disconnected
+        );
         if !matches!(
             self.inner.state(),
             mumbo_voice::VoiceConnectionState::Disconnected
-        ) {
+        ) || stream_active
+        {
             match self.inner.disconnect() {
                 Ok(()) | Err(mumbo_voice::VoiceError::NotConnected) => {}
                 Err(err) => return Err(map_livekit_voice_error(err)),
             }
+            if stream_active {
+                let _ = self.inner.disconnect_stream_room();
+            }
         }
+        self.pending_node_routing = None;
         self.is_transmitting = false;
         self.sync_from_inner();
         Ok(())
@@ -1950,6 +2299,24 @@ impl VoiceTransport for DesktopVoiceAdapter {
             .map_err(|err| VoiceError::Transport(err.to_string()))
     }
 
+    fn audio_role(&self) -> AudioRole {
+        self.audio_role
+    }
+
+    fn set_audio_role(&mut self, role: AudioRole) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .set_audio_role(role)
+            .map_err(|err| VoiceError::Transport(err.to_string()))?;
+        self.audio_role = role;
+        Ok(())
+    }
+
+    fn audio_role_status(&self) -> AudioRoleStatus {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.audio_role_status()
+    }
+
     fn prepare_audio_for_join(
         &mut self,
         target_bitrate_bps: Option<u64>,
@@ -2015,6 +2382,29 @@ impl VoiceTransport for DesktopVoiceAdapter {
         self.inner
             .set_screen_share_enabled(enabled, cfg)
             .map_err(map_video_stage_error)
+    }
+
+    fn set_join_node_routing(&mut self, routing: &crate::api::JoinTokenNodeRouting) {
+        self.pending_node_routing = Some(routing.clone().normalized());
+    }
+
+    fn connect_stream_room(&mut self, params: StreamRoomJoinParams) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .connect_stream_room(params)
+            .map_err(map_livekit_voice_error)
+    }
+
+    fn disconnect_stream_room(&mut self) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .disconnect_stream_room()
+            .map_err(map_livekit_voice_error)
+    }
+
+    fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.stream_room_status()
     }
 }
 
@@ -2844,5 +3234,212 @@ mod tests {
             transport.local_input_monitor_dbfs(),
             mumbo_voice::METER_FLOOR_DBFS
         );
+    }
+
+    #[test]
+    fn audio_role_env_planner_never_overrides_explicit_user_env() {
+        let missing_all = missing_linux_audio_role_env_vars(AudioRole::NonDuckingMedia, |_| false);
+        assert_eq!(
+            missing_all,
+            vec![
+                ("PULSE_PROP_media.role", "game"),
+                ("PIPEWIRE_PROPS", "{ media.role = Game }"),
+            ]
+        );
+
+        let keep_pulse = missing_linux_audio_role_env_vars(AudioRole::NonDuckingMedia, |k| {
+            k == "PULSE_PROP_media.role"
+        });
+        assert_eq!(
+            keep_pulse,
+            vec![("PIPEWIRE_PROPS", "{ media.role = Game }")]
+        );
+
+        let keep_both = missing_linux_audio_role_env_vars(AudioRole::NonDuckingMedia, |_| true);
+        assert!(keep_both.is_empty());
+
+        let system_call = missing_linux_audio_role_env_vars(AudioRole::SystemCallMode, |_| false);
+        assert!(system_call.is_empty());
+    }
+
+    #[test]
+    fn mock_voice_transport_audio_role_status_and_hires_aec_bypass() {
+        let mut transport = MockVoiceTransport::new();
+        assert_eq!(transport.audio_role(), AudioRole::NonDuckingMedia);
+        assert_eq!(transport.audio_role_call_count(), 0);
+
+        let disconnected = transport.audio_role_status();
+        assert_eq!(disconnected.audio_role, AudioRole::NonDuckingMedia);
+        assert_eq!(disconnected.active_aec_mode, ActiveAecMode::None);
+        assert!(disconnected.effective_echo_cancellation);
+
+        transport.connect(&sample_token()).expect("connect");
+        let connected = transport.audio_role_status();
+        assert_eq!(connected.active_aec_mode, ActiveAecMode::SoftwareAec3);
+        assert!(connected.effective_echo_cancellation);
+
+        // Hi-Res Audio forces effective AEC off and ActiveAecMode::None.
+        transport
+            .set_audio_quality(Some(256_000), true, true)
+            .expect("hi-res on");
+        let hi_res = transport.audio_role_status();
+        assert_eq!(hi_res.active_aec_mode, ActiveAecMode::None);
+        assert!(!hi_res.effective_echo_cancellation);
+
+        transport
+            .set_audio_quality(Some(128_000), false, true)
+            .expect("hi-res off");
+        transport.set_mock_hardware_aec_available(true);
+        assert_eq!(
+            transport.audio_role_status().active_aec_mode,
+            ActiveAecMode::Hardware
+        );
+        transport.set_mock_hardware_aec_available(false);
+
+        transport
+            .set_audio_role(AudioRole::SystemCallMode)
+            .expect("switch to system call mode");
+        assert_eq!(transport.audio_role(), AudioRole::SystemCallMode);
+        assert_eq!(transport.audio_role_call_count(), 1);
+        assert_eq!(
+            transport.audio_role_status().applied_mechanism,
+            "system_call_mode"
+        );
+
+        // Configurable status override propagates verbatim for UI/restart tests.
+        let override_status = AudioRoleStatus {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "linux_pre_adm_env_user_override".to_string(),
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        transport.set_mock_audio_role_status(Some(override_status.clone()));
+        assert_eq!(transport.audio_role_status(), override_status);
+        transport
+            .set_audio_role(AudioRole::NonDuckingMedia)
+            .expect("set role with override");
+        assert_eq!(transport.audio_role_call_count(), 2);
+        assert_eq!(
+            transport.audio_role_status().applied_mechanism,
+            "linux_pre_adm_env_user_override"
+        );
+    }
+
+    #[test]
+    fn mock_split_stream_room_enforces_zero_mic_and_cold_teardown() {
+        let mut transport = MockVoiceTransport::new();
+        let node_a_tok = JoinTokenResponse {
+            url: "wss://node-a.example.invalid".to_string(),
+            token: "jwt-a".to_string(),
+            channel_id: "c1".to_string(),
+            room_name: "mumbo-c1".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
+            allow_screen_share: true,
+            allow_video: false,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-28T01:00:00Z".to_string(),
+        };
+        transport.connect(&node_a_tok).expect("connect node a");
+        assert!(!transport.is_stream_room_split());
+
+        // Connect secondary Node B stream room with viewer role.
+        transport
+            .connect_stream_room(StreamRoomJoinParams {
+                url: "wss://node-b.example.invalid".to_string(),
+                token: "jwt-b-secret".to_string(),
+                channel_id: "c1".to_string(),
+                room_name: "mumbo-live-c1".to_string(),
+                stream_node_id: Some("node-b".to_string()),
+                stream_node_region: Some("eu-central".to_string()),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                role: Some("viewer".to_string()),
+            })
+            .expect("connect stream room");
+        assert!(transport.is_stream_room_split());
+        assert_eq!(
+            transport.active_stream_node_region().as_deref(),
+            Some("eu-central")
+        );
+        assert_eq!(
+            transport.active_stream_url(),
+            Some("wss://node-b.example.invalid")
+        );
+        assert_eq!(transport.active_stream_room_name(), Some("mumbo-live-c1"));
+        assert_eq!(transport.stream_room_mic_capture_count(), 0);
+        assert_eq!(transport.stream_room_connect_count(), 1);
+        assert_eq!(transport.mock_stream_room_role(), Some("viewer"));
+
+        // Node B failure preserves primary Voice on Node A and sanitizes error.
+        transport.set_fail_next_stream_room_connect(Some(
+            "dial wss://u:p@node-b.example.invalid/rtc?access_token=eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.sig".to_string(),
+        ));
+        let err = transport
+            .connect_stream_room(StreamRoomJoinParams {
+                url: "wss://node-b.example.invalid".to_string(),
+                token: "jwt-b-upgrade".to_string(),
+                channel_id: "c1".to_string(),
+                room_name: "mumbo-live-c1".to_string(),
+                stream_node_id: Some("node-b".to_string()),
+                stream_node_region: Some("eu-central".to_string()),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                role: Some("broadcaster".to_string()),
+            })
+            .expect_err("expected Node B failure");
+        assert!(!err.to_string().contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert_eq!(transport.active_channel_id(), Some("c1"));
+        assert!(matches!(
+            transport.connection_state(),
+            VoiceConnectionState::Connected { .. }
+        ));
+        assert_eq!(transport.stream_room_mic_capture_count(), 0);
+
+        // Reconnect Node B, then switch cross-node to Node C -> cold teardown of both rooms.
+        transport
+            .connect_stream_room(StreamRoomJoinParams {
+                url: "wss://node-b.example.invalid".to_string(),
+                token: "jwt-b-2".to_string(),
+                channel_id: "c1".to_string(),
+                room_name: "mumbo-live-c1".to_string(),
+                stream_node_id: Some("node-b".to_string()),
+                stream_node_region: Some("eu-central".to_string()),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                role: Some("broadcaster".to_string()),
+            })
+            .expect("reconnect node b");
+        let dc_before = transport.disconnect_count();
+        let stream_dc_before = transport.stream_room_disconnect_count();
+        let gen = transport.begin_channel_switch("c2", "mumbo-c2", "wss://node-c.example.invalid");
+        let node_c_tok = JoinTokenResponse {
+            url: "wss://node-c.example.invalid".to_string(),
+            token: "jwt-c".to_string(),
+            channel_id: "c2".to_string(),
+            room_name: "mumbo-c2".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
+            allow_screen_share: false,
+            allow_video: false,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-28T01:00:00Z".to_string(),
+        };
+        assert!(transport
+            .switch_channel_warm(gen, &node_c_tok)
+            .expect("cross-node switch"));
+        assert_eq!(transport.disconnect_count(), dc_before + 1);
+        assert!(transport.stream_room_disconnect_count() > stream_dc_before);
+        assert!(!transport.is_stream_room_split());
+        assert_eq!(transport.stream_room_mic_capture_count(), 0);
+        assert!(!transport.channel_switch_status().same_server);
     }
 }

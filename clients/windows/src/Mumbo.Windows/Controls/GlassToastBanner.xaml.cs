@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Controls;
@@ -34,16 +35,11 @@ public sealed partial class GlassToastBanner : UserControl
     private static readonly TimeSpan DefaultSystemDuration = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan DefaultChatDuration = TimeSpan.FromSeconds(6);
 
-    private static readonly global::Windows.UI.Color ErrorLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x3B, 0x30);
-    private static readonly global::Windows.UI.Color ErrorDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x45, 0x3A);
-    private static readonly global::Windows.UI.Color SuccessLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0x34, 0xC7, 0x59);
-    private static readonly global::Windows.UI.Color SuccessDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0x30, 0xD1, 0x58);
-    private static readonly global::Windows.UI.Color InfoLightColor = global::Windows.UI.Color.FromArgb(0xFF, 0x00, 0x7A, 0xFF);
-    private static readonly global::Windows.UI.Color InfoDarkColor = global::Windows.UI.Color.FromArgb(0xFF, 0x0A, 0x84, 0xFF);
-
     private readonly DispatcherQueue? _dispatcherQueue = DispatcherQueue.GetForCurrentThread();
     private readonly LiquidGlassBrush _toastGlassBrush;
     private DispatcherQueueTimer? _dismissTimer;
+    private ToastAction _activeAction = ToastAction.None;
+    private bool _isWindowActive = true;
 
     public GlassToastBanner()
     {
@@ -67,6 +63,11 @@ public sealed partial class GlassToastBanner : UserControl
     public event EventHandler? Dismissed;
 
     /// <summary>
+    /// Raised when the user clicks an actionable toast's inline CTA button (e.g. Sign In).
+    /// </summary>
+    public event EventHandler<ToastAction>? ActionInvoked;
+
+    /// <summary>
     /// Gets whether the toast banner is currently visible.
     /// </summary>
     public bool IsShowing { get; private set; }
@@ -81,27 +82,52 @@ public sealed partial class GlassToastBanner : UserControl
     /// and auto-dismiss duration (defaults to 3s for system notifications and 6s for chat).
     /// Safe to invoke from any thread.
     /// </summary>
-    public void Show(ToastKind kind, string? title, string message, TimeSpan? duration = null)
+    public void Show(ToastKind kind, string? title, string message, TimeSpan? duration = null) =>
+        Show(kind, title, message, duration, ToastAction.None, actionLabel: null);
+
+    public void Show(
+        ToastKind kind,
+        string? title,
+        string message,
+        TimeSpan? duration,
+        ToastAction action,
+        string? actionLabel)
     {
         if (_dispatcherQueue is { HasThreadAccess: false } dispatcher)
         {
-            dispatcher.TryEnqueue(() => ShowCore(kind, title, message, duration));
+            dispatcher.TryEnqueue(() => ShowCore(kind, title, message, duration, action, actionLabel));
             return;
         }
 
-        ShowCore(kind, title, message, duration);
+        ShowCore(kind, title, message, duration, action, actionLabel);
     }
 
-    private void ShowCore(ToastKind kind, string? title, string message, TimeSpan? duration)
+    private void ShowCore(
+        ToastKind kind,
+        string? title,
+        string message,
+        TimeSpan? duration,
+        ToastAction action,
+        string? actionLabel)
     {
         CurrentKind = kind;
+        _activeAction = action;
 
         bool hasTitle = !string.IsNullOrWhiteSpace(title);
-        TitleText.Text = hasTitle ? title!.Trim() : string.Empty;
+        TitleText.Text = hasTitle ? AccountAuthLocalization.TranslateStaticMessage(title!.Trim()) : string.Empty;
         TitleText.Visibility = hasTitle ? Visibility.Visible : Visibility.Collapsed;
 
-        string safeMessage = message?.Trim() ?? string.Empty;
+        string safeMessage = AccountAuthLocalization.TranslateStaticMessage(message?.Trim() ?? string.Empty);
         MessageText.Text = safeMessage;
+
+        bool hasAction = action != ToastAction.None && !string.IsNullOrWhiteSpace(actionLabel);
+        ActionButton.Visibility = hasAction ? Visibility.Visible : Visibility.Collapsed;
+        if (hasAction)
+        {
+            string label = AccountAuthLocalization.TranslateStaticMessage(actionLabel!.Trim());
+            ActionButton.Content = label;
+            AutomationProperties.SetName(ActionButton, label);
+        }
 
         AutomationProperties.SetName(
             this,
@@ -117,7 +143,7 @@ public sealed partial class GlassToastBanner : UserControl
 
         TimeSpan effectiveDuration = duration is { } custom && custom > TimeSpan.Zero
             ? custom
-            : (kind == ToastKind.Chat ? DefaultChatDuration : DefaultSystemDuration);
+            : (kind == ToastKind.Chat || hasAction ? DefaultChatDuration : DefaultSystemDuration);
 
         StartDismissTimer(effectiveDuration);
     }
@@ -137,7 +163,7 @@ public sealed partial class GlassToastBanner : UserControl
             _ => ToastKind.Info,
         };
 
-        Show(kind, toast.Title, toast.Message, duration);
+        Show(kind, toast.Title, toast.Message, duration, toast.Action, toast.ActionLabel);
     }
 
     /// <summary>
@@ -153,6 +179,8 @@ public sealed partial class GlassToastBanner : UserControl
         }
 
         IsShowing = false;
+        _activeAction = ToastAction.None;
+        ActionButton.Visibility = Visibility.Collapsed;
         Opacity = 0.0;
         IsHitTestVisible = false;
         Visibility = Visibility.Collapsed;
@@ -198,6 +226,16 @@ public sealed partial class GlassToastBanner : UserControl
         e.Handled = true;
     }
 
+    private void ActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        ToastAction action = _activeAction;
+        Hide();
+        if (action != ToastAction.None)
+        {
+            ActionInvoked?.Invoke(this, action);
+        }
+    }
+
     private void DismissButton_Click(object sender, RoutedEventArgs e)
     {
         Hide();
@@ -221,18 +259,32 @@ public sealed partial class GlassToastBanner : UserControl
         ApplyVariantVisuals(CurrentKind);
     }
 
+    /// <summary>Updates active vs. inactive window state for toast Liquid Glass chrome.</summary>
+    public void SetWindowActive(bool isWindowActive)
+    {
+        if (_isWindowActive == isWindowActive)
+        {
+            return;
+        }
+
+        _isWindowActive = isWindowActive;
+        ApplyThemeSurface();
+    }
+
     private void ApplyThemeSurface()
     {
         _toastGlassBrush.SetTheme(ActualTheme);
+        _toastGlassBrush.SetWindowActive(_isWindowActive);
         ToastContainer.BorderBrush = NeoMumbleThemeHelper.CreateLiquidGlassSpecularBorderBrush(
             LiquidGlassSurfaceRole.OnDemandOverlay,
             ActualTheme,
-            _toastGlassBrush.ActiveTier);
+            _toastGlassBrush.ActiveTier,
+            _isWindowActive);
     }
 
     private void ApplyVariantVisuals(ToastKind kind)
     {
-        bool isLight = ActualTheme == ElementTheme.Light;
+        ElementTheme theme = ActualTheme;
 
         if (kind == ToastKind.Chat)
         {
@@ -248,15 +300,15 @@ public sealed partial class GlassToastBanner : UserControl
         {
             case ToastKind.Error:
                 SystemIcon.Glyph = ErrorGlyph;
-                SystemIcon.Foreground = new SolidColorBrush(isLight ? ErrorLightColor : ErrorDarkColor);
+                SystemIcon.Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticRed(theme));
                 break;
             case ToastKind.Success:
                 SystemIcon.Glyph = SuccessGlyph;
-                SystemIcon.Foreground = new SolidColorBrush(isLight ? SuccessLightColor : SuccessDarkColor);
+                SystemIcon.Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticGreen(theme));
                 break;
             default:
                 SystemIcon.Glyph = InfoGlyph;
-                SystemIcon.Foreground = new SolidColorBrush(isLight ? InfoLightColor : InfoDarkColor);
+                SystemIcon.Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticBlue(theme));
                 break;
         }
     }

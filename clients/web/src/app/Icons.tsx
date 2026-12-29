@@ -65,6 +65,17 @@ export function IconUser({ size = 14, className }: IconProps) {
   );
 }
 
+export function IconUsers({ size = 13, className }: IconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden="true">
+      <circle cx="9" cy="8.5" r="3.5" />
+      <path d="M2.5 19.25c0-2.9 2.91-5 6.5-5s6.5 2.1 6.5 5c0 .55-.45 1-1 1h-11c-.55 0-1-.45-1-1Z" />
+      <circle cx="16.5" cy="9.5" r="2.6" />
+      <path d="M16.1 14.35c3.05.23 5.4 2.13 5.4 4.9 0 .55-.45 1-1 1h-3.68c.18-.32.28-.68.28-1.06 0-1.91-.95-3.66-2.42-4.82.46-.03.94-.04 1.42-.02Z" />
+    </svg>
+  );
+}
+
 export function IconHash({ size = 13, className }: IconProps) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" className={className} aria-hidden="true">

@@ -197,6 +197,7 @@ object ChannelListContentType {
  * Deterministic `LazyColumn` slot-recycling `contentType` constants for the chat timeline.
  */
 object ChatTimelineContentType {
+    const val SHOW_EARLIER: String = "show_earlier"
     const val DM_EMPTY: String = "dm_empty"
     const val SYSTEM_PILL: String = "system_pill"
     const val TEXT_SELF: String = "text_self"
@@ -221,8 +222,7 @@ object MentionPickerContentType {
  * Deterministic `LazyColumn` `contentType` constants for the server welcome/bookmarks list.
  */
 object ServerListContentType {
-    const val HERO: String = "server_hero"
-    const val SUMMARY_CARD: String = "server_summary_card"
+    const val SIDEBAR_ROW: String = "server_sidebar_row"
     const val LOADING: String = "server_loading"
     const val SECTION_HEADER: String = "server_section_header"
     const val EMPTY_STATE: String = "server_empty_state"

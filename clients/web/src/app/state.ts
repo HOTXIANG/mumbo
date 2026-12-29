@@ -7,7 +7,10 @@
  */
 
 import type {
+  AccountAuthMode,
   Attachment,
+  AuthSessionRequest,
+  AuthUser,
   Channel,
   ChannelMessageDTO,
   ChannelNode,
@@ -32,7 +35,17 @@ import type {
   VideoQoSSnapshot,
   WebConnectionState,
 } from "../index.ts";
-import { redactSecretsFromError, sanitizeLiveStream, validateAttachmentIds } from "../index.ts";
+import {
+  DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
+  DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
+  normalizeAuthMode,
+  normalizeAuthUsername,
+  redactSecretsFromError,
+  sanitizeLiveStream,
+  validateAttachmentIds,
+  validateAuthRegistrationPassword,
+  validateAuthUsername,
+} from "../index.ts";
 import { sanitizeMentionIdentities } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
@@ -44,7 +57,7 @@ import {
   TYPING_UI_TOKENS,
   bubbleShowsTail,
   computeBubblePosition,
-  computeEffectiveShowsTail,
+  resolveMessageTails,
   formatTimeSeparatorLabel,
   shouldInsertTimeSeparator,
 } from "./imessage.ts";
@@ -59,7 +72,687 @@ export type LatencyTone = "good" | "warn" | "bad" | "unknown";
 export type ToastTone = "info" | "success" | "error";
 export type CompactPane = "channels" | "chat";
 export type WorkspacePage = "channels" | "mixer";
-export type PreferencesTab = "general" | "audio" | "about";
+export type PreferencesTab = "general" | "account" | "audio" | "about";
+export type ToastActionKind = "open_account_auth";
+
+/**
+ * Strictly redacted account summary exposed in `WebAppViewState` and UI components.
+ * Volatile auth tokens (`access_token`, `refresh_token`) MUST NEVER be placed here.
+ */
+export interface AccountSummary {
+  user_id: string;
+  display_name: string;
+  username?: string;
+  provider: string;
+  auth_method: string;
+  is_guest: boolean;
+}
+
+export const WEB_SESSION_MEMORY_NOTICE =
+  'Web sessions stay in memory by default for this tab. Opt in to "Keep me signed in (this session)" to persist session tokens in sessionStorage for this tab only (never localStorage, never passwords).';
+
+export const SESSION_AUTH_STORAGE_KEY = "mumbo.web.authSession.v1";
+export const AUTH_TOKEN_REFRESH_LEEWAY_MS = 60_000;
+
+export type PreconnectAuthMode = "guest" | "account";
+
+export interface PreferredDisplayLabelInput {
+  displayName?: string | null;
+  username?: string | null;
+  userId?: string | null;
+  isGuest?: boolean;
+}
+
+export function isInternalUserId(value: string | null | undefined): boolean {
+  if (typeof value !== "string") return false;
+  return value.trim().toLowerCase().startsWith("usr_");
+}
+
+function normalizeDisplayHandle(raw: string | null | undefined): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/^@+/, "");
+}
+
+/**
+ * Human-readable display label precedence matching Apple
+ * `MumboResolvedIdentitySummary.resolveDisplayLabel`:
+ * 1. Non-empty `displayName` not starting with `usr_`
+ * 2. Non-empty `username` (stripping duplicate leading `@`)
+ * 3. Non-empty non-`usr_` `userId` strictly for Guests (`"Guest"` if empty/`usr_`)
+ * 4. `"Member"` fallback for non-guest accounts
+ */
+export function preferredDisplayLabel(input: PreferredDisplayLabelInput): string {
+  const cleanDisplayName =
+    typeof input.displayName === "string" ? input.displayName.trim() : "";
+  if (cleanDisplayName.length > 0 && !isInternalUserId(cleanDisplayName)) {
+    return cleanDisplayName;
+  }
+  const cleanUsername = normalizeDisplayHandle(input.username);
+  if (cleanUsername.length > 0 && !isInternalUserId(cleanUsername)) {
+    return cleanUsername;
+  }
+  if (input.isGuest === true) {
+    const cleanUserId = typeof input.userId === "string" ? input.userId.trim() : "";
+    if (cleanUserId.length > 0 && !isInternalUserId(cleanUserId)) {
+      return cleanUserId;
+    }
+    return "Guest";
+  }
+  return "Member";
+}
+
+/**
+ * Displayable handle without leading `@`, or `null` when absent or an internal `usr_...` ID.
+ */
+export function preferredHandle(
+  username?: string | null,
+  fallbackId?: string | null,
+): string | null {
+  const cleanUsername = normalizeDisplayHandle(username);
+  if (cleanUsername.length > 0 && !isInternalUserId(cleanUsername)) {
+    return cleanUsername;
+  }
+  const cleanFallback = normalizeDisplayHandle(fallbackId);
+  if (cleanFallback.length > 0 && !isInternalUserId(cleanFallback)) {
+    return cleanFallback;
+  }
+  return null;
+}
+
+export function buildAccountSummary(user: AuthUser, authMethod: string): AccountSummary {
+  const normalizedMethod = authMethod.trim().toLowerCase();
+  const normalizedProvider = user.provider.trim().toLowerCase();
+  const trimmedUsername = typeof user.username === "string" ? user.username.trim() : "";
+  const isGuest = normalizedProvider === "guest" || normalizedMethod === "guest";
+  return {
+    user_id: user.user_id.trim(),
+    display_name: preferredDisplayLabel({
+      displayName: user.display_name,
+      username: trimmedUsername,
+      userId: user.user_id,
+      isGuest,
+    }),
+    ...(trimmedUsername.length > 0 ? { username: trimmedUsername } : {}),
+    provider: normalizedProvider || "guest",
+    auth_method: normalizedMethod || normalizedProvider || "guest",
+    is_guest: isGuest,
+  };
+}
+
+export interface PersistedAuthSessionRecord {
+  version: 1;
+  canonical_server_url: string;
+  user: AuthUser;
+  access_token: string;
+  access_expires_at: string;
+  refresh_token: string;
+  refresh_expires_at: string;
+  family_id: string;
+  auth_method: string;
+}
+
+interface PersistedAuthSessionStore {
+  version: 1;
+  sessions: Record<string, PersistedAuthSessionRecord>;
+}
+
+const FORBIDDEN_PERSISTED_SECRET_KEYS = new Set([
+  "password",
+  "rawpassword",
+  "raw_password",
+  "passphrase",
+  "invitecode",
+  "invite_code",
+  "streamkey",
+  "stream_key",
+  "whipurl",
+  "whip_url",
+  "admintoken",
+  "admin_token",
+  "adminbearertoken",
+  "admin_bearer_token",
+]);
+
+const EXPORT_STRIPPED_SECRET_KEYS = new Set([
+  ...FORBIDDEN_PERSISTED_SECRET_KEYS,
+  "accesstoken",
+  "access_token",
+  "refreshtoken",
+  "refresh_token",
+  "token",
+  "jwt",
+  "authorization",
+  "secret",
+]);
+
+export interface ServerBookmarkProfile {
+  serverUrl: string;
+  label?: string;
+  authMode: PreconnectAuthMode;
+  savedUsername?: string;
+  keepSignedIn: boolean;
+}
+
+function canonicalizeAuthSessionServerUrl(rawUrl: string): string {
+  return (
+    normalizePreconnectServerUrl(rawUrl) ??
+    rawUrl.trim().replace(/\/+$/, "").toLowerCase()
+  );
+}
+
+function containsForbiddenKey(
+  value: unknown,
+  forbiddenKeys: ReadonlySet<string>,
+  seen = new WeakSet<object>(),
+): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (seen.has(value)) return false;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.some((item) => containsForbiddenKey(item, forbiddenKeys, seen));
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (forbiddenKeys.has(key.toLowerCase())) return true;
+    if (containsForbiddenKey(entry, forbiddenKeys, seen)) return true;
+  }
+  return false;
+}
+
+function sanitizePersistedAuthUser(raw: unknown): AuthUser | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (containsForbiddenKey(raw, FORBIDDEN_PERSISTED_SECRET_KEYS)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (
+    typeof candidate.user_id !== "string" ||
+    candidate.user_id.trim().length === 0 ||
+    typeof candidate.display_name !== "string" ||
+    typeof candidate.provider !== "string" ||
+    typeof candidate.created_at !== "string" ||
+    typeof candidate.updated_at !== "string" ||
+    typeof candidate.last_seen_at !== "string"
+  ) {
+    return null;
+  }
+  const username =
+    typeof candidate.username === "string" && candidate.username.trim().length > 0
+      ? candidate.username.trim()
+      : undefined;
+  return {
+    user_id: candidate.user_id.trim(),
+    display_name: candidate.display_name,
+    ...(username ? { username } : {}),
+    provider: candidate.provider.trim(),
+    created_at: candidate.created_at,
+    updated_at: candidate.updated_at,
+    last_seen_at: candidate.last_seen_at,
+  };
+}
+
+function sanitizePersistedSessionRecord(
+  raw: unknown,
+  expectedCanonicalUrl: string,
+): PersistedAuthSessionRecord | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  if (containsForbiddenKey(raw, FORBIDDEN_PERSISTED_SECRET_KEYS)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (candidate.version !== 1) return null;
+  if (
+    typeof candidate.canonical_server_url !== "string" ||
+    canonicalizeAuthSessionServerUrl(candidate.canonical_server_url) !== expectedCanonicalUrl ||
+    typeof candidate.access_token !== "string" ||
+    typeof candidate.access_expires_at !== "string" ||
+    typeof candidate.refresh_token !== "string" ||
+    candidate.refresh_token.trim().length === 0 ||
+    typeof candidate.refresh_expires_at !== "string" ||
+    typeof candidate.family_id !== "string" ||
+    typeof candidate.auth_method !== "string"
+  ) {
+    return null;
+  }
+  const user = sanitizePersistedAuthUser(candidate.user);
+  if (!user) return null;
+  const summary = buildAccountSummary(user, candidate.auth_method);
+  if (summary.is_guest) return null;
+  return {
+    version: 1,
+    canonical_server_url: expectedCanonicalUrl,
+    user,
+    access_token: candidate.access_token,
+    access_expires_at: candidate.access_expires_at,
+    refresh_token: candidate.refresh_token,
+    refresh_expires_at: candidate.refresh_expires_at,
+    family_id: candidate.family_id,
+    auth_method: candidate.auth_method,
+  };
+}
+
+function resolveDefaultSessionStorage(): StorageLike | null {
+  try {
+    const ss = (globalThis as { sessionStorage?: StorageLike }).sessionStorage;
+    if (ss && typeof ss.getItem === "function" && typeof ss.setItem === "function") {
+      return ss;
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments.
+  }
+  return null;
+}
+
+function readPersistedAuthStore(storage: StorageLike | null): PersistedAuthSessionStore {
+  if (!storage) return { version: 1, sessions: {} };
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(SESSION_AUTH_STORAGE_KEY);
+  } catch {
+    return { version: 1, sessions: {} };
+  }
+  if (!raw || raw.trim().length === 0) return { version: 1, sessions: {} };
+  let dirty = false;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedAuthSessionStore>;
+    if (!parsed || typeof parsed !== "object" || parsed.version !== 1) {
+      writePersistedAuthStore({ version: 1, sessions: {} }, storage);
+      return { version: 1, sessions: {} };
+    }
+    if (!parsed.sessions || typeof parsed.sessions !== "object" || Array.isArray(parsed.sessions)) {
+      writePersistedAuthStore({ version: 1, sessions: {} }, storage);
+      return { version: 1, sessions: {} };
+    }
+    const clean: Record<string, PersistedAuthSessionRecord> = {};
+    for (const [key, value] of Object.entries(parsed.sessions)) {
+      const canonical = canonicalizeAuthSessionServerUrl(key);
+      if (!canonical) {
+        dirty = true;
+        continue;
+      }
+      if (canonical !== key) {
+        dirty = true;
+      }
+      const sanitized = sanitizePersistedSessionRecord(value, canonical);
+      if (sanitized) {
+        clean[canonical] = sanitized;
+      } else {
+        dirty = true;
+      }
+    }
+    const result = { version: 1 as const, sessions: clean };
+    if (dirty) {
+      writePersistedAuthStore(result, storage);
+    }
+    return result;
+  } catch {
+    writePersistedAuthStore({ version: 1, sessions: {} }, storage);
+    return { version: 1, sessions: {} };
+  }
+}
+
+function writePersistedAuthStore(
+  store: PersistedAuthSessionStore,
+  storage: StorageLike | null,
+): void {
+  if (!storage) return;
+  const keys = Object.keys(store.sessions);
+  try {
+    if (keys.length === 0) {
+      if (typeof storage.removeItem === "function") {
+        storage.removeItem(SESSION_AUTH_STORAGE_KEY);
+      } else {
+        storage.setItem(SESSION_AUTH_STORAGE_KEY, JSON.stringify({ version: 1, sessions: {} }));
+      }
+      return;
+    }
+    storage.setItem(
+      SESSION_AUTH_STORAGE_KEY,
+      JSON.stringify({ version: 1, sessions: store.sessions }),
+    );
+  } catch {
+    // Ignore quota / restricted storage errors.
+  }
+}
+
+/**
+ * Loads an opted-in session record strictly from `sessionStorage` for the given canonical server URL.
+ * Returns `null` if absent, guest, malformed, or containing forbidden secret fields.
+ */
+export function loadPersistedAuthSession(
+  rawServerUrl: string,
+  storage: StorageLike | null = resolveDefaultSessionStorage(),
+): PersistedAuthSessionRecord | null {
+  const canonical = canonicalizeAuthSessionServerUrl(rawServerUrl);
+  if (!canonical || !storage) return null;
+  const store = readPersistedAuthStore(storage);
+  return store.sessions[canonical] ?? null;
+}
+
+/**
+ * Persists an opted-in non-guest session record strictly to `sessionStorage` (never `localStorage`,
+ * never raw passwords), rebuilding the object from explicit allowlisted fields only.
+ */
+export function savePersistedAuthSession(
+  record: Omit<PersistedAuthSessionRecord, "version" | "canonical_server_url"> & {
+    canonical_server_url: string;
+  },
+  storage: StorageLike | null = resolveDefaultSessionStorage(),
+): boolean {
+  const canonical = canonicalizeAuthSessionServerUrl(record.canonical_server_url);
+  if (!canonical || !storage) return false;
+  const sanitized = sanitizePersistedSessionRecord(
+    {
+      version: 1,
+      canonical_server_url: canonical,
+      user: {
+        user_id: record.user.user_id,
+        display_name: record.user.display_name,
+        ...(typeof record.user.username === "string" && record.user.username.trim().length > 0
+          ? { username: record.user.username.trim() }
+          : {}),
+        provider: record.user.provider,
+        created_at: record.user.created_at,
+        updated_at: record.user.updated_at,
+        last_seen_at: record.user.last_seen_at,
+      },
+      access_token: record.access_token,
+      access_expires_at: record.access_expires_at,
+      refresh_token: record.refresh_token,
+      refresh_expires_at: record.refresh_expires_at,
+      family_id: record.family_id,
+      auth_method: record.auth_method,
+    },
+    canonical,
+  );
+  if (!sanitized) return false;
+  const store = readPersistedAuthStore(storage);
+  store.sessions[canonical] = sanitized;
+  writePersistedAuthStore(store, storage);
+  return true;
+}
+
+/**
+ * Removes any persisted `sessionStorage` session entry for the given canonical server URL,
+ * and scrubs malformed/tampered entries so forbidden data cannot linger.
+ */
+export function clearPersistedAuthSession(
+  rawServerUrl: string,
+  storage: StorageLike | null = resolveDefaultSessionStorage(),
+): void {
+  const canonical = canonicalizeAuthSessionServerUrl(rawServerUrl);
+  if (!canonical || !storage) return;
+  let hadRawEntry = false;
+  try {
+    hadRawEntry = Boolean(storage.getItem(SESSION_AUTH_STORAGE_KEY));
+  } catch {
+    return;
+  }
+  const store = readPersistedAuthStore(storage);
+  const hadKey = canonical in store.sessions;
+  if (hadKey) {
+    delete store.sessions[canonical];
+  }
+  if (hadKey || (hadRawEntry && Object.keys(store.sessions).length === 0)) {
+    writePersistedAuthStore(store, storage);
+  }
+}
+
+/**
+ * Returns true when `accessToken` is missing, empty, unparseable, expired, or within `<= leewayMs` (60s).
+ */
+export function isAuthTokenExpiringSoon(
+  accessToken: string | null | undefined,
+  accessExpiresAt: string | null | undefined,
+  nowMs: number = Date.now(),
+  leewayMs: number = AUTH_TOKEN_REFRESH_LEEWAY_MS,
+): boolean {
+  if (typeof accessToken !== "string" || accessToken.trim().length === 0) return true;
+  if (typeof accessExpiresAt !== "string" || accessExpiresAt.trim().length === 0) return true;
+  const expiresAtMs = Date.parse(accessExpiresAt);
+  if (!Number.isFinite(expiresAtMs)) return true;
+  return expiresAtMs - nowMs <= leewayMs;
+}
+
+/**
+ * Recursively strips passwords, tokens, passphrases, invite codes, and WHIP secrets
+ * for bookmark/profile JSON export, and forces `keepSignedIn` / `rememberPassword` to `false`.
+ */
+export function stripSecretsForExport<T>(value: T, seen = new WeakSet<object>()): T {
+  if (!value || typeof value !== "object") return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((item) => stripSecretsForExport(item, seen)) as unknown as T;
+  }
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const lowered = key.toLowerCase();
+    if (EXPORT_STRIPPED_SECRET_KEYS.has(lowered)) {
+      continue;
+    }
+    if (lowered === "keepsignedin" || lowered === "keep_signed_in" || lowered === "rememberpassword" || lowered === "remember_password") {
+      output[key] = false;
+      continue;
+    }
+    output[key] = stripSecretsForExport(entry, seen);
+  }
+  return output as T;
+}
+
+export function isSignedInToAccount(
+  accountSummary: Pick<AccountSummary, "user_id" | "is_guest"> | null | undefined,
+): boolean {
+  return Boolean(accountSummary && !accountSummary.is_guest && accountSummary.user_id.trim().length > 0);
+}
+
+export interface EffectiveLocalIdentityInput {
+  activeJoinTokenIdentity?: string | null;
+  accountSummary?: Pick<AccountSummary, "user_id" | "is_guest"> | null;
+  identity?: string | null;
+  hasActiveJoinToken?: boolean;
+}
+
+/**
+ * Authoritative local identity precedence matching Apple `MumboSessionStore.effectiveLocalIdentity`:
+ * 1. Server-confirmed `activeJoinTokenIdentity` (only when bound to an active join token)
+ * 2. Signed-in non-guest `accountSummary.user_id`
+ * 3. Guest fallback `state.identity`
+ */
+export function resolveEffectiveLocalIdentity(input: EffectiveLocalIdentityInput): string {
+  const tokenId =
+    typeof input.activeJoinTokenIdentity === "string"
+      ? input.activeJoinTokenIdentity.trim()
+      : "";
+  if (input.hasActiveJoinToken !== false && tokenId.length > 0) {
+    return tokenId;
+  }
+  const accountId =
+    input.accountSummary && !input.accountSummary.is_guest
+      ? input.accountSummary.user_id.trim()
+      : "";
+  if (accountId.length > 0) {
+    return accountId;
+  }
+  return typeof input.identity === "string" ? input.identity.trim() : "";
+}
+
+export function effectiveLocalIdentityFromState(
+  state: Pick<WebAppViewState, "activeJoinTokenIdentity" | "accountSummary" | "identity">,
+): string {
+  return resolveEffectiveLocalIdentity({
+    activeJoinTokenIdentity: state.activeJoinTokenIdentity,
+    accountSummary: state.accountSummary,
+    identity: state.identity,
+    hasActiveJoinToken: Boolean(state.activeJoinTokenIdentity?.trim()),
+  });
+}
+
+export function getAvailableAccountAuthModes(
+  serverInfo?: Pick<ServerInfo, "auth_mode" | "allow_local_accounts"> | null,
+): AccountAuthMode[] {
+  const mode = normalizeAuthMode(serverInfo);
+  if (serverInfo?.allow_local_accounts === false) {
+    return mode === "passphrase" ? ["passphrase", "invite"] : ["invite", "passphrase"];
+  }
+  return ["local_login", "local_register", "invite", "passphrase"];
+}
+
+export function getDefaultAccountAuthMode(
+  serverInfo?: Pick<ServerInfo, "auth_mode" | "allow_local_accounts"> | null,
+): AccountAuthMode {
+  const available = getAvailableAccountAuthModes(serverInfo);
+  const mode = normalizeAuthMode(serverInfo);
+  if (serverInfo?.allow_local_accounts === false) {
+    return available[0] ?? "invite";
+  }
+  if (mode === "invite_only" && available.includes("invite")) {
+    return "invite";
+  }
+  if (mode === "passphrase" && available.includes("passphrase")) {
+    return "passphrase";
+  }
+  return available[0] ?? "local_login";
+}
+
+export function getAccountAuthModeTitle(mode: AccountAuthMode): string {
+  switch (mode) {
+    case "local_login":
+      return "Sign In";
+    case "local_register":
+      return "Create Account";
+    case "invite":
+      return "Invite Code";
+    case "passphrase":
+      return "Passphrase";
+  }
+}
+
+export function getAccountAuthSubmitTitle(mode: AccountAuthMode): string {
+  switch (mode) {
+    case "local_login":
+      return "Sign In";
+    case "local_register":
+      return "Create Account";
+    case "invite":
+      return "Redeem Invite";
+    case "passphrase":
+      return "Continue";
+  }
+}
+
+export function requiresInviteOnRegister(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): boolean {
+  return normalizeAuthMode(serverInfo) === "invite_only";
+}
+
+export function requiresPassphraseOnRegister(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): boolean {
+  return normalizeAuthMode(serverInfo) === "passphrase";
+}
+
+export function getLocalAccountsDisabledNotice(
+  serverInfo?: Pick<ServerInfo, "auth_mode"> | null,
+): string {
+  switch (normalizeAuthMode(serverInfo)) {
+    case "invite_only":
+      return "Local accounts are disabled on this server. Redeem an invite code to sign in.";
+    case "passphrase":
+      return "Local accounts are disabled on this server. Enter the server passphrase to sign in.";
+    default:
+      return "Local accounts are disabled on this server. Use an invite code or server passphrase instead.";
+  }
+}
+
+export interface AccountAuthFormInput {
+  mode: AccountAuthMode;
+  serverInfo?: Pick<ServerInfo, "auth_mode" | "allow_local_accounts"> | null;
+  username: string;
+  password: string;
+  displayName: string;
+  inviteCode: string;
+  passphrase: string;
+}
+
+export function canSubmitAccountAuthForm(input: AccountAuthFormInput): boolean {
+  const cleanInvite = input.inviteCode.trim();
+  const cleanPassphrase = input.passphrase.trim();
+  const localDisabled = input.serverInfo?.allow_local_accounts === false;
+  switch (input.mode) {
+    case "local_login":
+      if (localDisabled) return false;
+      return normalizeAuthUsername(input.username).length > 0 && input.password.length > 0;
+    case "local_register":
+      if (localDisabled) return false;
+      if (validateAuthUsername(input.username) !== null) return false;
+      if (validateAuthRegistrationPassword(input.password) !== null) return false;
+      if (requiresInviteOnRegister(input.serverInfo) && !cleanInvite) return false;
+      if (requiresPassphraseOnRegister(input.serverInfo) && !cleanPassphrase) return false;
+      return true;
+    case "invite":
+      return cleanInvite.length > 0;
+    case "passphrase":
+      return cleanPassphrase.length > 0;
+  }
+}
+
+export function buildAccountAuthRequest(input: AccountAuthFormInput): AuthSessionRequest {
+  const cleanDisplayName = input.displayName.trim();
+  const cleanUsername = normalizeAuthUsername(input.username);
+  const cleanInvite = input.inviteCode.trim();
+  const cleanPassphrase = input.passphrase.trim();
+  const optionalDisplay = cleanDisplayName.length > 0 ? { display_name: cleanDisplayName } : {};
+
+  switch (input.mode) {
+    case "local_login":
+      return {
+        mode: "local_login",
+        username: cleanUsername,
+        password: input.password,
+        ...optionalDisplay,
+      };
+    case "local_register":
+      return {
+        mode: "local_register",
+        username: cleanUsername,
+        password: input.password,
+        ...(requiresInviteOnRegister(input.serverInfo) && cleanInvite ? { invite_code: cleanInvite } : {}),
+        ...(requiresPassphraseOnRegister(input.serverInfo) && cleanPassphrase
+          ? { passphrase: cleanPassphrase }
+          : {}),
+        ...optionalDisplay,
+      };
+    case "invite":
+      return {
+        mode: "invite",
+        invite_code: cleanInvite,
+        ...optionalDisplay,
+      };
+    case "passphrase":
+      return {
+        mode: "passphrase",
+        passphrase: cleanPassphrase,
+        ...optionalDisplay,
+      };
+  }
+}
+
+export function shouldShowGuestDirectMessageBanner(
+  state: Pick<
+    WebAppViewState,
+    "activeDirectPeer" | "accountSummary" | "serverInfo" | "directMessageRequiresAccount" | "directMessagesByPeer"
+  >,
+): boolean {
+  const peer = state.activeDirectPeer?.trim() ?? "";
+  if (!peer) return false;
+  if (isSignedInToAccount(state.accountSummary)) return false;
+  if (state.serverInfo?.guest_direct_messages === false) return true;
+  if (state.directMessageRequiresAccount) return true;
+  const thread = state.directMessagesByPeer[peer] ?? [];
+  return thread.some(
+    (entry) =>
+      entry.status === "failed" &&
+      (entry.errorMessage === DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON ||
+        entry.errorMessage === DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE),
+  );
+}
 export type MixerTrackId = "in" | "mon" | "m1" | "m2";
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
 export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
@@ -150,6 +843,47 @@ export const INITIAL_CHANNEL_SWITCH_STATE: Readonly<ChannelSwitchState> = Object
   progress: 0,
   errorMessage: null,
 });
+
+/**
+ * Channel switch progress milestones, matching Apple `MumboSessionStore`. The
+ * media handshake reports no progress of its own, so the bar steps through
+ * `connectingSteps` until the room is connected.
+ */
+export const CHANNEL_SWITCH_PROGRESS = Object.freeze({
+  requestingToken: 0.15,
+  tokenReady: 0.28,
+  preflightReady: 0.4,
+  connectingMedia: 0.5,
+  connectingSteps: Object.freeze([0.57, 0.64, 0.7, 0.76, 0.81, 0.85, 0.88, 0.9, 0.92, 0.93] as const),
+  connectingStepIntervalMs: 110,
+  finalizing: 0.96,
+  ready: 1,
+});
+
+export function areChannelSwitchStatesEqual(
+  a: ChannelSwitchState,
+  b: ChannelSwitchState,
+): boolean {
+  return (
+    a.generation === b.generation &&
+    a.targetChannelId === b.targetChannelId &&
+    a.targetChannelName === b.targetChannelName &&
+    a.phase === b.phase &&
+    Object.is(a.progress, b.progress) &&
+    a.errorMessage === b.errorMessage
+  );
+}
+
+export function getActiveSwitchingChannelId(sw: ChannelSwitchState): string | null {
+  if (
+    sw.phase === "requesting_token" ||
+    sw.phase === "connecting_media" ||
+    sw.phase === "finalizing"
+  ) {
+    return sw.targetChannelId;
+  }
+  return null;
+}
 
 export function formatChannelSwitchPhaseLabel(phase: ChannelSwitchPhase): string {
   switch (phase) {
@@ -272,6 +1006,7 @@ export interface AudioPreferencesState {
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export interface LocalMicPreviewState {
@@ -304,6 +1039,8 @@ export interface ToastNotice {
   detail?: string;
   createdAtMs: number;
   durationMs: number;
+  actionLabel?: string;
+  actionKind?: ToastActionKind;
 }
 
 export interface ChatMessageEntry {
@@ -352,15 +1089,34 @@ export interface ParticipantAudioPreference {
   muted: boolean;
 }
 
+export interface PreconnectServerStatus {
+  url: string;
+  rttMs: number | null;
+  activeUsers: number | null;
+  maxUsers: number | null;
+  probing: boolean;
+  failed: boolean;
+  rateLimited: boolean;
+}
+
 export interface WebAppViewState {
   theme: ThemePreference;
   serverUrl: string;
   displayName: string;
   identity: string;
+  activeJoinTokenIdentity: string | null;
+  accountSummary: AccountSummary | null;
+  restoredAccountSummary: AccountSummary | null;
+  preconnectAuthMode: PreconnectAuthMode;
+  keepSignedInThisSession: boolean;
+  directMessageRequiresAccount: boolean;
+  accountAuthModalOpen: boolean;
+  accountAuthInitialMode: AccountAuthMode | null;
   inviteChannelId: string | null;
   inviteChannelName: string | null;
   serverInfo: ServerInfo | null;
   serverRttMs: number | null;
+  preconnectStatus: PreconnectServerStatus | null;
   eventStreamState: "idle" | "connecting" | "open" | "reconnecting" | "closed";
   serverConnected: boolean;
   serverConnecting: boolean;
@@ -451,6 +1207,61 @@ export const SPLIT_ACTIVATE_WIDTH_PX = 626;
 export const MIXER_SIDEBAR_BREAKPOINT_PX = 680;
 export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
 export const CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX = 120;
+/** Allowance for the newest row before the reveal threshold starts counting. */
+export const CHAT_LATEST_ROW_ALLOWANCE_PX = 32;
+/** Mirrors Apple `MumboChatStyle.autoFoldMessageWindow` / `autoFoldIdleDelaySeconds`. */
+export const CHAT_AUTO_FOLD_MESSAGE_WINDOW = 50;
+export const CHAT_AUTO_FOLD_IDLE_DELAY_MS = 15_000;
+
+/**
+ * Bottom-lock and jump-to-latest visibility for a timeline scroll position.
+ * While a jump to the latest message is animating the button stays hidden and
+ * the timeline stays locked, so it cannot flash back mid-scroll.
+ */
+export function resolveScrollToBottomState(
+  distancePx: number,
+  isJumpingToLatest = false,
+): { locked: boolean; showButton: boolean } {
+  if (isJumpingToLatest) return { locked: true, showButton: false };
+  return {
+    locked: distancePx <= CHAT_AUTO_SCROLL_THRESHOLD_PX,
+    showButton:
+      distancePx >= CHAT_LATEST_ROW_ALLOWANCE_PX + CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
+  };
+}
+
+/** Whether centering a message in a timeline scrolls up far enough to unlock it from the bottom. */
+export function centeringLeavesBottom(
+  target: { top: number; height: number },
+  container: { top: number; height: number },
+  scrollTop: number,
+): boolean {
+  const scrollUpPx = container.top + container.height / 2 - (target.top + target.height / 2);
+  return Math.min(scrollUpPx, scrollTop) > CHAT_AUTO_SCROLL_THRESHOLD_PX;
+}
+
+/** Splits the loaded timeline into folded older messages and the visible tail. */
+export function foldTimelineEntries<T>(
+  entries: readonly T[],
+  windowLimit: number,
+): { visible: readonly T[]; foldedCount: number } {
+  const foldedCount = Math.max(0, entries.length - Math.max(1, windowLimit));
+  return { visible: foldedCount > 0 ? entries.slice(foldedCount) : entries, foldedCount };
+}
+
+export function shouldScheduleAutoFold(options: {
+  isLockedToBottom: boolean;
+  isQuickLookOpen: boolean;
+  windowLimit: number;
+  entryCount: number;
+}): boolean {
+  return (
+    options.isLockedToBottom &&
+    !options.isQuickLookOpen &&
+    options.windowLimit > CHAT_AUTO_FOLD_MESSAGE_WINDOW &&
+    options.entryCount > CHAT_AUTO_FOLD_MESSAGE_WINDOW
+  );
+}
 export const TOOLBAR_PILL_ORDER = Object.freeze(["deafen", "mute", "leave"] as const);
 export const TOOLBAR_PILL_METRICS = Object.freeze({
   heightPx: 36,
@@ -460,6 +1271,8 @@ export const TOOLBAR_PILL_METRICS = Object.freeze({
 });
 export const CHAT_IMAGE_MAX_WIDTH_PX = 280;
 export const CHAT_IMAGE_MAX_HEIGHT_PX = 240;
+export const CHAT_IMAGE_FALLBACK_WIDTH_PX = 200;
+export const CHAT_IMAGE_FALLBACK_HEIGHT_PX = 150;
 export const CHAT_PENDING_IMAGE_MAX_WIDTH_PX = 84;
 export const CHAT_PENDING_IMAGE_MAX_HEIGHT_PX = 58;
 export const CHAT_IMAGE_MIN_TAP_PX = 44;
@@ -771,10 +1584,19 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   serverUrl: "http://127.0.0.1:8080",
   displayName: "",
   identity: "",
+  activeJoinTokenIdentity: null,
+  accountSummary: null,
+  restoredAccountSummary: null,
+  preconnectAuthMode: "guest",
+  keepSignedInThisSession: false,
+  directMessageRequiresAccount: false,
+  accountAuthModalOpen: false,
+  accountAuthInitialMode: null,
   inviteChannelId: null,
   inviteChannelName: null,
   serverInfo: null,
   serverRttMs: null,
+  preconnectStatus: null,
   eventStreamState: "idle",
   serverConnected: false,
   serverConnecting: false,
@@ -873,6 +1695,101 @@ export function classifyLatencyTone(rttMs: number | null | undefined): LatencyTo
 
 export function isChannelFull(channel: Pick<Channel, "max_users">, userCount: number): boolean {
   return channel.max_users > 0 && userCount >= channel.max_users;
+}
+
+/**
+ * Canonicalizes a server URL for pre-connect status probing per
+ * docs/ui-reference/welcome-server-status/README.md §5.2:
+ * lowercase scheme/host, strip default ports (80/443), trim trailing slashes,
+ * preserve non-default ports and path prefixes, reject non-http(s) / missing host /
+ * embedded userinfo, and strip query strings & fragments.
+ */
+export function normalizePreconnectServerUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol !== "http:" && protocol !== "https:") return null;
+  if (!parsed.hostname) return null;
+  if (parsed.username || parsed.password) return null;
+  const isDefaultPort =
+    !parsed.port ||
+    (protocol === "http:" && parsed.port === "80") ||
+    (protocol === "https:" && parsed.port === "443");
+  const portSuffix = isDefaultPort ? "" : `:${parsed.port}`;
+  const path = parsed.pathname.replace(/\/+$/, "");
+  return `${protocol}//${parsed.hostname.toLowerCase()}${portSuffix}${path}`;
+}
+
+/**
+ * Formats the pre-connect server online user count pill matching Apple
+ * `MumboPublicStatus.formattedOnlineUsersBadge`:
+ * returns `null` when `activeUsers` is absent (never fabricates `"0"`),
+ * `"0"` when `activeUsers === 0` and unlimited, `"N"` when `maxUsers <= 0`,
+ * and `"N/Max"` when `maxUsers > 0`.
+ */
+export function formatServerUserCountLabel(
+  activeUsers: number | null | undefined,
+  maxUsers: number | null | undefined,
+): string | null {
+  if (typeof activeUsers !== "number" || !Number.isFinite(activeUsers)) {
+    return null;
+  }
+  const safe = Math.max(0, Math.floor(activeUsers));
+  if (typeof maxUsers === "number" && Number.isFinite(maxUsers)) {
+    const safeMax = Math.floor(maxUsers);
+    if (safeMax > 0) {
+      return `${safe}/${safeMax}`;
+    }
+  }
+  return `${safe}`;
+}
+
+/**
+ * Accessible label matching Apple `MumboPublicStatus.formattedOnlineUsersAccessibilityLabel`.
+ */
+export function formatServerUserCountAriaLabel(
+  activeUsers: number | null | undefined,
+  maxUsers: number | null | undefined,
+): string | null {
+  if (typeof activeUsers !== "number" || !Number.isFinite(activeUsers)) {
+    return null;
+  }
+  const safe = Math.max(0, Math.floor(activeUsers));
+  if (typeof maxUsers === "number" && Number.isFinite(maxUsers)) {
+    const safeMax = Math.floor(maxUsers);
+    if (safeMax > 0) {
+      return `${safe} of ${safeMax} online`;
+    }
+  }
+  return `${safe} online`;
+}
+
+/**
+ * Returns `true` only when server reports finite capacity (`maxUsers > 0`)
+ * and `activeUsers >= maxUsers`. Unlimited servers are never marked full.
+ */
+export function isServerCapacityFull(
+  activeUsers: number | null | undefined,
+  maxUsers: number | null | undefined,
+): boolean {
+  if (
+    typeof activeUsers !== "number" ||
+    !Number.isFinite(activeUsers) ||
+    typeof maxUsers !== "number" ||
+    !Number.isFinite(maxUsers)
+  ) {
+    return false;
+  }
+  const safeMax = Math.floor(maxUsers);
+  if (safeMax <= 0) return false;
+  return Math.max(0, Math.floor(activeUsers)) >= safeMax;
 }
 
 /**
@@ -2868,10 +3785,9 @@ export function groupChatMessages(
       const curr = group.items[i];
       const next = group.items[i + 1];
       const position = computeBubblePosition(i, count);
-      const hasAttachments = Boolean(curr.entry.attachmentIds && curr.entry.attachmentIds.length > 0);
       curr.position = position;
       curr.showsTail = bubbleShowsTail(position);
-      curr.effectiveShowsTail = computeEffectiveShowsTail(position, hasAttachments);
+      curr.effectiveShowsTail = resolveMessageTails(position, curr.entry.body.length > 0).showsTextTail;
       if (!next) {
         curr.showTimestamp = true;
       } else if (formatMinuteKey(curr.entry.sentAtIso) !== formatMinuteKey(next.entry.sentAtIso)) {
@@ -3066,6 +3982,63 @@ export interface ImagePreviewSize {
  * chat image previews, mirroring Apple `MumboImageAspectSizer`.
  * Guards against invalid metadata and never upscales small images past 1×.
  */
+const REMEMBERED_IMAGE_SIZE_LIMIT = 512;
+const rememberedImageSizes = new Map<string, ImagePreviewSize>();
+
+/** Remembers a decoded image's natural size so its row keeps its height when remounted. */
+export function rememberImageSize(attachmentId: string, width: number, height: number): void {
+  if (!(width > 0) || !(height > 0)) return;
+  rememberedImageSizes.delete(attachmentId);
+  rememberedImageSizes.set(attachmentId, { width, height });
+  if (rememberedImageSizes.size > REMEMBERED_IMAGE_SIZE_LIMIT) {
+    const oldest = rememberedImageSizes.keys().next().value;
+    if (oldest !== undefined) rememberedImageSizes.delete(oldest);
+  }
+}
+
+export function clearRememberedImageSizes(): void {
+  rememberedImageSizes.clear();
+}
+
+/** Timeline size of a single image: metadata, then remembered size, else null when unknown. */
+export function resolveChatImageSize(
+  attachmentId: string,
+  metadata?: { width?: number; height?: number } | null,
+): ImagePreviewSize | null {
+  const known = computeImagePreviewSize(metadata?.width, metadata?.height);
+  if (known) return known;
+  const remembered = rememberedImageSizes.get(attachmentId);
+  return remembered ? computeImagePreviewSize(remembered.width, remembered.height) : null;
+}
+
+/**
+ * Estimated height of a timeline group that has not been laid out yet. Used as
+ * its `contain-intrinsic-size` so the scrollbar does not jump when groups with
+ * images scroll into view; the browser swaps in the measured height afterwards.
+ */
+export function estimateChatGroupHeight(
+  group: Pick<ChatMessageGroup, "items" | "isSelf" | "timeSeparatorLabel">,
+  attachmentsById: Readonly<Record<string, { width?: number; height?: number } | undefined>>,
+): number {
+  let height = (group.timeSeparatorLabel ? 32 : 0) + (group.isSelf ? 0 : 34);
+  for (const { entry } of group.items) {
+    const ids = entry.attachmentIds ?? [];
+    if (ids.length === 1) {
+      const size = resolveChatImageSize(ids[0], attachmentsById[ids[0]]);
+      height += (size?.height ?? CHAT_IMAGE_FALLBACK_HEIGHT_PX) + 3;
+    } else if (ids.length > 1) {
+      height += 216 + 3;
+    }
+    if (entry.body.length > 0) {
+      const lines = entry.body
+        .split("\n")
+        .reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 60)), 0);
+      height += 20 + lines * 19 + 2;
+    }
+  }
+  return Math.round(height);
+}
+
 export function computeImagePreviewSize(
   naturalWidth: number | null | undefined,
   naturalHeight: number | null | undefined,
@@ -3835,7 +4808,7 @@ export function getDirectMessageLabels(locale: string): DirectMessageLabels {
       startConversation: (peerName) => `开始与 ${peerName} 对话`,
       privateNotice: (peerName) => `仅你与 ${peerName} 可见此私信会话。`,
       dmFooterPrivacy: (peerName) => `仅你与 ${peerName} 可见此私信会话，已禁用 @所有人。`,
-      messagePlaceholder: (peerName) => `发消息给 ${peerName}…`,
+      messagePlaceholder: (peerName) => `发消息给 ${peerName}`,
       youPrefix: (preview) => `你：${preview}`,
       imagePreviewFallback: "[图片]",
       online: "在线",
@@ -3861,7 +4834,7 @@ export function getDirectMessageLabels(locale: string): DirectMessageLabels {
     privateNotice: (peerName) => `Messages are private between you and ${peerName}.`,
     dmFooterPrivacy: (peerName) =>
       `Direct messages are private between you and ${peerName}. @all is disabled.`,
-    messagePlaceholder: (peerName) => `Message ${peerName}...`,
+    messagePlaceholder: (peerName) => `Message ${peerName}`,
     youPrefix: (preview) => `You: ${preview}`,
     imagePreviewFallback: "[Image]",
     online: "Online",

@@ -9,14 +9,21 @@
 
 ## 1. Screenshots (Light & Dark Synthetic Captures, 2× Retina)
 
-| View / State | Light Mode | Dark Mode | Dimensions (pt) |
+| View / State | Light Mode | Dark Mode | Source / PNG (`px`, 2×) |
 | --- | :---: | :---: | :---: |
-| Full chat timeline v2 (`MessagesView`): uniform `18pt` 4-corner grouped bubbles (`.first` / `.middle` / `.last`, zero `5pt` inner corner pinching), outgoing blue gradient bubble with `Read by 2` caption, 4-image fanned Photo Stack with `1 / 4` badge & Grid toggle, 3-dot wave typing capsule, and empty iMessage composer (single left `+` button, zero external buttons, hidden trailing `↑` button) | ![Chat v2 Light](screenshots/macos-imessage-v2-chat-light.png) | ![Chat v2 Dark](screenshots/macos-imessage-v2-chat-dark.png) | `620 × 920` |
-| v2 component matrix & chrome reference: uniform `18pt` bubble corners (incoming & outgoing `.single` / `.first` / `.middle` / `.last`), `Read` (DM) & `Read by 2` (channel) captions, empty composer (no `↑`) vs. populated composer (embedded `↑` inside right edge), consolidated `+` menu items with active Streams badge, and sidebar unread badges (`3`, `99+`) + channel context menu actions | ![Components v2 Light](screenshots/macos-imessage-v2-composer-and-menu-light.png) | ![Components v2 Dark](screenshots/macos-imessage-v2-composer-and-menu-dark.png) | `780 × 760` |
+| **Full-window baseline — Connected chat v2** (`connected-chat`): real `MumboApp` `NavigationSplitView` + `MessagesView` showing uniform `18pt` continuous bubbles, reactions, quoted reply, deleted tombstone, 3-image fanned Photo Stack (`1 / 3` + Grid toggle) stacked above caption, `Maya` DM red `1` badge, `#Lobby (E2EE)` red `3` badge, `18pt` composer capsule with single left `+` button, and concentric `Deafen \| Mute \| Leave` toolbar pill | ![Chat v2 Light](screenshots/macos-imessage-v2-chat-light.png) | ![Chat v2 Dark](screenshots/macos-imessage-v2-chat-dark.png) | `WindowGroup(Mumbo)/ConnectedSplitView/MessagesView` (`2200 × 1640` px) |
+| **Isolated micro-state matrix (`*-component-matrix-*` exception — does NOT replace full-window baselines):** uniform `18pt` bubble corners (incoming & outgoing `.single` / `.first` / `.middle` / `.last`), `Read` (DM) & `Read by 2` (channel) captions, empty composer (no `↑`) vs. populated composer (embedded `↑`), consolidated `+` menu items with active Streams badge, and sidebar unread badges (`3`, `99+`) + channel context menu actions | ![Components v2 Light](screenshots/macos-imessage-v2-composer-and-menu-light.png) | ![Components v2 Dark](screenshots/macos-imessage-v2-composer-and-menu-dark.png) | `*-component-matrix-*` exception from `#784` (`f71a7539`, `1560 × 1520` px) |
 
-> **Synthetic demo data & capture notes (zero real credentials / zero PII):**
-> - Captured directly from real `MumboUI` views on macOS `27.3.1` (`26C91`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`) at 2× Retina (`1240 × 1840` and `1560 × 1520` px; zero `cacheDisplay` / unfocused bitmap fallback; losslessly optimized PNGs).
-> - All identities (`Maya`, `Alex`, `Sam`), channel (`Studio-Lobby`), RFC 2606 links (`https://example.org/studio-notes`), and procedural PNG cards (`Sunset Ridge`, `Ocean Dusk`, `Studio Acoustic`, `Alpine Mist`) are 100% synthetic.
+### Capture Provenance & Parity Check (`#787`)
+
+- **Full-window baseline (`macos-imessage-v2-chat-{light,dark}.png`):**
+  - Real `MumboApp` scene: `WindowGroup(Mumbo)/ConnectedSplitView/MessagesView` (staged `MumboUIReferenceCapture.app`, `host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64).
+  - Reproducible command: `scripts/capture-macos-ui-reference.sh --scenario connected-chat --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - Capture method: `/usr/sbin/screencapture -x -o -l <windowNumber>` via real WindowServer composition (zero `cacheDisplay` / `ImageRenderer` fallback).
+  - Assertions: light `windowNumber=31056`, `appIsActive=true`, `windowIsKey=true`, `888900` B; dark `windowNumber=31072`, `appIsActive=true`, `windowIsKey=true`, `854243` B.
+- **Component-matrix exception (`macos-imessage-v2-composer-and-menu-{light,dark}.png`):** Retained with its existing filename strictly under the narrow `*-component-matrix-*` exception (`docs/UI_DESIGN_RULES.md`) to preserve isolated micro-state comparisons (bubble positions, empty vs. populated composer, `+` menu items, and channel context menu) captured in focused active key-window state under `#784` (`f71a7539`, `1560 × 1520` px). It does **not** replace the full-window `MumboApp` baseline above.
+- **Layout & control-placement parity check:** Visually inspected Light & Dark `connected-chat` PNGs — active full-color red/yellow/green traffic lights, unclipped `Deafen | Mute | Leave` Liquid Glass pill, uniform `18pt` continuous bubbles, Photo Stack stacked above caption with `1 / 3` counter & Grid toggle, clean composer placeholder (`Message #Studio A`), and accessible red unread badges (`1` on DM, `3` on channel).
+- **Synthetic fixture attestation:** 100% synthetic identities (`Alex`, `Maya`, `Sam`, `Pat`, `Bob`), channels (`Mumbo HQ`, `Studio A`, `Lobby (E2EE)`), RFC 2606 links (`https://example.org/studio-notes`), and procedural PNG cards. Zero real hosts, credentials, tokens, stream keys, local paths, or PII.
 
 ---
 

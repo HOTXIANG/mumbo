@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "preact/hooks";
-import type { AttachmentVariant, PresenceParticipant } from "../index.ts";
+import type { AttachmentVariant, Channel, PresenceParticipant } from "../index.ts";
 import type { MumboWebClientController } from "./client-controller.ts";
 import {
   PASSIVE_SCROLL_LISTENER_OPTIONS,
+  areChannelSwitchStatesEqual,
   canMoveParticipant,
   classifyLatencyTone,
   computeSplitViewEnabled,
+  effectiveLocalIdentityFromState,
   formatChannelSwitchPhaseLabel,
 } from "./state.ts";
 import type {
+  ChannelSwitchState,
   CompactPane,
   LocalMicPreviewState,
   SpeakingStateSnapshot,
@@ -28,6 +31,7 @@ import { LoopbackBanner } from "./LoopbackPanel.tsx";
 import { LiveStageView } from "./LiveStageView.tsx";
 import { GoLiveModal } from "./GoLiveModal.tsx";
 import { ChannelNodeSettingsModal } from "./ChannelNodeSettingsModal.tsx";
+import { AccountAuthModal } from "./AccountAuthModal.tsx";
 import { UpdatePromptPill } from "./UpdatePromptPill.tsx";
 import {
   buildAllLiquidGlassFilterConfigs,
@@ -151,6 +155,134 @@ function LiquidGlassSvgDefs() {
   );
 }
 
+interface ServerRttBadgeProps {
+  subscribeServerRtt: (listener: (rttMs: number | null) => void) => () => void;
+  initialRttMs: number | null;
+}
+
+function ServerRttBadge({ subscribeServerRtt, initialRttMs }: ServerRttBadgeProps) {
+  const [rttMs, setRttMs] = useState<number | null>(initialRttMs);
+
+  useEffect(() => subscribeServerRtt(setRttMs), [subscribeServerRtt]);
+
+  const rttTone = classifyLatencyTone(rttMs);
+  return (
+    <span
+      class={`rtt-dot ${rttTone}`}
+      title="Control-plane HTTP RTT"
+      aria-label={rttMs !== null ? `Server latency ${rttMs} ms` : "Server latency unavailable"}
+    >
+      {rttMs !== null ? `${rttMs} ms` : "—"}
+    </span>
+  );
+}
+
+interface ChannelSwitchBannerProps {
+  getChannelSwitchState: () => ChannelSwitchState;
+  subscribeChannelSwitch: (listener: (sw: ChannelSwitchState) => void) => () => void;
+  channels: readonly Channel[];
+  onRetry: () => void;
+  onDismiss: () => void;
+}
+
+function ChannelSwitchBanner({
+  getChannelSwitchState,
+  subscribeChannelSwitch,
+  channels,
+  onRetry,
+  onDismiss,
+}: ChannelSwitchBannerProps) {
+  const [sw, setSw] = useState<ChannelSwitchState>(() => getChannelSwitchState());
+
+  useEffect(
+    () =>
+      subscribeChannelSwitch((next) => {
+        setSw((prev) => (areChannelSwitchStatesEqual(prev, next) ? prev : next));
+      }),
+    [subscribeChannelSwitch],
+  );
+
+  if (sw.phase === "idle") {
+    return null;
+  }
+
+  const clampedProgress = Number.isFinite(sw.progress)
+    ? Math.max(0, Math.min(1, sw.progress))
+    : 0;
+  const switchPct = Math.round(clampedProgress * 100);
+  const switchIsFailed = sw.phase === "failed";
+  const switchScale = switchIsFailed ? Math.max(0.25, clampedProgress) : clampedProgress;
+  const switchDisplayName =
+    sw.targetChannelName ??
+    channels.find((c) => c.id === sw.targetChannelId)?.name ??
+    "channel";
+
+  return (
+    <div class="switch-transition-chrome">
+      <div
+        class="switch-progress-bar"
+        role="progressbar"
+        aria-label="Channel switch progress"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={switchPct}
+      >
+        <div
+          class={`switch-progress-fill${switchIsFailed ? " failed" : ""}`}
+          style={{ transform: `scaleX(${switchScale})` }}
+        />
+      </div>
+
+      <div class="switch-status-wrap">
+        <div
+          class={`switch-status-pill${switchIsFailed ? " failed" : ""}`}
+          role="status"
+          aria-live="polite"
+        >
+          {switchIsFailed ? (
+            <>
+              <span class="switch-pill-alert" aria-hidden="true">
+                <IconAlert size={13} />
+              </span>
+              <span class="switch-pill-error">
+                Switch to {switchDisplayName} failed:{" "}
+                {sw.errorMessage || "Unable to switch channel."}
+              </span>
+              <button
+                type="button"
+                class="switch-pill-retry"
+                aria-label="Retry switching channel"
+                onClick={onRetry}
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                class="switch-pill-dismiss"
+                aria-label="Dismiss channel switch error"
+                onClick={onDismiss}
+              >
+                <IconClose size={12} />
+              </button>
+            </>
+          ) : (
+            <>
+              <span class="channel-row-spinner" aria-hidden="true" />
+              <span class="switch-pill-target">{switchDisplayName}</span>
+              <span class="switch-pill-phase">
+                {formatChannelSwitchPhaseLabel(sw.phase)}
+              </span>
+              <span class="switch-pill-percent" aria-hidden="true">
+                {switchPct}%
+              </span>
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function App({ controller, onRefreshQoS }: AppProps) {
   const [state, setState] = useState<WebAppViewState>(() => controller.getState());
   const [liquidGlassCapability, setLiquidGlassCapability] = useState<LiquidGlassCapability>(
@@ -179,6 +311,17 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
+
+  useEffect(() => {
+    if (state.serverConnected) {
+      controller.stopPreconnectStatusPolling();
+      return;
+    }
+    controller.startPreconnectStatusPolling();
+    return () => {
+      controller.stopPreconnectStatusPolling();
+    };
+  }, [controller, state.serverConnected]);
 
   useEffect(() => {
     const syncCapability = () => setLiquidGlassCapability(detectLiquidGlassCapability());
@@ -246,7 +389,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         !audioModalUser &&
         !movePickerUser &&
         !pendingMovePassword &&
-        !state.goLiveModalOpen
+        !state.goLiveModalOpen &&
+        !state.accountAuthModalOpen
       ) {
         e.preventDefault();
         if (!splitEnabled) setCompactPane("channels");
@@ -526,6 +670,26 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       controller.subscribeSpeakingState(listener),
     [controller],
   );
+  const handleSubscribeServerRtt = useCallback(
+    (listener: (rttMs: number | null) => void) =>
+      controller.subscribeServerRtt(listener),
+    [controller],
+  );
+  const handleGetChannelSwitchState = useCallback(
+    () => controller.getChannelSwitchState(),
+    [controller],
+  );
+  const handleSubscribeChannelSwitch = useCallback(
+    (listener: (sw: ChannelSwitchState) => void) =>
+      controller.subscribeChannelSwitch(listener),
+    [controller],
+  );
+  const handleRetryChannelSwitch = useCallback(() => {
+    void controller.retryChannelSwitch();
+  }, [controller]);
+  const handleDismissChannelSwitch = useCallback(() => {
+    controller.dismissChannelSwitchError();
+  }, [controller]);
 
   const handleCopyInvite = async () => {
     const url = controller.buildCurrentInviteUrl();
@@ -562,6 +726,18 @@ export function App({ controller, onRefreshQoS }: AppProps) {
               <strong>{toast.title}</strong>
               {toast.detail && <span>{toast.detail}</span>}
             </div>
+            {toast.actionKind === "open_account_auth" && toast.actionLabel && (
+              <button
+                type="button"
+                class="btn-primary toast-action-btn"
+                onClick={() => {
+                  controller.dismissToast(toast.id);
+                  controller.openAccountAuthModal();
+                }}
+              >
+                {toast.actionLabel}
+              </button>
+            )}
             <button
               type="button"
               class="btn-ghost"
@@ -584,9 +760,20 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onServerUrlChange={(url) => controller.setServerUrl(url)}
           onDisplayNameChange={(name) => controller.setDisplayName(name)}
           onIdentityChange={(id) => controller.setIdentity(id)}
+          onAuthModeChange={(mode) => controller.setPreconnectAuthMode(mode)}
+          onKeepSignedInChange={(enabled) => controller.setKeepSignedInThisSession(enabled)}
           onCycleTheme={() => controller.setTheme(nextTheme(state.theme))}
+          onRefreshStatus={() => {
+            void controller.refreshPreconnectStatus({ force: true });
+          }}
           onConnect={() => {
             void controller.connectToServer();
+          }}
+          onConnectAccount={(credentials) => {
+            void controller.connectWithAccount(credentials);
+          }}
+          onSignOutRestoredSession={() => {
+            void controller.logoutAuthSession();
           }}
         />
         {state.goLiveModalOpen && (
@@ -608,6 +795,15 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         />
       )}
 
+      {state.accountAuthModalOpen && (
+        <AccountAuthModal
+          state={state}
+          initialMode={state.accountAuthInitialMode}
+          onAuthenticate={(request) => controller.authenticateSession(request)}
+          onClose={() => controller.closeAccountAuthModal()}
+        />
+      )}
+
       {renderToasts()}
       <UpdatePromptPill
         update={state.update}
@@ -621,7 +817,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     );
   }
 
-  const rttTone = classifyLatencyTone(state.serverRttMs);
   const inVoice = state.connectionState.status === "connected";
   const joinedChannel = state.joinedChannelId
     ? (state.channels.find((c) => c.id === state.joinedChannelId) ?? null)
@@ -633,14 +828,6 @@ export function App({ controller, onRefreshQoS }: AppProps) {
     : "channel";
   const failedVoice =
     state.connectionState.status === "failed" ? state.connectionState.message : null;
-  const sw = state.channelSwitch;
-  const showSwitchBar = sw.phase !== "idle";
-  const switchPct = Math.max(0, Math.min(100, Math.round(sw.progress * 100)));
-  const switchDisplayName =
-    sw.targetChannelName ??
-    state.channels.find((c) => c.id === sw.targetChannelId)?.name ??
-    "channel";
-  const switchIsFailed = sw.phase === "failed";
 
   return (
     <div class="app-shell">
@@ -652,9 +839,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       >
         <div class="toolbar-left">
           <span class="toolbar-title">{state.serverInfo?.name ?? "Mumbo Server"}</span>
-          <span class={`rtt-dot ${rttTone}`} title="Control-plane HTTP RTT">
-            {state.serverRttMs !== null ? `${state.serverRttMs} ms` : "—"}
-          </span>
+          <ServerRttBadge
+            subscribeServerRtt={handleSubscribeServerRtt}
+            initialRttMs={state.serverRttMs}
+          />
         </div>
 
         <div class="toolbar-right">
@@ -809,68 +997,13 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         </div>
       </header>
 
-      {showSwitchBar && (
-        <div class="switch-transition-chrome">
-          <div
-            class="switch-progress-bar"
-            role="progressbar"
-            aria-label="Channel switch progress"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={switchPct}
-          >
-            <div
-              class={`switch-progress-fill${switchIsFailed ? " failed" : ""}`}
-              style={{ width: `${switchIsFailed ? Math.max(switchPct, 25) : switchPct}%` }}
-            />
-          </div>
-
-          <div class="switch-status-wrap">
-            <div
-              class={`switch-status-pill${switchIsFailed ? " failed" : ""}`}
-              role="status"
-              aria-live="polite"
-            >
-              {switchIsFailed ? (
-                <>
-                  <span class="switch-pill-alert" aria-hidden="true">
-                    <IconAlert size={13} />
-                  </span>
-                  <span class="switch-pill-error">
-                    Switch to {switchDisplayName} failed:{" "}
-                    {sw.errorMessage || "Unable to switch channel."}
-                  </span>
-                  <button
-                    type="button"
-                    class="switch-pill-retry"
-                    aria-label="Retry switching channel"
-                    onClick={() => void controller.retryChannelSwitch()}
-                  >
-                    Retry
-                  </button>
-                  <button
-                    type="button"
-                    class="switch-pill-dismiss"
-                    aria-label="Dismiss channel switch error"
-                    onClick={() => controller.dismissChannelSwitchError()}
-                  >
-                    <IconClose size={12} />
-                  </button>
-                </>
-              ) : (
-                <>
-                  <span class="channel-row-spinner" aria-hidden="true" />
-                  <span class="switch-pill-target">{switchDisplayName}</span>
-                  <span class="switch-pill-phase">
-                    {formatChannelSwitchPhaseLabel(sw.phase)}
-                  </span>
-                  <span class="switch-pill-percent">{switchPct}%</span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
+      <ChannelSwitchBanner
+        getChannelSwitchState={handleGetChannelSwitchState}
+        subscribeChannelSwitch={handleSubscribeChannelSwitch}
+        channels={state.channels}
+        onRetry={handleRetryChannelSwitch}
+        onDismiss={handleDismissChannelSwitch}
+      />
 
       <LoopbackBanner
         loopback={state.loopback}
@@ -915,6 +1048,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 state={state}
                 getSpeakingState={handleGetSpeakingState}
                 subscribeSpeakingState={handleSubscribeSpeakingState}
+                getChannelSwitchState={handleGetChannelSwitchState}
+                subscribeChannelSwitch={handleSubscribeChannelSwitch}
                 searchRevealSignal={searchRevealSignal}
                 onQueryChange={(q) => controller.setChannelQuery(q)}
                 onToggleCollapse={(id) => controller.toggleChannelCollapsed(id)}
@@ -957,6 +1092,8 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                 onOpenDirectMessage={handleOpenDirectMessage}
                 onToggleDirectSection={handleToggleDirectSection}
                 onToggleIgnoreUser={handleToggleIgnoreUser}
+                onOpenAccountAuth={() => controller.openAccountAuthModal()}
+                onDisconnectServer={() => void controller.disconnectServer()}
                 getCachedUserAvatarUrl={handleGetCachedUserAvatarUrl}
                 onLoadUserAvatarUrl={handleLoadUserAvatarUrl}
               />
@@ -996,6 +1133,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onEditDirectMessage={handleEditDirectMessage}
                   onOpenDirectMessage={handleOpenDirectMessage}
                   onCloseDirectMessage={handleCloseDirectMessage}
+                  onOpenAccountAuth={() => controller.openAccountAuthModal()}
                   onOpenParticipantAudio={(p) => setAudioModalUser(p)}
                   onUploadImage={handleUploadImage}
                   onUploadDirectImage={handleUploadDirectImage}
@@ -1043,6 +1181,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           state={state}
           getLocalMicPreviewState={handleGetLocalMicPreviewState}
           subscribeLocalMicPreview={handleSubscribeLocalMicPreview}
+          subscribeServerRtt={handleSubscribeServerRtt}
           serverLoopbackDisabledReason={controller.getServerLoopbackDisabledReason()}
           onSelectTab={(tab) => controller.setPreferencesTab(tab)}
           onThemeChange={(theme) => controller.setTheme(theme)}
@@ -1064,6 +1203,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
             controller.closePreferences();
             controller.setWorkspacePage("mixer");
           }}
+          onOpenAccountAuth={() => controller.openAccountAuthModal()}
+          onSignOutAccount={() => void controller.logoutAuthSession()}
+          onKeepSignedInChange={(enabled) => controller.setKeepSignedInThisSession(enabled)}
           onCheckForUpdates={() => void controller.checkForUpdates()}
           onUpdateChannelChange={(channel) => controller.setUpdateChannel(channel)}
           onCustomManifestUrlApply={(url) => controller.setCustomUpdateManifestUrl(url)}
@@ -1092,7 +1234,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           preference={state.participantAudio[audioModalUser.identity] ?? { gain: 1, muted: false }}
           canMove={canMoveParticipant({
             participantIdentity: audioModalUser.identity,
-            selfIdentity: state.identity,
+            selfIdentity: effectiveLocalIdentityFromState(state),
             sourceChannelId: audioModalUser.channel_id,
             channels: state.channels,
             canModerateParticipants: state.canModerateParticipants,
@@ -1107,7 +1249,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       {movePickerUser && (
         <MoveParticipantModal
           participant={movePickerUser}
-          selfIdentity={state.identity}
+          selfIdentity={effectiveLocalIdentityFromState(state)}
           channels={state.channels}
           canModerateParticipants={state.canModerateParticipants}
           onSelectTarget={(targetChannelId) => {
@@ -1175,6 +1317,15 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           />
         );
       })()}
+
+      {state.accountAuthModalOpen && (
+        <AccountAuthModal
+          state={state}
+          initialMode={state.accountAuthInitialMode}
+          onAuthenticate={(request) => controller.authenticateSession(request)}
+          onClose={() => controller.closeAccountAuthModal()}
+        />
+      )}
 
       {renderToasts()}
       <UpdatePromptPill

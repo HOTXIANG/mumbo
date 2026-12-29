@@ -8,7 +8,10 @@
 
 pub mod api;
 pub mod attachments;
+pub mod auth;
 pub mod chat_presentation;
+pub mod credentials_linux;
+pub mod emoji_only;
 pub mod hotkey;
 pub mod liquid_glass;
 pub mod mcp_bridge;
@@ -21,11 +24,15 @@ pub mod voice_ai;
 pub mod voice_ai_ffi;
 
 #[cfg(feature = "gui")]
+pub mod audio_role_view;
+#[cfg(feature = "gui")]
 pub mod image_gallery;
 #[cfg(feature = "gui")]
 pub mod live_stage_view;
 #[cfg(feature = "gui")]
 pub mod photo_stack;
+#[cfg(feature = "gui")]
+pub mod toast_banner;
 #[cfg(feature = "gui")]
 pub mod update_view;
 #[cfg(feature = "gui")]

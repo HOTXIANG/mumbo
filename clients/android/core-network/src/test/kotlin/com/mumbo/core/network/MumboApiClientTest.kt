@@ -2,16 +2,22 @@ package com.mumbo.core.network
 
 import kotlinx.serialization.descriptors.elementNames
 import kotlinx.coroutines.test.runTest
+import okhttp3.Cookie
+import okhttp3.CookieJar
+import okhttp3.HttpUrl
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.TimeUnit
 
 class MumboApiClientTest {
 
@@ -39,6 +45,213 @@ class MumboApiClientTest {
         val req = server.takeRequest()
         assertEquals("GET", req.method)
         assertEquals("/healthz", req.path)
+    }
+
+    @Test
+    fun `getPublicStatus sends unauthenticated no-store request and parses counts`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status": "ok",
+                  "version": "0.1.0",
+                  "channel_count": 3,
+                  "active_users": 4,
+                  "max_users": 16,
+                  "allow_anonymous": true,
+                  "server_loopback_enabled": true,
+                  "server_time": "2026-12-28T09:00:00Z",
+                  "future_field": "ignored"
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val status = client.getPublicStatus()
+        assertEquals("ok", status.status)
+        assertEquals("0.1.0", status.version)
+        assertEquals(3, status.channelCount)
+        assertEquals(4, status.activeUsers)
+        assertEquals(16, status.maxUsers)
+        assertTrue(status.allowAnonymous)
+        assertEquals(true, status.serverLoopbackEnabled)
+        assertEquals("2026-12-28T09:00:00Z", status.serverTime)
+
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/api/v1/status", req.path)
+        assertEquals("no-store", req.getHeader("Cache-Control"))
+        assertNull(req.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `getPublicStatus distinguishes zero active_users from omitted active_users`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status": "ok",
+                  "version": "0.1.0",
+                  "channel_count": 1,
+                  "active_users": 0,
+                  "max_users": 0,
+                  "allow_anonymous": true,
+                  "server_time": "2026-12-28T09:00:00Z"
+                }
+                """.trimIndent(),
+            ),
+        )
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status": "ok",
+                  "version": "0.1.0",
+                  "channel_count": 1,
+                  "allow_anonymous": true,
+                  "server_time": "2026-12-28T09:00:01Z"
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val zeroStatus = client.getPublicStatus()
+        assertEquals(0, zeroStatus.activeUsers)
+        assertEquals(0, zeroStatus.maxUsers)
+
+        val omittedStatus = client.getPublicStatus()
+        assertNull(omittedStatus.activeUsers)
+        assertNull(omittedStatus.maxUsers)
+    }
+
+    @Test
+    fun `getPublicStatus falls back to healthz on HTTP 404 without fabricating zero`() = runTest {
+        server.enqueue(
+            MockResponse().setResponseCode(404).setBody(
+                """{"error":{"code":"not_found","message":"Not found"}}""",
+            ),
+        )
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok"}"""))
+
+        val status = client.getPublicStatus()
+        assertEquals("ok", status.status)
+        assertNull(status.activeUsers)
+        assertNull(status.maxUsers)
+
+        val statusReq = server.takeRequest()
+        assertEquals("GET", statusReq.method)
+        assertEquals("/api/v1/status", statusReq.path)
+        assertEquals("no-store", statusReq.getHeader("Cache-Control"))
+        assertNull(statusReq.getHeader("Authorization"))
+
+        val healthReq = server.takeRequest()
+        assertEquals("GET", healthReq.method)
+        assertEquals("/healthz", healthReq.path)
+        assertEquals("no-cache", healthReq.getHeader("Cache-Control"))
+        assertNull(healthReq.getHeader("Authorization"))
+        assertNull(healthReq.getHeader("Cookie"))
+    }
+
+    @Test
+    fun `sharedHttpClient and healthzClient reuse pooled dispatcher and connection pool`() {
+        val shared = MumboApiClient.sharedHttpClient()
+        val sharedAgain = MumboApiClient.sharedHttpClient()
+        assertSame(shared, sharedAgain)
+
+        val apiA = MumboApiClient(baseUrl = server.url("/").toString(), client = shared)
+        val apiB = MumboApiClient(baseUrl = server.url("/alt").toString(), client = shared)
+        assertSame(apiA.healthzClient, apiB.healthzClient)
+        assertSame(shared.connectionPool, apiA.healthzClient.connectionPool)
+        assertSame(shared.dispatcher, apiA.healthzClient.dispatcher)
+        assertEquals(MumboApiClient.HEALTHZ_PROBE_TIMEOUT_MS.toInt(), apiA.healthzClient.callTimeoutMillis)
+        assertSame(CookieJar.NO_COOKIES, apiA.healthzClient.cookieJar)
+
+        val customPoolClient = OkHttpClient.Builder().build()
+        val customApi = MumboApiClient(baseUrl = server.url("/").toString(), client = customPoolClient)
+        assertSame(customPoolClient.connectionPool, customApi.healthzClient.connectionPool)
+        assertSame(customPoolClient.dispatcher, customApi.healthzClient.dispatcher)
+        assertEquals(MumboApiClient.HEALTHZ_PROBE_TIMEOUT_MS.toInt(), customApi.healthzClient.callTimeoutMillis)
+        assertSame(CookieJar.NO_COOKIES, customApi.healthzClient.cookieJar)
+    }
+
+    @Test
+    fun `healthzProbe forces network sends no auth or cookies and enforces bounded timeout`() = runTest {
+        val cookieClient = OkHttpClient.Builder()
+            .cookieJar(object : CookieJar {
+                override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) = Unit
+                override fun loadForRequest(url: HttpUrl): List<Cookie> = listOf(
+                    Cookie.Builder()
+                        .name("session")
+                        .value("secret-cookie")
+                        .domain(url.host)
+                        .build(),
+                )
+            })
+            .build()
+        val probingClient = MumboApiClient(baseUrl = server.url("/").toString(), client = cookieClient)
+
+        server.enqueue(MockResponse().setResponseCode(200).setBody("""{"status":"ok"}"""))
+        val health = probingClient.healthzProbe()
+        assertEquals("ok", health.status)
+
+        val req = server.takeRequest()
+        assertEquals("GET", req.method)
+        assertEquals("/healthz", req.path)
+        assertEquals("no-cache", req.getHeader("Cache-Control"))
+        assertEquals("application/json", req.getHeader("Accept"))
+        assertNull(req.getHeader("Authorization"))
+        assertNull(req.getHeader("Cookie"))
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeadersDelay(600, TimeUnit.MILLISECONDS)
+                .setBody("""{"status":"ok"}"""),
+        )
+        try {
+            probingClient.healthzProbe(timeoutMs = 100L)
+            fail("Expected timeout NetworkError")
+        } catch (_: MumboApiException.NetworkError) {
+            // Expected bounded call timeout failure.
+        }
+    }
+
+    @Test
+    fun `getPublicStatus propagates HTTP 429 without fallback or retry`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(429)
+                .setHeader("Retry-After", "30")
+                .setBody("""{"error":{"code":"rate_limited","message":"Too many requests"}}"""),
+        )
+
+        try {
+            client.getPublicStatus()
+            fail("Expected MumboApiException.HttpError for HTTP 429")
+        } catch (err: MumboApiException.HttpError) {
+            assertEquals(429, err.statusCode)
+            assertEquals("rate_limited", err.code)
+        }
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun `MumboControlPlaneClient default getPublicStatus delegates to healthz with null counts`() = runTest {
+        val fake = object : MumboControlPlaneClient {
+            override suspend fun healthz(): HealthResponse = HealthResponse("ok")
+            override suspend fun getServerInfo(): ServerInfo = throw UnsupportedOperationException()
+            override suspend fun listChannels(): List<Channel> = emptyList()
+            override suspend fun createChannel(request: CreateChannelRequest): Channel = throw UnsupportedOperationException()
+            override suspend fun deleteChannel(id: String) = Unit
+            override suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse =
+                throw UnsupportedOperationException()
+            override suspend fun listPresence(): List<PresenceParticipant> = emptyList()
+        }
+
+        val status = fake.getPublicStatus()
+        assertEquals("ok", status.status)
+        assertNull(status.activeUsers)
+        assertNull(status.maxUsers)
     }
 
     @Test

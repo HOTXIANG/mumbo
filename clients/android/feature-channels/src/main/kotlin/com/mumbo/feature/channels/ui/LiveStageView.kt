@@ -62,6 +62,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -461,7 +462,8 @@ private fun OnDemandWatchShelf(
         border = palette.glassBorderStroke(),
         modifier = Modifier
             .fillMaxWidth()
-            .neoGlassShadow(palette, shelfShape, elevation = 4.dp),
+            .neoGlassShadow(palette, shelfShape, elevation = 4.dp)
+            .glassSpecularRim(palette, shelfShape),
     ) {
         Column(
             modifier = Modifier
@@ -596,6 +598,7 @@ private fun OnDemandWatchCard(
         border = palette.glassBorderStroke(),
         modifier = Modifier
             .widthIn(min = 216.dp, max = 280.dp)
+            .glassSpecularRim(palette, cardShape)
             .clickable(onClick = onWatch),
     ) {
         Row(
@@ -735,7 +738,8 @@ private fun LiveStagePlayerCard(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .padding(10.dp)
-                .widthIn(max = 260.dp),
+                .widthIn(max = 260.dp)
+                .darkOverlaySpecularRim(CircleShape),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -800,7 +804,8 @@ private fun LiveStagePlayerCard(
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(10.dp),
+                .padding(10.dp)
+                .darkOverlaySpecularRim(CircleShape),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
@@ -878,7 +883,8 @@ private fun LiveStagePlayerCard(
             border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
             modifier = Modifier
                 .align(Alignment.BottomEnd)
-                .padding(10.dp),
+                .padding(10.dp)
+                .darkOverlaySpecularRim(CircleShape),
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -957,6 +963,7 @@ private fun VideoQoSHud(
         shape = hudShape,
         color = Color.Black.copy(alpha = 0.66f),
         border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+        modifier = Modifier.darkOverlaySpecularRim(hudShape),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -1057,6 +1064,7 @@ private fun SecondaryStreamThumbnailCard(
                 if (palette.isDark) Color(0xFF262629) else Color(0xFFE5E5EA),
             )
             .border(1.dp, palette.glassBorder, shape)
+            .glassSpecularRim(palette, shape)
             .clickable(onClick = onClick)
             .semantics { contentDescription = "Watch ${stream.displayTitle}" },
     ) {
@@ -1098,6 +1106,15 @@ private fun SecondaryStreamThumbnailCard(
         }
     }
 }
+
+private fun Modifier.darkOverlaySpecularRim(shape: Shape): Modifier = this.border(
+    width = NeoMumbleTokens.GlassSpecularStrokeWidth,
+    brush = Brush.verticalGradient(
+        0.0f to Color.White.copy(alpha = 0.24f),
+        0.45f to Color.Transparent,
+    ),
+    shape = shape,
+)
 
 private fun resolveTrackInfo(
     stream: LiveStream,

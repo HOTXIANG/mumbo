@@ -1,21 +1,24 @@
 # NeoMumble Design Tokens & Layout Metrics
 
-> Source baseline: `HOTXIANG/mumble-iphoneos` SwiftUI layer (`Source/Classes/SwiftUI/`).  
+> Source baseline: `HOTXIANG/mumble-iphoneos` SwiftUI layer (`Source/Classes/SwiftUI/`), reconciled against Mumbo `origin/main` @ `af0787d4` and focused active key-window macOS 27.3.1 captures (`#746` / `#787` / PR `#942`).
+>
+> Cross-references: [`liquid-glass-materials/README.md`](../liquid-glass-materials/README.md) (recalibrated 8-dimension deltas & Scroll-Performance Red Line), [`focused-apple-visual-audit/README.md`](../focused-apple-visual-audit/README.md) (9-screen PASS/FAIL audit matrix), [`apple-native-parity/README.md`](../apple-native-parity/README.md).
+>
 > 本文提取自 NeoMumble 源码，作为 Mumbo 以 Apple 平台为基准的视觉与交互参考（详见 [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md)）。所有非 Apple 原生端（`android`、`windows`、`linux`、`web`）须在各自原生 UI SDK 下**模仿并复刻 Apple 端的视觉效果、材质层次、间距比例、语义色与交互逻辑**，而非退回为各自平台的默认视觉风格（仅系统级窗口控制/托盘/通知等 OS 壳层按平台惯例适配）。
 
 ---
 
 ## 1. Liquid Glass & Material Modifiers
 
-源码：`Source/Classes/SwiftUI/PlatformTypes.swift`
+源码：`clients/apple/Sources/MumboUI/PlatformTypes.swift`（对标 `Source/Classes/SwiftUI/PlatformTypes.swift`）
 
-| Modifier | OS 26+ (Liquid Glass) | Fallback (iOS 17–25 / macOS 14–25) | Light Mode 阴影 / Tint 差异 | 默认圆角 |
+| Modifier | OS 26+ (Liquid Glass) | Fallback (iOS 17–25 / macOS 14–25) | Light / Dark 阴影、Tint 与 Active-Window 差异 | 默认圆角 |
 | --- | --- | --- | --- | --- |
-| `GlassEffectModifier` | `.glassEffect(.regular.interactive(), in: .rect(cornerRadius:))` | `.background(.regularMaterial, in: RoundedRectangle(cornerRadius:))` | Light: shadow `black@0.10 r=8 y=3`（fallback `0.08 r=6 y=2`）；Dark: 无阴影 | `12pt`（Welcome 卡片 `27pt`，Toast `24pt`） |
-| `RedGlassCapsuleModifier` | `.glassEffect(.regular.tint(.red.opacity(0.5)).interactive(), in: Capsule())` | `.background(.red.opacity(0.6), in: Capsule())` | Light: shadow `black@0.10 r=7 y=2`（fallback `0.08 r=5 y=2`） | `Capsule` |
-| `TintedGlassRowModifier` | macOS/iOS 26: `.clear.interactive().tint(...)`；26 之后: `.regular.tint(...).interactive()` | 高亮: `highlightColor@0.16`(L) / `0.15`(D)；常规: `black@0.05`(L) / `.clear`(D) | 高亮 tint: `highlightColor@0.28`(L) / `0.50`(D)；Light shadow `black@0.08/0.06 r=4 y=1` | iOS `13pt` / macOS `12pt` |
-| `ClearGlassModifier` | `.glassEffect(.clear.interactive().tint(subtleDimTint), in: .rect(cornerRadius:))` | `.ultraThinMaterial` + Light `black@0.05` 叠层 | Light tint: `black@0.12`，shadow `black@0.10 r=7 y=2` | `12pt`（Favourite 行 iOS `27pt` / macOS `18pt`） |
-| `ChannelTopScrollEdgeModifier` | 内容滚入顶栏下方时才显示 `.scrollEdgeEffectStyle(.hard/.soft, for: .top)`（阈值 `contentOffset.y + contentInsets.top > 0.5`） | no-op | 避免静止列表顶部出现多余硬边模糊条 | — |
+| `GlassEffectModifier` (`:335-378`) | `.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))` | `.background(.regularMaterial, in: RoundedRectangle(cornerRadius:))` + `1 pt` `primary @ 0.08` 描边 | Light: shadow `black@0.10 r=8 y=3`（fb `0.08 r=6 y=2`）；Dark: 无中性阴影（实测 `#942` Welcome 卡片底边 `Δ=0.0`，顶缘 `#6d6d6d` 亮边 `Δ+49`）。焦点窗口呈现清晰 `#ffffff` / `~white@0.24` 顶缘高光与实时折射；失焦/被 `.sheet` 覆盖时退暗约 `17–20%`。 | `12pt`（Welcome 卡片 `27pt`，Toast `24pt`） |
+| `RedGlassCapsuleModifier` (`:382-415`) | `.glassEffect(.regular.tint(.red.opacity(0.5)).interactive(), in: Capsule())` | `.background(.red.opacity(0.6), in: Capsule())` | Light: shadow `black@0.10 r=7 y=2`（fb `0.08 r=5 y=2`）；Dark: 无中性阴影。焦点窗口保留饱满红色语义着色（区别于标题栏无底色纯红挂断图标 `#f32e31` L / `#ff7272` D）；被模态遮罩覆盖时饱和度大幅回落。 | `Capsule` |
+| `TintedGlassRowModifier` (`:419-481`) | `.regular.tint(isHighlighted ? highlightTint : .clear).interactive()`（`PlatformTypes.swift:449-450`；修正旧文误写 `.clear.interactive().tint(...)`） | 高亮: `highlightColor@0.16`(L) / `0.15`(D)；常规: `black@0.05`(L) / `.clear`(D) | 高亮 tint: `highlightColor@0.28`(L) / `0.50`(D)（`:442-444`）；Light shadow `black@0.08/0.06 r=4 y=1`（fb `0.07/0.05 r=3 y=1`），Dark 无阴影。`#942` 焦点实测 `#Studio A`：`#aed3f4` (`sat 28.7%`, L) / `#246ba1` (`sat 77.6%`, D) 搭配清晰顶缘高光；`Go Live` sheet 遮罩后退暗至 `#a7b6c3` / `#1e3a4f`。注：非 Apple 端虚拟滚动行须遵守 Tier 3（禁止逐行实时着色器）。 | iOS `13pt` / macOS `12pt` |
+| `ClearGlassModifier` (`:485-552`) | `.glassEffect(.regular.tint(subtleTint).interactive(), in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))` | `.ultraThinMaterial` + Light `black@0.05` 叠层 | Light tint: `lightTintOpacity: 0.12`（`:498`），shadow `black@0.10 r=7 y=2`（fb `× 0.8, r-2`）；Dark tint `.clear`、无中性阴影，靠 `0.75 pt` 亮边区分层次。焦点态卡片在 Light 下可见明显软阴影衰减（Welcome 卡片底 `Δ-35 → -17`）。 | `12pt`（Favourite 行 iOS `27pt` / macOS `18pt`） |
+| `ChannelTopScrollEdgeModifier` / `MumboScrollEdgeEffectModifier` (`:249-330`) | 内容滚入顶栏下方时才显示 `.scrollEdgeEffectStyle(.soft/.hard/.automatic, for: edges).scrollEdgeEffectHidden(isHidden, for: edges)`（`hasContent` 门控） | 返回未修改的原生滚动容器（no-op） | 避免静止/空态列表出现多余模糊条；Preferences / Chat 滚动至顶栏下方时呈现柔和渐隐磨砂 | — |
 
 **SwiftUI 跨 SDK 编译提示**：在较低 Xcode/SDK 下需用 `#if compiler(>=6.2)` 或 `#available(iOS 26.0, macOS 26.0, *)` 守卫 Liquid Glass API。
 
@@ -49,13 +52,14 @@
 
 | 状态 | 颜色 / 图标 | 阈值或说明 | 来源 |
 | --- | --- | --- | --- |
-| 当前所在频道 | `.green` 文字 + `.shadow(.green.opacity(0.35))` | 高亮当前房间 | `ChannelView.swift` |
+| 自身标识 Self-ID 强调色 | Light `#0070B8` (`rgb(0.0, 0.44, 0.72)`) / Dark `Color.cyan`（Web `--self-accent: #64d2ff`） | 焦点态高对比度（Reply 竖条实测 Light `#386db2` / Dark `#78cefa`） | `PlatformTypes.swift:54-58` |
+| 当前所在频道 | `.green` 文字 + `.shadow(.green.opacity(0.35))` | `#942` 焦点 Dark 选中行实测 `#7fffb8` vs `#246ba1` (`4.58:1`)，无全行绿底 | `ChannelView.swift` / `ChannelTreeView.swift` |
 | 延迟 Ping 优 | `.green` | `<= 125 ms` | `ServerPingModel.swift` |
 | 延迟 Ping 中 | `.yellow` | `126–250 ms` | `ServerPingModel.swift` |
 | 延迟 Ping 差 | `.red` | `> 250 ms` | `ServerPingModel.swift` |
-| 频道 / 服务器满员 | `.red` | `cur >= max && max > 0` | `ServerPingModel.swift` |
-| 工具栏 Deafen（自耳聋） | `.red` (`speaker.slash.fill`) | 激活时连带 Mute 图标也变 `.red` | `ChannelListView.swift` |
-| 工具栏 Mute（自闭麦） | `.orange` (`mic.slash.fill`) | 未耳聋时的独立闭麦态 | `ChannelListView.swift` |
+| 频道 / 服务器满员 / 未读徽章 | `.red`（未读徽章跨端锚点 `#D70015` L `5.38:1` / `#C62828` 或 `#D70015` D `>= 4.5:1`） | `cur >= max && max > 0`；`#942` 实测 macOS 27 `Color.red` 未读徽章 Light `#ef2b2e` (`4.15:1`) / Dark `#ff7171` (`2.67:1`)，`LIVE 2` 徽章 `#d35049` (L) / `#d8494b` (D) | `ServerPingModel.swift` / `ChannelTreeView.swift:1154-1162` |
+| 工具栏 Deafen（自耳聋） | `.red` (`speaker.slash.fill`) | 激活时连带 Mute 图标也变 `.red`；`Leave` 无底色纯红图标 `#f32e31` (L) / `#ff7272` (D) | `ChannelListView.swift` / `MumboRootView.swift:196-203` |
+| 工具栏 Mute（自闭麦） | `.orange` (`mic.slash.fill`) | 未耳聋时的独立闭麦态；Edit 横幅竖条实测 `#eb9641` (L) / `#ec9a46` (D) | `ChannelListView.swift` / `MessageActionsUI.swift` |
 | macOS 状态栏 5 态 | 拒听 `.systemRed` / 闭麦 `.systemOrange` / 说话 `.systemGreen` / 空闲 `.secondaryLabelColor` / 断开 `.tertiaryLabelColor` | `isTemplate = false`，16pt SF Symbol，菜单内图标 13pt template | `MUStatusBarController.swift` |
 | Toast 通知 | error `.red` (`exclamationmark.triangle.fill`) / success `.green` (`checkmark.circle.fill`) / info `.blue` (`info.circle.fill`) | 系统消息横幅 20pt 图标；聊天横幅 34×34 圆形头像 | `ToastView.swift` |
 | PTT 浮动按钮 | 待机 `.blue` (`mic.slash.fill`) / 按下 `.red` (`mic.fill`) | 80×80pt 圆形，按下 `scaleEffect(1.1)`，阴影 `black@0.3 r=5 y=3` | `PTTButton.swift` |
@@ -74,7 +78,7 @@
 - `Input Mic Gain`：`0–200%`，步进 `5%`（默认 `100%`，`≠100%` 时显示 `100%` 重置按钮），软限幅膝点 `0.9`（C1 连续代数饱和，严格钳制 `[-1.0, 1.0]`）。
 - `Transmit Mode` 分段选择器：`Voice Activity` / `Push to Talk` / `Continuous`。
 - `Sidetone`：开关（默认关）+ 音量 `0–100%`（默认 `50%`，步进 `5%`；仅持久化偏好，AU 侧音总线路由在 `#298` 外另行排期）。
-- `VADOnboardingView` 卡片容器：`cornerRadius: 20pt`，`primary@0.05` 填充 + `primary@0.09` 1pt 描边（确保 macOS 14–27 / iOS 17–27 浅深色离屏与实机均具高对比度）；底部 `Skip` + `Continue` 胶囊按钮。
+- `VADOnboardingView` 卡片容器：`cornerRadius: 20pt`，`primary@0.05` 填充 + `primary@0.09` 1pt 描边（确保 macOS 14–27 / iOS 17–27 浅深色离屏与实机均具高对比度）；底部 `Skip` + `Continue` 胶囊按钮（焦点态保持饱满蓝色主按钮对比度，无失焦灰洗）。
 
 ---
 

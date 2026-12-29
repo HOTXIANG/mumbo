@@ -66,27 +66,35 @@
   --glass-shadow: 0 3px 8px rgba(0, 0, 0, 0.10), 0 0 0 1px rgba(0, 0, 0, 0.06);
   --glass-shadow-subtle: 0 1px 4px rgba(0, 0, 0, 0.08), 0 0 0 1px rgba(0, 0, 0, 0.05);
   --glass-shadow-card: 0 14px 36px rgba(0, 0, 0, 0.10), 0 2px 8px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.8);
-  --glass-specular-highlight: rgba(255, 255, 255, 0.85);
+  --glass-specular-highlight: #ffffff;
   --glass-specular-hairline: rgba(0, 0, 0, 0.08);
   --glass-specular-edge: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.42);
   --glass-solid-bg: #f7f7fa;
   --glass-solid-bg-elevated: #ffffff;
-  --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.34), 0 1px 4px rgba(0, 0, 0, 0.24);
+  --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.24);
+  --modal-scrim-bg: rgba(0, 0, 0, 0.20);
+  --toast-shadow: 0 4px 14px rgba(0, 0, 0, 0.14), var(--glass-specular-edge);
+  --chat-jump-shadow: 0 4px 12px rgba(0, 0, 0, 0.14), var(--glass-specular-edge);
+  --composer-focus-ring: rgba(0, 122, 255, 0.55);
+  --mixer-selected-bg: rgba(75, 126, 247, 0.18);
+  --mixer-selected-border: #4b7ef7;
 
   /* Channel & user tint tokens */
-  --channel-current-bg: rgba(0, 122, 255, 0.14);
-  --channel-current-border: rgba(48, 209, 88, 0.45);
-  --channel-selected-bg: rgba(102, 204, 255, 0.28);
+  --channel-current-bg: rgba(174, 211, 244, 0.88);
+  --channel-current-border: #95b8d8;
+  --channel-current-text: #166534;
+  --channel-selected-bg: #aed3f4;
+  --channel-selected-border: #95b8d8;
+  --channel-selected-rim: inset 0 0.75px 0 #c4f3ff;
   --channel-user-bg: rgba(142, 127, 255, 0.18);
   --channel-count-bg: rgba(0, 0, 0, 0.10);
   --channel-nonenterable-hover-bg: rgba(0, 0, 0, 0.04);
   --channel-text-glow: 0 0 10px rgba(48, 209, 88, 0.35);
-  --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.22)) drop-shadow(0 0 14px rgba(140, 128, 255, 0.28));
   --status-green: var(--accent-green-light);
   --status-yellow: var(--accent-yellow-light);
   --status-orange: var(--accent-orange-light);
   --status-red: var(--accent-red-light);
-  --hangup-icon-color: #ff3b30;
+  --hangup-icon-color: #f32e31;
   --talking-name-color: #1e7e34;
 
   /* Chat bubbles & Liquid Glass (docs/ui-reference/imessage-chat/) */
@@ -96,8 +104,8 @@
   --bubble-self-border: rgba(255, 255, 255, 0.28);
   --bubble-self-shadow: 0 2px 7px rgba(5, 112, 245, 0.26);
   --bubble-self-code-bg: rgba(255, 255, 255, 0.22);
-  --bubble-peer-bg: rgba(255, 255, 255, 0.90);
-  --bubble-peer-tail-color: rgba(255, 255, 255, 0.90);
+  --bubble-peer-bg: rgba(243, 242, 242, 0.96);
+  --bubble-peer-tail-color: rgba(243, 242, 242, 0.96);
   --bubble-peer-text: #1c1c1e;
   --bubble-peer-border: rgba(0, 0, 0, 0.08);
   --bubble-peer-shadow: 0 1px 4px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.72);
@@ -114,13 +122,13 @@
   --typing-dot-color: rgba(60, 60, 67, 0.55);
   --chat-pill-bg: rgba(255, 255, 255, 0.88);
   --chat-pill-border: rgba(0, 0, 0, 0.09);
-  --chat-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.68);
+  --chat-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.06), var(--glass-specular-edge);
   --chat-control-bg: rgba(255, 255, 255, 0.80);
   --chat-composer-fade-mid: rgba(255, 255, 255, 0.78);
   --chat-composer-fade-end: rgba(255, 255, 255, 0.94);
   --chat-attachment-bg: rgba(255, 255, 255, 0.86);
   --chat-attachment-border: rgba(0, 0, 0, 0.10);
-  --chat-attachment-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+  --chat-attachment-shadow: 0 2px 6px rgba(0, 0, 0, 0.10);
   --chat-media-badge-bg: rgba(0, 0, 0, 0.56);
   --chat-media-badge-border: rgba(255, 255, 255, 0.28);
   --chat-live-audio-bg: rgba(0, 0, 0, 0.58);
@@ -131,7 +139,7 @@
   --chat-expired-icon: #575c69;
   --chat-sender-avatar-bg: rgba(60, 60, 67, 0.24);
   --chat-sender-avatar-text: #ffffff;
-  --chat-glass-blur: blur(18px) saturate(160%);
+  --chat-glass-blur: blur(20px) saturate(170%);
   --banner-warn-bg: rgba(255, 159, 10, 0.16);
   --banner-warn-text: #8c4a00;
   --input-bg: rgba(118, 118, 128, 0.10);
@@ -166,26 +174,34 @@
     --glass-clear-hover: rgba(255, 255, 255, 0.11);
     --glass-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
     --glass-shadow-subtle: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-    --glass-shadow-card: 0 20px 50px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+    --glass-shadow-card: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 1px var(--glass-specular-hairline);
     --glass-specular-highlight: rgba(255, 255, 255, 0.24);
     --glass-specular-hairline: rgba(255, 255, 255, 0.14);
     --glass-specular-edge: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.08);
     --glass-solid-bg: #242426;
     --glass-solid-bg-elevated: #2c2c2e;
-    --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.26), 0 1px 4px rgba(0, 0, 0, 0.34);
+    --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.34);
+    --modal-scrim-bg: rgba(0, 0, 0, 0.17);
+    --toast-shadow: 0 4px 14px rgba(0, 0, 0, 0.30), inset 0 0 0 1px var(--glass-specular-hairline), inset 0 0.75px 0 var(--glass-specular-highlight);
+    --chat-jump-shadow: inset 0 0 0 1px var(--glass-specular-hairline), inset 0 0.75px 0 var(--glass-specular-highlight);
+    --composer-focus-ring: rgba(10, 132, 255, 0.55);
+    --mixer-selected-bg: rgba(75, 126, 247, 0.32);
+    --mixer-selected-border: #4b7ef7;
 
-    --channel-current-bg: rgba(0, 180, 216, 0.34);
-    --channel-current-border: rgba(48, 209, 88, 0.55);
-    --channel-selected-bg: rgba(10, 132, 255, 0.38);
+    --channel-current-bg: rgba(36, 107, 161, 0.88);
+    --channel-current-border: #48a0e5;
+    --channel-current-text: #7fffb8;
+    --channel-selected-bg: #246ba1;
+    --channel-selected-border: #48a0e5;
+    --channel-selected-rim: inset 0 0.75px 0 #48a0e5;
     --channel-user-bg: rgba(120, 118, 210, 0.32);
     --channel-count-bg: rgba(255, 255, 255, 0.14);
     --channel-nonenterable-hover-bg: rgba(255, 255, 255, 0.055);
-    --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.20));
     --status-green: var(--accent-green);
     --status-yellow: var(--accent-yellow);
     --status-orange: var(--accent-orange);
     --status-red: var(--accent-red);
-    --hangup-icon-color: #ff453a;
+    --hangup-icon-color: #ff7272;
     --talking-name-color: var(--accent-green);
     --self-accent: #64d2ff;
     --unread-badge-bg: #d93025;
@@ -197,8 +213,8 @@
     --bubble-self-border: rgba(255, 255, 255, 0.24);
     --bubble-self-shadow: 0 2px 7px rgba(5, 112, 245, 0.22);
     --bubble-self-code-bg: rgba(255, 255, 255, 0.22);
-    --bubble-peer-bg: rgba(44, 44, 46, 0.92);
-    --bubble-peer-tail-color: rgba(44, 44, 46, 0.92);
+    --bubble-peer-bg: rgba(73, 73, 73, 0.92);
+    --bubble-peer-tail-color: rgba(73, 73, 73, 0.92);
     --bubble-peer-text: #f5f5f7;
     --bubble-peer-border: rgba(255, 255, 255, 0.14);
     --bubble-peer-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -215,7 +231,7 @@
     --typing-dot-color: rgba(235, 235, 245, 0.62);
     --chat-pill-bg: rgba(44, 44, 46, 0.88);
     --chat-pill-border: rgba(255, 255, 255, 0.14);
-    --chat-pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --chat-pill-shadow: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.08);
     --chat-control-bg: rgba(44, 44, 46, 0.80);
     --chat-composer-fade-mid: rgba(30, 30, 32, 0.78);
     --chat-composer-fade-end: rgba(30, 30, 32, 0.94);
@@ -265,26 +281,34 @@
   --glass-clear-hover: rgba(255, 255, 255, 0.11);
   --glass-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.10);
   --glass-shadow-subtle: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-  --glass-shadow-card: 0 20px 50px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.14), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --glass-shadow-card: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 1px var(--glass-specular-hairline);
   --glass-specular-highlight: rgba(255, 255, 255, 0.24);
   --glass-specular-hairline: rgba(255, 255, 255, 0.14);
   --glass-specular-edge: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.08);
   --glass-solid-bg: #242426;
   --glass-solid-bg-elevated: #2c2c2e;
-  --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.26), 0 1px 4px rgba(0, 0, 0, 0.34);
+  --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.34);
+  --modal-scrim-bg: rgba(0, 0, 0, 0.17);
+  --toast-shadow: 0 4px 14px rgba(0, 0, 0, 0.30), inset 0 0 0 1px var(--glass-specular-hairline), inset 0 0.75px 0 var(--glass-specular-highlight);
+  --chat-jump-shadow: inset 0 0 0 1px var(--glass-specular-hairline), inset 0 0.75px 0 var(--glass-specular-highlight);
+  --composer-focus-ring: rgba(10, 132, 255, 0.55);
+  --mixer-selected-bg: rgba(75, 126, 247, 0.32);
+  --mixer-selected-border: #4b7ef7;
 
-  --channel-current-bg: rgba(0, 180, 216, 0.34);
-  --channel-current-border: rgba(48, 209, 88, 0.55);
-  --channel-selected-bg: rgba(10, 132, 255, 0.38);
+  --channel-current-bg: rgba(36, 107, 161, 0.88);
+  --channel-current-border: #48a0e5;
+  --channel-current-text: #7fffb8;
+  --channel-selected-bg: #246ba1;
+  --channel-selected-border: #48a0e5;
+  --channel-selected-rim: inset 0 0.75px 0 #48a0e5;
   --channel-user-bg: rgba(120, 118, 210, 0.32);
   --channel-count-bg: rgba(255, 255, 255, 0.14);
   --channel-nonenterable-hover-bg: rgba(255, 255, 255, 0.055);
-  --logo-glow: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.35)) drop-shadow(0 0 16px rgba(255, 255, 255, 0.20));
   --status-green: var(--accent-green);
   --status-yellow: var(--accent-yellow);
   --status-orange: var(--accent-orange);
   --status-red: var(--accent-red);
-  --hangup-icon-color: #ff453a;
+  --hangup-icon-color: #ff7272;
   --talking-name-color: var(--accent-green);
   --self-accent: #64d2ff;
   --unread-badge-bg: #d93025;
@@ -296,8 +320,8 @@
   --bubble-self-border: rgba(255, 255, 255, 0.24);
   --bubble-self-shadow: 0 2px 7px rgba(5, 112, 245, 0.22);
   --bubble-self-code-bg: rgba(255, 255, 255, 0.22);
-  --bubble-peer-bg: rgba(44, 44, 46, 0.92);
-  --bubble-peer-tail-color: rgba(44, 44, 46, 0.92);
+  --bubble-peer-bg: rgba(73, 73, 73, 0.92);
+  --bubble-peer-tail-color: rgba(73, 73, 73, 0.92);
   --bubble-peer-text: #f5f5f7;
   --bubble-peer-border: rgba(255, 255, 255, 0.14);
   --bubble-peer-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -314,7 +338,7 @@
   --typing-dot-color: rgba(235, 235, 245, 0.62);
   --chat-pill-bg: rgba(44, 44, 46, 0.88);
   --chat-pill-border: rgba(255, 255, 255, 0.14);
-  --chat-pill-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --chat-pill-shadow: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.08);
   --chat-control-bg: rgba(44, 44, 46, 0.80);
   --chat-composer-fade-mid: rgba(30, 30, 32, 0.78);
   --chat-composer-fade-end: rgba(30, 30, 32, 0.94);
@@ -349,12 +373,25 @@
   --self-accent: #0070b8;
   --unread-badge-bg: #d70015;
   --unread-badge-shadow: 0 2px 6px rgba(215, 0, 21, 0.34);
-  --glass-specular-highlight: rgba(255, 255, 255, 0.85);
+  --glass-specular-highlight: #ffffff;
   --glass-specular-hairline: rgba(0, 0, 0, 0.08);
   --glass-specular-edge: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.42);
   --glass-solid-bg: #f7f7fa;
   --glass-solid-bg-elevated: #ffffff;
-  --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.34), 0 1px 4px rgba(0, 0, 0, 0.24);
+  --glass-photo-badge-specular: inset 0 0.75px 0 rgba(255, 255, 255, 0.24), 0 1px 4px rgba(0, 0, 0, 0.24);
+  --modal-scrim-bg: rgba(0, 0, 0, 0.20);
+  --toast-shadow: 0 4px 14px rgba(0, 0, 0, 0.14), var(--glass-specular-edge);
+  --chat-jump-shadow: 0 4px 12px rgba(0, 0, 0, 0.14), var(--glass-specular-edge);
+  --composer-focus-ring: rgba(0, 122, 255, 0.55);
+  --mixer-selected-bg: rgba(75, 126, 247, 0.18);
+  --mixer-selected-border: #4b7ef7;
+  --channel-current-bg: rgba(174, 211, 244, 0.88);
+  --channel-current-border: #95b8d8;
+  --channel-current-text: #166534;
+  --channel-selected-bg: #aed3f4;
+  --channel-selected-border: #95b8d8;
+  --channel-selected-rim: inset 0 0.75px 0 #c4f3ff;
+  --hangup-icon-color: #f32e31;
 }
 
 *,
@@ -396,10 +433,6 @@ textarea:focus-visible {
 
 /* Welcome Screen — mirrors macos-welcome-light/dark & iphone-welcome */
 .welcome-shell {
-  width: 100%;
-  height: 100%;
-  display: grid;
-  grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
   background:
     radial-gradient(circle at 20% 20%, var(--bg-ambient-1), transparent 48%),
     radial-gradient(circle at 80% 80%, var(--bg-ambient-2), transparent 52%),
@@ -407,58 +440,19 @@ textarea:focus-visible {
 }
 
 .welcome-sidebar {
-  padding: 28px 24px;
+  padding: 20px 16px;
   border-right: 1px solid var(--border-subtle);
   background: var(--glass-bg);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
   display: flex;
   flex-direction: column;
-  align-items: center;
-  gap: 18px;
+  gap: 16px;
   overflow-y: auto;
 }
 
-.welcome-topbar {
-  width: 100%;
-  display: flex;
-  justify-content: flex-end;
-  align-items: center;
-}
-
-.welcome-logo {
-  width: 120px;
-  height: 120px;
-  object-fit: contain;
-  filter: var(--logo-glow);
-  user-select: none;
-}
-
-.logo-for-dark {
-  display: none;
-}
-.logo-for-light {
-  display: block;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) .logo-for-dark {
-    display: block;
-  }
-  :root:not([data-theme="light"]) .logo-for-light {
-    display: none;
-  }
-}
-
-:root[data-theme="dark"] .logo-for-dark {
-  display: block;
-}
-:root[data-theme="dark"] .logo-for-light {
-  display: none;
-}
-
 .welcome-heading {
-  text-align: center;
+  text-align: start;
 }
 
 .welcome-heading h1 {
@@ -481,7 +475,8 @@ textarea:focus-visible {
   background: var(--glass-bg-elevated);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
+  border: 1px solid var(--glass-specular-hairline);
+  box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -657,6 +652,91 @@ textarea:focus-visible {
   font-size: 11px;
   color: var(--text-tertiary);
   text-align: center;
+}
+
+.welcome-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.welcome-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.welcome-status-text {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+/* Scroll-safe flat tinted pill matching Apple ServerOnlineUsersPill (no backdrop-filter). */
+.server-users-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: var(--radius-capsule);
+  background: rgba(128, 128, 128, 0.10);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 1.25;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.server-users-pill.server-users-full {
+  background: rgba(255, 59, 48, 0.14);
+  color: #ff3b30;
+  font-weight: 600;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .server-users-pill.server-users-full {
+    background: rgba(255, 69, 58, 0.14);
+    color: #ff453a;
+  }
+}
+
+:root[data-theme="dark"] .server-users-pill.server-users-full {
+  background: rgba(255, 69, 58, 0.14);
+  color: #ff453a;
+}
+
+.welcome-refresh-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: var(--radius-capsule);
+}
+
+.welcome-refresh-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.welcome-refresh-btn.is-probing svg {
+  animation: mumbo-status-spin 0.9s linear infinite;
+}
+
+@keyframes mumbo-status-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .welcome-refresh-btn.is-probing svg {
+    animation: none;
+  }
 }
 
 /* Connected Split Shell — mirrors macos-channels-messages-split */
@@ -913,15 +993,18 @@ textarea:focus-visible {
 
 .channel-row.selected {
   background: var(--channel-selected-bg);
+  border-color: var(--channel-selected-border);
+  box-shadow: var(--channel-selected-rim);
 }
 
 .channel-row.current {
   background: var(--channel-current-bg);
   border-color: var(--channel-current-border);
+  box-shadow: var(--channel-selected-rim);
 }
 
 .channel-row.current .channel-name {
-  color: var(--status-green);
+  color: var(--channel-current-text);
   text-shadow: var(--channel-text-glow);
   font-weight: 600;
 }
@@ -985,24 +1068,27 @@ textarea:focus-visible {
 .channel-row.kind-category-folder.selected,
 .channel-row.kind-restricted.selected {
   background: var(--channel-selected-bg);
+  border-color: var(--channel-selected-border);
+  box-shadow: var(--channel-selected-rim);
 }
 
 .channel-row.kind-category-folder.current,
 .channel-row.kind-restricted.current {
   background: var(--channel-current-bg);
   border-color: var(--channel-current-border);
+  box-shadow: var(--channel-selected-rim);
 }
 
 .channel-row.kind-category-folder.current .channel-name,
 .channel-row.kind-restricted.current .channel-name {
-  color: var(--status-green);
+  color: var(--channel-current-text);
   text-shadow: var(--channel-text-glow);
   font-weight: 600;
 }
 
 .channel-row.kind-category-folder.current .channel-kind-icon,
 .channel-row.kind-restricted.current .channel-kind-icon {
-  color: var(--status-green);
+  color: var(--channel-current-text);
   opacity: 1;
 }
 
@@ -1083,10 +1169,12 @@ textarea:focus-visible {
 
 .switch-progress-fill {
   position: relative;
+  width: 100%;
   height: 100%;
   background: var(--accent-blue);
   border-radius: 0 var(--radius-capsule) var(--radius-capsule) 0;
-  transition: width 0.28s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.16s ease;
+  transform-origin: left center;
+  transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.16s ease;
   overflow: hidden;
 }
 
@@ -1377,6 +1465,10 @@ textarea:focus-visible {
   color: var(--talking-name-color);
 }
 
+.participant-row.self .participant-name {
+  color: var(--self-accent);
+}
+
 .participant-name {
   flex: 1;
   min-width: 0;
@@ -1463,22 +1555,10 @@ textarea:focus-visible {
   overflow-y: auto;
   overscroll-behavior-y: contain;
   touch-action: pan-y;
-  padding: 12px 16px 76px;
+  padding: 12px 16px calc(var(--chat-dock-h, 70px) + 8px);
   display: flex;
   flex-direction: column;
   gap: 12px;
-}
-
-.chat-pane.has-pending .chat-scroll {
-  padding-bottom: 158px;
-}
-
-.chat-pane.has-intake-error .chat-scroll {
-  padding-bottom: 112px;
-}
-
-.chat-pane.has-pending.has-intake-error .chat-scroll {
-  padding-bottom: 192px;
 }
 
 .chat-empty {
@@ -1713,8 +1793,7 @@ textarea:focus-visible {
 
 .chat-composer-dock {
   position: absolute;
-  left: 0;
-  right: 0;
+  inset-inline: 0 var(--chat-scrollbar-w, 0px);
   bottom: 0;
   z-index: 5;
   padding-top: 14px;
@@ -1806,7 +1885,7 @@ textarea:focus-visible {
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(0, 0, 0, 0.30);
+  background: var(--modal-scrim-bg);
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
   display: flex;
@@ -1989,7 +2068,7 @@ textarea:focus-visible {
   background: var(--glass-bg-elevated);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-shadow-card);
+  box-shadow: var(--toast-shadow);
   display: flex;
   align-items: center;
   gap: 10px;
@@ -2072,7 +2151,7 @@ textarea:focus-visible {
   }
 
   .switch-progress-fill {
-    transition: width 0.16s ease-in-out !important;
+    transition: transform 0.16s ease-in-out !important;
   }
 
   .switch-progress-fill::after {
@@ -3017,8 +3096,9 @@ textarea:focus-visible {
 }
 
 .mixer-track-item.selected {
-  background: rgba(0, 122, 255, 0.16);
-  border-color: rgba(0, 122, 255, 0.5);
+  background: var(--mixer-selected-bg);
+  border-color: var(--mixer-selected-border);
+  box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
 }
 
 .mixer-track-item.muted {
@@ -3368,15 +3448,43 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 14px;
-  padding: 8px 10px;
-  border-radius: 16px;
-  background: var(--chat-pill-bg);
-  border: 1px solid var(--chat-pill-border);
-  -webkit-backdrop-filter: var(--chat-glass-blur);
-  backdrop-filter: var(--chat-glass-blur);
-  box-shadow: var(--chat-pill-shadow);
+  padding: 10px 10px 8px;
   overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.chat-pending-strip::-webkit-scrollbar {
+  display: none;
+}
+
+.chat-composer-divider {
+  height: 1px;
+  margin: 0 12px;
+  background: var(--border-subtle);
+}
+
+.chat-composer-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  min-height: 34px;
+  padding-inline: 14px;
+}
+
+.chat-show-earlier {
+  align-self: center;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border: 1px solid var(--chat-pill-border);
+  border-radius: var(--radius-capsule);
+  background: var(--chat-control-bg);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
 }
 
 .chat-pending-card {
@@ -3560,7 +3668,18 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
-.chat-attachment-card.placeholder {
+/* Known size: the card owns the box so the row height is final before decode. */
+.chat-attachment-card.sized {
+  max-width: min(280px, 100%);
+}
+
+.chat-attachment-card.sized .chat-attachment-open-btn,
+.chat-attachment-card.sized .chat-attachment-img {
+  width: 100%;
+  height: 100%;
+}
+
+.chat-attachment-card.placeholder:not(.sized) {
   min-width: 140px;
   min-height: 96px;
 }
@@ -3751,7 +3870,6 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
   padding: 0 16px;
 }
 
@@ -3761,7 +3879,6 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  overflow: hidden;
 }
 
 .image-gallery-media-frame {
@@ -3774,7 +3891,7 @@ textarea:focus-visible {
   max-width: 78vw;
   max-height: 78vh;
   cursor: zoom-in;
-  transition: transform 0.18s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
   will-change: transform;
 }
 
@@ -4274,6 +4391,7 @@ textarea:focus-visible {
   -webkit-backdrop-filter: blur(14px) saturate(160%);
   backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: var(--glass-photo-badge-specular);
   color: #ffffff;
   font-size: 12px;
   min-width: 0;
@@ -4320,6 +4438,7 @@ textarea:focus-visible {
   -webkit-backdrop-filter: blur(14px) saturate(160%);
   backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: var(--glass-photo-badge-specular);
 }
 
 .live-stage-ctrl-btn {
@@ -4415,6 +4534,7 @@ textarea:focus-visible {
   -webkit-backdrop-filter: blur(14px) saturate(160%);
   backdrop-filter: blur(14px) saturate(160%);
   border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: var(--glass-photo-badge-specular);
   color: #ffffff;
 }
 
@@ -4980,6 +5100,8 @@ textarea:focus-visible {
 .chat-group-block {
   display: flex;
   flex-direction: column;
+  /* Never compress offscreen groups: that would shift the scrollbar while scrolling. */
+  flex-shrink: 0;
   gap: 8px;
   content-visibility: auto;
   contain-intrinsic-size: auto 72px;
@@ -5150,13 +5272,21 @@ textarea:focus-visible {
   margin-bottom: 3px;
 }
 
-.chat-item:hover .chat-bubble,
-.chat-item:focus-within .chat-bubble {
+.chat-item:hover .chat-bubble {
   max-width: 90%;
 }
 
-.chat-item:hover .chat-hover-time,
-.chat-item:focus-within .chat-hover-time {
+.chat-item:hover .chat-hover-time {
+  opacity: 1;
+  transition-delay: 80ms;
+}
+
+/* Keyboard focus only: a clicked image keeps focus and would pin the narrow bubble. */
+.chat-item:has(:focus-visible) .chat-bubble {
+  max-width: 90%;
+}
+
+.chat-item:has(:focus-visible) .chat-hover-time {
   opacity: 1;
   transition-delay: 80ms;
 }
@@ -5274,8 +5404,10 @@ textarea:focus-visible {
 /* Floating Liquid Glass Scroll-to-Bottom Button */
 .chat-scroll-to-bottom {
   position: absolute;
-  inset-inline-end: 16px;
-  bottom: 66px;
+  left: 50%;
+  transform: translateX(-50%);
+  /* 12px above the capsule: the dock adds 24px of padding above it. */
+  bottom: calc(var(--chat-dock-h, 70px) - 12px);
   z-index: 8;
   width: 36px;
   height: 36px;
@@ -5284,7 +5416,7 @@ textarea:focus-visible {
   background: var(--chat-control-bg);
   -webkit-backdrop-filter: var(--chat-glass-blur);
   backdrop-filter: var(--chat-glass-blur);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.14);
+  box-shadow: var(--chat-jump-shadow);
   color: var(--text-primary);
   display: inline-flex;
   align-items: center;
@@ -5293,21 +5425,22 @@ textarea:focus-visible {
   transition: transform 0.16s cubic-bezier(0.22, 1.15, 0.36, 1), background 0.14s ease;
 }
 
+@keyframes mumbo-jump-btn-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) scale(0.85);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .chat-scroll-to-bottom {
+    animation: mumbo-jump-btn-in 0.18s ease-out;
+  }
+}
+
 .chat-scroll-to-bottom:hover {
-  transform: scale(1.06);
+  transform: translateX(-50%) scale(1.06);
   background: var(--glass-bg-elevated);
-}
-
-.chat-pane.has-pending .chat-scroll-to-bottom {
-  bottom: 148px;
-}
-
-.chat-pane.has-intake-error .chat-scroll-to-bottom {
-  bottom: 102px;
-}
-
-.chat-pane.has-pending.has-intake-error .chat-scroll-to-bottom {
-  bottom: 182px;
 }
 
 .chat-scroll-badge {
@@ -5824,15 +5957,32 @@ textarea:focus-visible {
   border-radius: 12px;
 }
 
-/* Quick Look scale-morph & fade transitions */
+/* Quick Look zoom: the backdrop and controls fade while the image itself stays
+   opaque and travels between its thumbnail and the preview frame. */
 .image-gallery-backdrop {
-  opacity: 1;
+  overflow: hidden;
+  transition: background-color 0.22s ease-out;
+}
+
+.image-gallery-topbar,
+.image-gallery-footer {
+  position: relative;
+  z-index: 1;
   transition: opacity 0.18s ease-out;
 }
 
 .image-gallery-backdrop.phase-opening,
 .image-gallery-backdrop.phase-closing {
+  background-color: transparent;
+}
+
+.image-gallery-backdrop.phase-opening :is(.image-gallery-topbar, .image-gallery-footer, .image-gallery-nav),
+.image-gallery-backdrop.phase-closing :is(.image-gallery-topbar, .image-gallery-footer, .image-gallery-nav) {
   opacity: 0;
+}
+
+.image-gallery-backdrop.phase-opening .image-gallery-media-frame {
+  transition: none;
 }
 
 .image-gallery-backdrop.phase-open .image-gallery-media-frame,
@@ -5843,6 +5993,17 @@ textarea:focus-visible {
 .image-gallery-backdrop.phase-closing .image-gallery-media-frame,
 .image-gallery-backdrop.phase-closing .image-gallery-img {
   transition: transform 0.18s ease-in;
+}
+
+/* No on-screen thumbnail to travel to: fade the whole preview. */
+.image-gallery-backdrop.no-origin {
+  transition: opacity 0.18s ease-out;
+}
+
+.image-gallery-backdrop.no-origin.phase-opening,
+.image-gallery-backdrop.no-origin.phase-closing {
+  background-color: rgba(0, 0, 0, 0.94);
+  opacity: 0;
 }
 
 /* ==========================================================================
@@ -5882,8 +6043,8 @@ textarea:focus-visible {
 
 .chat-plus-btn {
   position: relative;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 50%;
   border: 1px solid var(--chat-pill-border);
   background: var(--chat-control-bg);
@@ -5982,39 +6143,41 @@ textarea:focus-visible {
 .chat-composer-field {
   flex: 1;
   min-width: 0;
-  min-height: 34px;
+  min-height: 36px;
   border: 1px solid var(--chat-pill-border);
-  border-radius: 20px;
+  border-radius: 18px;
   background: var(--chat-control-bg);
   -webkit-backdrop-filter: var(--chat-glass-blur);
   backdrop-filter: var(--chat-glass-blur);
   box-shadow: var(--chat-pill-shadow);
-  padding: 2px 14px 2px 14px;
   display: flex;
-  align-items: flex-end;
-  gap: 6px;
+  flex-direction: column;
+  overflow: hidden;
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
-.chat-composer-field.has-send {
-  padding-inline-end: 4px;
+/* 1px border + 3px = 4px concentric inset around the 28px send button. */
+.chat-composer-field.has-send .chat-composer-input-row {
+  padding-inline-end: 3px;
 }
 
 .chat-composer-field:focus-within {
-  border-color: rgba(0, 122, 255, 0.55);
-  box-shadow: 0 0 0 1.5px rgba(0, 122, 255, 0.24);
+  border-color: var(--composer-focus-ring);
+  box-shadow: 0 0 0 1.5px var(--composer-focus-ring), var(--glass-specular-edge);
 }
 
 .chat-composer-field .chat-input {
   flex: 1;
-  min-height: 28px;
+  min-width: 0;
+  min-height: 34px;
+  field-sizing: content;
   border: none;
   border-radius: 0;
   background: transparent;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   box-shadow: none;
-  padding: 5px 0;
+  padding: 8px 0;
 }
 
 .chat-composer-field .chat-input:focus {
@@ -6025,7 +6188,7 @@ textarea:focus-visible {
 .send-btn.embedded {
   width: 28px;
   height: 28px;
-  margin-bottom: 1px;
+  margin-bottom: 3px;
   flex-shrink: 0;
   animation: mumbo-send-pop 0.24s cubic-bezier(0.22, 1.25, 0.36, 1) both;
 }
@@ -6081,7 +6244,7 @@ textarea:focus-visible {
     --reader-overflow-fg: #f5f5f7;
     --reader-popover-bg: rgba(38, 38, 40, 0.94);
     --reader-popover-border: rgba(255, 255, 255, 0.14);
-    --reader-popover-shadow: 0 16px 38px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+    --reader-popover-shadow: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 1px var(--glass-specular-hairline);
     --reader-secondary-text: #b2b2ba;
   }
 }
@@ -6092,7 +6255,7 @@ textarea:focus-visible {
   --reader-overflow-fg: #f5f5f7;
   --reader-popover-bg: rgba(38, 38, 40, 0.94);
   --reader-popover-border: rgba(255, 255, 255, 0.14);
-  --reader-popover-shadow: 0 16px 38px rgba(0, 0, 0, 0.48), 0 2px 8px rgba(0, 0, 0, 0.28);
+  --reader-popover-shadow: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 1px var(--glass-specular-hairline);
   --reader-secondary-text: #b2b2ba;
 }
 
@@ -6413,7 +6576,7 @@ textarea:focus-visible {
   --dm-row-selected-bg: rgba(0, 122, 255, 0.14);
   --dm-ignored-bg: rgba(120, 120, 128, 0.16);
   --dm-ignored-fg: #48484a;
-  --dm-header-bg: rgba(255, 255, 255, 0.72);
+  --dm-header-bg: rgba(255, 255, 255, 0.76);
   --apple-switch-off-bg: rgba(120, 120, 128, 0.28);
   --apple-switch-on-bg: #007aff;
 }
@@ -6436,7 +6599,7 @@ textarea:focus-visible {
     --dm-row-selected-bg: rgba(10, 132, 255, 0.28);
     --dm-ignored-bg: rgba(142, 142, 147, 0.26);
     --dm-ignored-fg: #d1d1d6;
-    --dm-header-bg: rgba(30, 30, 32, 0.78);
+    --dm-header-bg: rgba(44, 44, 46, 0.76);
     --apple-switch-off-bg: rgba(120, 120, 128, 0.42);
     --apple-switch-on-bg: #0a84ff;
   }
@@ -6459,7 +6622,7 @@ textarea:focus-visible {
   --dm-row-selected-bg: rgba(10, 132, 255, 0.28);
   --dm-ignored-bg: rgba(142, 142, 147, 0.26);
   --dm-ignored-fg: #d1d1d6;
-  --dm-header-bg: rgba(30, 30, 32, 0.78);
+  --dm-header-bg: rgba(44, 44, 46, 0.76);
   --apple-switch-off-bg: rgba(120, 120, 128, 0.42);
   --apple-switch-on-bg: #0a84ff;
 }
@@ -6484,7 +6647,10 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  margin-bottom: 6px;
+  /* Floats above the dock so opening it does not change the measured dock height. */
+  position: absolute;
+  inset-inline: 14px;
+  bottom: calc(100% - 8px);
   padding: 6px 8px;
   border-radius: 14px;
   border: 1px solid var(--reader-popover-border);
@@ -7252,7 +7418,10 @@ textarea:focus-visible {
   .chat-header,
   .dm-thread-header,
   .chat-composer-field,
+  .chat-scroll-to-bottom,
   .glass-modal,
+  .prefs-modal,
+  .mixer-header,
   .toolbar-more-menu,
   .toast-banner,
   .image-gallery-topbar,
@@ -7338,6 +7507,10 @@ textarea:focus-visible {
   --scroll-edge-tint: var(--bg-chat);
 }
 
+.chat-scroll-host > .scroll-edge-overlay {
+  inset-inline-end: var(--chat-scrollbar-w, 0px);
+}
+
 .channel-list-scroll-host {
   --scroll-edge-tint: var(--bg-pane);
 }
@@ -7413,7 +7586,8 @@ textarea:focus-visible {
 
 :where(:root[data-liquid-glass="svg-refraction"]) .app-toolbar,
 :where(:root[data-liquid-glass="svg-refraction"]) .chat-header,
-:where(:root[data-liquid-glass="svg-refraction"]) .dm-thread-header {
+:where(:root[data-liquid-glass="svg-refraction"]) .dm-thread-header,
+:where(:root[data-liquid-glass="svg-refraction"]) .mixer-header {
   -webkit-backdrop-filter: url(#mumbo-lg-toolbar) var(--glass-blur);
   backdrop-filter: url(#mumbo-lg-toolbar) var(--glass-blur);
 }
@@ -7428,7 +7602,8 @@ textarea:focus-visible {
   box-shadow: var(--chat-pill-shadow), var(--glass-specular-edge);
 }
 
-:where(:root[data-liquid-glass="svg-refraction"]) .glass-modal {
+:where(:root[data-liquid-glass="svg-refraction"]) .glass-modal,
+:where(:root[data-liquid-glass="svg-refraction"]) .prefs-modal {
   -webkit-backdrop-filter: url(#mumbo-lg-modal) var(--glass-blur);
   backdrop-filter: url(#mumbo-lg-modal) var(--glass-blur);
   box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
@@ -7443,10 +7618,19 @@ textarea:focus-visible {
   backdrop-filter: url(#mumbo-lg-popover) var(--glass-blur);
 }
 
+:where(:root[data-liquid-glass="svg-refraction"]) .chat-scroll-to-bottom {
+  -webkit-backdrop-filter: url(#mumbo-lg-popover) var(--chat-glass-blur);
+  backdrop-filter: url(#mumbo-lg-popover) var(--chat-glass-blur);
+  box-shadow: var(--chat-jump-shadow);
+}
+
 :where(:root[data-liquid-glass="svg-refraction"]) .toolbar-more-menu,
-:where(:root[data-liquid-glass="svg-refraction"]) .toast-banner,
 :where(:root[data-liquid-glass="svg-refraction"]) .update-prompt-pill {
   box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
+}
+
+:where(:root[data-liquid-glass="svg-refraction"]) .toast-banner {
+  box-shadow: var(--toast-shadow);
 }
 
 :where(:root[data-liquid-glass="svg-refraction"]) .scroll-edge-overlay {
@@ -7473,38 +7657,73 @@ textarea:focus-visible {
 }
 
 :root[data-liquid-glass="solid-fallback"] .scroll-edge-overlay,
+:root[data-liquid-glass="solid-fallback"] .welcome-sidebar,
+:root[data-liquid-glass="solid-fallback"] .welcome-card,
+:root[data-liquid-glass="solid-fallback"] .btn-glass-pill,
 :root[data-liquid-glass="solid-fallback"] .app-toolbar,
 :root[data-liquid-glass="solid-fallback"] .chat-header,
 :root[data-liquid-glass="solid-fallback"] .dm-thread-header,
+:root[data-liquid-glass="solid-fallback"] .mixer-header,
+:root[data-liquid-glass="solid-fallback"] .mixer-preset-bar,
 :root[data-liquid-glass="solid-fallback"] .chat-composer-field,
+:root[data-liquid-glass="solid-fallback"] .chat-plus-btn,
+:root[data-liquid-glass="solid-fallback"] .chat-plus-menu,
+:root[data-liquid-glass="solid-fallback"] .chat-scroll-to-bottom,
 :root[data-liquid-glass="solid-fallback"] .glass-modal,
+:root[data-liquid-glass="solid-fallback"] .prefs-modal,
 :root[data-liquid-glass="solid-fallback"] .toolbar-more-menu,
+:root[data-liquid-glass="solid-fallback"] .channel-context-menu,
 :root[data-liquid-glass="solid-fallback"] .mention-popover,
+:root[data-liquid-glass="solid-fallback"] .reader-inspector-popover,
+:root[data-liquid-glass="solid-fallback"] .dm-picker-popover,
 :root[data-liquid-glass="solid-fallback"] .user-profile-popover,
 :root[data-liquid-glass="solid-fallback"] .toast-banner,
 :root[data-liquid-glass="solid-fallback"] .update-prompt-pill,
+:root[data-liquid-glass="solid-fallback"] .live-ondemand-shelf,
+:root[data-liquid-glass="solid-fallback"] .live-stage-header-pill,
+:root[data-liquid-glass="solid-fallback"] .live-stage-controls-pill,
+:root[data-liquid-glass="solid-fallback"] .live-stats-hud,
+:root[data-liquid-glass="solid-fallback"] .live-audio-pill,
 :root[data-liquid-glass="solid-fallback"] .image-gallery-counter,
-:root[data-liquid-glass="solid-fallback"] .image-gallery-action-group {
+:root[data-liquid-glass="solid-fallback"] .image-gallery-action-group,
+:root[data-liquid-glass="solid-fallback"] .modal-backdrop {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
 
+:root[data-liquid-glass="solid-fallback"] .welcome-sidebar,
+:root[data-liquid-glass="solid-fallback"] .btn-glass-pill,
 :root[data-liquid-glass="solid-fallback"] .app-toolbar,
 :root[data-liquid-glass="solid-fallback"] .chat-header,
 :root[data-liquid-glass="solid-fallback"] .dm-thread-header,
-:root[data-liquid-glass="solid-fallback"] .chat-composer-field {
+:root[data-liquid-glass="solid-fallback"] .mixer-header,
+:root[data-liquid-glass="solid-fallback"] .mixer-preset-bar,
+:root[data-liquid-glass="solid-fallback"] .chat-composer-field,
+:root[data-liquid-glass="solid-fallback"] .chat-plus-btn,
+:root[data-liquid-glass="solid-fallback"] .live-ondemand-shelf {
   background: var(--glass-solid-bg);
 }
 
+:root[data-liquid-glass="solid-fallback"] .welcome-card,
+:root[data-liquid-glass="solid-fallback"] .chat-plus-menu,
+:root[data-liquid-glass="solid-fallback"] .chat-scroll-to-bottom,
 :root[data-liquid-glass="solid-fallback"] .glass-modal,
+:root[data-liquid-glass="solid-fallback"] .prefs-modal,
 :root[data-liquid-glass="solid-fallback"] .toolbar-more-menu,
+:root[data-liquid-glass="solid-fallback"] .channel-context-menu,
 :root[data-liquid-glass="solid-fallback"] .mention-popover,
+:root[data-liquid-glass="solid-fallback"] .reader-inspector-popover,
+:root[data-liquid-glass="solid-fallback"] .dm-picker-popover,
 :root[data-liquid-glass="solid-fallback"] .user-profile-popover,
 :root[data-liquid-glass="solid-fallback"] .toast-banner,
 :root[data-liquid-glass="solid-fallback"] .update-prompt-pill {
   background: var(--glass-solid-bg-elevated);
 }
 
+:root[data-liquid-glass="solid-fallback"] .live-stage-header-pill,
+:root[data-liquid-glass="solid-fallback"] .live-stage-controls-pill,
+:root[data-liquid-glass="solid-fallback"] .live-stats-hud,
+:root[data-liquid-glass="solid-fallback"] .live-audio-pill,
 :root[data-liquid-glass="solid-fallback"] .image-gallery-counter,
 :root[data-liquid-glass="solid-fallback"] .image-gallery-action-group {
   background: rgba(28, 28, 30, 0.92);
@@ -7513,63 +7732,133 @@ textarea:focus-visible {
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   :root[data-liquid-glass] .scroll-edge-overlay,
+  :root[data-liquid-glass] .welcome-sidebar,
+  :root[data-liquid-glass] .welcome-card,
+  :root[data-liquid-glass] .btn-glass-pill,
   :root[data-liquid-glass] .app-toolbar,
   :root[data-liquid-glass] .chat-header,
   :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .mixer-header,
+  :root[data-liquid-glass] .mixer-preset-bar,
   :root[data-liquid-glass] .chat-composer-field,
+  :root[data-liquid-glass] .chat-plus-btn,
+  :root[data-liquid-glass] .chat-plus-menu,
+  :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .prefs-modal,
   :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .reader-inspector-popover,
+  :root[data-liquid-glass] .dm-picker-popover,
   :root[data-liquid-glass] .user-profile-popover,
   :root[data-liquid-glass] .toast-banner,
   :root[data-liquid-glass] .update-prompt-pill,
+  :root[data-liquid-glass] .live-ondemand-shelf,
+  :root[data-liquid-glass] .live-stage-header-pill,
+  :root[data-liquid-glass] .live-stage-controls-pill,
+  :root[data-liquid-glass] .live-stats-hud,
+  :root[data-liquid-glass] .live-audio-pill,
   :root[data-liquid-glass] .image-gallery-counter,
   :root[data-liquid-glass] .image-gallery-action-group,
+  :root[data-liquid-glass] .modal-backdrop,
   .scroll-edge-overlay,
+  .welcome-sidebar,
+  .welcome-card,
+  .btn-glass-pill,
   .app-toolbar,
   .chat-header,
   .dm-thread-header,
+  .mixer-header,
+  .mixer-preset-bar,
   .chat-composer-field,
+  .chat-plus-btn,
+  .chat-plus-menu,
+  .chat-scroll-to-bottom,
   .glass-modal,
+  .prefs-modal,
   .toolbar-more-menu,
+  .channel-context-menu,
   .mention-popover,
+  .reader-inspector-popover,
+  .dm-picker-popover,
   .user-profile-popover,
   .toast-banner,
   .update-prompt-pill,
+  .live-ondemand-shelf,
+  .live-stage-header-pill,
+  .live-stage-controls-pill,
+  .live-stats-hud,
+  .live-audio-pill,
   .image-gallery-counter,
-  .image-gallery-action-group {
+  .image-gallery-action-group,
+  .modal-backdrop {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
+  :root[data-liquid-glass] .welcome-sidebar,
+  :root[data-liquid-glass] .btn-glass-pill,
   :root[data-liquid-glass] .app-toolbar,
   :root[data-liquid-glass] .chat-header,
   :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .mixer-header,
+  :root[data-liquid-glass] .mixer-preset-bar,
   :root[data-liquid-glass] .chat-composer-field,
+  :root[data-liquid-glass] .chat-plus-btn,
+  :root[data-liquid-glass] .live-ondemand-shelf,
+  .welcome-sidebar,
+  .btn-glass-pill,
   .app-toolbar,
   .chat-header,
   .dm-thread-header,
-  .chat-composer-field {
+  .mixer-header,
+  .mixer-preset-bar,
+  .chat-composer-field,
+  .chat-plus-btn,
+  .live-ondemand-shelf {
     background: var(--glass-solid-bg);
   }
 
+  :root[data-liquid-glass] .welcome-card,
+  :root[data-liquid-glass] .chat-plus-menu,
+  :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .prefs-modal,
   :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .reader-inspector-popover,
+  :root[data-liquid-glass] .dm-picker-popover,
   :root[data-liquid-glass] .user-profile-popover,
   :root[data-liquid-glass] .toast-banner,
   :root[data-liquid-glass] .update-prompt-pill,
+  .welcome-card,
+  .chat-plus-menu,
+  .chat-scroll-to-bottom,
   .glass-modal,
+  .prefs-modal,
   .toolbar-more-menu,
+  .channel-context-menu,
   .mention-popover,
+  .reader-inspector-popover,
+  .dm-picker-popover,
   .user-profile-popover,
   .toast-banner,
   .update-prompt-pill {
     background: var(--glass-solid-bg-elevated);
   }
 
+  :root[data-liquid-glass] .live-stage-header-pill,
+  :root[data-liquid-glass] .live-stage-controls-pill,
+  :root[data-liquid-glass] .live-stats-hud,
+  :root[data-liquid-glass] .live-audio-pill,
   :root[data-liquid-glass] .image-gallery-counter,
   :root[data-liquid-glass] .image-gallery-action-group,
+  .live-stage-header-pill,
+  .live-stage-controls-pill,
+  .live-stats-hud,
+  .live-audio-pill,
   .image-gallery-counter,
   .image-gallery-action-group {
     background: rgba(28, 28, 30, 0.92);
@@ -7579,63 +7868,133 @@ textarea:focus-visible {
 
 @media (prefers-reduced-transparency: reduce) {
   :root[data-liquid-glass] .scroll-edge-overlay,
+  :root[data-liquid-glass] .welcome-sidebar,
+  :root[data-liquid-glass] .welcome-card,
+  :root[data-liquid-glass] .btn-glass-pill,
   :root[data-liquid-glass] .app-toolbar,
   :root[data-liquid-glass] .chat-header,
   :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .mixer-header,
+  :root[data-liquid-glass] .mixer-preset-bar,
   :root[data-liquid-glass] .chat-composer-field,
+  :root[data-liquid-glass] .chat-plus-btn,
+  :root[data-liquid-glass] .chat-plus-menu,
+  :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .prefs-modal,
   :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .reader-inspector-popover,
+  :root[data-liquid-glass] .dm-picker-popover,
   :root[data-liquid-glass] .user-profile-popover,
   :root[data-liquid-glass] .toast-banner,
   :root[data-liquid-glass] .update-prompt-pill,
+  :root[data-liquid-glass] .live-ondemand-shelf,
+  :root[data-liquid-glass] .live-stage-header-pill,
+  :root[data-liquid-glass] .live-stage-controls-pill,
+  :root[data-liquid-glass] .live-stats-hud,
+  :root[data-liquid-glass] .live-audio-pill,
   :root[data-liquid-glass] .image-gallery-counter,
   :root[data-liquid-glass] .image-gallery-action-group,
+  :root[data-liquid-glass] .modal-backdrop,
   .scroll-edge-overlay,
+  .welcome-sidebar,
+  .welcome-card,
+  .btn-glass-pill,
   .app-toolbar,
   .chat-header,
   .dm-thread-header,
+  .mixer-header,
+  .mixer-preset-bar,
   .chat-composer-field,
+  .chat-plus-btn,
+  .chat-plus-menu,
+  .chat-scroll-to-bottom,
   .glass-modal,
+  .prefs-modal,
   .toolbar-more-menu,
+  .channel-context-menu,
   .mention-popover,
+  .reader-inspector-popover,
+  .dm-picker-popover,
   .user-profile-popover,
   .toast-banner,
   .update-prompt-pill,
+  .live-ondemand-shelf,
+  .live-stage-header-pill,
+  .live-stage-controls-pill,
+  .live-stats-hud,
+  .live-audio-pill,
   .image-gallery-counter,
-  .image-gallery-action-group {
+  .image-gallery-action-group,
+  .modal-backdrop {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
+  :root[data-liquid-glass] .welcome-sidebar,
+  :root[data-liquid-glass] .btn-glass-pill,
   :root[data-liquid-glass] .app-toolbar,
   :root[data-liquid-glass] .chat-header,
   :root[data-liquid-glass] .dm-thread-header,
+  :root[data-liquid-glass] .mixer-header,
+  :root[data-liquid-glass] .mixer-preset-bar,
   :root[data-liquid-glass] .chat-composer-field,
+  :root[data-liquid-glass] .chat-plus-btn,
+  :root[data-liquid-glass] .live-ondemand-shelf,
+  .welcome-sidebar,
+  .btn-glass-pill,
   .app-toolbar,
   .chat-header,
   .dm-thread-header,
-  .chat-composer-field {
+  .mixer-header,
+  .mixer-preset-bar,
+  .chat-composer-field,
+  .chat-plus-btn,
+  .live-ondemand-shelf {
     background: var(--glass-solid-bg);
   }
 
+  :root[data-liquid-glass] .welcome-card,
+  :root[data-liquid-glass] .chat-plus-menu,
+  :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
+  :root[data-liquid-glass] .prefs-modal,
   :root[data-liquid-glass] .toolbar-more-menu,
+  :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
+  :root[data-liquid-glass] .reader-inspector-popover,
+  :root[data-liquid-glass] .dm-picker-popover,
   :root[data-liquid-glass] .user-profile-popover,
   :root[data-liquid-glass] .toast-banner,
   :root[data-liquid-glass] .update-prompt-pill,
+  .welcome-card,
+  .chat-plus-menu,
+  .chat-scroll-to-bottom,
   .glass-modal,
+  .prefs-modal,
   .toolbar-more-menu,
+  .channel-context-menu,
   .mention-popover,
+  .reader-inspector-popover,
+  .dm-picker-popover,
   .user-profile-popover,
   .toast-banner,
   .update-prompt-pill {
     background: var(--glass-solid-bg-elevated);
   }
 
+  :root[data-liquid-glass] .live-stage-header-pill,
+  :root[data-liquid-glass] .live-stage-controls-pill,
+  :root[data-liquid-glass] .live-stats-hud,
+  :root[data-liquid-glass] .live-audio-pill,
   :root[data-liquid-glass] .image-gallery-counter,
   :root[data-liquid-glass] .image-gallery-action-group,
+  .live-stage-header-pill,
+  .live-stage-controls-pill,
+  .live-stats-hud,
+  .live-audio-pill,
   .image-gallery-counter,
   .image-gallery-action-group {
     background: rgba(28, 28, 30, 0.92);
@@ -8267,21 +8626,21 @@ textarea:focus-visible {
   margin: 0 14px 6px;
   padding: 7px 12px;
   border-radius: 12px;
-  background: rgba(255, 149, 0, 0.08);
-  border: 0.75px solid rgba(255, 149, 0, 0.34);
+  background: #efefef;
+  border: 0.75px solid rgba(235, 150, 65, 0.44);
   color: var(--text-primary);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .chat-edit-banner {
-    background: rgba(255, 159, 10, 0.14);
-    border-color: rgba(255, 159, 10, 0.4);
+    background: #333333;
+    border-color: rgba(236, 154, 70, 0.44);
   }
 }
 
 :root[data-theme="dark"] .chat-edit-banner {
-  background: rgba(255, 159, 10, 0.14);
-  border-color: rgba(255, 159, 10, 0.4);
+  background: #333333;
+  border-color: rgba(236, 154, 70, 0.44);
 }
 
 .chat-edit-banner-bar {
@@ -8289,18 +8648,18 @@ textarea:focus-visible {
   align-self: stretch;
   min-height: 28px;
   border-radius: 2px;
-  background: #ff9500;
+  background: #eb9641;
   flex-shrink: 0;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .chat-edit-banner-bar {
-    background: #ff9f0a;
+    background: #ec9a46;
   }
 }
 
 :root[data-theme="dark"] .chat-edit-banner-bar {
-  background: #ff9f0a;
+  background: #ec9a46;
 }
 
 .chat-edit-banner-body {
@@ -8315,17 +8674,17 @@ textarea:focus-visible {
   font-size: 11px;
   font-weight: 600;
   line-height: 1.25;
-  color: #c93400;
+  color: #9a5508;
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) .chat-edit-banner-title {
-    color: #ff9f0a;
+    color: #ec9a46;
   }
 }
 
 :root[data-theme="dark"] .chat-edit-banner-title {
-  color: #ff9f0a;
+  color: #ec9a46;
 }
 
 .chat-edit-banner-preview {
@@ -8468,4 +8827,392 @@ textarea:focus-visible {
 .chat-item.peer .chat-bubble.chat-emoji-only .chat-edited-badge {
   color: var(--text-secondary);
   vertical-align: middle;
+}
+
+/* Account Sign-In/Register, Sidebar Identity Footer & Guest DM Banner (#929)
+ * Matches docs/ui-reference/account-auth-and-dm-access/README.md (zero-CDN,
+ * static chrome only — zero blur/refraction shaders on scrolling rows).
+ */
+.channels-footer {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 5px;
+}
+
+.channels-footer-account {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.channels-footer-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.account-badge-signed-in,
+.account-badge-guest {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.account-badge-signed-in {
+  color: var(--accent-blue);
+}
+
+.account-badge-guest {
+  color: var(--text-secondary);
+}
+
+.account-footer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.btn-signin-mini {
+  flex-shrink: 0;
+  border: none;
+  border-radius: 9999px;
+  padding: 3px 9px;
+  background: var(--accent-blue);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.btn-signin-mini:hover {
+  filter: brightness(1.06);
+}
+
+.btn-signin-mini:focus-visible,
+.account-auth-modal button:focus-visible,
+.account-auth-modal input:focus-visible,
+.dm-guest-banner-btn:focus-visible,
+.toast-action-btn:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.account-auth-modal {
+  width: min(460px, 100%);
+}
+
+.account-auth-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.account-auth-tabs {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.account-auth-tabs .prefs-seg-btn {
+  flex: 1 1 auto;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.account-auth-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: rgba(120, 120, 128, 0.1);
+  border: 1px solid rgba(120, 120, 128, 0.2);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.account-auth-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  background: rgba(255, 69, 58, 0.12);
+  border: 1px solid rgba(255, 69, 58, 0.3);
+  color: var(--status-red);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.account-auth-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.account-auth-field input {
+  width: 100%;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input, var(--glass-bg));
+  color: var(--text-primary);
+  padding: 8px 10px;
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.account-auth-field-error {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--status-red);
+}
+
+.account-auth-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+}
+
+.account-auth-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.account-signout-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 69, 58, 0.28);
+  background: rgba(255, 69, 58, 0.08);
+  font-size: 12px;
+}
+
+.account-signout-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* Guest DM Banner — static inline composer chrome (Light #1D4ED8 / Dark #93C5FD) */
+.dm-guest-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0 8px 6px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(29, 78, 216, 0.24);
+  background: rgba(29, 78, 216, 0.08);
+  color: #1d4ed8;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.dm-guest-banner-copy {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.dm-guest-banner-btn {
+  flex-shrink: 0;
+  padding: 5px 11px;
+  font-size: 12px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .dm-guest-banner {
+    border-color: rgba(147, 197, 253, 0.34);
+    background: rgba(147, 197, 253, 0.14);
+    color: #93c5fd;
+  }
+}
+
+:root[data-theme="dark"] .dm-guest-banner {
+  border-color: rgba(147, 197, 253, 0.34);
+  background: rgba(147, 197, 253, 0.14);
+  color: #93c5fd;
+}
+
+.toast-action-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 1px solid rgba(255, 69, 58, 0.35);
+  border-radius: 9px;
+  padding: 7px 14px;
+  background: rgba(255, 69, 58, 0.14);
+  color: var(--status-red);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: rgba(255, 69, 58, 0.22);
+}
+
+.btn-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Leave Server footer button & Welcome pre-connect auth controls (#965)
+ * Zero-CDN static chrome styles matching docs/ui-reference/account-auth-and-dm-access/README.md.
+ */
+.channels-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.btn-leave-server-mini {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.btn-leave-server-mini:hover {
+  background: rgba(255, 69, 58, 0.12);
+  border-color: rgba(255, 69, 58, 0.3);
+  color: var(--status-red);
+}
+
+.btn-leave-server-mini:focus-visible,
+.welcome-auth-mode .prefs-seg-btn:focus-visible,
+.welcome-keep-signed-in input:focus-visible,
+.welcome-signout-btn:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
+}
+
+.welcome-auth-mode {
+  width: 100%;
+  display: flex;
+}
+
+.welcome-auth-mode .prefs-seg-btn {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.welcome-restored-session {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgba(0, 122, 255, 0.24);
+  background: rgba(0, 122, 255, 0.08);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.welcome-restored-identity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--accent-blue);
+}
+
+.welcome-restored-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  color: var(--text-primary);
+}
+
+.welcome-restored-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.welcome-restored-handle {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.welcome-signout-btn {
+  align-self: flex-start;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  color: var(--status-red);
+}
+
+.welcome-signout-btn:hover:not(:disabled) {
+  background: rgba(255, 69, 58, 0.12);
+}
+
+.welcome-keep-signed-in {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.welcome-keep-signed-in input {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent-blue);
+  cursor: pointer;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .welcome-restored-session {
+    border-color: rgba(10, 132, 255, 0.34);
+    background: rgba(10, 132, 255, 0.14);
+  }
+}
+
+:root[data-theme="dark"] .welcome-restored-session {
+  border-color: rgba(10, 132, 255, 0.34);
+  background: rgba(10, 132, 255, 0.14);
 }

@@ -18,6 +18,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import secrets
 import shlex
@@ -28,6 +29,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -179,6 +181,7 @@ static HttpClient MakeHttp() => new(new HttpClientHandler { UseProxy = false })
 
 string serverUrl = args[0];
 string runTag = args[1];
+bool externalChannelSync = args.Length >= 3 && string.Equals(args[2], "external-channel-sync", StringComparison.OrdinalIgnoreCase);
 string idA = $"qa-win-a-{runTag}";
 string idB = $"qa-win-b-{runTag}";
 string syncChannelName = $"qa-sync-{runTag}";
@@ -232,36 +235,93 @@ try
     string targetRoomName = targetChannel?.RoomName ?? $"mumbo-{targetChannelId}";
 
     // --- W-U1: Real-time channel sync (NO manual RefreshChannelsAsync on Client B) ---
+    bool stdinTimedOut = false;
     try
     {
-        Channel created = await sessionA.CreateChannelAsync(new CreateChannelRequest(
-            ParentId: rootId,
-            Name: syncChannelName,
-            Description: "Temporary QA sync probe"));
-        createdChannelId = created.Id;
-
-        bool seenByB = false;
-        var deadline = DateTime.UtcNow.AddSeconds(3);
-        while (DateTime.UtcNow < deadline)
+        string? syncCreateError = null;
+        if (externalChannelSync)
         {
-            if (sessionB.Channels.Any(c => c.Id == created.Id))
+            string syncReqPayload = JsonSerializer.Serialize(new
             {
-                seenByB = true;
-                break;
+                root_id = rootId,
+                channel_name = syncChannelName,
+            });
+            Console.WriteLine("READY_FOR_CHANNEL_SYNC:" + syncReqPayload);
+            Console.Out.Flush();
+
+            var syncReadTask = Task.Run(() => Console.In.ReadLine());
+            var completed = await Task.WhenAny(syncReadTask, Task.Delay(20000));
+            if (completed != syncReadTask)
+            {
+                stdinTimedOut = true;
+                syncCreateError = "Timed out waiting for admin-authenticated probe channel creation";
             }
-            await Task.Delay(200);
+            else
+            {
+                string? line = await syncReadTask;
+                if (line is not null && line.StartsWith("CHANNEL_CREATED:", StringComparison.Ordinal))
+                {
+                    createdChannelId = line.Substring("CHANNEL_CREATED:".Length).Trim();
+                    if (string.IsNullOrEmpty(createdChannelId))
+                    {
+                        createdChannelId = null;
+                        syncCreateError = "Admin channel creation returned empty channel id";
+                    }
+                }
+                else if (line is not null && line.StartsWith("CHANNEL_CREATE_FAILED:", StringComparison.Ordinal))
+                {
+                    syncCreateError = line.Substring("CHANNEL_CREATE_FAILED:".Length).Trim();
+                }
+                else
+                {
+                    syncCreateError = "Unexpected or empty response while waiting for admin probe channel creation";
+                }
+            }
+        }
+        else
+        {
+            Channel created = await sessionA.CreateChannelAsync(new CreateChannelRequest(
+                ParentId: rootId,
+                Name: syncChannelName,
+                Description: "Temporary QA sync probe"));
+            createdChannelId = created.Id;
         }
 
-        results["W-U1"] = new
+        if (createdChannelId is null)
         {
-            passed = seenByB,
-            created_channel_id = created.Id,
-            count_a = sessionA.Channels.Count,
-            count_b = sessionB.Channels.Count,
-            detail = seenByB
-                ? $"Client B auto-synced channel {created.Id} within 3s"
-                : $"Client B did NOT see {created.Id} after 3s without manual refresh (A={sessionA.Channels.Count}, B={sessionB.Channels.Count})",
-        };
+            results["W-U1"] = new
+            {
+                passed = false,
+                detail = string.IsNullOrWhiteSpace(syncCreateError)
+                    ? "Probe channel creation failed"
+                    : syncCreateError,
+            };
+        }
+        else
+        {
+            bool seenByB = false;
+            var deadline = DateTime.UtcNow.AddSeconds(3);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (sessionB.Channels.Any(c => c.Id == createdChannelId))
+                {
+                    seenByB = true;
+                    break;
+                }
+                await Task.Delay(200);
+            }
+
+            results["W-U1"] = new
+            {
+                passed = seenByB,
+                created_channel_id = createdChannelId,
+                count_a = sessionA.Channels.Count,
+                count_b = sessionB.Channels.Count,
+                detail = seenByB
+                    ? $"Client B auto-synced channel {createdChannelId} within 3s"
+                    : $"Client B did NOT see {createdChannelId} after 3s without manual refresh (A={sessionA.Channels.Count}, B={sessionB.Channels.Count})",
+            };
+        }
     }
     catch (Exception ex)
     {
@@ -269,7 +329,13 @@ try
     }
     finally
     {
-        if (createdChannelId is not null)
+        if (externalChannelSync)
+        {
+            Console.WriteLine("CHANNEL_SYNC_DONE");
+            Console.Out.Flush();
+            createdChannelId = null;
+        }
+        else if (createdChannelId is not null)
         {
             try { await sessionA.DeleteChannelAsync(createdChannelId); } catch { }
             createdChannelId = null;
@@ -339,8 +405,11 @@ try
     Console.Out.Flush();
 
     // Wait for Python side to finish LiveKit Twirp inspection (max 20s)
-    var readTask = Task.Run(() => Console.In.ReadLine());
-    await Task.WhenAny(readTask, Task.Delay(20000));
+    if (!stdinTimedOut)
+    {
+        var readTask = Task.Run(() => Console.In.ReadLine());
+        await Task.WhenAny(readTask, Task.Delay(20000));
+    }
 
     // --- W-U3: Real 2-user mutual visibility ---
     var aIds = sessionA.Participants.Select(p => p.Identity).ToArray();
@@ -396,27 +465,145 @@ def run_ssh(win_host: str, cmd: str, timeout: int = 120) -> subprocess.Completed
     )
 
 
-def check_event_log_and_exe(win_host: str, win_dir: str) -> tuple[bool, str]:
-    ps = (
-        f"$d = '{win_dir}'; "
-        "$exe = Test-Path (Join-Path $d 'Mumbo.Windows.exe'); "
-        "$core = Test-Path (Join-Path $d 'mumbo_core.dll'); "
-        "$voice = Test-Path (Join-Path $d 'mumbo_voice.dll'); "
-        "$events = Get-WinEvent -FilterHashtable @{LogName='Application'; Level=1,2} -MaxEvents 50 -ErrorAction SilentlyContinue "
-        "| Where-Object { $_.Message -match 'Mumbo\\.Windows\\.exe' } "
-        "| Select-Object -First 3 TimeCreated,Id,ProviderName; "
-        "$cnt = @($events).Count; "
-        "Write-Output (\"FILES=$exe,$core,$voice;CRASHES=$cnt\")"
+def redact_secret(text: str, secret: str | None) -> str:
+    if not secret:
+        return text
+    return text.replace(secret, "[REDACTED]")
+
+
+def should_use_admin_channel_probe(admin_url: str | None, admin_token: str | None) -> bool:
+    return bool(admin_url and admin_url.strip() and admin_token and admin_token.strip())
+
+
+def build_remote_probe_command(
+    remote_probe_dir: str,
+    server_url: str,
+    run_tag: str,
+    use_admin_channel_probe: bool,
+) -> str:
+    mode = "external-channel-sync" if use_admin_channel_probe else "client-channel-sync"
+    return (
+        f'dotnet "{remote_probe_dir}\\bin\\Release\\net8.0\\WinRealUserProbe.dll" '
+        f"{shlex.quote(server_url)} {shlex.quote(run_tag)} {mode}"
     )
-    enc = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
-    res = run_ssh(win_host, f"powershell -NoProfile -EncodedCommand {enc}", timeout=30)
-    line = next((l.strip() for l in res.stdout.splitlines() if l.startswith("FILES=")), "")
+
+
+def create_admin_probe_channel(
+    admin_url: str,
+    admin_token: str,
+    parent_id: str,
+    name: str,
+    timeout: float = 10.0,
+) -> tuple[str | None, str]:
+    url = f"{admin_url.strip().rstrip('/')}/api/v1/admin/channels"
+    try:
+        st, body = rest_json(
+            "POST",
+            url,
+            body={
+                "parent_id": parent_id,
+                "name": name,
+                "description": "Temporary QA sync probe",
+            },
+            timeout=timeout,
+            bearer_token=admin_token,
+        )
+    except Exception as exc:
+        return None, redact_secret(f"admin channel create error: {exc}", admin_token)
+    if st in (200, 201) and isinstance(body, dict) and body.get("id"):
+        return str(body["id"]), ""
+    detail = redact_secret(str(body)[:160], admin_token)
+    return None, f"admin channel create failed: HTTP {st} {detail}".strip()
+
+
+def delete_admin_probe_channel(
+    admin_url: str,
+    admin_token: str,
+    channel_id: str,
+    timeout: float = 10.0,
+) -> tuple[bool, str]:
+    encoded_id = urllib.parse.quote(channel_id, safe="")
+    url = f"{admin_url.strip().rstrip('/')}/api/v1/admin/channels/{encoded_id}"
+    try:
+        st, body = rest_json("DELETE", url, timeout=timeout, bearer_token=admin_token)
+    except Exception as exc:
+        return False, redact_secret(f"admin channel delete error: {exc}", admin_token)
+    if st in (200, 204, 404):
+        return True, ""
+    detail = redact_secret(str(body)[:160], admin_token)
+    return False, f"admin channel delete failed: HTTP {st} {detail}".strip()
+
+
+def build_event_log_check_ps(win_dir: str, crash_lookback_hours: float = 24.0) -> str:
+    if not math.isfinite(crash_lookback_hours) or crash_lookback_hours < 0:
+        raise ValueError("crash_lookback_hours must be finite and non-negative")
+    safe_dir = win_dir.strip().replace("'", "''")
+    lookback_expr = (
+        f"(Get-Date).ToUniversalTime().AddHours(-{crash_lookback_hours:g})"
+        if crash_lookback_hours > 0
+        else "$null"
+    )
+    return (
+        f"$d = '{safe_dir}'; "
+        "$normDir = $d.Trim().Replace('/', '\\').TrimEnd('\\'); "
+        "if ($normDir -match '^[A-Za-z]:$') { $normDir = $normDir + '\\' }; "
+        "$sep = if ($normDir.EndsWith('\\')) { '' } else { '\\\\' }; "
+        "$targetRegex = '(?i)(?<![A-Za-z0-9_\\\\/.-])' + [regex]::Escape($normDir) + $sep + "
+        "'(?:Mumbo\\.Windows\\.exe|mumbo_core\\.dll|mumbo_voice\\.dll)(?![A-Za-z0-9_.-])'; "
+        "$anyMumboRegex = '(?i)(?:Mumbo\\.Windows\\.exe|mumbo_core\\.dll|mumbo_voice\\.dll)'; "
+        "$exePath = Join-Path $normDir 'Mumbo.Windows.exe'; "
+        "$exe = Test-Path -LiteralPath $exePath; "
+        "$core = Test-Path -LiteralPath (Join-Path $normDir 'mumbo_core.dll'); "
+        "$voice = Test-Path -LiteralPath (Join-Path $normDir 'mumbo_voice.dll'); "
+        f"$lookbackCutoff = {lookback_expr}; "
+        "$exeCutoff = $null; "
+        "if ($exe) { "
+        "$exeItem = Get-Item -LiteralPath $exePath -ErrorAction SilentlyContinue; "
+        "if ($null -ne $exeItem) { $exeCutoff = $exeItem.LastWriteTimeUtc } "
+        "}; "
+        "$cutoff = $lookbackCutoff; "
+        "if ($null -ne $exeCutoff -and ($null -eq $cutoff -or $exeCutoff -gt $cutoff)) { $cutoff = $exeCutoff }; "
+        "$events = Get-WinEvent -FilterHashtable @{LogName='Application'; Level=1,2} -MaxEvents 200 -ErrorAction SilentlyContinue; "
+        "$cnt = 0; $stale = 0; $otherDir = 0; "
+        "foreach ($ev in @($events)) { "
+        "if ($null -eq $ev) { continue }; "
+        "$msgNorm = ([string]$ev.Message).Replace('/', '\\'); "
+        "if ($msgNorm -match $targetRegex) { "
+        "$evTimeUtc = if ($null -ne $ev.TimeCreated) { $ev.TimeCreated.ToUniversalTime() } else { $null }; "
+        "if ($null -ne $cutoff -and $null -ne $evTimeUtc -and $evTimeUtc -lt $cutoff) { $stale++ } else { $cnt++ } "
+        "} elseif ($msgNorm -match $anyMumboRegex) { "
+        "$otherDir++ "
+        "} "
+        "}; "
+        'Write-Output ("FILES=$exe,$core,$voice;CRASHES=$cnt;STALE_CRASHES=$stale;OTHER_DIR_CRASHES=$otherDir")'
+    )
+
+
+def parse_event_log_check_output(stdout: str, returncode: int) -> tuple[bool, str]:
+    line = next((l.strip() for l in stdout.splitlines() if l.startswith("FILES=")), "")
     if not line:
-        return False, f"Could not inspect Windows exe/event log (rc={res.returncode})"
+        return False, f"Could not inspect Windows exe/event log (rc={returncode})"
     parts = dict(item.split("=", 1) for item in line.split(";") if "=" in item)
     files_ok = parts.get("FILES") == "True,True,True"
     crashes = int(parts.get("CRASHES", "0") or "0")
-    return files_ok and crashes == 0, f"files_present={files_ok}, recent_app_eventlog_crashes={crashes}"
+    stale_crashes = int(parts.get("STALE_CRASHES", "0") or "0")
+    other_dir_crashes = int(parts.get("OTHER_DIR_CRASHES", "0") or "0")
+    detail = (
+        f"files_present={files_ok}, recent_app_eventlog_crashes={crashes}, "
+        f"filtered_stale_crashes={stale_crashes}, filtered_out_of_scope_crashes={other_dir_crashes}"
+    )
+    return files_ok and crashes == 0, detail
+
+
+def check_event_log_and_exe(
+    win_host: str,
+    win_dir: str,
+    crash_lookback_hours: float = 24.0,
+) -> tuple[bool, str]:
+    ps = build_event_log_check_ps(win_dir, crash_lookback_hours=crash_lookback_hours)
+    enc = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
+    res = run_ssh(win_host, f"powershell -NoProfile -EncodedCommand {enc}", timeout=30)
+    return parse_event_log_check_output(res.stdout, res.returncode)
 
 
 def inspect_sfu_audio(
@@ -491,6 +678,82 @@ def print_scorecard(checks: list[CheckResult]) -> None:
         print(f"VERDICT: READY ({len(checks)}/{len(checks)} gates passed)")
 
 
+def drive_probe_io(
+    stdout_stream: Any,
+    stdin_stream: Any,
+    timeout: int,
+    admin_url: str | None,
+    admin_token: str | None,
+    on_ready_for_sfu: Any,
+    kill_fn: Any = None,
+) -> tuple[dict[str, Any] | None, CheckResult | None, list[str], str | None]:
+    """Process probe stdout/stdin handshake without ever sending admin credentials remotely."""
+    use_admin = should_use_admin_channel_probe(admin_url, admin_token)
+    probe_results: dict[str, Any] | None = None
+    sfu_check: CheckResult | None = None
+    stdout_lines: list[str] = []
+    active_sync_channel_id: str | None = None
+
+    start = time.time()
+    try:
+        for raw_line in stdout_stream:
+            line = raw_line.strip()
+            stdout_lines.append(redact_secret(line, admin_token))
+            if line.startswith("READY_FOR_CHANNEL_SYNC:"):
+                reply_line = "CHANNEL_CREATE_FAILED:admin channel probe not configured\n"
+                if use_admin and admin_url and admin_token:
+                    try:
+                        sync_req = json.loads(line[len("READY_FOR_CHANNEL_SYNC:") :])
+                        parent_id = str(sync_req.get("root_id") or "root")
+                        ch_name = str(sync_req.get("channel_name") or "")
+                        if not ch_name:
+                            reply_line = "CHANNEL_CREATE_FAILED:missing channel_name in sync probe request\n"
+                        else:
+                            cid, err = create_admin_probe_channel(admin_url, admin_token, parent_id, ch_name)
+                            if cid:
+                                active_sync_channel_id = cid
+                                reply_line = f"CHANNEL_CREATED:{cid}\n"
+                            else:
+                                reply_line = f"CHANNEL_CREATE_FAILED:{err}\n"
+                    except Exception as exc:
+                        reply_line = f"CHANNEL_CREATE_FAILED:{redact_secret(str(exc), admin_token)}\n"
+                if stdin_stream is not None:
+                    try:
+                        stdin_stream.write(reply_line)
+                        stdin_stream.flush()
+                    except BrokenPipeError:
+                        pass
+            elif line == "CHANNEL_SYNC_DONE":
+                if active_sync_channel_id and use_admin and admin_url and admin_token:
+                    ok, err = delete_admin_probe_channel(admin_url, admin_token, active_sync_channel_id)
+                    if ok:
+                        active_sync_channel_id = None
+                    else:
+                        print(f"WARN: {err}", file=sys.stderr)
+            elif line.startswith("READY_FOR_SFU:"):
+                ready_info = json.loads(line[len("READY_FOR_SFU:") :])
+                sfu_check = on_ready_for_sfu(ready_info)
+                if stdin_stream is not None:
+                    try:
+                        stdin_stream.write("CONTINUE\n")
+                        stdin_stream.flush()
+                    except BrokenPipeError:
+                        pass
+            elif line.startswith("RESULT_JSON:"):
+                probe_results = json.loads(line[len("RESULT_JSON:") :])
+            if time.time() - start > timeout:
+                if kill_fn is not None:
+                    kill_fn()
+                break
+    except Exception:
+        if active_sync_channel_id and use_admin and admin_url and admin_token:
+            delete_admin_probe_channel(admin_url, admin_token, active_sync_channel_id)
+            active_sync_channel_id = None
+        raise
+
+    return probe_results, sfu_check, stdout_lines, active_sync_channel_id
+
+
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Windows real-user 2-client Mumbo release gate probe")
     p.add_argument("--win-host", required=True, help="SSH destination for Windows host (e.g. <WIN_SSH_TARGET>)")
@@ -511,7 +774,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--admin-token",
         default=os.environ.get("MUMBO_ADMIN_BOOTSTRAP_TOKEN"),
-        help="Admin bearer token used to delete leftover probe channels",
+        help="Admin bearer token used for W-U1 probe channel sync and leftover cleanup",
+    )
+    p.add_argument(
+        "--crash-lookback-hours",
+        type=float,
+        default=24.0,
+        help="W-U0 Application Event Log lookback window in hours (0 uses only Mumbo.Windows.exe timestamp).",
     )
     p.add_argument("--timeout", type=int, default=120, help="Overall probe timeout in seconds")
     p.add_argument(
@@ -524,7 +793,10 @@ def parse_args() -> argparse.Namespace:
         default="dotnet",
         help="Process name to sample when --perf-output is set (default: dotnet for WinRealUserProbe).",
     )
-    return p.parse_args()
+    args = p.parse_args()
+    if not math.isfinite(args.crash_lookback_hours) or args.crash_lookback_hours < 0:
+        p.error("--crash-lookback-hours must be a finite non-negative number")
+    return args
 
 
 def main() -> int:
@@ -539,8 +811,14 @@ def main() -> int:
 
     checks: list[CheckResult] = []
     cleanup_channel_prefix = f"qa-sync-{run_tag}"
+    use_admin_channel_probe = should_use_admin_channel_probe(args.admin_url, args.admin_token)
+    pending_sync_channel_id: str | None = None
 
-    exe_ok, exe_detail = check_event_log_and_exe(args.win_host, args.win_dir)
+    exe_ok, exe_detail = check_event_log_and_exe(
+        args.win_host,
+        args.win_dir,
+        crash_lookback_hours=args.crash_lookback_hours,
+    )
 
     local_tmp = tempfile.mkdtemp(prefix="mumbo-win-ru-")
     try:
@@ -574,13 +852,19 @@ def main() -> int:
         if build.returncode != 0:
             raise RuntimeError(f"Probe build failed:\n{build.stdout}\n{build.stderr}")
 
+        probe_cmd = build_remote_probe_command(
+            remote_probe_dir,
+            args.server_url,
+            run_tag,
+            use_admin_channel_probe=use_admin_channel_probe,
+        )
         proc = subprocess.Popen(
             [
                 "ssh",
                 "-o",
                 "BatchMode=yes",
                 args.win_host,
-                f'dotnet "{remote_probe_dir}\\bin\\Release\\net8.0\\WinRealUserProbe.dll" {shlex.quote(args.server_url)} {run_tag}',
+                probe_cmd,
             ],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -591,60 +875,50 @@ def main() -> int:
             bufsize=1,
         )
 
-        ready_info: dict[str, Any] | None = None
-        probe_results: dict[str, Any] | None = None
-        sfu_check: CheckResult | None = None
-        stdout_lines: list[str] = []
-
         def read_stderr(stream: Any, bucket: list[str]) -> None:
             for line in stream:
-                bucket.append(line)
+                bucket.append(redact_secret(line, args.admin_token))
 
         stderr_lines: list[str] = []
         err_thread = threading.Thread(target=read_stderr, args=(proc.stderr, stderr_lines), daemon=True)
         err_thread.start()
 
-        assert proc.stdout is not None
-        start = time.time()
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            stdout_lines.append(line)
-            if line.startswith("READY_FOR_SFU:"):
-                ready_info = json.loads(line[len("READY_FOR_SFU:") :])
-                sfu_check = inspect_sfu_audio(
-                    args.livekit_url,
-                    args.livekit_key,
-                    args.livekit_secret,
-                    str(ready_info["room"]),
-                    str(ready_info["client_a"]),
-                )
-                if args.perf_output:
-                    try:
-                        import perf_budget
+        def handle_ready_for_sfu(ready_info: dict[str, Any]) -> CheckResult:
+            sfu_result = inspect_sfu_audio(
+                args.livekit_url,
+                args.livekit_key,
+                args.livekit_secret,
+                str(ready_info["room"]),
+                str(ready_info["client_a"]),
+            )
+            if args.perf_output:
+                try:
+                    import perf_budget
 
-                        perf_sample = perf_budget.sample_process_tree(
-                            platform="windows-x64",
-                            win_host=args.win_host,
-                            process_name=args.perf_process_name,
-                            duration_seconds=3.0,
-                            interval_seconds=1.0,
-                        )
-                        with open(args.perf_output, "w", encoding="utf-8") as pf:
-                            json.dump(perf_sample, pf, indent=2)
-                            pf.write("\n")
-                    except Exception as exc:
-                        print(f"WARN: optional perf sampling failed: {exc}", file=sys.stderr)
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.write("CONTINUE\n")
-                        proc.stdin.flush()
-                    except BrokenPipeError:
-                        pass
-            elif line.startswith("RESULT_JSON:"):
-                probe_results = json.loads(line[len("RESULT_JSON:") :])
-            if time.time() - start > args.timeout:
-                proc.kill()
-                break
+                    perf_sample = perf_budget.sample_process_tree(
+                        platform="windows-x64",
+                        win_host=args.win_host,
+                        process_name=args.perf_process_name,
+                        duration_seconds=3.0,
+                        interval_seconds=1.0,
+                    )
+                    with open(args.perf_output, "w", encoding="utf-8") as pf:
+                        json.dump(perf_sample, pf, indent=2)
+                        pf.write("\n")
+                except Exception as exc:
+                    print(f"WARN: optional perf sampling failed: {exc}", file=sys.stderr)
+            return sfu_result
+
+        assert proc.stdout is not None
+        probe_results, sfu_check, stdout_lines, pending_sync_channel_id = drive_probe_io(
+            stdout_stream=proc.stdout,
+            stdin_stream=proc.stdin,
+            timeout=args.timeout,
+            admin_url=args.admin_url,
+            admin_token=args.admin_token,
+            on_ready_for_sfu=handle_ready_for_sfu,
+            kill_fn=proc.kill,
+        )
 
         proc.wait(timeout=15)
         err_thread.join(timeout=5)
@@ -717,6 +991,10 @@ def main() -> int:
         checks.append(sfu_check)
 
     finally:
+        if pending_sync_channel_id and use_admin_channel_probe and args.admin_url and args.admin_token:
+            delete_admin_probe_channel(args.admin_url, args.admin_token, pending_sync_channel_id)
+            pending_sync_channel_id = None
+
         try:
             st, body = rest_json("GET", f"{args.server_url.rstrip('/')}/api/v1/channels")
             if st == 200 and isinstance(body, dict):
@@ -726,7 +1004,7 @@ def main() -> int:
                     if name.startswith(cleanup_channel_prefix) and cid:
                         rest_json(
                             "DELETE",
-                            f"{args.admin_url.rstrip('/')}/api/v1/admin/channels/{cid}",
+                            f"{args.admin_url.rstrip('/')}/api/v1/admin/channels/{urllib.parse.quote(cid, safe='')}",
                             bearer_token=args.admin_token,
                         )
         except Exception:

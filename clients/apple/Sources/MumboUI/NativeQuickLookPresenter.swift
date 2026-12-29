@@ -1781,16 +1781,77 @@ final class MacQuickLookAnchorNSView: NSView {
 }
 #endif
 
-// MARK: - iOS In-App QuickLook Sheet with Zoom Transition Hooks
+// MARK: - QuickLook Transition Geometry
+
+/// Pure, offline-testable geometry for the thumbnail ⇄ full-screen zoom transition.
+enum MumboQuickLookTransitionGeometry {
+    /// Rect the visible photo occupies inside its thumbnail container. Aspect-filled cards
+    /// cover the whole container; a single image is centred at its own aspect ratio.
+    static func sourceFrame(container: CGRect, pixelSize: CGSize?, fillsContainer: Bool) -> CGRect {
+        guard !fillsContainer,
+              let pixelSize,
+              pixelSize.width > 0, pixelSize.height > 0,
+              container.width > 0, container.height > 0 else {
+            return container
+        }
+        let scale = min(container.width / pixelSize.width, container.height / pixelSize.height)
+        let size = CGSize(width: pixelSize.width * scale, height: pixelSize.height * scale)
+        return CGRect(
+            x: container.midX - size.width / 2,
+            y: container.midY - size.height / 2,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    /// Centred part of an image that an aspect-filled card of `cardSize` shows.
+    static func visibleCrop(imageSize: CGSize, cardSize: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0,
+              cardSize.width > 0, cardSize.height > 0 else {
+            return CGRect(origin: .zero, size: imageSize)
+        }
+        let scale = min(imageSize.width / cardSize.width, imageSize.height / cardSize.height)
+        let size = CGSize(width: cardSize.width * scale, height: cardSize.height * scale)
+        return CGRect(
+            x: (imageSize.width - size.width) / 2,
+            y: (imageSize.height - size.height) / 2,
+            width: size.width,
+            height: size.height
+        )
+    }
+
+    /// Avoids redrawing the transition image when aspect ratios already match up to float rounding.
+    static func needsCrop(cropSize: CGSize, imageSize: CGSize) -> Bool {
+        abs(cropSize.width - imageSize.width) > 0.5 || abs(cropSize.height - imageSize.height) > 0.5
+    }
+
+    /// Prefers the live thumbnail frame. The frame captured on open is the fallback, because
+    /// covered rows unregister theirs; it is stale once the window has been resized.
+    static func container(
+        live: CGRect,
+        captured: CGRect?,
+        windowSize: CGSize,
+        capturedWindowSize: CGSize
+    ) -> CGRect? {
+        if !live.isEmpty { return live }
+        guard let captured, !captured.isEmpty, windowSize == capturedWindowSize else { return nil }
+        return captured
+    }
+}
+
+// MARK: - iOS In-App QuickLook Presenter with Zoom Transition Hooks
 
 #if os(iOS)
 public struct NativeQuickLookSession: Identifiable, Equatable {
     public let id = UUID()
     public let items: [NativeQuickLookItem]
     public let initialIndex: Int
+    /// `true` when the thumbnails are aspect-filled cards (photo stack / grid tiles).
+    public let fillsSourceFrame: Bool
 
-    public init(items: [NativeQuickLookItem], initialIndex: Int = 0) {
+    public init(items: [NativeQuickLookItem], initialIndex: Int = 0, fillsSourceFrame: Bool = false) {
         self.items = items
+        self.fillsSourceFrame = fillsSourceFrame
         self.initialIndex = max(0, min(initialIndex, max(0, items.count - 1)))
     }
 }
@@ -1828,74 +1889,160 @@ private final class IOSQuickLookPreviewItem: NSObject, QLPreviewItem {
     }
 }
 
-/// Upgraded iOS `QLPreviewController` wrapper with thumbnail zoom/morph transition hooks
-/// backed by `MumboQuickLookFrameStore` and deterministic cleanup on dismissal.
-public struct NativeQuickLookSheet: UIViewControllerRepresentable {
-    public let items: [NativeQuickLookItem]
-    public let initialIndex: Int
-    public let frameStore: MumboQuickLookFrameStore
-    public let onDismiss: () -> Void
+/// Presents `QLPreviewController` directly from an invisible host view controller.
+///
+/// QuickLook only runs its thumbnail zoom transition when it is itself the presented
+/// controller, so it must not be wrapped in a SwiftUI cover or a navigation controller.
+struct NativeQuickLookPresenter: UIViewControllerRepresentable {
+    let session: NativeQuickLookSession?
+    let frameStore: MumboQuickLookFrameStore
+    let onDismiss: (NativeQuickLookSession.ID) -> Void
 
-    public init(
-        items: [NativeQuickLookItem],
-        initialIndex: Int = 0,
-        frameStore: MumboQuickLookFrameStore,
-        onDismiss: @escaping () -> Void = {}
-    ) {
-        self.items = items
-        self.initialIndex = max(0, min(initialIndex, max(0, items.count - 1)))
-        self.frameStore = frameStore
-        self.onDismiss = onDismiss
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
     }
 
-    public func makeCoordinator() -> Coordinator {
-        Coordinator(items: items, frameStore: frameStore, onDismiss: onDismiss)
-    }
-
-    public func makeUIViewController(context: Context) -> UINavigationController {
-        let controller = QLPreviewController()
-        controller.dataSource = context.coordinator
-        controller.delegate = context.coordinator
-        if items.indices.contains(initialIndex) {
-            controller.currentPreviewItemIndex = initialIndex
+    func makeUIViewController(context: Context) -> HostViewController {
+        let host = HostViewController()
+        host.view.backgroundColor = .clear
+        host.view.isUserInteractionEnabled = false
+        host.onDidAppear = { [weak coordinator = context.coordinator, weak host] in
+            guard let host else { return }
+            coordinator?.presentIfNeeded(from: host)
         }
-        return UINavigationController(rootViewController: controller)
+        return host
     }
 
-    public func updateUIViewController(_ uiViewController: UINavigationController, context: Context) {
-        let changed = context.coordinator.items != items
-        context.coordinator.items = items
-        context.coordinator.frameStore = frameStore
-        context.coordinator.onDismiss = onDismiss
-        if changed, let preview = uiViewController.viewControllers.first as? QLPreviewController {
-            preview.reloadData()
-            if items.indices.contains(initialIndex) {
-                preview.currentPreviewItemIndex = initialIndex
-            }
+    func updateUIViewController(_ host: HostViewController, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.frameStore = frameStore
+        coordinator.onDismiss = onDismiss
+        coordinator.requestedSession = session
+        // Presenting changes SwiftUI state on failure, so leave the current view update first.
+        DispatchQueue.main.async { [weak coordinator, weak host] in
+            guard let coordinator, let host else { return }
+            coordinator.synchronize(with: host)
         }
     }
 
-    public final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
-        var items: [NativeQuickLookItem]
-        var frameStore: MumboQuickLookFrameStore
-        var onDismiss: () -> Void
+    static func dismantleUIViewController(_ host: HostViewController, coordinator: Coordinator) {
+        host.onDidAppear = nil
+        coordinator.requestedSession = nil
+        DispatchQueue.main.async {
+            coordinator.synchronize(with: host)
+        }
+    }
+
+    final class HostViewController: UIViewController {
+        var onDidAppear: (() -> Void)?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            onDidAppear?()
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        var requestedSession: NativeQuickLookSession?
+        var frameStore: MumboQuickLookFrameStore?
+        var onDismiss: ((NativeQuickLookSession.ID) -> Void)?
+
+        private var activeSession: NativeQuickLookSession?
+        private var previewController: QLPreviewController?
+        private weak var host: UIViewController?
+        private weak var sourceWindow: UIWindow?
+        private var capturedFrames: [String: CGRect] = [:]
+        private var capturedWindowSize: CGSize = .zero
         private var transitionImages: [String: UIImage] = [:]
 
-        init(
-            items: [NativeQuickLookItem],
-            frameStore: MumboQuickLookFrameStore,
-            onDismiss: @escaping () -> Void
-        ) {
-            self.items = items
-            self.frameStore = frameStore
-            self.onDismiss = onDismiss
+        func synchronize(with host: UIViewController) {
+            if let activeSession, activeSession.id != requestedSession?.id {
+                guard let previewController, previewController.presentingViewController != nil else {
+                    finish(activeSession.id)
+                    presentIfNeeded(from: host)
+                    return
+                }
+                guard !previewController.isBeingDismissed else { return }
+                previewController.dismiss(animated: host.viewIfLoaded?.window != nil) { [weak self, weak host] in
+                    guard let self else { return }
+                    self.finish(activeSession.id)
+                    if let host {
+                        self.presentIfNeeded(from: host)
+                    }
+                }
+                return
+            }
+            presentIfNeeded(from: host)
         }
 
-        public func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
-            items.count
+        func presentIfNeeded(from host: UIViewController) {
+            guard activeSession == nil,
+                  let session = requestedSession,
+                  let window = host.viewIfLoaded?.window else {
+                return
+            }
+            activeSession = session
+            self.host = host
+            sourceWindow = window
+            capturedWindowSize = window.bounds.size
+            capturedFrames = [:]
+            for item in session.items {
+                if let frame = frameStore?.frame(for: item.attachmentID), !frame.isEmpty {
+                    capturedFrames[item.attachmentID] = frame
+                }
+            }
+
+            let controller = QLPreviewController()
+            controller.dataSource = self
+            controller.delegate = self
+            if session.items.indices.contains(session.initialIndex) {
+                controller.currentPreviewItemIndex = session.initialIndex
+            }
+            previewController = controller
+            host.present(controller, animated: true)
+            // UIKit refuses silently when another presentation is in progress.
+            if controller.presentingViewController == nil {
+                finish(session.id)
+            }
         }
 
-        public func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+        /// Runs once per session, whichever of the dismissal paths gets here first.
+        private func finish(_ sessionID: NativeQuickLookSession.ID) {
+            guard activeSession?.id == sessionID else { return }
+            activeSession = nil
+            previewController = nil
+            sourceWindow = nil
+            capturedFrames.removeAll()
+            transitionImages.removeAll()
+            if requestedSession?.id == sessionID {
+                requestedSession = nil
+            }
+            onDismiss?(sessionID)
+        }
+
+        private func thumbnailContainer(for attachmentID: String) -> CGRect? {
+            guard let sourceWindow else { return nil }
+            return MumboQuickLookTransitionGeometry.container(
+                live: frameStore?.frame(for: attachmentID) ?? .zero,
+                captured: capturedFrames[attachmentID],
+                windowSize: sourceWindow.bounds.size,
+                capturedWindowSize: capturedWindowSize
+            )
+        }
+
+        private func pixelSize(of item: IOSQuickLookPreviewItem) -> CGSize? {
+            item.pixelSize ?? MumboImageIODecoder.pixelDimensions(at: item.fileURL)
+        }
+
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int {
+            activeSession?.items.count ?? 0
+        }
+
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
+            guard let items = activeSession?.items, items.indices.contains(index) else {
+                return IOSQuickLookPreviewItem(attachmentID: "", fileURL: URL(fileURLWithPath: "/dev/null"))
+            }
             let entry = items[index]
             return IOSQuickLookPreviewItem(
                 attachmentID: entry.attachmentID,
@@ -1904,86 +2051,91 @@ public struct NativeQuickLookSheet: UIViewControllerRepresentable {
             )
         }
 
-        public func previewController(
+        func previewController(
             _ controller: QLPreviewController,
             frameFor item: QLPreviewItem,
             inSourceView view: AutoreleasingUnsafeMutablePointer<UIView?>
         ) -> CGRect {
-            guard let qlItem = item as? IOSQuickLookPreviewItem else {
+            guard let qlItem = item as? IOSQuickLookPreviewItem,
+                  let sourceWindow,
+                  let container = thumbnailContainer(for: qlItem.attachmentID) else {
                 return .zero
             }
-            let windowFrame = frameStore.frame(for: qlItem.attachmentID)
-            guard !windowFrame.isEmpty, let window = controller.view.window else {
-                return .zero
-            }
-            view.pointee = window
-            return windowFrame
+            view.pointee = sourceWindow
+            return MumboQuickLookTransitionGeometry.sourceFrame(
+                container: container,
+                pixelSize: pixelSize(of: qlItem),
+                fillsContainer: activeSession?.fillsSourceFrame ?? false
+            )
         }
 
-        public func previewController(
+        func previewController(
             _ controller: QLPreviewController,
             transitionImageFor item: QLPreviewItem,
             contentRect: UnsafeMutablePointer<CGRect>
         ) -> UIImage? {
             guard let qlItem = item as? IOSQuickLookPreviewItem,
-                  FileManager.default.fileExists(atPath: qlItem.fileURL.path) else {
+                  let image = transitionImage(for: qlItem, displayScale: controller.traitCollection.displayScale),
+                  image.size.width > 0, image.size.height > 0 else {
                 return nil
             }
-            let pixelSize = qlItem.pixelSize
-                ?? MumboImageIODecoder.pixelDimensions(at: qlItem.fileURL)
-                ?? .zero
-            let scale = MumboRetinaDecodeTarget.normalizedScale(
-                controller.traitCollection.displayScale
-            )
-            let image: UIImage?
-            if let cached = transitionImages[qlItem.attachmentID] {
-                image = cached
-            } else {
-                let boundsSize = controller.view.window?.bounds.size ?? CGSize(width: 430, height: 932)
-                let fitted = (pixelSize.width > 0 && pixelSize.height > 0)
-                    ? MumboImageAspectSizer.fittedSize(
-                        width: pixelSize.width,
-                        height: pixelSize.height,
-                        maxWidth: max(1, boundsSize.width),
-                        maxHeight: max(1, boundsSize.height)
-                    )
-                    : boundsSize
-                let maxPixel = min(
-                    2048,
-                    MumboRetinaDecodeTarget.maxPixelDimension(
-                        logicalSize: fitted,
-                        displayScale: scale
-                    )
-                )
-                let decoded = MumboImageIODecoder.decodeThumbnail(
-                    at: qlItem.fileURL,
-                    maxPixelSize: maxPixel,
-                    displayScale: scale
-                )
-                if let decoded {
-                    transitionImages[qlItem.attachmentID] = decoded
-                    image = decoded
-                } else {
-                    image = frameStore.image(for: qlItem.attachmentID)
-                }
-            }
-            if let image, image.size.width > 0, image.size.height > 0 {
-                contentRect.pointee = CGRect(origin: .zero, size: image.size)
-            } else if pixelSize.width > 0, pixelSize.height > 0 {
-                let fitted = MumboImageAspectSizer.fittedSize(
-                    width: pixelSize.width,
-                    height: pixelSize.height,
-                    maxWidth: max(1, controller.view.bounds.width),
-                    maxHeight: max(1, controller.view.bounds.height)
-                )
-                contentRect.pointee = CGRect(origin: .zero, size: fitted)
-            }
+            contentRect.pointee = CGRect(origin: .zero, size: image.size)
             return image
         }
 
-        public func previewControllerDidDismiss(_ controller: QLPreviewController) {
-            transitionImages.removeAll()
-            onDismiss()
+        private func transitionImage(for item: IOSQuickLookPreviewItem, displayScale: CGFloat) -> UIImage? {
+            if let cached = transitionImages[item.attachmentID] {
+                return cached
+            }
+            let scale = MumboRetinaDecodeTarget.normalizedScale(displayScale)
+            let boundsSize = sourceWindow?.bounds.size ?? CGSize(width: 430, height: 932)
+            let fitted = pixelSize(of: item).map {
+                MumboImageAspectSizer.fittedSize(
+                    width: $0.width,
+                    height: $0.height,
+                    maxWidth: max(1, boundsSize.width),
+                    maxHeight: max(1, boundsSize.height)
+                )
+            } ?? boundsSize
+            let maxPixel = min(
+                2048,
+                MumboRetinaDecodeTarget.maxPixelDimension(logicalSize: fitted, displayScale: scale)
+            )
+            let decoded = MumboImageIODecoder.decodeThumbnail(
+                at: item.fileURL,
+                maxPixelSize: maxPixel,
+                displayScale: scale
+            ) ?? frameStore?.image(for: item.attachmentID)
+            guard var image = decoded else { return nil }
+            if activeSession?.fillsSourceFrame == true,
+               let container = thumbnailContainer(for: item.attachmentID) {
+                image = Self.cropped(image, toCardOf: container.size)
+            }
+            transitionImages[item.attachmentID] = image
+            return image
+        }
+
+        private static func cropped(_ image: UIImage, toCardOf cardSize: CGSize) -> UIImage {
+            let crop = MumboQuickLookTransitionGeometry.visibleCrop(imageSize: image.size, cardSize: cardSize)
+            guard crop.width >= 1,
+                  crop.height >= 1,
+                  MumboQuickLookTransitionGeometry.needsCrop(cropSize: crop.size, imageSize: image.size) else {
+                return image
+            }
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = image.scale
+            return UIGraphicsImageRenderer(size: crop.size, format: format).image { _ in
+                image.draw(at: CGPoint(x: -crop.minX, y: -crop.minY))
+            }
+        }
+
+        func previewControllerDidDismiss(_ controller: QLPreviewController) {
+            guard controller === previewController, let activeSession else { return }
+            finish(activeSession.id)
+            // A different photo may have been requested while this one was closing.
+            if let host {
+                presentIfNeeded(from: host)
+            }
         }
     }
 }

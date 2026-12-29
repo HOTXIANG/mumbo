@@ -24,6 +24,7 @@ const snapshotSchemaVersion = 1
 // receive each new system-role default once and later admin changes persist.
 var defaultPermissionAdditions = []acl.Permission{
 	acl.PermCreateInvite,
+	acl.PermManageMessages,
 }
 
 // CreateRoleInput creates a new custom server-level role.

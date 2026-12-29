@@ -37,7 +37,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,12 @@ use gtk4 as gtk;
 use gtk4::{cairo, gdk, gio, glib};
 use libadwaita as adw;
 use mumbo_core::channel_switch::parse_rfc3339_millis;
+use mumbo_core::credentials::preferred_display_label_parts;
 use mumbo_core::mcp::VoiceConnectionState;
-use mumbo_core::{CreateChannelRequest, JoinTokenRequest, ReadCursor, TypingUpdatedPayload};
+use mumbo_core::{
+    normalize_server_url, AuthLogoutRequest, AuthRefreshRequest, CreateChannelRequest,
+    JoinTokenRequest, ReadCursor, TypingUpdatedPayload,
+};
 use mumbo_voice::{formatted_dbfs, AudioDeviceKind};
 
 use crate::api::{
@@ -60,6 +64,15 @@ use crate::attachments::{
     PendingAttachmentStatus, TextureCacheKind, ALLOWED_IMAGE_MIME_TYPES, IMAGE_MIN_TAP_SIZE,
     MAX_ATTACHMENTS_PER_MESSAGE, MAX_UPLOAD_BYTES, PENDING_TILE_MAX_HEIGHT, PENDING_TILE_MAX_WIDTH,
 };
+use crate::audio_role_view::AudioRoleSettingsSection;
+use crate::auth::{
+    available_modes, bookmark_needs_password_prompt, can_submit, credential_save_failure_notice,
+    default_mode, is_terminal_session_auth_error, local_accounts_disabled_notice,
+    make_session_request, map_auth_error, map_direct_message_send_error, normalized_username,
+    resolve_peer_display_label, resolve_peer_handle, should_show_guest_dm_banner,
+    sidebar_footer_visibility, validate_registration_password, validate_username, AccountAuthMode,
+    BookmarkAuthMode, DIRECT_MESSAGES_REQUIRE_ACCOUNT,
+};
 use crate::chat_presentation::{
     chat_mention_pref_label, classify_message_positions, compute_scroll_edge_fade,
     decide_clipboard_paste, decide_composer_key_with_quick_edit, default_sender_pill_metrics,
@@ -67,30 +80,33 @@ use crate::chat_presentation::{
     dm_ignored_label, dm_new_title, dm_no_matching_people_label, dm_online_label,
     dm_privacy_footer_label, dm_search_placeholder, dm_section_title, dm_unread_a11y_label,
     edit_banner_cancel_label, edit_banner_title_label, edited_caption_label,
-    filter_dm_picker_users, format_dm_preview, format_dm_relative_time,
-    format_time_separator_label, format_typing_summary_localized, format_unread_badge,
-    is_message_mentioning_user, is_no_op_edit, max_bubble_width_for_hover, mention_all_subtitle,
-    mention_badge_a11y_label, menu_edit_message_label, next_typing_expiry_delay_ms,
-    partition_image_filenames, paste_rejection_message, plan_channel_tree_patch,
-    plan_timeline_diff, resolve_delivery_caption_with_receipts, resolve_latest_editable_message,
-    round_to_centi, should_show_scroll_to_bottom, should_show_send_button,
-    should_show_time_separator, show_message_text_pref_label, stable_text_hash,
-    tokenize_message_mentions, typing_dot_offset, typing_dot_opacity, BubblePosition,
-    ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp, ChannelTreeSnapshotKey,
-    ComposerKeyAction, MentionAutocompleteState, MentionToken, MentionUserInfo,
-    ParticipantRowLeafKey, ParticipantRowStructuralKey, PasteDecision, QuickLookBoundsRegistry,
-    SharedQuickLookBoundsRegistry, TimelineDiffOp, TimelineRenderKey, TimelineRowStructuralKey,
-    TimelineSwipeLatch, TypingComposerEmitter, TypingEmitCommand, TypingTarget, UiCoalescer,
-    UiDirtyFlags, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE, DM_HEADER_AVATAR_SIZE,
-    DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE, DM_PICKER_MAX_HEIGHT,
-    DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE, DM_SECTION_HEADER_HEIGHT,
-    HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT, MENTION_BADGE_MIN_WIDTH,
-    MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING, MENTION_POPOVER_MAX_HEIGHT,
-    PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX, SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX,
-    SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH, TYPING_DOT_DIAMETER, TYPING_DOT_SPACING,
-    TYPING_MAX_VISIBLE_MINI_AVATARS, TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE,
-    TYPING_MINI_AVATAR_STEP,
+    extract_label_selected_text, filter_dm_picker_users, format_dm_preview,
+    format_dm_relative_time, format_time_separator_label, format_typing_summary_localized,
+    format_unread_badge, hover_max_width_chars, is_locked_to_bottom, is_message_mentioning_user,
+    is_no_op_edit, max_bubble_width, mention_all_subtitle, mention_badge_a11y_label,
+    menu_edit_message_label, next_typing_expiry_delay_ms, partition_image_filenames,
+    paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
+    resolve_delivery_caption_with_receipts, resolve_latest_editable_message,
+    resolve_message_copy_action, round_to_centi, should_show_scroll_to_bottom,
+    should_show_send_button, should_show_time_separator, show_message_text_pref_label,
+    stable_text_hash, tokenize_message_mentions, typing_dot_offset, typing_dot_opacity,
+    BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp,
+    ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState, MentionToken,
+    MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey, PasteDecision,
+    QuickLookBoundsRegistry, SharedQuickLookBoundsRegistry, TimelineDiffOp, TimelineRenderKey,
+    TimelineRowStructuralKey, TimelineSwipeLatch, TimelineWindow, TypingComposerEmitter,
+    TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags, AUTO_FOLD_IDLE_DELAY_MS,
+    AUTO_FOLD_MESSAGE_WINDOW, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE,
+    DM_HEADER_AVATAR_SIZE, DM_HEADER_HEIGHT, DM_ONLINE_DOT_SIZE, DM_PICKER_AVATAR_SIZE,
+    DM_PICKER_MAX_HEIGHT, DM_PICKER_ROW_HEIGHT, DM_PICKER_WIDTH, DM_ROW_AVATAR_SIZE,
+    DM_SECTION_HEADER_HEIGHT, HOVER_TIMESTAMP_DWELL_MS, MENTION_BADGE_HEIGHT,
+    MENTION_BADGE_MIN_WIDTH, MENTION_POPOVER_AVATAR_SIZE, MENTION_POPOVER_BOTTOM_SPACING,
+    MENTION_POPOVER_MAX_HEIGHT, PROFILE_POPOVER_WIDTH, SCROLL_EDGE_FADE_BAND_PX,
+    SCROLL_EDGE_HORIZONTAL_FADE_BAND_PX, SCROLL_TO_BOTTOM_BUTTON_SIZE, TAIL_HEIGHT, TAIL_WIDTH,
+    TYPING_DOT_DIAMETER, TYPING_DOT_SPACING, TYPING_MAX_VISIBLE_MINI_AVATARS,
+    TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE, TYPING_MINI_AVATAR_STEP,
 };
+use crate::emoji_only::{classify_emoji_only, EmojiOnlyKind};
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
     compress_image_async, decode_texture_async, present_gallery, spawn_to_main, GalleryOptions,
@@ -108,8 +124,8 @@ use crate::live_stage_view::{
 };
 use crate::message_alerts::MessageAlertTarget;
 use crate::photo_stack::{
-    build_media_group, clear_corner_tail_cache, widget_bounds_in_window, GalleryOpenRequest,
-    PhotoStackOptions,
+    build_media_group, clear_corner_tail_cache, clear_remembered_image_dimensions,
+    widget_bounds_in_window, GalleryOpenRequest, PhotoStackOptions,
 };
 use crate::read_receipts::{
     etags_match, format_dm_receipt_label, format_read_timestamp_utc_hhmm,
@@ -122,24 +138,33 @@ use crate::read_receipts::{
     OVERFLOW_CAPSULE_MIN_WIDTH, POPOVER_MAX_HEIGHT, POPOVER_WIDTH,
 };
 use crate::state::{
-    channel_is_enterable, derive_tray_menu_state, describe_move_error, device_picker_selection,
-    execute_participant_move_with_fallback, fetch_connect_bundle, format_bitrate_tier_label,
-    format_dbfs_percent_label, format_user_count, format_volume_percent,
-    move_error_needs_password_prompt, now_epoch_ms, participant_move_scope_matches,
-    ping_quality_class, resolve_channel_row_tap, resolve_participant_move_action,
+    bookmarks_storage_path, channel_is_enterable, derive_tray_menu_state, describe_move_error,
+    device_picker_selection, execute_participant_move_with_fallback,
+    fetch_connect_bundle_with_auth, format_bitrate_tier_label, format_dbfs_percent_label,
+    format_user_count, format_volume_percent, is_stream_not_split_error, map_live_api_error,
+    move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
+    participant_move_scope_matches, ping_quality_class, prepare_pre_connect_auth,
+    probe_health_url_with_transport, probe_server_url_with_transport,
+    quantized_switch_progress_pct, resolve_channel_row_tap, resolve_participant_move_action,
     selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
     toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
     ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
-    DraggedParticipant, MoveScopeGuard, MumboSessionState, ParticipantMoveAction,
-    ParticipantSpeakingState, PreferencesTab, ServerBookmark, SessionError, SessionSnapshot,
-    SidebarSearchState, ToastMessage, ToastSeverity, TrayVoiceStatus, VadDetectionMode,
-    VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
-    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    CreateChannelWithNodesRequest, DeferredPostJoinQueue, DeferredPostJoinScope,
+    DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole, MediaNode, MoveScopeGuard,
+    MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState, PreConnectAuthError,
+    PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
+    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity,
+    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
+    MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS, SERVER_HEALTH_POLL_INTERVAL_SECS,
+    SERVER_PROBE_REFRESH_INTERVAL_SECS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
+    SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS, SYSTEM_DEFAULT_DEVICE_ID,
+    USER_VOLUME_MAX,
 };
+use crate::toast_banner::ToastBanner;
 use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
 use crate::voice::{
-    default_voice_transport, sanitize_switch_error, ChannelSwitchPhase, LoopbackMode,
-    ReconnectPolicy, TransmitMode,
+    default_voice_transport, ensure_linux_pre_adm_audio_role_env_once, sanitize_switch_error,
+    AudioRole, ChannelSwitchPhase, LoopbackMode, ReconnectPolicy, TransmitMode,
 };
 use crate::voice_ai_view::VoiceAiSettingsSection;
 
@@ -147,7 +172,7 @@ use crate::voice_ai_view::VoiceAiSettingsSection;
 /// `docs/ui-reference/neomumble/design-tokens.md` (Light & Dark variants).
 const NEOMUMBLE_CSS: &str = r#"
 .mumbo-window.mumbo-dark {
-    background-color: #161618;
+    background-color: #1e1e1e;
     color: #f5f5f7;
 }
 .mumbo-window.mumbo-light {
@@ -160,28 +185,24 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 16px;
 }
 .mumbo-dark .mumbo-glass-card {
-    background-color: rgba(44, 44, 46, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.12);
+    background-color: rgba(60, 61, 60, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-glass-card:backdrop {
+    background-color: rgba(44, 44, 46, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
 }
 .mumbo-light .mumbo-glass-card {
-    background-color: rgba(255, 255, 255, 0.80);
+    background-color: rgba(253, 253, 253, 0.88);
     border: 1px solid rgba(0, 0, 0, 0.08);
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.10);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 10px rgba(0, 0, 0, 0.10);
 }
-
-.mumbo-logo-glow {
-    border-radius: 24px;
-    padding: 18px;
-}
-.mumbo-dark .mumbo-logo-glow {
-    background-color: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 0 18px rgba(255, 255, 255, 0.14), 0 6px 14px rgba(0, 0, 0, 0.22);
-}
-.mumbo-light .mumbo-logo-glow {
-    background-color: rgba(140, 128, 255, 0.12);
-    border: 1px solid rgba(140, 128, 255, 0.24);
-    box-shadow: 0 0 16px rgba(140, 128, 255, 0.18), 0 6px 14px rgba(0, 0, 0, 0.12);
+.mumbo-light .mumbo-glass-card:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 
 .mumbo-fav-row {
@@ -191,11 +212,23 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-fav-row {
     background-color: rgba(255, 255, 255, 0.07);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.16);
+}
+.mumbo-dark .mumbo-fav-row:backdrop {
+    background-color: rgba(255, 255, 255, 0.04);
+    border-color: rgba(255, 255, 255, 0.07);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-fav-row {
-    background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.10);
+    background-color: rgba(253, 253, 253, 0.86);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.mumbo-light .mumbo-fav-row:backdrop {
+    background-color: rgba(245, 245, 247, 0.80);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-fav-title {
     font-size: 14px;
@@ -204,6 +237,47 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-fav-sub {
     font-size: 11px;
     opacity: 0.72;
+}
+/* Pre-connect server online user count pill (flat scroll-safe capsule, zero shaders). */
+.mumbo-server-users-pill {
+    border-radius: 9999px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 400;
+}
+.mumbo-dark .mumbo-server-users-pill {
+    background-color: rgba(174, 174, 178, 0.16);
+    color: rgba(235, 235, 245, 0.72);
+}
+.mumbo-light .mumbo-server-users-pill {
+    background-color: rgba(120, 120, 128, 0.12);
+    color: rgba(28, 28, 30, 0.72);
+}
+.mumbo-server-users-label {
+    font-variant-numeric: tabular-nums;
+}
+.mumbo-dark .mumbo-server-users-pill.mumbo-server-users-full {
+    background-color: rgba(255, 69, 58, 0.18);
+    color: #ff453a;
+    font-weight: 600;
+}
+.mumbo-light .mumbo-server-users-pill.mumbo-server-users-full {
+    background-color: rgba(255, 59, 48, 0.14);
+    color: #ff3b30;
+    font-weight: 600;
+}
+.mumbo-server-rtt {
+    font-variant-numeric: tabular-nums;
+}
+.mumbo-dark .mumbo-server-offline {
+    color: #ff453a;
+    font-size: 11px;
+    font-weight: 600;
+}
+.mumbo-light .mumbo-server-offline {
+    color: #ff3b30;
+    font-size: 11px;
+    font-weight: 600;
 }
 
 .mumbo-channel-row {
@@ -221,17 +295,37 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(0, 0, 0, 0.08);
 }
 .mumbo-channel-active {
-    color: #34c759;
     font-weight: 600;
+}
+.mumbo-dark .mumbo-channel-active {
+    color: #7fffb8;
     text-shadow: 0 0 8px rgba(52, 199, 89, 0.35);
 }
+.mumbo-light .mumbo-channel-active {
+    color: #054d1f;
+    text-shadow: 0 0 6px rgba(5, 77, 31, 0.16);
+}
 .mumbo-dark .mumbo-channel-row-active {
-    background-color: rgba(52, 199, 89, 0.15);
-    border: 1px solid rgba(52, 199, 89, 0.42);
+    background-color: #246ba1;
+    border: 1px solid rgba(72, 160, 229, 0.55);
+    box-shadow: inset 0 0.75px 0 rgba(72, 160, 229, 0.72);
+    color: #f5f5f7;
+}
+.mumbo-dark .mumbo-channel-row-active:backdrop {
+    background-color: #1e3a4f;
+    border-color: rgba(72, 160, 229, 0.24);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-channel-row-active {
-    background-color: rgba(52, 199, 89, 0.16);
-    border: 1px solid rgba(52, 199, 89, 0.32);
+    background-color: #aed3f4;
+    border: 1px solid #95b8d8;
+    box-shadow: inset 0 0.75px 0 #c4f3ff;
+    color: #1c1c1e;
+}
+.mumbo-light .mumbo-channel-row-active:backdrop {
+    background-color: #a7b6c3;
+    border-color: rgba(0, 0, 0, 0.08);
+    box-shadow: none;
 }
 /* Non-enterable category/folder & restricted rows stay flat and recessed (zero shaders). */
 .mumbo-dark .mumbo-channel-row.mumbo-channel-row-flat,
@@ -342,12 +436,22 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0 10px;
 }
 .mumbo-dark .mumbo-search-capsule {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(44, 44, 46, 0.72);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.18);
+}
+.mumbo-dark .mumbo-search-capsule:backdrop {
+    background-color: rgba(38, 38, 40, 0.64);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-search-capsule {
-    background-color: rgba(0, 0, 0, 0.06);
+    background-color: rgba(255, 255, 255, 0.78);
     border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-search-capsule:backdrop {
+    background-color: rgba(235, 235, 238, 0.76);
+    border-color: rgba(0, 0, 0, 0.06);
 }
 
 .mumbo-pill {
@@ -405,13 +509,24 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-dark .mumbo-audio-pill {
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(74, 78, 84, 0.78);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-audio-pill:backdrop {
+    background-color: rgba(48, 48, 52, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
 }
 .mumbo-light .mumbo-audio-pill {
-    background-color: rgba(255, 255, 255, 0.85);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+    background-color: rgba(242, 247, 255, 0.84);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 8px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-audio-pill:backdrop {
+    background-color: rgba(240, 240, 243, 0.80);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-audio-btn {
     min-width: 36px;
@@ -439,13 +554,16 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-light .mumbo-leave-icon-btn {
-    color: #ff3b30;
+    color: #f32e31;
 }
 .mumbo-dark .mumbo-leave-icon-btn {
-    color: #ff453a;
+    color: #ff7272;
+}
+.mumbo-leave-icon-btn:backdrop {
+    opacity: 0.55;
 }
 .mumbo-leave-icon-btn:hover {
-    background-color: rgba(255, 59, 48, 0.12);
+    background-color: rgba(243, 46, 49, 0.12);
 }
 
 .mumbo-ptt-btn {
@@ -464,6 +582,18 @@ const NEOMUMBLE_CSS: &str = r#"
 
 .mumbo-sidebar {
     min-width: 240px;
+}
+.mumbo-dark .mumbo-sidebar {
+    background-color: #262627;
+}
+.mumbo-dark .mumbo-sidebar:backdrop {
+    background-color: #222224;
+}
+.mumbo-light .mumbo-sidebar {
+    background-color: #ededed;
+}
+.mumbo-light .mumbo-sidebar:backdrop {
+    background-color: #e6e6e8;
 }
 
 .mumbo-menu-item {
@@ -489,10 +619,20 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1px solid rgba(255, 255, 255, 0.12);
     color: rgba(245, 245, 247, 0.88);
 }
+.mumbo-dark .mumbo-sender-pill:backdrop {
+    background-color: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.08);
+}
 .mumbo-light .mumbo-sender-pill {
-    background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.09);
+    background-color: rgba(255, 255, 255, 0.82);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.75);
     color: rgba(28, 28, 30, 0.86);
+}
+.mumbo-light .mumbo-sender-pill:backdrop {
+    background-color: rgba(245, 245, 247, 0.76);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-sender-avatar {
     border-radius: 999px;
@@ -531,8 +671,8 @@ const NEOMUMBLE_CSS: &str = r#"
     color: rgba(245, 245, 247, 0.80);
 }
 .mumbo-light .mumbo-system-pill {
-    background-color: rgba(255, 255, 255, 0.78);
-    border: 1px solid rgba(0, 0, 0, 0.09);
+    background-color: rgba(255, 255, 255, 0.82);
+    border: 1px solid rgba(0, 0, 0, 0.08);
     color: rgba(28, 28, 30, 0.78);
 }
 .mumbo-msg-outgoing {
@@ -543,6 +683,12 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.24);
 }
+.mumbo-light .mumbo-msg-outgoing {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.32), 0 2px 7px rgba(10, 132, 255, 0.26);
+}
+.mumbo-dark .mumbo-msg-outgoing {
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.32), 0 2px 7px rgba(10, 132, 255, 0.22);
+}
 .mumbo-msg-outgoing link {
     color: #ffffff;
     text-decoration: underline;
@@ -552,13 +698,14 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 9px 14px;
 }
 .mumbo-dark .mumbo-msg-incoming {
-    background-color: rgba(255, 255, 255, 0.11);
+    background-color: rgba(73, 73, 73, 0.90);
     border: 1px solid rgba(255, 255, 255, 0.12);
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-incoming {
-    background-color: rgba(255, 255, 255, 0.84);
-    border: 1px solid rgba(0, 0, 0, 0.09);
+    background-color: rgba(243, 242, 242, 0.94);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
     color: #1c1c1e;
 }
 .mumbo-msg-friend {
@@ -571,7 +718,7 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-friend {
-    background-color: rgba(255, 45, 85, 0.12);
+    background-color: rgba(255, 45, 85, 0.14);
     border: 1px solid rgba(255, 45, 85, 0.36);
     color: #1c1c1e;
 }
@@ -585,7 +732,7 @@ const NEOMUMBLE_CSS: &str = r#"
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-msg-dm {
-    background-color: rgba(175, 82, 222, 0.12);
+    background-color: rgba(175, 82, 222, 0.14);
     border: 1px solid rgba(175, 82, 222, 0.42);
     color: #1c1c1e;
 }
@@ -594,7 +741,7 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 9px 14px;
 }
 .mumbo-dark .mumbo-msg-failed {
-    background-color: rgba(255, 69, 58, 0.22);
+    background-color: rgba(255, 69, 58, 0.20);
     border: 1px solid rgba(255, 69, 58, 0.48);
     color: #f5f5f7;
 }
@@ -623,6 +770,25 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-pos-last,
 .mumbo-bubble-incoming.mumbo-msg-rtl.mumbo-tail-shown {
     border-radius: 18px;
+}
+/* Bubbleless emoji-only chat messages (Apple #834 benchmark; zero blur/shadow) */
+.mumbo-emoji-only-large {
+    font-size: 56px;
+    line-height: 1.08;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    padding: 2px 0;
+}
+.mumbo-emoji-only-medium {
+    font-size: 40px;
+    line-height: 1.1;
+    background: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    padding: 2px 0;
 }
 /* Centered time separator, hover/swipe-reveal timestamp, and delivery caption */
 .mumbo-time-separator {
@@ -674,7 +840,7 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1.5px solid #f5f5f7;
 }
 .mumbo-dark .mumbo-reader-mini-avatar {
-    border: 1.5px solid #161618;
+    border: 1.5px solid #1e1e1e;
 }
 .mumbo-reader-overflow-capsule {
     min-width: 20px;
@@ -693,7 +859,7 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-dark .mumbo-reader-overflow-capsule {
     background-color: #353538;
     color: #f5f5f7;
-    border: 1.5px solid #161618;
+    border: 1.5px solid #1e1e1e;
 }
 .mumbo-reader-inspector-avatar {
     border-radius: 999px;
@@ -786,7 +952,7 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 10px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    background-color: #ff3b30;
+    background-color: #d70015;
     color: #ffffff;
 }
 .mumbo-plus-badge {
@@ -851,7 +1017,7 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1.5px solid #f5f5f7;
 }
 .mumbo-dark .mumbo-typing-mini-avatar {
-    border: 1.5px solid #161618;
+    border: 1.5px solid #1e1e1e;
 }
 /* Floating glass scroll-to-bottom pill */
 .mumbo-scroll-bottom-btn {
@@ -861,16 +1027,26 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-dark .mumbo-scroll-bottom-btn {
-    background-color: rgba(44, 44, 46, 0.86);
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    background-color: rgba(54, 54, 58, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
     color: #f5f5f7;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-scroll-bottom-btn:backdrop {
+    background-color: rgba(44, 44, 46, 0.80);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-scroll-bottom-btn {
-    background-color: rgba(255, 255, 255, 0.90);
-    border: 1px solid rgba(0, 0, 0, 0.12);
+    background-color: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(0, 0, 0, 0.08);
     color: #1c1c1e;
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 3px 10px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-scroll-bottom-btn:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 /* Frameless single image & fanned Photo Stack */
 .mumbo-single-image-card {
@@ -880,11 +1056,11 @@ const NEOMUMBLE_CSS: &str = r#"
     min-height: 44px;
 }
 .mumbo-dark .mumbo-single-image-card {
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 .mumbo-light .mumbo-single-image-card {
-    border: 1px solid rgba(0, 0, 0, 0.08);
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 2px 6px rgba(0, 0, 0, 0.10);
 }
 .mumbo-stack-card {
@@ -893,12 +1069,12 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-stack-card {
     background-color: rgba(44, 44, 46, 0.82);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
     box-shadow: 0 4px 10px rgba(0, 0, 0, 0.35);
 }
 .mumbo-light .mumbo-stack-card {
     background-color: rgba(242, 242, 247, 0.90);
-    border: 1px solid rgba(0, 0, 0, 0.08);
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
     box-shadow: 0 4px 10px rgba(0, 0, 0, 0.14);
 }
 .mumbo-stack-glass-pill {
@@ -907,8 +1083,8 @@ const NEOMUMBLE_CSS: &str = r#"
     font-size: 11px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
-    background-color: rgba(0, 0, 0, 0.56);
-    border: 1px solid rgba(255, 255, 255, 0.24);
+    background-color: rgba(0, 0, 0, 0.42);
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
     color: #ffffff;
 }
 .mumbo-stack-icon-btn {
@@ -921,8 +1097,8 @@ const NEOMUMBLE_CSS: &str = r#"
     min-height: 26px;
     border-radius: 999px;
     padding: 0;
-    background-color: rgba(0, 0, 0, 0.54);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    background-color: rgba(0, 0, 0, 0.44);
+    border: 0.75px solid rgba(255, 255, 255, 0.24);
     color: #ffffff;
 }
 .mumbo-stack-grid-pill {
@@ -933,13 +1109,13 @@ const NEOMUMBLE_CSS: &str = r#"
     font-variant-numeric: tabular-nums;
 }
 .mumbo-dark .mumbo-stack-grid-pill {
-    background-color: rgba(255, 255, 255, 0.12);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    background-color: rgba(44, 44, 46, 0.80);
+    border: 0.75px solid rgba(255, 255, 255, 0.14);
     color: #f5f5f7;
 }
 .mumbo-light .mumbo-stack-grid-pill {
     background-color: rgba(255, 255, 255, 0.86);
-    border: 1px solid rgba(0, 0, 0, 0.10);
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
     color: #1c1c1e;
 }
 .mumbo-stack-grid-tile {
@@ -1078,38 +1254,58 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
 }
 .mumbo-dark .mumbo-composer-dock {
-    background-image: linear-gradient(180deg, rgba(22, 22, 24, 0.0) 0%, rgba(22, 22, 24, 0.86) 65%);
+    background-image: linear-gradient(180deg, rgba(30, 30, 30, 0.0) 0%, rgba(30, 30, 30, 0.88) 65%);
 }
 .mumbo-light .mumbo-composer-dock {
     background-image: linear-gradient(180deg, rgba(245, 245, 247, 0.0) 0%, rgba(245, 245, 247, 0.90) 65%);
 }
 .mumbo-composer-capsule {
-    border-radius: 22px;
+    border-radius: 18px;
     padding: 0;
+}
+.mumbo-dark .mumbo-composer-capsule {
+    background-color: rgba(58, 58, 58, 0.74);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.25);
+}
+.mumbo-dark .mumbo-composer-capsule:backdrop {
+    background-color: rgba(44, 44, 46, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.08);
+}
+.mumbo-light .mumbo-composer-capsule {
+    background-color: rgba(251, 251, 251, 0.80);
+    border: 1px solid rgba(0, 0, 0, 0.10);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.90), 0 2px 6px rgba(0, 0, 0, 0.07);
+}
+.mumbo-light .mumbo-composer-capsule:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.07);
+    box-shadow: none;
 }
 /* Static Tier 3 flat-tinted Edit Banner (zero GskGLShader / blur nodes per liquid-glass spec). */
 .mumbo-edit-banner {
     border-radius: 12px;
     padding: 7px 12px;
-    border: 0.75px solid rgba(0, 0, 0, 0.10);
-    border-left: 2.5px solid #ff9500;
+    border: 0.75px solid rgba(0, 0, 0, 0.08);
+    border-left: 2.5px solid #eb9641;
 }
 .mumbo-light .mumbo-edit-banner {
-    background-color: rgba(255, 149, 0, 0.08);
-    border-color: rgba(0, 0, 0, 0.09);
-    border-left-color: #d97706;
+    background-color: #efefef;
+    border-color: rgba(0, 0, 0, 0.08);
+    border-left-color: #eb9641;
 }
 .mumbo-dark .mumbo-edit-banner {
-    background-color: rgba(255, 159, 10, 0.12);
+    background-color: #333333;
     border-color: rgba(255, 255, 255, 0.12);
-    border-left-color: #ff9f0a;
+    border-left-color: #ec9a46;
 }
 .mumbo-edit-banner-title {
     font-size: 11px;
     font-weight: 600;
 }
 .mumbo-light .mumbo-edit-banner-title {
-    color: #c25e00;
+    color: #9a4b00;
 }
 .mumbo-dark .mumbo-edit-banner-title {
     color: #ff9f0a;
@@ -1152,49 +1348,61 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-reduced-motion .mumbo-msg-edit-highlight {
     transition: none;
 }
-.mumbo-composer-icon-btn {
-    min-width: 34px;
-    min-height: 34px;
+.mumbo-dark .mumbo-composer-capsule:focus-within,
+.mumbo-light .mumbo-composer-capsule:focus-within {
+    border-color: rgba(10, 132, 255, 0.55);
+    box-shadow: inset 0 0 0 0.5px rgba(10, 132, 255, 0.55);
+}
+.mumbo-dark .mumbo-composer-capsule:focus-within:backdrop,
+.mumbo-light .mumbo-composer-capsule:focus-within:backdrop {
+    border-color: rgba(128, 128, 134, 0.28);
+    box-shadow: none;
+}
+.mumbo-composer-divider {
+    margin: 0 12px;
+}
+.mumbo-composer-icon-btn,
+.mumbo-composer-icon-btn > button {
+    min-width: 36px;
+    min-height: 36px;
     border-radius: 999px;
     padding: 0;
 }
 .mumbo-dark .mumbo-composer-icon-btn {
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(58, 58, 58, 0.78);
     border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
     color: #f5f5f7;
+}
+.mumbo-dark .mumbo-composer-icon-btn:backdrop {
+    background-color: rgba(44, 44, 46, 0.68);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-composer-icon-btn {
     background-color: rgba(255, 255, 255, 0.88);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 2px 6px rgba(0, 0, 0, 0.08);
     color: #1c1c1e;
 }
-.mumbo-composer-field {
-    border-radius: 20px;
-    min-height: 36px;
-    padding: 2px 4px 2px 14px;
+.mumbo-light .mumbo-composer-icon-btn:backdrop {
+    background-color: rgba(242, 242, 245, 0.82);
+    border-color: rgba(0, 0, 0, 0.06);
     box-shadow: none;
+}
+.mumbo-composer-field {
+    min-height: 34px;
 }
 .mumbo-composer-input {
     background-color: transparent;
     background-image: none;
     border: none;
     box-shadow: none;
+    outline: none;
     padding: 4px 0;
 }
-.mumbo-dark .mumbo-composer-field {
-    background-color: rgba(255, 255, 255, 0.09);
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    color: #f5f5f7;
-}
-.mumbo-light .mumbo-composer-field {
-    background-color: rgba(255, 255, 255, 0.88);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
-    color: #1c1c1e;
-}
-.mumbo-composer-field:focus-within {
-    border: 1.5px solid rgba(10, 132, 255, 0.55);
+.mumbo-composer-input:focus-within {
+    outline: none;
 }
 .mumbo-composer-send-btn {
     min-width: 28px;
@@ -1204,8 +1412,12 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: #0d82ff;
     background-image: linear-gradient(180deg, #148aff 0%, #0570f5 100%);
     color: #ffffff;
-    border: 1px solid rgba(255, 255, 255, 0.22);
-    box-shadow: 0 2px 6px rgba(5, 112, 245, 0.32);
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.26), 0 2px 6px rgba(5, 112, 245, 0.32);
+}
+.mumbo-composer-send-btn:backdrop {
+    opacity: 0.72;
+    box-shadow: none;
 }
 .mumbo-composer-send-btn:disabled {
     background-image: none;
@@ -1269,6 +1481,32 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 0;
     background-color: rgba(255, 59, 48, 0.85);
     color: #ffffff;
+}
+.mumbo-toast {
+    border-radius: 24px;
+    padding: 10px 16px;
+    font-weight: 500;
+}
+.mumbo-dark .mumbo-toast {
+    background-color: rgba(44, 44, 46, 0.92);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.30);
+}
+.mumbo-light .mumbo-toast {
+    background-color: rgba(255, 255, 255, 0.92);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.14);
+}
+.mumbo-toast-info { color: #0a84ff; }
+.mumbo-toast-success { color: #28a745; }
+.mumbo-toast-warning { color: #ff9f0a; }
+.mumbo-toast-error { color: #ff3b30; }
+.mumbo-show-earlier {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 4px 10px;
+    border-radius: 999px;
+}
+window.mumbo-gallery-window {
+    background: none;
 }
 .mumbo-gallery-backdrop {
     background-color: #000000;
@@ -1365,12 +1603,20 @@ const NEOMUMBLE_CSS: &str = r#"
     background-color: rgba(0, 0, 0, 0.045);
 }
 .mumbo-dark .mumbo-mixer-sidebar-row-selected {
-    background-color: rgba(10, 132, 255, 0.22);
-    border-color: rgba(10, 132, 255, 0.38);
+    background-color: rgba(75, 126, 247, 0.30);
+    border-color: rgba(75, 126, 247, 0.52);
+}
+.mumbo-dark .mumbo-mixer-sidebar-row-selected:backdrop {
+    background-color: rgba(30, 58, 79, 0.72);
+    border-color: rgba(75, 126, 247, 0.22);
 }
 .mumbo-light .mumbo-mixer-sidebar-row-selected {
-    background-color: rgba(0, 112, 184, 0.14);
-    border-color: rgba(0, 112, 184, 0.28);
+    background-color: rgba(75, 126, 247, 0.16);
+    border-color: rgba(0, 112, 184, 0.34);
+}
+.mumbo-light .mumbo-mixer-sidebar-row-selected:backdrop {
+    background-color: rgba(167, 182, 195, 0.42);
+    border-color: rgba(0, 0, 0, 0.08);
 }
 .mumbo-mixer-sidebar-footer {
     padding: 10px 14px;
@@ -1555,14 +1801,24 @@ const NEOMUMBLE_CSS: &str = r#"
     padding: 6px 8px;
 }
 .mumbo-light .mumbo-mention-popover {
-    background-color: rgba(255, 255, 255, 0.94);
-    border: 1px solid rgba(0, 0, 0, 0.10);
-    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.12);
+    background-color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 6px 24px rgba(0, 0, 0, 0.10);
+}
+.mumbo-light .mumbo-mention-popover:backdrop {
+    background-color: rgba(242, 242, 245, 0.86);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-dark .mumbo-mention-popover {
-    background-color: rgba(40, 40, 44, 0.94);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    background-color: rgba(54, 54, 58, 0.88);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.24);
+}
+.mumbo-dark .mumbo-mention-popover:backdrop {
+    background-color: rgba(44, 44, 46, 0.84);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-mention-row {
     min-height: 38px;
@@ -1646,7 +1902,7 @@ const NEOMUMBLE_CSS: &str = r#"
     border: 1.5px solid #f5f5f7;
 }
 .mumbo-dark .mumbo-dm-online-dot {
-    border: 1.5px solid #1e1e20;
+    border: 1.5px solid #1e1e1e;
 }
 .mumbo-dm-preview {
     font-size: 12px;
@@ -1717,6 +1973,100 @@ const NEOMUMBLE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-dm-privacy-footer {
     color: #a8a8ad;
+}
+.mumbo-sidebar-identity-footer {
+    padding: 8px 10px;
+    border-top: 1px solid rgba(120, 120, 128, 0.18);
+}
+.mumbo-dark .mumbo-sidebar-identity-footer {
+    background-color: rgba(28, 28, 30, 0.78);
+    border-top-color: rgba(255, 255, 255, 0.10);
+}
+.mumbo-light .mumbo-sidebar-identity-footer {
+    background-color: rgba(255, 255, 255, 0.78);
+    border-top-color: rgba(0, 0, 0, 0.08);
+}
+.mumbo-sidebar-identity-label {
+    font-size: 11px;
+    font-family: monospace;
+}
+.mumbo-sidebar-signin-btn {
+    font-size: 11px;
+    font-weight: 600;
+    min-height: 24px;
+    padding: 2px 10px;
+    border-radius: 999px;
+}
+.mumbo-sidebar-leave-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 2px 4px;
+    border-radius: 6px;
+}
+.mumbo-saved-identity-card {
+    border-radius: 12px;
+    padding: 8px 10px;
+    border: 1px solid rgba(120, 120, 128, 0.18);
+}
+.mumbo-light .mumbo-saved-identity-card {
+    background-color: rgba(255, 255, 255, 0.72);
+    border-color: rgba(0, 0, 0, 0.08);
+}
+.mumbo-dark .mumbo-saved-identity-card {
+    background-color: rgba(44, 44, 46, 0.72);
+    border-color: rgba(255, 255, 255, 0.10);
+}
+.mumbo-dm-guest-banner {
+    border-radius: 12px;
+    padding: 8px 12px;
+    margin: 4px 14px 2px 14px;
+}
+.mumbo-light .mumbo-dm-guest-banner {
+    background-color: rgba(29, 78, 216, 0.08);
+    border: 1px solid rgba(29, 78, 216, 0.24);
+    color: #1d4ed8;
+}
+.mumbo-dark .mumbo-dm-guest-banner {
+    background-color: rgba(147, 197, 253, 0.14);
+    border: 1px solid rgba(147, 197, 253, 0.34);
+    color: #93c5fd;
+}
+.mumbo-dm-guest-banner-text {
+    font-size: 12px;
+    font-weight: 500;
+}
+.mumbo-toast-action {
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    min-height: 26px;
+    padding: 2px 12px;
+}
+.mumbo-auth-notice {
+    border-radius: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+}
+.mumbo-light .mumbo-auth-notice {
+    background-color: rgba(120, 120, 128, 0.10);
+    color: #3a3a3c;
+}
+.mumbo-dark .mumbo-auth-notice {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #d1d1d6;
+}
+.mumbo-auth-error {
+    font-size: 12px;
+}
+.mumbo-light .mumbo-auth-error {
+    color: #ff3b30;
+}
+.mumbo-dark .mumbo-auth-error {
+    color: #ff453a;
+}
+.mumbo-auth-hint {
+    font-size: 11px;
+    opacity: 0.72;
 }
 .mumbo-profile-popover-body {
     padding: 14px;
@@ -1994,11 +2344,20 @@ struct MixerWidgets {
 struct PreferencesWidgets {
     window: adw::PreferencesWindow,
     general_page: adw::PreferencesPage,
+    account_page: adw::PreferencesPage,
     audio_page: adw::PreferencesPage,
     about_page: adw::PreferencesPage,
+    account_status_row: adw::ActionRow,
+    account_user_id_row: adw::ActionRow,
+    account_remembered_pw_row: adw::ActionRow,
+    account_storage_row: adw::ActionRow,
+    account_sign_in_row: adw::ActionRow,
+    account_sign_out_row: adw::ActionRow,
+    account_sign_in_btn: gtk::Button,
     chat_mention_row: adw::SwitchRow,
     message_text_row: adw::SwitchRow,
     agc_row: adw::SwitchRow,
+    audio_role_section: AudioRoleSettingsSection,
     vad_meter: gtk::DrawingArea,
     vad_level_state: Rc<Cell<f64>>,
     meter_row: adw::ActionRow,
@@ -2023,14 +2382,26 @@ struct PreferencesWidgets {
 #[derive(Clone)]
 struct Widgets {
     window: adw::ApplicationWindow,
-    toast_overlay: adw::ToastOverlay,
+    toast_banner: ToastBanner,
     sidebar_title: adw::WindowTitle,
     sidebar_stack: gtk::Stack,
     content_title: adw::WindowTitle,
     content_stack: gtk::Stack,
+    welcome_sidebar: gtk::Box,
+    keyring_notice_banner: gtk::Box,
+    keyring_notice_label: gtk::Label,
+    saved_identities_heading: gtk::Label,
+    saved_identities_box: gtk::Box,
     favourites_box: gtk::Box,
     recent_box: gtk::Box,
     recent_heading: gtk::Label,
+    quick_connect_status_box: gtk::Box,
+    quick_mode_guest_btn: gtk::ToggleButton,
+    quick_mode_account_btn: gtk::ToggleButton,
+    quick_username_entry: gtk::Entry,
+    quick_password_entry: gtk::PasswordEntry,
+    quick_display_name_entry: gtk::Entry,
+    quick_remember_check: gtk::CheckButton,
     search_revealer: gtk::Revealer,
     search_entry: gtk::SearchEntry,
     channel_tree_box: gtk::Box,
@@ -2048,6 +2419,12 @@ struct Widgets {
     dm_thread_back_btn: gtk::Button,
     dm_privacy_footer: gtk::Box,
     dm_privacy_footer_label: gtk::Label,
+    dm_guest_banner: gtk::Box,
+    dm_guest_banner_btn: gtk::Button,
+    sidebar_identity_icon: gtk::Image,
+    sidebar_identity_label: gtk::Label,
+    sidebar_sign_in_btn: gtk::Button,
+    sidebar_leave_btn: gtk::Button,
     mention_popover_card: gtk::Box,
     mention_list_box: gtk::Box,
     server_url_entry: gtk::Entry,
@@ -2063,8 +2440,7 @@ struct Widgets {
     typing_dots_area: gtk::DrawingArea,
     typing_caption_label: gtk::Label,
     pending_attachments_box: gtk::Box,
-    pending_attachments_scroll: gtk::ScrolledWindow,
-    pending_attachments_fade: gtk::Overlay,
+    pending_attachments_section: gtk::Box,
     edit_banner: gtk::Box,
     edit_banner_preview: gtk::Label,
     edit_banner_cancel_btn: gtk::Button,
@@ -2148,7 +2524,35 @@ struct ChannelTreeWidgetCache {
     participants: HashMap<(String, String), ParticipantRowHandles>,
 }
 
+/// Cached leaf widget values for the channel-switch progress bar and status capsule
+/// so unchanged ticks skip GTK writes, CSS mutations, and ATK property churn.
+#[derive(Debug, Default)]
+struct SwitchProgressLeafCache {
+    generation: Option<u64>,
+    bar_visible: Option<bool>,
+    progress_visible: Option<bool>,
+    progress_failed_css: Option<bool>,
+    pill_visible: Option<bool>,
+    pill_failed_css: Option<bool>,
+    spinner_visible: Option<bool>,
+    spinner_running: Option<bool>,
+    dot_visible: Option<bool>,
+    icon_visible: Option<bool>,
+    label_is_error_css: Option<bool>,
+    label_text: Option<String>,
+    phase_visible: Option<bool>,
+    phase_text: Option<String>,
+    pct_visible: Option<bool>,
+    pct: Option<u32>,
+    fraction: f64,
+    retry_visible: Option<bool>,
+    dismiss_visible: Option<bool>,
+    pill_a11y: Option<String>,
+}
+
 struct TimelineRowHandles {
+    /// Time separator or system pill mounted directly in `messages_box`.
+    leading: Option<gtk::Widget>,
     group: Option<gtk::Box>,
     bubble_row: Option<gtk::Widget>,
     media_group: Option<gtk::Widget>,
@@ -2171,6 +2575,7 @@ struct UiContext {
     live_stage: RefCell<Option<LiveStageWidgets>>,
     go_live_dialog: RefCell<Option<GoLiveDialog>>,
     last_live_fetch_channel: RefCell<Option<String>>,
+    last_history_channel: RefCell<Option<String>>,
     last_sse_epoch: Cell<u64>,
     last_sse_scope_gen: Cell<u64>,
     read_cursor_debounce_source: Rc<RefCell<Option<glib::SourceId>>>,
@@ -2180,6 +2585,7 @@ struct UiContext {
     last_history_scope_gen: Cell<u64>,
     last_cursor_refresh_token: RefCell<Option<String>>,
     last_cursor_refresh_channel: RefCell<Option<String>>,
+    last_dm_history_token: RefCell<Option<String>>,
     was_joined: Cell<bool>,
     reader_locale: ReaderLocale,
     avatar_cache: Arc<AvatarCache>,
@@ -2214,6 +2620,19 @@ struct UiContext {
     channel_tree_cache: RefCell<Option<ChannelTreeWidgetCache>>,
     collapsed_channel_ids: RefCell<HashSet<String>>,
     timeline_cache: RefCell<TimelineWidgetCache>,
+    timeline_window: RefCell<TimelineWindow>,
+    /// Set while `Show earlier messages` waits for layout to restore the scroll anchor.
+    showing_earlier: Cell<bool>,
+    show_earlier_button: RefCell<Option<gtk::Button>>,
+    auto_fold_source: RefCell<Option<glib::SourceId>>,
+    jumping_to_bottom: Cell<bool>,
+    switch_stage: Arc<SwitchStageSignal>,
+    switch_ticker_generation: Cell<Option<u64>>,
+    switch_progress_timer: RefCell<Option<glib::SourceId>>,
+    switch_leaf_cache: RefCell<SwitchProgressLeafCache>,
+    deferred_post_join_queue: RefCell<DeferredPostJoinQueue>,
+    deferred_post_join_timer: RefCell<Option<glib::SourceId>>,
+    last_deferred_channel: RefCell<Option<String>>,
     last_cache_epoch: Cell<u64>,
     last_cache_scope: RefCell<(String, String)>,
     last_cache_channel_id: RefCell<Option<String>>,
@@ -2238,7 +2657,154 @@ struct UiContext {
     _mcp_bridge: RefCell<Option<mumbo_core::mcp_http::McpHttpBridgeHandle>>,
     static_glass_surfaces: RefCell<Vec<MumboGlassSurface>>,
     prefs_window: RefCell<Option<glib::WeakRef<adw::PreferencesWindow>>>,
+    account_auth_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    sign_out_confirm_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    bookmark_editor_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    account_pw_prompt_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
     updater_controller: Rc<UpdaterController>,
+    welcome_sidebar_mapped: Cell<bool>,
+    welcome_connect_in_flight: Arc<AtomicBool>,
+    welcome_connect_gen: Arc<AtomicU64>,
+    server_probe_timer: RefCell<Option<glib::SourceId>>,
+    quick_probe_debounce_timer: RefCell<Option<glib::SourceId>>,
+    welcome_health_timer: RefCell<Option<glib::SourceId>>,
+    welcome_health_loop_gen: Cell<u64>,
+    welcome_health_in_flight: Cell<bool>,
+    welcome_status_clusters: RefCell<WelcomeStatusClusterHandles>,
+    in_channel_health_timer: RefCell<Option<glib::SourceId>>,
+    in_channel_health_loop_gen: Cell<u64>,
+    in_channel_health_in_flight: Cell<bool>,
+    in_channel_health_scope: Cell<(u64, u64)>,
+    last_sidebar_subtitle: RefCell<String>,
+}
+
+#[derive(Clone)]
+struct ServerStatusClusterHandles {
+    pill_box: gtk::Box,
+    pill_label: gtk::Label,
+    status_label: gtk::Label,
+    last_signature: Rc<RefCell<String>>,
+}
+
+impl ServerStatusClusterHandles {
+    fn new(container: &gtk::Box) -> Self {
+        while let Some(child) = container.first_child() {
+            container.remove(&child);
+        }
+        let pill_box = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        pill_box.set_valign(gtk::Align::Center);
+        pill_box.add_css_class("mumbo-server-users-pill");
+        let icon = gtk::Image::from_icon_name("system-users-symbolic");
+        icon.set_pixel_size(10);
+        pill_box.append(&icon);
+        let pill_label = gtk::Label::new(None);
+        pill_label.add_css_class("mumbo-server-users-label");
+        pill_box.append(&pill_label);
+        pill_box.set_visible(false);
+        container.append(&pill_box);
+
+        let status_label = gtk::Label::new(None);
+        status_label.set_valign(gtk::Align::Center);
+        status_label.set_visible(false);
+        container.append(&status_label);
+
+        Self {
+            pill_box,
+            pill_label,
+            status_label,
+            last_signature: Rc::new(RefCell::new(String::new())),
+        }
+    }
+
+    fn update(
+        &self,
+        probe: Option<&ServerProbeSnapshot>,
+        fallback_ping_ms: Option<u64>,
+        offline_label: &str,
+        now_ms: u64,
+    ) {
+        let (pill_visible, pill_text, pill_full, pill_a11y) = match probe {
+            Some(p) if !p.failed => match p.user_count_label() {
+                Some((text, is_full)) => (
+                    true,
+                    text,
+                    is_full,
+                    p.user_count_accessibility_label().unwrap_or_default(),
+                ),
+                None => (false, String::new(), false, String::new()),
+            },
+            _ => (false, String::new(), false, String::new()),
+        };
+
+        let (status_visible, status_is_offline, status_text, status_class, status_tooltip) =
+            if let Some(p) = probe {
+                if p.failed {
+                    let tip = if p.is_rate_limited_at(now_ms) {
+                        "Rate limited — backing off"
+                    } else {
+                        "Server unreachable"
+                    };
+                    (true, true, offline_label.to_string(), "", tip)
+                } else if let Some(ms) = p.rtt_ms {
+                    (true, false, format!("{ms} ms"), ping_quality_class(ms), "")
+                } else {
+                    (false, false, String::new(), "", "")
+                }
+            } else if let Some(ms) = fallback_ping_ms {
+                (true, false, format!("{ms} ms"), ping_quality_class(ms), "")
+            } else {
+                (false, false, String::new(), "", "")
+            };
+
+        let sig = format!(
+            "{pill_visible}|{pill_text}|{pill_full}|{pill_a11y}|{status_visible}|{status_is_offline}|{status_text}|{status_class}|{status_tooltip}"
+        );
+        if self.last_signature.borrow().as_str() == sig {
+            return;
+        }
+        *self.last_signature.borrow_mut() = sig;
+
+        self.pill_box.set_visible(pill_visible);
+        if pill_visible {
+            self.pill_label.set_text(&pill_text);
+            if pill_full {
+                self.pill_box.add_css_class("mumbo-server-users-full");
+            } else {
+                self.pill_box.remove_css_class("mumbo-server-users-full");
+            }
+            if pill_a11y.is_empty() {
+                self.pill_box.set_tooltip_text(None);
+            } else {
+                self.pill_box
+                    .update_property(&[gtk::accessible::Property::Label(&pill_a11y)]);
+                self.pill_box.set_tooltip_text(Some(&pill_a11y));
+            }
+        }
+
+        self.status_label.set_visible(status_visible);
+        if status_visible {
+            self.status_label.set_text(&status_text);
+            self.status_label.remove_css_class("ping-good");
+            self.status_label.remove_css_class("ping-medium");
+            self.status_label.remove_css_class("ping-bad");
+            self.status_label.remove_css_class("mumbo-server-rtt");
+            self.status_label.remove_css_class("mumbo-server-offline");
+            if status_is_offline {
+                self.status_label.add_css_class("mumbo-server-offline");
+                self.status_label.set_tooltip_text(Some(status_tooltip));
+            } else {
+                self.status_label.add_css_class(status_class);
+                self.status_label.add_css_class("mumbo-server-rtt");
+                self.status_label.set_tooltip_text(None);
+            }
+        }
+    }
+}
+
+struct WelcomeStatusClusterHandles {
+    bookmarks: Vec<(String, ServerStatusClusterHandles)>,
+    recents: Vec<(String, ServerStatusClusterHandles)>,
+    quick_connect: ServerStatusClusterHandles,
 }
 
 #[derive(Clone, Copy)]
@@ -2354,9 +2920,12 @@ fn has_active_bubble_text_selection(messages_box: &gtk::Box) -> bool {
 /// Builds and presents the primary Mumbo GTK4 / libadwaita window with
 /// NeoMumble Apple-reference styling and optional StatusNotifierItem tray.
 pub fn build_main_window(app: &adw::Application) {
+    ensure_linux_pre_adm_audio_role_env_once(AudioRole::NonDuckingMedia);
     install_css_provider();
 
-    let initial_session = MumboSessionState::new(default_voice_transport());
+    let mut initial_session = MumboSessionState::new(default_voice_transport());
+    initial_session.set_bookmarks_path(Some(bookmarks_storage_path()));
+    let _ = initial_session.load_bookmarks_from_disk();
     let initial_snapshot = initial_session.snapshot();
     let default_bookmark = initial_session
         .bookmarks()
@@ -2376,13 +2945,6 @@ pub fn build_main_window(app: &adw::Application) {
     sidebar_header.set_title_widget(Some(&sidebar_title));
 
     // Disconnected sidebar: Welcome + Favourite Servers + Connect form + Recent.
-    let logo_icon = gtk::Image::from_icon_name("audio-headphones-symbolic");
-    logo_icon.set_pixel_size(56);
-    let logo_wrap = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    logo_wrap.set_halign(gtk::Align::Center);
-    logo_wrap.add_css_class("mumbo-logo-glow");
-    logo_wrap.append(&logo_icon);
-
     let welcome_heading = gtk::Label::new(Some("Join a Server"));
     welcome_heading.add_css_class("title-3");
     let welcome_sub = gtk::Label::new(Some("Choose a favourite server or connect directly"));
@@ -2393,18 +2955,93 @@ pub fn build_main_window(app: &adw::Application) {
 
     let fav_heading = gtk::Label::new(Some("Favourite Servers"));
     fav_heading.add_css_class("heading");
+    fav_heading.set_hexpand(true);
     fav_heading.set_xalign(0.0);
 
+    let welcome_refresh_button = gtk::Button::from_icon_name("view-refresh-symbolic");
+    welcome_refresh_button.add_css_class("flat");
+    welcome_refresh_button.add_css_class("circular");
+    welcome_refresh_button.set_valign(gtk::Align::Center);
+    welcome_refresh_button.set_tooltip_text(Some("Refresh server status"));
+    welcome_refresh_button
+        .update_property(&[gtk::accessible::Property::Label("Refresh server status")]);
+
+    let fav_header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    fav_header_row.append(&fav_heading);
+    fav_header_row.append(&welcome_refresh_button);
+
     let favourites_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+
+    let quick_connect_label = gtk::Label::new(Some("Quick Connect"));
+    quick_connect_label.add_css_class("caption");
+    quick_connect_label.add_css_class("dim-label");
+    quick_connect_label.set_hexpand(true);
+    quick_connect_label.set_xalign(0.0);
+
+    let quick_connect_status_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    quick_connect_status_box.set_valign(gtk::Align::Center);
+
+    let quick_connect_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    quick_connect_header.append(&quick_connect_label);
+    quick_connect_header.append(&quick_connect_status_box);
+
+    let keyring_notice_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
+    keyring_notice_icon.set_pixel_size(14);
+    let keyring_notice_label = gtk::Label::new(None);
+    keyring_notice_label.set_wrap(true);
+    keyring_notice_label.set_xalign(0.0);
+    keyring_notice_label.set_hexpand(true);
+    let keyring_notice_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    keyring_notice_banner.add_css_class("mumbo-auth-notice");
+    keyring_notice_banner.append(&keyring_notice_icon);
+    keyring_notice_banner.append(&keyring_notice_label);
+    keyring_notice_banner.set_visible(false);
+
+    let saved_identities_heading = gtk::Label::new(Some("Saved Accounts"));
+    saved_identities_heading.add_css_class("heading");
+    saved_identities_heading.set_xalign(0.0);
+    saved_identities_heading.set_visible(false);
+    let saved_identities_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    saved_identities_box.set_visible(false);
 
     let bookmark_name_entry = gtk::Entry::new();
     bookmark_name_entry.set_placeholder_text(Some("Server label (optional)"));
     let server_url_entry = gtk::Entry::new();
     server_url_entry.set_placeholder_text(Some("http://127.0.0.1:8080"));
     server_url_entry.set_text(&default_bookmark.base_url);
+
+    let quick_mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    quick_mode_bar.add_css_class("linked");
+    quick_mode_bar.set_homogeneous(true);
+    quick_mode_bar.update_property(&[gtk::accessible::Property::Label("Connection Mode")]);
+    let quick_mode_guest_btn = gtk::ToggleButton::with_label("Guest");
+    let quick_mode_account_btn = gtk::ToggleButton::with_label("Account");
+    quick_mode_account_btn.set_group(Some(&quick_mode_guest_btn));
+    quick_mode_guest_btn.set_active(true);
+    quick_mode_bar.append(&quick_mode_guest_btn);
+    quick_mode_bar.append(&quick_mode_account_btn);
+
     let identity_entry = gtk::Entry::new();
     identity_entry.set_placeholder_text(Some("Identity (e.g. alice)"));
     identity_entry.set_text(&default_bookmark.identity);
+
+    let quick_username_entry = gtk::Entry::new();
+    quick_username_entry.set_placeholder_text(Some("Username"));
+    quick_username_entry.update_property(&[gtk::accessible::Property::Label("Username")]);
+    quick_username_entry.set_visible(false);
+    let quick_password_entry = gtk::PasswordEntry::new();
+    quick_password_entry.set_show_peek_icon(true);
+    quick_password_entry.set_placeholder_text(Some("Password"));
+    quick_password_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+    quick_password_entry.set_visible(false);
+    let quick_display_name_entry = gtk::Entry::new();
+    quick_display_name_entry.set_placeholder_text(Some("Display Name (Optional)"));
+    quick_display_name_entry
+        .update_property(&[gtk::accessible::Property::Label("Display Name (Optional)")]);
+    quick_display_name_entry.set_visible(false);
+    let quick_remember_check = gtk::CheckButton::with_label("Remember account & password");
+    quick_remember_check.set_active(false);
+    quick_remember_check.set_visible(false);
 
     let save_bookmark_button = gtk::Button::with_label("Save");
     let connect_button = gtk::Button::with_label("Connect");
@@ -2417,9 +3054,15 @@ pub fn build_main_window(app: &adw::Application) {
 
     let connect_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
     connect_card.add_css_class("mumbo-glass-card");
+    connect_card.append(&quick_connect_header);
     connect_card.append(&bookmark_name_entry);
     connect_card.append(&server_url_entry);
+    connect_card.append(&quick_mode_bar);
     connect_card.append(&identity_entry);
+    connect_card.append(&quick_username_entry);
+    connect_card.append(&quick_password_entry);
+    connect_card.append(&quick_display_name_entry);
+    connect_card.append(&quick_remember_check);
     connect_card.append(&connect_btn_row);
     let connect_card_glass = MumboGlassSurface::new(
         &connect_card,
@@ -2438,10 +3081,12 @@ pub fn build_main_window(app: &adw::Application) {
     welcome_sidebar.set_margin_end(14);
     welcome_sidebar.set_margin_top(14);
     welcome_sidebar.set_margin_bottom(14);
-    welcome_sidebar.append(&logo_wrap);
     welcome_sidebar.append(&welcome_heading);
     welcome_sidebar.append(&welcome_sub);
-    welcome_sidebar.append(&fav_heading);
+    welcome_sidebar.append(&keyring_notice_banner);
+    welcome_sidebar.append(&saved_identities_heading);
+    welcome_sidebar.append(&saved_identities_box);
+    welcome_sidebar.append(&fav_header_row);
     welcome_sidebar.append(&favourites_box);
     welcome_sidebar.append(&connect_card_glass);
     welcome_sidebar.append(&recent_heading);
@@ -2573,11 +3218,40 @@ pub fn build_main_window(app: &adw::Application) {
     ptt_button.set_margin_bottom(8);
     ptt_button.set_visible(false);
 
+    let sidebar_identity_icon = gtk::Image::from_icon_name("avatar-default-symbolic");
+    sidebar_identity_icon.set_pixel_size(14);
+    sidebar_identity_icon.set_valign(gtk::Align::Center);
+    let sidebar_identity_label = gtk::Label::new(Some("Guest"));
+    sidebar_identity_label.add_css_class("mumbo-sidebar-identity-label");
+    sidebar_identity_label.set_xalign(0.0);
+    sidebar_identity_label.set_hexpand(true);
+    sidebar_identity_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let sidebar_sign_in_btn = gtk::Button::with_label("Sign In");
+    sidebar_sign_in_btn.add_css_class("suggested-action");
+    sidebar_sign_in_btn.add_css_class("mumbo-sidebar-signin-btn");
+    sidebar_sign_in_btn.set_valign(gtk::Align::Center);
+    sidebar_sign_in_btn.update_property(&[gtk::accessible::Property::Label("Sign In")]);
+    sidebar_sign_in_btn.set_visible(false);
+    let sidebar_leave_btn = gtk::Button::from_icon_name("system-log-out-symbolic");
+    sidebar_leave_btn.add_css_class("flat");
+    sidebar_leave_btn.add_css_class("mumbo-sidebar-leave-btn");
+    sidebar_leave_btn.set_valign(gtk::Align::Center);
+    sidebar_leave_btn.set_tooltip_text(Some("Disconnect from Server"));
+    sidebar_leave_btn.update_property(&[gtk::accessible::Property::Label("Leave Server")]);
+    sidebar_leave_btn.set_visible(false);
+    let sidebar_identity_footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    sidebar_identity_footer.add_css_class("mumbo-sidebar-identity-footer");
+    sidebar_identity_footer.append(&sidebar_identity_icon);
+    sidebar_identity_footer.append(&sidebar_identity_label);
+    sidebar_identity_footer.append(&sidebar_sign_in_btn);
+    sidebar_identity_footer.append(&sidebar_leave_btn);
+
     let connected_sidebar = gtk::Box::new(gtk::Orientation::Vertical, 0);
     connected_sidebar.append(&search_revealer);
     connected_sidebar.append(&channel_fade);
     connected_sidebar.append(&create_row);
     connected_sidebar.append(&ptt_button);
+    connected_sidebar.append(&sidebar_identity_footer);
 
     let sidebar_stack = gtk::Stack::new();
     sidebar_stack.add_named(&welcome_fade, Some("welcome"));
@@ -2821,6 +3495,7 @@ pub fn build_main_window(app: &adw::Application) {
     scroll_to_bottom_btn
         .set_size_request(SCROLL_TO_BOTTOM_BUTTON_SIZE, SCROLL_TO_BOTTOM_BUTTON_SIZE);
     scroll_to_bottom_btn.set_margin_top(4);
+    scroll_to_bottom_btn.set_margin_start(4);
     scroll_to_bottom_btn.set_margin_end(4);
     scroll_to_bottom_btn.set_tooltip_text(Some("Scroll to latest message"));
     scroll_to_bottom_btn
@@ -2834,10 +3509,9 @@ pub fn build_main_window(app: &adw::Application) {
     scroll_to_bottom_badge.set_visible(false);
 
     let scroll_to_bottom_wrap = gtk::Overlay::new();
-    scroll_to_bottom_wrap.set_halign(gtk::Align::End);
+    scroll_to_bottom_wrap.set_halign(gtk::Align::Center);
     scroll_to_bottom_wrap.set_valign(gtk::Align::End);
-    scroll_to_bottom_wrap.set_margin_end(14);
-    scroll_to_bottom_wrap.set_margin_bottom(14);
+    scroll_to_bottom_wrap.set_margin_bottom(12);
     scroll_to_bottom_wrap.set_child(Some(&scroll_to_bottom_btn));
     scroll_to_bottom_wrap.add_overlay(&scroll_to_bottom_badge);
     scroll_to_bottom_wrap.set_clip_overlay(&scroll_to_bottom_badge, false);
@@ -2878,16 +3552,15 @@ pub fn build_main_window(app: &adw::Application) {
     typing_container.set_visible(false);
     typing_container.append(&typing_capsule);
 
-    let pending_attachments_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let pending_attachments_box = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     pending_attachments_box.add_css_class("mumbo-pending-strip");
-    pending_attachments_box.set_margin_start(14);
-    pending_attachments_box.set_margin_end(14);
+    pending_attachments_box.set_margin_start(10);
+    pending_attachments_box.set_margin_end(10);
 
     let pending_attachments_scroll = gtk::ScrolledWindow::new();
     pending_attachments_scroll.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Never);
     pending_attachments_scroll.set_min_content_height(68);
     pending_attachments_scroll.set_child(Some(&pending_attachments_box));
-    pending_attachments_scroll.set_visible(false);
     let pending_box_fade_ref = pending_attachments_box.downgrade();
     let pending_attachments_fade = wrap_with_scroll_edge_fade(
         &pending_attachments_scroll,
@@ -2898,7 +3571,15 @@ pub fn build_main_window(app: &adw::Application) {
                 .is_some_and(|b| b.first_child().is_some())
         }),
     );
-    pending_attachments_fade.set_visible(false);
+    let pending_divider = gtk::Separator::new(gtk::Orientation::Horizontal);
+    pending_divider.add_css_class("mumbo-composer-divider");
+
+    // Thumbnails and divider expand the composer capsule together.
+    let pending_attachments_section = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    pending_attachments_section.set_margin_top(6);
+    pending_attachments_section.append(&pending_attachments_fade);
+    pending_attachments_section.append(&pending_divider);
+    pending_attachments_section.set_visible(false);
 
     let plus_go_live_item = make_overflow_menu_button("Go Live…", false);
     let plus_send_image_item = make_overflow_menu_button("Send Image", false);
@@ -2906,6 +3587,7 @@ pub fn build_main_window(app: &adw::Application) {
     let composer_plus_streams_item = make_overflow_menu_button("Streams", false);
 
     let plus_menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    plus_menu_box.add_css_class("mumbo-liquid-glass-popover");
     plus_menu_box.set_margin_start(6);
     plus_menu_box.set_margin_end(6);
     plus_menu_box.set_margin_top(6);
@@ -2925,7 +3607,7 @@ pub fn build_main_window(app: &adw::Application) {
     composer_plus_button.set_tooltip_text(Some("Attachments & live actions"));
     composer_plus_button.add_css_class("flat");
     composer_plus_button.add_css_class("mumbo-composer-icon-btn");
-    composer_plus_button.set_size_request(34, 34);
+    composer_plus_button.set_size_request(36, 36);
     composer_plus_button.set_valign(gtk::Align::Center);
     composer_plus_button.set_popover(Some(&plus_popover));
 
@@ -2937,7 +3619,7 @@ pub fn build_main_window(app: &adw::Application) {
     composer_plus_badge.set_visible(false);
 
     let composer_plus_overlay = gtk::Overlay::new();
-    composer_plus_overlay.set_valign(gtk::Align::Center);
+    composer_plus_overlay.set_valign(gtk::Align::End);
     composer_plus_overlay.set_child(Some(&composer_plus_button));
     composer_plus_overlay.add_overlay(&composer_plus_badge);
     composer_plus_overlay.set_clip_overlay(&composer_plus_badge, false);
@@ -2953,28 +3635,37 @@ pub fn build_main_window(app: &adw::Application) {
     message_send_button.add_css_class("mumbo-composer-send-btn");
     message_send_button.set_size_request(28, 28);
     message_send_button.set_valign(gtk::Align::Center);
+    // 3px plus the capsule's 1px border keeps the button concentric (4px inset).
+    message_send_button.set_margin_top(3);
+    message_send_button.set_margin_bottom(3);
+    message_send_button.set_margin_end(3);
     message_send_button.set_visible(false);
 
-    let composer_field = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    let composer_field = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     composer_field.add_css_class("mumbo-composer-field");
     composer_field.set_hexpand(true);
-    composer_field.set_valign(gtk::Align::Center);
+    composer_field.set_margin_start(14);
     composer_field.append(&message_entry);
     composer_field.append(&message_send_button);
 
-    let composer_capsule = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let composer_capsule = gtk::Box::new(gtk::Orientation::Vertical, 0);
     composer_capsule.add_css_class("mumbo-composer-capsule");
-    composer_capsule.append(&composer_plus_overlay);
+    composer_capsule.append(&pending_attachments_section);
     composer_capsule.append(&composer_field);
     let composer_capsule_glass = MumboGlassSurface::new(
         &composer_capsule,
         COMPOSER_CAPSULE_CORNER_RADIUS,
         TIER1_BLUR_RADIUS_PX,
     );
-    composer_capsule_glass.set_margin_start(14);
-    composer_capsule_glass.set_margin_end(14);
-    composer_capsule_glass.set_margin_top(10);
-    composer_capsule_glass.set_margin_bottom(10);
+    composer_capsule_glass.set_hexpand(true);
+
+    let composer_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    composer_row.set_margin_start(14);
+    composer_row.set_margin_end(14);
+    composer_row.set_margin_top(10);
+    composer_row.set_margin_bottom(10);
+    composer_row.append(&composer_plus_overlay);
+    composer_row.append(&composer_capsule_glass);
 
     let mention_list_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
     let mention_scroll = gtk::ScrolledWindow::new();
@@ -3078,9 +3769,8 @@ pub fn build_main_window(app: &adw::Application) {
     let composer_dock = gtk::Box::new(gtk::Orientation::Vertical, 0);
     composer_dock.add_css_class("mumbo-composer-dock");
     composer_dock.append(&mention_popover_card);
-    composer_dock.append(&pending_attachments_fade);
     composer_dock.append(&edit_banner);
-    composer_dock.append(&composer_capsule_glass);
+    composer_dock.append(&composer_row);
 
     let voice_banner_icon = gtk::Image::from_icon_name("audio-input-microphone-symbolic");
     let voice_banner_label = gtk::Label::new(Some(
@@ -3093,12 +3783,33 @@ pub fn build_main_window(app: &adw::Application) {
     voice_banner.append(&voice_banner_icon);
     voice_banner.append(&voice_banner_label);
 
+    let dm_guest_banner_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
+    dm_guest_banner_icon.set_pixel_size(16);
+    dm_guest_banner_icon.set_valign(gtk::Align::Center);
+    let dm_guest_banner_label = gtk::Label::new(Some(DIRECT_MESSAGES_REQUIRE_ACCOUNT));
+    dm_guest_banner_label.add_css_class("mumbo-dm-guest-banner-text");
+    dm_guest_banner_label.set_wrap(true);
+    dm_guest_banner_label.set_xalign(0.0);
+    dm_guest_banner_label.set_hexpand(true);
+    let dm_guest_banner_btn = gtk::Button::with_label("Sign In");
+    dm_guest_banner_btn.add_css_class("suggested-action");
+    dm_guest_banner_btn.add_css_class("mumbo-sidebar-signin-btn");
+    dm_guest_banner_btn.set_valign(gtk::Align::Center);
+    dm_guest_banner_btn.update_property(&[gtk::accessible::Property::Label("Sign In")]);
+    let dm_guest_banner = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    dm_guest_banner.add_css_class("mumbo-dm-guest-banner");
+    dm_guest_banner.append(&dm_guest_banner_icon);
+    dm_guest_banner.append(&dm_guest_banner_label);
+    dm_guest_banner.append(&dm_guest_banner_btn);
+    dm_guest_banner.set_visible(false);
+
     let detail_pane = gtk::Box::new(gtk::Orientation::Vertical, 0);
     detail_pane.append(&switch_status_bar);
     detail_pane.append(&dm_thread_header);
     detail_pane.append(&messages_overlay);
     detail_pane.append(&typing_container);
     detail_pane.append(&dm_privacy_footer);
+    detail_pane.append(&dm_guest_banner);
     detail_pane.append(&composer_dock);
     detail_pane.append(&voice_banner);
 
@@ -3125,15 +3836,14 @@ pub fn build_main_window(app: &adw::Application) {
         .max_sidebar_width(400.0)
         .build();
 
-    let toast_overlay = adw::ToastOverlay::new();
-    toast_overlay.set_child(Some(&split_view));
+    let toast_banner = ToastBanner::new(&split_view);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
         .title("Mumbo")
         .default_width(1100)
         .default_height(820)
-        .content(&toast_overlay)
+        .content(toast_banner.widget())
         .build();
     window.set_size_request(480, 400);
     window.add_css_class("mumbo-window");
@@ -3142,14 +3852,26 @@ pub fn build_main_window(app: &adw::Application) {
 
     let widgets = Widgets {
         window: window.clone(),
-        toast_overlay,
+        toast_banner: toast_banner.clone(),
         sidebar_title,
         sidebar_stack,
         content_title,
         content_stack,
+        welcome_sidebar,
+        keyring_notice_banner,
+        keyring_notice_label,
+        saved_identities_heading,
+        saved_identities_box,
         favourites_box,
         recent_box,
         recent_heading,
+        quick_connect_status_box,
+        quick_mode_guest_btn,
+        quick_mode_account_btn,
+        quick_username_entry,
+        quick_password_entry,
+        quick_display_name_entry,
+        quick_remember_check,
         search_revealer: search_revealer.clone(),
         search_entry: search_entry.clone(),
         channel_tree_box,
@@ -3167,6 +3889,12 @@ pub fn build_main_window(app: &adw::Application) {
         dm_thread_back_btn,
         dm_privacy_footer,
         dm_privacy_footer_label,
+        dm_guest_banner,
+        dm_guest_banner_btn,
+        sidebar_identity_icon,
+        sidebar_identity_label,
+        sidebar_sign_in_btn,
+        sidebar_leave_btn,
         mention_popover_card,
         mention_list_box,
         server_url_entry,
@@ -3182,8 +3910,7 @@ pub fn build_main_window(app: &adw::Application) {
         typing_dots_area,
         typing_caption_label,
         pending_attachments_box,
-        pending_attachments_scroll,
-        pending_attachments_fade,
+        pending_attachments_section,
         edit_banner,
         edit_banner_preview,
         edit_banner_cancel_btn,
@@ -3222,6 +3949,9 @@ pub fn build_main_window(app: &adw::Application) {
         switch_dismiss_button,
     };
 
+    let quick_connect_status_handles =
+        ServerStatusClusterHandles::new(&widgets.quick_connect_status_box);
+
     let ctx = Rc::new(UiContext {
         session,
         tx,
@@ -3232,6 +3962,7 @@ pub fn build_main_window(app: &adw::Application) {
         live_stage: RefCell::new(None),
         go_live_dialog: RefCell::new(None),
         last_live_fetch_channel: RefCell::new(None),
+        last_history_channel: RefCell::new(None),
         last_sse_epoch: Cell::new(0),
         last_sse_scope_gen: Cell::new(0),
         read_cursor_debounce_source: Rc::new(RefCell::new(None)),
@@ -3241,6 +3972,7 @@ pub fn build_main_window(app: &adw::Application) {
         last_history_scope_gen: Cell::new(0),
         last_cursor_refresh_token: RefCell::new(None),
         last_cursor_refresh_channel: RefCell::new(None),
+        last_dm_history_token: RefCell::new(None),
         was_joined: Cell::new(false),
         reader_locale,
         avatar_cache: Arc::new(AvatarCache::new()),
@@ -3277,6 +4009,18 @@ pub fn build_main_window(app: &adw::Application) {
         channel_tree_cache: RefCell::new(None),
         collapsed_channel_ids: RefCell::new(HashSet::new()),
         timeline_cache: RefCell::new(TimelineWidgetCache::default()),
+        timeline_window: RefCell::new(TimelineWindow::default()),
+        showing_earlier: Cell::new(false),
+        show_earlier_button: RefCell::new(None),
+        auto_fold_source: RefCell::new(None),
+        jumping_to_bottom: Cell::new(false),
+        switch_stage: Arc::new(SwitchStageSignal::default()),
+        switch_ticker_generation: Cell::new(None),
+        switch_progress_timer: RefCell::new(None),
+        switch_leaf_cache: RefCell::new(SwitchProgressLeafCache::default()),
+        deferred_post_join_queue: RefCell::new(DeferredPostJoinQueue::new()),
+        deferred_post_join_timer: RefCell::new(None),
+        last_deferred_channel: RefCell::new(None),
         last_cache_epoch: Cell::new(0),
         last_cache_scope: RefCell::new((String::new(), String::new())),
         last_cache_channel_id: RefCell::new(None),
@@ -3305,9 +4049,32 @@ pub fn build_main_window(app: &adw::Application) {
             audio_pill_glass,
             composer_capsule_glass,
             mention_glass,
+            toast_banner.glass_surface().clone(),
         ]),
         prefs_window: RefCell::new(None),
+        account_auth_window: RefCell::new(None),
+        sign_out_confirm_window: RefCell::new(None),
+        bookmark_editor_window: RefCell::new(None),
+        account_pw_prompt_window: RefCell::new(None),
         updater_controller: UpdaterController::new(reader_locale),
+        welcome_sidebar_mapped: Cell::new(false),
+        welcome_connect_in_flight: Arc::new(AtomicBool::new(false)),
+        welcome_connect_gen: Arc::new(AtomicU64::new(0)),
+        server_probe_timer: RefCell::new(None),
+        quick_probe_debounce_timer: RefCell::new(None),
+        welcome_health_timer: RefCell::new(None),
+        welcome_health_loop_gen: Cell::new(0),
+        welcome_health_in_flight: Cell::new(false),
+        welcome_status_clusters: RefCell::new(WelcomeStatusClusterHandles {
+            bookmarks: Vec::new(),
+            recents: Vec::new(),
+            quick_connect: quick_connect_status_handles,
+        }),
+        in_channel_health_timer: RefCell::new(None),
+        in_channel_health_loop_gen: Cell::new(0),
+        in_channel_health_in_flight: Cell::new(false),
+        in_channel_health_scope: Cell::new((0, 0)),
+        last_sidebar_subtitle: RefCell::new("Disconnected".to_string()),
     });
 
     // Mount Apple-benchmark LiveStage above chat messages (zero new titlebar buttons).
@@ -3315,14 +4082,7 @@ pub fn build_main_window(app: &adw::Application) {
         let ctx_ls = Rc::clone(&ctx);
         let stage = LiveStageWidgets::new(&window, move |action| match action {
             LiveStageAction::WatchStream(track_sid) => {
-                if let Ok(mut guard) = ctx_ls.session.lock() {
-                    if let Err(err) = guard.watch_live_stream(&track_sid) {
-                        guard.set_live_error(Some(err.to_string()));
-                    }
-                    let snap = guard.snapshot();
-                    drop(guard);
-                    apply_snapshot(&ctx_ls, snap);
-                }
+                request_watch_live_stream(&ctx_ls, track_sid);
             }
             LiveStageAction::UnwatchStream(track_sid) => {
                 if let Ok(mut guard) = ctx_ls.session.lock() {
@@ -3347,6 +4107,21 @@ pub fn build_main_window(app: &adw::Application) {
                     let snap = guard.snapshot();
                     drop(guard);
                     apply_snapshot(&ctx_ls, snap);
+                }
+            }
+            LiveStageAction::RetrySplitStream => {
+                let retry_target = ctx_ls.session.lock().ok().and_then(|guard| {
+                    guard.active_channel_id().map(|ch| {
+                        (
+                            ch.to_string(),
+                            guard
+                                .active_stream_role()
+                                .unwrap_or(LiveStreamTokenRole::Viewer),
+                        )
+                    })
+                });
+                if let Some((ch_id, role)) = retry_target {
+                    spawn_split_stream_connect(&ctx_ls, ch_id, role, None, None);
                 }
             }
             LiveStageAction::OpenGoLive => open_go_live_dialog(&ctx_ls),
@@ -3402,6 +4177,15 @@ pub fn build_main_window(app: &adw::Application) {
             ctx_tray.widgets.window.set_visible(visible);
             if visible {
                 ctx_tray.widgets.window.present();
+                sync_welcome_probe_lifecycle(&ctx_tray);
+                sync_in_channel_health_lifecycle(&ctx_tray);
+            } else {
+                cancel_welcome_probe_timers(&ctx_tray);
+                cancel_in_channel_health_timer(&ctx_tray);
+                let _ = ctx_tray
+                    .session
+                    .lock()
+                    .map(|mut guard| guard.invalidate_all_server_probes());
             }
             if let Some(tray) = ctx_tray.tray.borrow().as_ref() {
                 tray.update(&ctx_tray.latest_snapshot.borrow(), visible);
@@ -3410,6 +4194,8 @@ pub fn build_main_window(app: &adw::Application) {
         TrayAction::RaiseWindow => {
             ctx_tray.widgets.window.set_visible(true);
             ctx_tray.widgets.window.present();
+            sync_welcome_probe_lifecycle(&ctx_tray);
+            sync_in_channel_health_lifecycle(&ctx_tray);
             if let Some(tray) = ctx_tray.tray.borrow().as_ref() {
                 tray.update(&ctx_tray.latest_snapshot.borrow(), true);
             }
@@ -3437,27 +4223,38 @@ pub fn build_main_window(app: &adw::Application) {
             .as_ref()
             .is_some_and(StatusNotifierHost::is_registered);
         if close_to_tray && tray_ready && !ctx_close.quitting.get() {
-            if let Ok(mut guard) = ctx_close.session.lock() {
+            ctx_close.widgets.quick_password_entry.set_text("");
+            cancel_welcome_probe_timers(&ctx_close);
+            cancel_in_channel_health_timer(&ctx_close);
+            let _ = ctx_close.session.lock().map(|mut guard| {
+                guard.invalidate_all_server_probes();
                 let _ = guard.handle_window_focus_lost();
                 guard.set_window_active(false);
-            }
+            });
             win.set_visible(false);
             if let Some(tray) = ctx_close.tray.borrow().as_ref() {
                 tray.update(&ctx_close.latest_snapshot.borrow(), false);
             }
             return glib::Propagation::Stop;
         }
+        ctx_close.widgets.quick_password_entry.set_text("");
+        cancel_welcome_probe_timers(&ctx_close);
+        cancel_in_channel_health_timer(&ctx_close);
+        cancel_deferred_post_join_refreshes(&ctx_close);
+        cancel_switch_progress_timer(&ctx_close);
         stop_active_sse(&ctx_close.sse_stop);
         cancel_typing_timers(&ctx_close);
         ctx_close.typing_emitter.borrow_mut().on_disconnect();
         ctx_close.attachment_cache.clear_for_disconnect();
         ctx_close.texture_cache.clear_for_disconnect();
+        clear_remembered_image_dimensions();
         clear_corner_tail_cache();
         let maybe_mixer = ctx_close.mixer_widgets.borrow_mut().take();
         if let Some(mw) = maybe_mixer {
             mw.window.close();
         }
         let (cleanup, whip_cleanup) = if let Ok(mut guard) = ctx_close.session.lock() {
+            guard.invalidate_all_server_probes();
             let whip = guard.wipe_ephemeral_whip_session();
             let whip_client = guard.api_client();
             guard.stop_live_media_and_wipe_whip();
@@ -3492,6 +4289,7 @@ pub fn build_main_window(app: &adw::Application) {
         &ctx,
         &connect_button,
         &save_bookmark_button,
+        &welcome_refresh_button,
         &create_button,
         &search_entry,
         &mixer_menu_button,
@@ -3519,6 +4317,21 @@ pub fn build_main_window(app: &adw::Application) {
 
     // Initial render.
     apply_snapshot(&ctx, initial_snapshot);
+
+    // Passive startup identity hydration (zero auth prompts, zero network calls, zero mic/audio init).
+    spawn_background_task(&ctx, move |session, tx| {
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                guard.hydrate_saved_identities();
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
 
     // Probe Wayland GlobalShortcuts portal / X11 fallback off the UI thread so startup never blocks.
     spawn_background_task(&ctx, move |session, tx| {
@@ -3593,6 +4406,14 @@ pub fn build_main_window(app: &adw::Application) {
                                 participants,
                             }))
                         }
+                        VoicePollDelta::SwitchProgressOnly(status) => {
+                            if let Some(prev_mut) =
+                                ctx_poll.voice_poll_telemetry.borrow_mut().as_mut()
+                            {
+                                prev_mut.switch_status = status.clone();
+                            }
+                            Some(Ok(VoicePollDelta::SwitchProgressOnly(status)))
+                        }
                         VoicePollDelta::SnapshotRequired => {
                             *ctx_poll.voice_poll_telemetry.borrow_mut() = Some(next_tel);
                             Some(Err(guard.snapshot()))
@@ -3626,6 +4447,9 @@ pub fn build_main_window(app: &adw::Application) {
                     local_speaking,
                     &participants,
                 );
+            }
+            Some(Ok(VoicePollDelta::SwitchProgressOnly(status))) => {
+                sync_switch_progress_leaf(&ctx_poll, &status);
             }
             Some(Err(snapshot)) => {
                 schedule_coalesced_snapshot(&ctx_poll, snapshot);
@@ -3771,25 +4595,29 @@ pub fn build_main_window(app: &adw::Application) {
     // Floating glass scroll-to-bottom button visibility & click handler.
     {
         let adj = ctx.widgets.messages_scroll.vadjustment();
-        let wrap_val = ctx.widgets.scroll_to_bottom_wrap.downgrade();
-        adj.connect_value_changed(move |a| {
-            if let Some(w) = wrap_val.upgrade() {
-                w.set_visible(should_show_scroll_to_bottom(
-                    a.upper(),
-                    a.value(),
-                    a.page_size(),
-                ));
-            }
+        let ctx_val = Rc::clone(&ctx);
+        // Viewport height and bottom lock before the latest adjustment change.
+        let resting = Rc::new(Cell::new((0.0_f64, false)));
+        let resting_val = Rc::clone(&resting);
+        adj.connect_value_changed(move |adj| {
+            let locked = is_locked_to_bottom(adj.upper(), adj.value(), adj.page_size());
+            resting_val.set((resting_val.get().0, locked));
+            sync_timeline_scroll_position(&ctx_val);
         });
-        let wrap_chg = ctx.widgets.scroll_to_bottom_wrap.downgrade();
-        adj.connect_changed(move |a| {
-            if let Some(w) = wrap_chg.upgrade() {
-                w.set_visible(should_show_scroll_to_bottom(
-                    a.upper(),
-                    a.value(),
-                    a.page_size(),
-                ));
+        let ctx_chg = Rc::clone(&ctx);
+        adj.connect_changed(move |adj| {
+            let (last_page_size, was_locked) = resting.get();
+            let page_size = adj.page_size();
+            // Keep the newest message in view when the composer grows over it.
+            if was_locked && page_size < last_page_size {
+                let adj = adj.clone();
+                glib::idle_add_local_once(move || adj.set_value(adj.upper() - adj.page_size()));
+                resting.set((page_size, true));
+            } else {
+                let locked = is_locked_to_bottom(adj.upper(), adj.value(), page_size);
+                resting.set((page_size, locked));
             }
+            sync_timeline_scroll_position(&ctx_chg);
         });
         let ctx_stb = Rc::clone(&ctx);
         ctx.widgets.scroll_to_bottom_btn.connect_clicked(move |_| {
@@ -3890,16 +4718,24 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
 
     window.add_controller(key_controller);
 
-    // Force PTT release on focus loss when operating in WindowFocusFallback mode.
+    // Force PTT release on focus loss when operating in WindowFocusFallback mode,
+    // refresh static glass surfaces for `:backdrop` active/inactive state,
+    // and gate Welcome Hub / in-channel 1 s health loops to foreground active state.
     let ctx_focus = Rc::clone(ctx);
     window.connect_is_active_notify(move |win| {
         if let Ok(mut state) = ctx_focus.session.lock() {
             state.set_window_active(win.is_active());
         }
+        sync_static_glass_surfaces(&ctx_focus, animations_enabled());
         if win.is_active() {
+            sync_welcome_probe_lifecycle(&ctx_focus);
+            sync_in_channel_health_lifecycle(&ctx_focus);
             return;
         }
+        cancel_welcome_probe_timers(&ctx_focus);
+        cancel_in_channel_health_timer(&ctx_focus);
         let snapshot = if let Ok(mut state) = ctx_focus.session.lock() {
+            state.invalidate_all_server_probes();
             let _ = state.handle_window_focus_lost();
             Some(state.snapshot())
         } else {
@@ -3907,6 +4743,46 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
         };
         if let Some(snap) = snapshot {
             apply_snapshot(&ctx_focus, snap);
+        }
+    });
+
+    let ctx_wmap = Rc::downgrade(ctx);
+    window.connect_map(move |_| {
+        let Some(ctx) = ctx_wmap.upgrade() else {
+            return;
+        };
+        sync_welcome_probe_lifecycle(&ctx);
+        sync_in_channel_health_lifecycle(&ctx);
+    });
+
+    let ctx_wunmap = Rc::downgrade(ctx);
+    window.connect_unmap(move |_| {
+        let Some(ctx) = ctx_wunmap.upgrade() else {
+            return;
+        };
+        cancel_welcome_probe_timers(&ctx);
+        cancel_in_channel_health_timer(&ctx);
+        let _ = ctx
+            .session
+            .lock()
+            .map(|mut guard| guard.invalidate_all_server_probes());
+    });
+
+    let ctx_wvis = Rc::downgrade(ctx);
+    window.connect_notify_local(Some("visible"), move |win, _| {
+        let Some(ctx) = ctx_wvis.upgrade() else {
+            return;
+        };
+        if win.is_visible() {
+            sync_welcome_probe_lifecycle(&ctx);
+            sync_in_channel_health_lifecycle(&ctx);
+        } else {
+            cancel_welcome_probe_timers(&ctx);
+            cancel_in_channel_health_timer(&ctx);
+            let _ = ctx
+                .session
+                .lock()
+                .map(|mut guard| guard.invalidate_all_server_probes());
         }
     });
 }
@@ -3965,6 +4841,11 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
             {
                 return;
             }
+            if guard.switch_status().phase.is_in_flight()
+                && guard.switch_status().target_channel_id.as_deref() == Some(channel_id.as_str())
+            {
+                return;
+            }
             let gen = guard.begin_channel_switch(&channel_id);
             let epoch = guard.connection_epoch();
             let snapshot = guard.snapshot();
@@ -3973,6 +4854,7 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
         Err(_) => return,
     };
     let (gen, epoch, snapshot) = optimistic;
+    cancel_deferred_post_join_refreshes(ctx);
     ctx.attachment_cache.clear_for_channel_switch();
     ctx.texture_cache.clear_for_channel_switch();
     clear_corner_tail_cache();
@@ -3983,23 +4865,52 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
     // 0ms optimistic UI feedback before HTTP join token fetch begins.
     apply_snapshot(ctx, snapshot);
 
+    let stage_signal = Arc::clone(&ctx.switch_stage);
     spawn_background_task(ctx, move |session, tx| {
-        let (client, bookmark) = match session.lock() {
-            Ok(g) => {
+        let (client, identity, display_name, auth_bearer) = match session.lock() {
+            Ok(mut g) => {
                 if g.connection_epoch() != epoch || !g.is_switch_generation_current(gen) {
                     return;
                 }
-                match (g.api_client(), g.active_bookmark().cloned()) {
-                    (Some(c), Some(b)) => (c, b),
-                    _ => return,
-                }
+                let Some(c) = g.api_client() else {
+                    return;
+                };
+                let bearer = match g.current_auth_access_token() {
+                    Ok(tok) => tok,
+                    Err(err) => {
+                        if err.is_transient_lock() {
+                            let scope = g.capture_auth_scope();
+                            g.mark_credential_store_locked(&scope);
+                        }
+                        let msg = if err.is_transient_lock() {
+                            "Credential storage is locked. Unlock it before joining.".to_string()
+                        } else {
+                            "Unable to read stored credentials.".to_string()
+                        };
+                        if g.fail_channel_switch(gen, &msg) {
+                            let _ = tx.send(UiUpdate {
+                                snapshot: g.snapshot(),
+                                toast: Some(ToastMessage::plain(
+                                    "Switch failed",
+                                    msg,
+                                    ToastSeverity::Error,
+                                )),
+                            });
+                        }
+                        return;
+                    }
+                };
+                let id = g
+                    .effective_local_identity()
+                    .map(str::to_string)
+                    .unwrap_or_default();
+                let display = g
+                    .effective_local_display_name()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| id.clone());
+                (c, id, display, bearer)
             }
             Err(_) => return,
-        };
-        let display_name = if bookmark.display_name.trim().is_empty() {
-            bookmark.identity.clone()
-        } else {
-            bookmark.display_name.clone()
         };
         let (token_res, token_mint_ms, _prep_res) = std::thread::scope(|scope| {
             let session_ref = &session;
@@ -4012,29 +4923,40 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                 None
             });
             let tok_start = Instant::now();
-            let tok = client.request_join_token_with_timing(
+            let tok = client.request_join_token_with_timing_and_routing(
                 &channel_id,
                 &JoinTokenRequest {
-                    identity: bookmark.identity,
+                    identity,
                     display_name,
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
                 },
+                auth_bearer.as_deref(),
             );
             let tok_ms = tok_start.elapsed().as_millis() as u64;
             let prep = prep_handle.join().ok().flatten();
             (tok, tok_ms, prep)
         });
+        if token_res.is_ok() {
+            stage_signal.advance(gen, SwitchStage::TokenReceived);
+        }
         let (ready_update, should_enable_tx) = match session.lock() {
             Ok(mut guard) => {
                 if guard.connection_epoch() != epoch || !guard.is_switch_generation_current(gen) {
                     return;
                 }
                 match token_res {
-                    Ok((token, server_timing)) => {
+                    Ok((token, routing, server_timing)) => {
+                        stage_signal.advance(gen, SwitchStage::TransportReady);
                         guard.record_server_timing(server_timing, token_mint_ms);
-                        match guard.apply_join_token_for_generation(gen, &channel_id, &token) {
+                        stage_signal.advance(gen, SwitchStage::ConnectingMedia);
+                        match guard.apply_join_token_with_routing_for_generation(
+                            gen,
+                            &channel_id,
+                            &token,
+                            &routing,
+                        ) {
                             Ok(true) => (
                                 UiUpdate {
                                     snapshot: guard.snapshot(),
@@ -4046,11 +4968,11 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                             Err(err) => (
                                 UiUpdate {
                                     snapshot: guard.snapshot(),
-                                    toast: Some(ToastMessage {
-                                        title: "Switch failed".to_string(),
-                                        message: sanitize_switch_error(&err.to_string()),
-                                        severity: ToastSeverity::Error,
-                                    }),
+                                    toast: Some(ToastMessage::plain(
+                                        "Switch failed",
+                                        sanitize_switch_error(&err.to_string()),
+                                        ToastSeverity::Error,
+                                    )),
                                 },
                                 false,
                             ),
@@ -4064,11 +4986,11 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                         (
                             UiUpdate {
                                 snapshot: guard.snapshot(),
-                                toast: Some(ToastMessage {
-                                    title: "Switch failed".to_string(),
-                                    message: redacted,
-                                    severity: ToastSeverity::Error,
-                                }),
+                                toast: Some(ToastMessage::plain(
+                                    "Switch failed",
+                                    redacted,
+                                    ToastSeverity::Error,
+                                )),
                             },
                             false,
                         )
@@ -4090,11 +5012,11 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                         Err(err) => Some(UiUpdate {
                             snapshot: guard.snapshot(),
                             toast: guard.take_latest_toast().or_else(|| {
-                                Some(ToastMessage {
-                                    title: "Microphone failed".to_string(),
-                                    message: sanitize_switch_error(&err.to_string()),
-                                    severity: ToastSeverity::Warning,
-                                })
+                                Some(ToastMessage::plain(
+                                    "Microphone failed",
+                                    sanitize_switch_error(&err.to_string()),
+                                    ToastSeverity::Warning,
+                                ))
                             }),
                         }),
                     }
@@ -4193,6 +5115,8 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     let app_q = app.clone();
     quit_action.connect_activate(move |_, _| {
         ctx_q.quitting.set(true);
+        cancel_deferred_post_join_refreshes(&ctx_q);
+        cancel_switch_progress_timer(&ctx_q);
         stop_active_sse(&ctx_q.sse_stop);
         cancel_typing_timers(&ctx_q);
         ctx_q.typing_emitter.borrow_mut().on_disconnect();
@@ -4232,6 +5156,7 @@ fn wire_signals(
     ctx: &Rc<UiContext>,
     connect_button: &gtk::Button,
     save_bookmark_button: &gtk::Button,
+    welcome_refresh_button: &gtk::Button,
     create_button: &gtk::Button,
     search_entry: &gtk::SearchEntry,
     mixer_menu_button: &gtk::Button,
@@ -4308,86 +5233,341 @@ fn wire_signals(
         } else {
             "Not connected to a server.".to_string()
         };
-        let widget = adw::Toast::builder()
-            .title(&summary)
-            .use_markup(false)
-            .build();
-        ctx_info.widgets.toast_overlay.add_toast(widget);
+        ctx_info
+            .widgets
+            .toast_banner
+            .show(&summary, ToastSeverity::Info);
     });
 
-    // Save bookmark button.
+    // Manual Refresh button on the Welcome Hub header (deduplicated per normalized URL).
+    let ctx_probe_ref = Rc::downgrade(ctx);
+    welcome_refresh_button.connect_clicked(move |_| {
+        let Some(ctx) = ctx_probe_ref.upgrade() else {
+            return;
+        };
+        if ctx.latest_snapshot.borrow().is_connected
+            || ctx.welcome_connect_in_flight.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let urls = collect_welcome_probe_urls(&ctx);
+        spawn_server_probe_targets(&ctx, urls);
+    });
+
+    // Debounced Quick Connect URL probe on edit (clears stale pill immediately).
+    let ctx_url_edit = Rc::downgrade(ctx);
+    let url_entry_weak = ctx.widgets.server_url_entry.downgrade();
+    ctx.widgets.server_url_entry.connect_changed(move |_| {
+        let Some(ctx) = ctx_url_edit.upgrade() else {
+            return;
+        };
+        let snapshot = ctx.latest_snapshot.borrow().clone();
+        sync_quick_connect_status(&ctx, &snapshot);
+        let prev = ctx.quick_probe_debounce_timer.borrow_mut().take();
+        if let Some(id) = prev {
+            id.remove();
+        }
+        if !should_run_welcome_probes(&ctx) {
+            return;
+        }
+        let Some(entry) = url_entry_weak.upgrade() else {
+            return;
+        };
+        if normalize_probe_url(entry.text().as_str()).is_err() {
+            return;
+        }
+        let ctx_deb = Rc::downgrade(&ctx);
+        let entry_deb = entry.downgrade();
+        let src_id = glib::timeout_add_local_once(Duration::from_millis(350), move || {
+            let Some(ctx) = ctx_deb.upgrade() else {
+                return;
+            };
+            let _ = ctx.quick_probe_debounce_timer.borrow_mut().take();
+            if !should_run_welcome_probes(&ctx) {
+                return;
+            }
+            let Some(entry) = entry_deb.upgrade() else {
+                return;
+            };
+            let url = entry.text().to_string();
+            spawn_server_probe_targets(&ctx, vec![url]);
+        });
+        *ctx.quick_probe_debounce_timer.borrow_mut() = Some(src_id);
+    });
+
+    // Track Welcome sidebar map/unmap & stack visibility for strict 30 s timer cleanup.
+    let ctx_wmap = Rc::downgrade(ctx);
+    ctx.widgets.welcome_sidebar.connect_map(move |_| {
+        let Some(ctx) = ctx_wmap.upgrade() else {
+            return;
+        };
+        ctx.welcome_sidebar_mapped.set(true);
+        sync_welcome_probe_lifecycle(&ctx);
+    });
+
+    let ctx_wunmap = Rc::downgrade(ctx);
+    ctx.widgets.welcome_sidebar.connect_unmap(move |_| {
+        let Some(ctx) = ctx_wunmap.upgrade() else {
+            return;
+        };
+        ctx.welcome_sidebar_mapped.set(false);
+        cancel_welcome_probe_timers(&ctx);
+        let _ = ctx
+            .session
+            .lock()
+            .map(|mut guard| guard.invalidate_all_server_probes());
+    });
+
+    let ctx_stack = Rc::downgrade(ctx);
+    ctx.widgets
+        .sidebar_stack
+        .connect_visible_child_name_notify(move |stack| {
+            let Some(ctx) = ctx_stack.upgrade() else {
+                return;
+            };
+            if stack.visible_child_name().as_deref() == Some("welcome") {
+                sync_welcome_probe_lifecycle(&ctx);
+            } else {
+                cancel_welcome_probe_timers(&ctx);
+                let _ = ctx
+                    .session
+                    .lock()
+                    .map(|mut guard| guard.invalidate_all_server_probes());
+            }
+        });
+
+    // Quick Connect Guest / Account mode switch (always clears ephemeral password).
+    let ctx_qm = Rc::clone(ctx);
+    ctx.widgets
+        .quick_mode_guest_btn
+        .connect_toggled(move |btn| {
+            if !btn.is_active() {
+                return;
+            }
+            ctx_qm.widgets.quick_password_entry.set_text("");
+            ctx_qm.widgets.identity_entry.set_visible(true);
+            ctx_qm.widgets.quick_username_entry.set_visible(false);
+            ctx_qm.widgets.quick_password_entry.set_visible(false);
+            ctx_qm.widgets.quick_display_name_entry.set_visible(false);
+            ctx_qm.widgets.quick_remember_check.set_visible(false);
+        });
+    let ctx_qa = Rc::clone(ctx);
+    ctx.widgets
+        .quick_mode_account_btn
+        .connect_toggled(move |btn| {
+            if !btn.is_active() {
+                return;
+            }
+            ctx_qa.widgets.quick_password_entry.set_text("");
+            ctx_qa.widgets.identity_entry.set_visible(false);
+            ctx_qa.widgets.quick_username_entry.set_visible(true);
+            ctx_qa.widgets.quick_password_entry.set_visible(true);
+            ctx_qa.widgets.quick_display_name_entry.set_visible(true);
+            ctx_qa.widgets.quick_remember_check.set_visible(true);
+        });
+    let ctx_qr = Rc::clone(ctx);
+    ctx.widgets
+        .quick_remember_check
+        .connect_toggled(move |chk| {
+            if chk.is_active() || !ctx_qr.widgets.quick_mode_account_btn.is_active() {
+                return;
+            }
+            let base_url = ctx_qr.widgets.server_url_entry.text().trim().to_string();
+            let username = normalized_username(&ctx_qr.widgets.quick_username_entry.text());
+            if base_url.is_empty() || username.is_empty() {
+                return;
+            }
+            if let Ok(mut state) = ctx_qr.session.lock() {
+                let _ =
+                    state.delete_account_password_if_unreferenced(&base_url, Some(&username), None);
+                let snap = state.snapshot();
+                drop(state);
+                apply_snapshot(&ctx_qr, snap);
+            }
+        });
+
+    // Save bookmark button (never stores secrets in bookmarks.json).
     let ctx_b = Rc::clone(ctx);
     save_bookmark_button.connect_clicked(move |_| {
         let base_url = ctx_b.widgets.server_url_entry.text().trim().to_string();
         if base_url.is_empty() {
             return;
         }
-        let identity = ctx_b.widgets.identity_entry.text().trim().to_string();
-        let display_name = if identity.is_empty() {
-            "linux-user".to_string()
-        } else {
-            identity.clone()
-        };
         let label = ctx_b.widgets.bookmark_name_entry.text().trim().to_string();
         let name = if label.is_empty() {
             base_url.clone()
         } else {
             label
         };
-        let id = format!("{base_url}#{display_name}");
-        let bookmark = ServerBookmark {
-            id,
-            name,
-            base_url,
-            identity: display_name.clone(),
-            display_name,
+        let is_account = ctx_b.widgets.quick_mode_account_btn.is_active();
+        let (bookmark, ephemeral_pw) = if is_account {
+            let username = normalized_username(&ctx_b.widgets.quick_username_entry.text());
+            if username.is_empty() {
+                ctx_b.widgets.toast_banner.show(
+                    "Username required: Enter an account username before saving.",
+                    ToastSeverity::Warning,
+                );
+                return;
+            }
+            let display_raw = ctx_b
+                .widgets
+                .quick_display_name_entry
+                .text()
+                .trim()
+                .to_string();
+            let display_name = if display_raw.is_empty() || display_raw.starts_with("usr_") {
+                username.clone()
+            } else {
+                display_raw
+            };
+            let remember = ctx_b.widgets.quick_remember_check.is_active();
+            let pw = ctx_b.widgets.quick_password_entry.text().to_string();
+            ctx_b.widgets.quick_password_entry.set_text("");
+            (
+                ServerBookmark {
+                    id: format!("{base_url}#account:{username}"),
+                    name,
+                    base_url,
+                    identity: username.clone(),
+                    display_name,
+                    auth_mode: BookmarkAuthMode::Account,
+                    saved_username: Some(username),
+                    remember_password: remember,
+                },
+                Some(pw),
+            )
+        } else {
+            let identity = ctx_b.widgets.identity_entry.text().trim().to_string();
+            let display_name = if identity.is_empty() {
+                "linux-user".to_string()
+            } else {
+                identity.clone()
+            };
+            (
+                ServerBookmark {
+                    id: format!("{base_url}#{display_name}"),
+                    name,
+                    base_url,
+                    identity: display_name.clone(),
+                    display_name,
+                    auth_mode: BookmarkAuthMode::Guest,
+                    saved_username: None,
+                    remember_password: false,
+                },
+                None,
+            )
         };
+        let mut pw_warn: Option<String> = None;
         if let Ok(mut state) = ctx_b.session.lock() {
+            let url_for_pw = bookmark.base_url.clone();
+            let user_for_pw = bookmark.effective_username();
+            let remember_for_pw = bookmark.remember_password;
             state.add_or_update_bookmark(bookmark);
+            if let (Some(user), Some(pw)) = (user_for_pw, ephemeral_pw) {
+                if remember_for_pw && !pw.is_empty() {
+                    if let Err(err) =
+                        state.save_remembered_account_password(&url_for_pw, &user, &pw)
+                    {
+                        pw_warn = Some(credential_save_failure_notice(&err));
+                    }
+                }
+            }
             let snapshot = state.snapshot();
             drop(state);
             apply_snapshot(&ctx_b, snapshot);
+            if let Some(msg) = pw_warn {
+                ctx_b
+                    .widgets
+                    .toast_banner
+                    .show(&msg, ToastSeverity::Warning);
+            }
         }
     });
 
-    // Connect button.
+    // Connect button (Account mode authenticates BEFORE joining; Guest never wipes passwords).
     let ctx_c = Rc::clone(ctx);
     connect_button.connect_clicked(move |_| {
         let base_url = ctx_c.widgets.server_url_entry.text().trim().to_string();
-        let identity = ctx_c.widgets.identity_entry.text().trim().to_string();
-        let display_name = if identity.is_empty() {
-            "linux-user".to_string()
-        } else {
-            identity.clone()
-        };
+        if base_url.is_empty() {
+            return;
+        }
         let label = ctx_c.widgets.bookmark_name_entry.text().trim().to_string();
         let name = if label.is_empty() {
             base_url.clone()
         } else {
             label
         };
-        let bookmark = ServerBookmark {
-            id: format!("{base_url}#{display_name}"),
-            name,
-            base_url,
-            identity: display_name.clone(),
-            display_name,
-        };
-        initiate_connect(&ctx_c, bookmark);
+        if ctx_c.widgets.quick_mode_account_btn.is_active() {
+            let username = normalized_username(&ctx_c.widgets.quick_username_entry.text());
+            if username.is_empty() {
+                ctx_c.widgets.toast_banner.show(
+                    "Username required: Enter your account username to sign in.",
+                    ToastSeverity::Warning,
+                );
+                return;
+            }
+            let pw = ctx_c.widgets.quick_password_entry.text().to_string();
+            ctx_c.widgets.quick_password_entry.set_text("");
+            let remember = ctx_c.widgets.quick_remember_check.is_active();
+            let display_raw = ctx_c
+                .widgets
+                .quick_display_name_entry
+                .text()
+                .trim()
+                .to_string();
+            let display_name = if display_raw.is_empty() || display_raw.starts_with("usr_") {
+                username.clone()
+            } else {
+                display_raw
+            };
+            let bookmark = ServerBookmark {
+                id: format!("{base_url}#account:{username}"),
+                name,
+                base_url,
+                identity: username.clone(),
+                display_name,
+                auth_mode: BookmarkAuthMode::Account,
+                saved_username: Some(username),
+                remember_password: remember,
+            };
+            initiate_connect_with_auth(
+                &ctx_c,
+                bookmark,
+                (!pw.is_empty()).then_some(pw),
+                Some(remember),
+            );
+        } else {
+            let identity = ctx_c.widgets.identity_entry.text().trim().to_string();
+            let display_name = if identity.is_empty() {
+                "linux-user".to_string()
+            } else {
+                identity.clone()
+            };
+            let bookmark = ServerBookmark {
+                id: format!("{base_url}#{display_name}"),
+                name,
+                base_url,
+                identity: display_name.clone(),
+                display_name,
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
+            };
+            initiate_connect_with_auth(&ctx_c, bookmark, None, None);
+        }
     });
 
-    // Disconnect button.
+    // Disconnect button (overflow menu) and dedicated sidebar Leave Server button
+    // share the exact same non-destructive disconnect path (preserves saved creds).
     let ctx_c = Rc::clone(ctx);
     let pop_disc = more_popover.clone();
     ctx.widgets.disconnect_button.connect_clicked(move |_| {
         pop_disc.popdown();
-        stop_active_sse(&ctx_c.sse_stop);
-        cancel_typing_timers(&ctx_c);
-        ctx_c.typing_emitter.borrow_mut().on_disconnect();
-        ctx_c.attachment_cache.clear_for_disconnect();
-        ctx_c.texture_cache.clear_for_disconnect();
-        clear_corner_tail_cache();
-        spawn_session_task(&ctx_c, |state| state.disconnect());
+        perform_disconnect_from_ui(&ctx_c);
+    });
+    let ctx_lv = Rc::clone(ctx);
+    ctx.widgets.sidebar_leave_btn.connect_clicked(move |_| {
+        perform_disconnect_from_ui(&ctx_lv);
     });
 
     // Refresh button (non-blocking — never resets or blocks an active switch).
@@ -4439,6 +5619,7 @@ fn wire_signals(
                 }
                 guard.apply_refreshed_channels(meta.channels);
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_node_routing(meta.node_routing);
                 guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 if let Some(p) = presence {
@@ -4564,19 +5745,24 @@ fn wire_signals(
                 Err(_) => return,
             };
             let result = (|| -> Result<(), SessionError> {
-                let created = client.create_channel(&CreateChannelRequest {
-                    parent_id,
-                    name,
-                    description: String::new(),
-                    position: 0,
-                    max_users: 0,
-                    temporary: false,
-                    password: None,
-                    allow_screen_share: false,
-                    allow_video: false,
-                    e2ee_enabled: false,
-                    e2ee_mode: "none".to_string(),
-                })?;
+                let (created, _routing) =
+                    client.create_channel_with_nodes(&CreateChannelWithNodesRequest {
+                        base: CreateChannelRequest {
+                            parent_id,
+                            name,
+                            description: String::new(),
+                            position: 0,
+                            max_users: 0,
+                            temporary: false,
+                            password: None,
+                            allow_screen_share: false,
+                            allow_video: false,
+                            e2ee_enabled: false,
+                            e2ee_mode: "none".to_string(),
+                        },
+                        voice_node_id: None,
+                        stream_node_id: None,
+                    })?;
                 let meta = client.list_channels_with_metadata(token.as_deref())?;
                 let mut guard = match session.lock() {
                     Ok(g) => g,
@@ -4592,6 +5778,7 @@ fn wire_signals(
                 }
                 guard.apply_created_channel(created, meta.channels);
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_node_routing(meta.node_routing);
                 guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 Ok(())
@@ -4680,7 +5867,7 @@ fn wire_signals(
                 .selected_channel_id
                 .clone();
             if let Some(ch) = ch_id {
-                fetch_channel_live_streams_async(&ctx_pstr, ch);
+                fetch_channel_live_streams_async(&ctx_pstr, ch, None);
             }
             open_go_live_dialog(&ctx_pstr);
         });
@@ -4710,6 +5897,16 @@ fn wire_signals(
     let ctx_dmb = Rc::clone(ctx);
     ctx.widgets.dm_thread_back_btn.connect_clicked(move |_| {
         close_direct_message_view(&ctx_dmb);
+    });
+
+    let ctx_signin_sb = Rc::clone(ctx);
+    ctx.widgets.sidebar_sign_in_btn.connect_clicked(move |_| {
+        present_account_auth_dialog(&ctx_signin_sb);
+    });
+
+    let ctx_signin_dm = Rc::clone(ctx);
+    ctx.widgets.dm_guest_banner_btn.connect_clicked(move |_| {
+        present_account_auth_dialog(&ctx_signin_dm);
     });
 
     let ctx_eb_cancel = Rc::clone(ctx);
@@ -4880,7 +6077,10 @@ fn wire_signals(
     let ctx_send = Rc::clone(ctx);
     let send_fn = move || {
         let text = ctx_send.widgets.message_entry.text().to_string();
-        if let Some(target) = ctx_send.editing_message.borrow().clone() {
+        // Bind first: an `if let` scrutinee would keep the cell borrowed while the
+        // body calls `cancel_editing_message`.
+        let editing_target = ctx_send.editing_message.borrow().clone();
+        if let Some(target) = editing_target {
             let is_dm = target.is_direct;
             let (picked_ids, picked_all) = {
                 let mut ms_copy = ctx_send.mention_state.borrow().clone();
@@ -5198,9 +6398,10 @@ fn wire_signals(
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(err) => {
                             // Never leak DM bodies, peer identities, or tokens in error toasts/logs.
-                            if let Ok(guard) = session.lock() {
+                            let (message, needs_account) = map_direct_message_send_error(&err);
+                            if let Ok(mut guard) = session.lock() {
                                 if !guard.is_connected()
                                     || guard.connection_epoch() != epoch
                                     || guard.session_scope_generation() != scope_gen
@@ -5211,12 +6412,17 @@ fn wire_signals(
                                 {
                                     return;
                                 }
+                                if needs_account {
+                                    guard.set_direct_message_requires_account(true);
+                                }
                                 let _ = tx.send(UiUpdate {
                                     snapshot: guard.snapshot(),
                                     toast: Some(ToastMessage {
                                         title: "Direct message".to_string(),
-                                        message: "Direct message could not be sent.".to_string(),
+                                        message: message.to_string(),
                                         severity: ToastSeverity::Error,
+                                        action: needs_account
+                                            .then_some(ToastAction::OpenAccountAuth),
                                     }),
                                 });
                             }
@@ -5306,11 +6512,11 @@ fn wire_signals(
                             }
                             let _ = tx.send(UiUpdate {
                                 snapshot: guard.snapshot(),
-                                toast: Some(ToastMessage {
-                                    title: "Message sync failed".to_string(),
-                                    message: err.to_string(),
-                                    severity: ToastSeverity::Error,
-                                }),
+                                toast: Some(ToastMessage::plain(
+                                    "Message sync failed",
+                                    err.to_string(),
+                                    ToastSeverity::Error,
+                                )),
                             });
                         }
                     }
@@ -5327,31 +6533,203 @@ fn wire_signals(
     });
 }
 
+fn perform_disconnect_from_ui(ctx: &Rc<UiContext>) {
+    // Immediately invalidate any in-flight connect attempt and reset loading flag.
+    ctx.welcome_connect_gen.fetch_add(1, Ordering::AcqRel);
+    ctx.welcome_connect_in_flight
+        .store(false, Ordering::Release);
+    cancel_in_channel_health_timer(ctx);
+    cancel_deferred_post_join_refreshes(ctx);
+    cancel_switch_progress_timer(ctx);
+    stop_active_sse(&ctx.sse_stop);
+    cancel_typing_timers(ctx);
+    ctx.typing_emitter.borrow_mut().on_disconnect();
+    ctx.attachment_cache.clear_for_disconnect();
+    ctx.texture_cache.clear_for_disconnect();
+    clear_corner_tail_cache();
+    spawn_session_task(ctx, |state| state.disconnect());
+}
+
 fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    initiate_connect_with_auth(ctx, bookmark, None, None);
+}
+
+fn initiate_connect_with_auth(
+    ctx: &Rc<UiContext>,
+    bookmark: ServerBookmark,
+    explicit_password: Option<String>,
+    remember_override: Option<bool>,
+) {
+    if explicit_password.is_none() && bookmark.auth_mode == BookmarkAuthMode::Account {
+        let snap = ctx.latest_snapshot.borrow().clone();
+        let canonical = normalize_server_url(&bookmark.base_url).ok();
+        let target_user = bookmark.effective_username();
+        let hydrated_summary = canonical
+            .as_deref()
+            .and_then(|c| snap.hydrated_identities.get(c));
+        let is_locked = canonical
+            .as_deref()
+            .is_some_and(|c| snap.hydrated_locked_urls.contains(c));
+        let has_bound_pw = canonical
+            .as_deref()
+            .zip(target_user.as_deref())
+            .is_some_and(|(c, u)| {
+                let norm_u = normalized_username(u);
+                snap.remembered_password_urls.contains(c)
+                    && snap
+                        .account_password_owners
+                        .get(c)
+                        .is_some_and(|owner| normalized_username(owner) == norm_u)
+            });
+        if bookmark_needs_password_prompt(
+            bookmark.auth_mode,
+            target_user.as_deref(),
+            hydrated_summary,
+            has_bound_pw,
+            is_locked,
+        ) {
+            present_account_password_prompt_dialog(ctx, bookmark);
+            return;
+        }
+    }
+
+    let connect_flag = Arc::clone(&ctx.welcome_connect_in_flight);
+    let connect_gen_slot = Arc::clone(&ctx.welcome_connect_gen);
+    let my_connect_gen = connect_gen_slot.fetch_add(1, Ordering::AcqRel) + 1;
+    connect_flag.store(true, Ordering::Release);
+    cancel_welcome_probe_timers(ctx);
+    cancel_in_channel_health_timer(ctx);
+
+    let (session_connect_gen, store, existing_owner, is_remembered, now_ms) =
+        match ctx.session.lock() {
+            Ok(mut guard) => {
+                guard.invalidate_all_server_probes();
+                let gen = guard.begin_connect_attempt();
+                let owner = guard
+                    .remembered_password_owner(&bookmark.base_url)
+                    .map(str::to_string);
+                let remembered = bookmark.remember_password
+                    || guard.is_remember_password_opted_in(
+                        &bookmark.base_url,
+                        bookmark.effective_username().as_deref(),
+                    );
+                (
+                    gen,
+                    guard.credential_store(),
+                    owner,
+                    remembered,
+                    guard.now_unix_ms(),
+                )
+            }
+            Err(_) => {
+                if connect_gen_slot.load(Ordering::Acquire) == my_connect_gen {
+                    connect_flag.store(false, Ordering::Release);
+                }
+                return;
+            }
+        };
+
     let sse_slot = Arc::clone(&ctx.sse_stop);
     spawn_background_task(ctx, move |session, tx| {
         let mut connected_sse: Option<(MumboApiClient, u64, u64, Option<String>)> = None;
-        let result = (|| -> Result<(), SessionError> {
-            let client = MumboApiClient::new(&bookmark.base_url)?;
-            let bundle = fetch_connect_bundle(&client, &bookmark, None)?;
+        let mut should_validate_auth = false;
+        let mut failed_toast: Option<ToastMessage> = None;
+        let mut aborted_stale = false;
 
+        let result = (|| -> Result<(), SessionError> {
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
+            let client = MumboApiClient::new(&bookmark.base_url)?;
+            // Pre-connect login / restore / <=60s auto-refresh runs BEFORE joining
+            // so Account mode never flashes Guest and never double-joins.
+            let pre_auth = match prepare_pre_connect_auth(
+                &client,
+                &bookmark,
+                explicit_password.as_deref(),
+                remember_override,
+                store.as_ref(),
+                existing_owner.as_deref(),
+                is_remembered,
+                now_ms,
+            ) {
+                Ok(auth) => auth,
+                Err(PreConnectAuthError::PasswordRequired) => {
+                    failed_toast = Some(ToastMessage::plain(
+                        "Sign in required",
+                        "Please enter your account password to sign in.",
+                        ToastSeverity::Warning,
+                    ));
+                    return Ok(());
+                }
+                Err(err) => {
+                    return Err(SessionError::Api(crate::api::ApiError::Transport(
+                        err.to_string(),
+                    )));
+                }
+            };
+
+            let still_current = connect_gen_slot.load(Ordering::Acquire) == my_connect_gen
+                && session
+                    .lock()
+                    .map(|g| g.is_connect_attempt_current(session_connect_gen))
+                    .unwrap_or(false);
+            if !still_current {
+                aborted_stale = true;
+                return Ok(());
+            }
+
+            let auth_bearer = pre_auth.access_token.as_deref();
+            let auth_identity = pre_auth.summary.as_ref().map(|s| s.user_id.as_str());
+            let auth_display = pre_auth
+                .summary
+                .as_ref()
+                .map(|s| s.preferred_display_label());
+            let bundle = fetch_connect_bundle_with_auth(
+                &client,
+                &bookmark,
+                None,
+                auth_bearer,
+                auth_identity,
+                auth_display,
+            )?;
+
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
             let mut guard = match session.lock() {
                 Ok(g) => g,
                 Err(_) => return Ok(()),
             };
-            guard.apply_connected(
+            if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
+                aborted_stale = true;
+                return Ok(());
+            }
+            let refreshed_or_logged_in = pre_auth.session_to_save.is_some();
+            if !guard.apply_connected_with_pre_auth(
+                session_connect_gen,
                 client.clone(),
                 bookmark,
                 bundle.info,
                 bundle.channels_meta.channels,
                 bundle.presence,
                 bundle.health_rtt_ms,
-            )?;
+                Some(pre_auth),
+            )? {
+                aborted_stale = true;
+                return Ok(());
+            }
             guard.record_connect_timing_ms(bundle.total_connect_ms);
             guard.set_server_capabilities(bundle.server_caps);
             guard.set_channel_capabilities(bundle.channels_meta.capabilities);
+            guard.set_channel_node_routing(bundle.channels_meta.node_routing);
             guard.set_channel_move_permissions(bundle.channels_meta.move_permissions);
             guard.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
+            should_validate_auth = !refreshed_or_logged_in
+                && guard.is_signed_in_account()
+                && !guard.is_credential_store_locked();
             connected_sse = Some((
                 client,
                 guard.connection_epoch(),
@@ -5360,7 +6738,27 @@ fn initiate_connect(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
             ));
             Ok(())
         })();
+
+        let is_gen_current = connect_gen_slot.load(Ordering::Acquire) == my_connect_gen;
+        if is_gen_current {
+            connect_flag.store(false, Ordering::Release);
+        }
+        if aborted_stale || !is_gen_current {
+            return;
+        }
+        if let Some(toast) = failed_toast {
+            if let Ok(guard) = session.lock() {
+                let _ = tx.send(UiUpdate {
+                    snapshot: guard.snapshot(),
+                    toast: Some(toast),
+                });
+            }
+            return;
+        }
         send_result(&session, &tx, result);
+        if should_validate_auth {
+            validate_authenticated_session_worker(Arc::clone(&session), tx.clone());
+        }
         if let Some((client, epoch, scope_gen, token)) = connected_sse {
             start_sse_loop(session, tx, sse_slot, client, epoch, scope_gen, token);
         }
@@ -5371,6 +6769,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     if let Some(existing) = ctx.prefs_widgets.borrow().clone() {
         match initial_tab {
             PreferencesTab::General => existing.window.set_visible_page(&existing.general_page),
+            PreferencesTab::Account => existing.window.set_visible_page(&existing.account_page),
             PreferencesTab::Audio => existing.window.set_visible_page(&existing.audio_page),
             PreferencesTab::About => existing.window.set_visible_page(&existing.about_page),
         }
@@ -5401,6 +6800,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
 
     // General page (Appearance + Close to Tray).
     let general_page = adw::PreferencesPage::builder()
+        .name("general")
         .title("General")
         .icon_name("preferences-system-symbolic")
         .build();
@@ -5502,8 +6902,76 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     general_page.add(&notifications_group);
     prefs.add(&general_page);
 
+    // Account page (Entrypoint 2 matching docs/ui-reference/account-auth-and-dm-access/README.md).
+    let account_page = adw::PreferencesPage::builder()
+        .name("account")
+        .title("Account")
+        .icon_name("avatar-default-symbolic")
+        .build();
+    let account_group = adw::PreferencesGroup::builder()
+        .title("Account")
+        .description("Sign in to keep a consistent identity and unlock direct messages when guest DMs are disabled.")
+        .build();
+    let account_status_row = adw::ActionRow::builder()
+        .title("Not connected")
+        .subtitle("Connect to a server to manage your account.")
+        .build();
+    account_group.add(&account_status_row);
+
+    let account_user_id_row = adw::ActionRow::builder()
+        .title("User ID")
+        .subtitle("")
+        .build();
+    account_user_id_row.set_visible(false);
+    account_group.add(&account_user_id_row);
+
+    let account_remembered_pw_row = adw::ActionRow::builder()
+        .title("Remembered Password")
+        .subtitle("Not saved")
+        .build();
+    account_remembered_pw_row.set_visible(false);
+    account_group.add(&account_remembered_pw_row);
+
+    let account_sign_in_btn = gtk::Button::with_label("Sign In / Create Account");
+    account_sign_in_btn.add_css_class("suggested-action");
+    account_sign_in_btn.set_valign(gtk::Align::Center);
+    let account_sign_in_row = adw::ActionRow::builder()
+        .title("Server Account")
+        .subtitle("Authenticate with username/password, invite code, or passphrase.")
+        .build();
+    account_sign_in_row.add_suffix(&account_sign_in_btn);
+    let ctx_acc_in = Rc::clone(ctx);
+    account_sign_in_btn.connect_clicked(move |_| {
+        present_account_auth_dialog(&ctx_acc_in);
+    });
+    account_group.add(&account_sign_in_row);
+
+    let account_sign_out_btn = gtk::Button::with_label("Sign Out & Clear Credentials");
+    account_sign_out_btn.add_css_class("destructive-action");
+    account_sign_out_btn.set_valign(gtk::Align::Center);
+    let account_sign_out_row = adw::ActionRow::builder()
+        .title("Session")
+        .subtitle("Revoke active session and remove saved credentials and remembered password.")
+        .build();
+    account_sign_out_row.add_suffix(&account_sign_out_btn);
+    account_sign_out_row.set_visible(false);
+    let ctx_acc_out = Rc::clone(ctx);
+    account_sign_out_btn.connect_clicked(move |_| {
+        confirm_sign_out_dialog(&ctx_acc_out);
+    });
+    account_group.add(&account_sign_out_row);
+
+    let account_storage_row = adw::ActionRow::builder()
+        .title("Credential Storage")
+        .subtitle("Credentials are stored in the system keyring (Secret Service). No plaintext tokens are written to disk.")
+        .build();
+    account_group.add(&account_storage_row);
+    account_page.add(&account_group);
+    prefs.add(&account_page);
+
     // Audio & VAD page (matching macos-preferences-input-dark.png).
     let audio_page = adw::PreferencesPage::builder()
+        .name("audio")
         .title("Audio & VAD")
         .icon_name("audio-input-microphone-symbolic")
         .build();
@@ -5701,6 +7169,15 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     voice_group.add(&hi_res_row);
     voice_group.add(&agc_row);
     audio_page.add(&voice_group);
+
+    let ctx_role_weak = Rc::downgrade(ctx);
+    let audio_role_section =
+        AudioRoleSettingsSection::build(Arc::clone(&ctx.session), move |snap| {
+            if let Some(ctx_role) = ctx_role_weak.upgrade() {
+                apply_snapshot(&ctx_role, snap);
+            }
+        });
+    audio_page.add(audio_role_section.group());
 
     let transmit_group = adw::PreferencesGroup::builder()
         .title("Transmission & VAD")
@@ -6158,11 +7635,20 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     let prefs_widgets = PreferencesWidgets {
         window: prefs.clone(),
         general_page: general_page.clone(),
+        account_page: account_page.clone(),
         audio_page: audio_page.clone(),
         about_page: about_page.clone(),
+        account_status_row,
+        account_user_id_row,
+        account_remembered_pw_row,
+        account_storage_row,
+        account_sign_in_row,
+        account_sign_out_row,
+        account_sign_in_btn,
         chat_mention_row,
         message_text_row,
         agc_row,
+        audio_role_section,
         vad_meter,
         vad_level_state,
         meter_row,
@@ -6187,6 +7673,7 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
 
     match initial_tab {
         PreferencesTab::General => {}
+        PreferencesTab::Account => prefs.set_visible_page(&account_page),
         PreferencesTab::Audio => prefs.set_visible_page(&audio_page),
         PreferencesTab::About => prefs.set_visible_page(&about_page),
     }
@@ -6201,6 +7688,8 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     prefs.connect_visible_page_notify(move |win| {
         let next_tab = if win.visible_page_name().as_deref() == Some("about") {
             PreferencesTab::About
+        } else if win.visible_page_name().as_deref() == Some("account") {
+            PreferencesTab::Account
         } else if win
             .visible_page()
             .is_some_and(|p| p.title() == "Audio & VAD")
@@ -6237,6 +7726,80 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let Some(pw) = ctx.prefs_widgets.borrow().clone() else {
         return;
     };
+
+    if let Some(notice) = snapshot.credential_store_fallback_notice.as_deref() {
+        pw.account_storage_row.set_subtitle(notice);
+    } else {
+        pw.account_storage_row.set_subtitle(
+            "Credentials are stored in the system keyring (Secret Service). No plaintext tokens are written to disk.",
+        );
+    }
+
+    if !snapshot.is_connected {
+        pw.account_status_row.set_title("Not connected");
+        pw.account_status_row
+            .set_subtitle("Connect to a server to sign in or create an account.");
+        pw.account_user_id_row.set_visible(false);
+        pw.account_remembered_pw_row.set_visible(false);
+        pw.account_sign_in_row.set_visible(true);
+        pw.account_sign_in_btn.set_sensitive(false);
+        pw.account_sign_out_row.set_visible(false);
+    } else if snapshot.is_credential_store_locked() {
+        let name = snapshot
+            .auth_summary
+            .as_ref()
+            .map(|s| s.preferred_display_label())
+            .or_else(|| {
+                snapshot
+                    .local_identity
+                    .as_deref()
+                    .filter(|s| !s.starts_with("usr_"))
+            })
+            .unwrap_or("Account");
+        pw.account_status_row
+            .set_title(&format!("{name} (credentials locked)"));
+        pw.account_status_row
+            .set_subtitle("Unlock system keyring to continue without switching to Guest.");
+        pw.account_user_id_row.set_visible(false);
+        pw.account_remembered_pw_row.set_visible(false);
+        pw.account_sign_in_row.set_visible(false);
+        pw.account_sign_in_btn.set_sensitive(false);
+        pw.account_sign_out_row.set_visible(false);
+    } else if let Some(summary) = snapshot.auth_summary.as_ref().filter(|s| !s.is_guest) {
+        let subtitle = match summary.preferred_handle() {
+            Some(username) => format!("Signed in as @{username}"),
+            None => "Signed in".to_string(),
+        };
+        pw.account_status_row
+            .set_title(summary.preferred_display_label());
+        pw.account_status_row.set_subtitle(&subtitle);
+        // Technical raw `usr_...` ID appears strictly in this dedicated row.
+        pw.account_user_id_row.set_subtitle(&summary.user_id);
+        pw.account_user_id_row.set_visible(true);
+        pw.account_remembered_pw_row
+            .set_subtitle(if snapshot.active_has_remembered_password {
+                "Saved in system keyring"
+            } else {
+                "Not saved"
+            });
+        pw.account_remembered_pw_row.set_visible(true);
+        pw.account_sign_in_row.set_visible(false);
+        pw.account_sign_in_btn.set_sensitive(false);
+        pw.account_sign_out_row.set_visible(true);
+    } else {
+        let guest_label =
+            preferred_display_label_parts(None, None, snapshot.local_identity.as_deref(), true);
+        pw.account_status_row
+            .set_title(&format!("{guest_label} (Guest)"));
+        pw.account_status_row
+            .set_subtitle("Not signed in to a server account.");
+        pw.account_user_id_row.set_visible(false);
+        pw.account_remembered_pw_row.set_subtitle("Not saved");
+        pw.account_remembered_pw_row.set_visible(true);
+        pw.account_sign_in_row.set_visible(true);
+        pw.account_sign_in_btn.set_sensitive(true);
+        pw.account_sign_out_row.set_visible(false);
+    }
 
     if pw.chat_mention_row.is_active() != snapshot.audio_settings.notify_chat_mention {
         pw.chat_mention_row
@@ -6282,6 +7845,7 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     pw.meter_row.set_subtitle(&meter_sub);
 
     let hi_res = snapshot.audio_settings.hi_res_audio;
+    pw.audio_role_section.refresh(snapshot);
     pw.voice_ai_section.refresh();
     pw.agc_row.set_sensitive(!hi_res);
     pw.agc_row.set_subtitle(if hi_res {
@@ -6955,17 +8519,1147 @@ fn send_result(
             let snap = guard.snapshot();
             let toast = match result {
                 Ok(()) => guard.take_latest_toast(),
-                Err(err) => Some(ToastMessage {
-                    title: "Error".to_string(),
-                    message: sanitize_switch_error(&err.to_string()),
-                    severity: ToastSeverity::Error,
-                }),
+                Err(err) => Some(ToastMessage::plain(
+                    "Error",
+                    sanitize_switch_error(&err.to_string()),
+                    ToastSeverity::Error,
+                )),
             };
             (snap, toast)
         }
         Err(_) => return,
     };
     let _ = tx.send(UiUpdate { snapshot, toast });
+}
+
+fn validate_authenticated_session_worker(
+    session: Arc<Mutex<MumboSessionState>>,
+    tx: mpsc::Sender<UiUpdate>,
+) {
+    let (client, scope, stored_res) = match session.lock() {
+        Ok(guard) => {
+            let Some(client) = guard.api_client() else {
+                return;
+            };
+            (
+                client,
+                guard.capture_auth_scope(),
+                guard.load_stored_auth_session(),
+            )
+        }
+        Err(_) => return,
+    };
+    let stored = match stored_res {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(err) => {
+            if err.is_transient_lock() {
+                if let Ok(mut guard) = session.lock() {
+                    if guard.mark_credential_store_locked(&scope) {
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: None,
+                        });
+                    }
+                }
+            }
+            return;
+        }
+    };
+
+    let needs_refresh = match stored
+        .access_token
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+    {
+        Some(access_token) => match client.auth_me(access_token) {
+            Ok(me) => {
+                if let Ok(mut guard) = session.lock() {
+                    if guard.apply_auth_me(&scope, &me).unwrap_or(false) {
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: None,
+                        });
+                    }
+                }
+                false
+            }
+            Err(crate::api::ApiError::Http { status: 401, .. }) => true,
+            Err(_) => false,
+        },
+        None => true,
+    };
+
+    if !needs_refresh {
+        return;
+    }
+
+    match client.refresh_auth_session(&AuthRefreshRequest {
+        refresh_token: stored.refresh_token,
+    }) {
+        Ok(refreshed) => {
+            if let Ok(mut guard) = session.lock() {
+                match guard.apply_refreshed_auth_session(&scope, &refreshed) {
+                    Ok(true) => {
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: None,
+                        });
+                    }
+                    Err(err) if err.is_transient_lock() => {
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(err) if is_terminal_session_auth_error(&err) => {
+            if let Ok(mut guard) = session.lock() {
+                if guard.apply_revoked_auth_session(&scope) {
+                    let toast = guard.take_latest_toast();
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast,
+                    });
+                }
+            }
+        }
+        Err(_) => {
+            // Preserve cached identity on transient network failures (no Guest downgrade).
+        }
+    }
+}
+
+fn execute_logout_async(ctx: &Rc<UiContext>) {
+    // Immediately invalidate any in-flight connect attempt and reset loading flag.
+    ctx.welcome_connect_gen.fetch_add(1, Ordering::AcqRel);
+    ctx.welcome_connect_in_flight
+        .store(false, Ordering::Release);
+    let (client, scope, stored_res) = match ctx.session.lock() {
+        Ok(guard) => {
+            let Some(client) = guard.api_client() else {
+                return;
+            };
+            (
+                client,
+                guard.capture_auth_scope(),
+                guard.load_stored_auth_session(),
+            )
+        }
+        Err(_) => return,
+    };
+    let (access_tok, refresh_tok) = match stored_res {
+        Ok(Some(s)) => (s.access_token, Some(s.refresh_token)),
+        Ok(None) => (None, None),
+        Err(err) => {
+            if err.is_transient_lock() {
+                if let Ok(mut guard) = ctx.session.lock() {
+                    guard.mark_credential_store_locked(&scope);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_update(
+                        ctx,
+                        UiUpdate {
+                            snapshot: snap,
+                            toast: Some(ToastMessage::plain(
+                                "Sign out unavailable",
+                                "Credential storage is locked. Unlock it before signing out.",
+                                ToastSeverity::Warning,
+                            )),
+                        },
+                    );
+                }
+            }
+            return;
+        }
+    };
+    spawn_background_task(ctx, move |session, tx| {
+        let _ = client.logout_auth_session(
+            access_tok.as_deref(),
+            &AuthLogoutRequest {
+                refresh_token: refresh_tok,
+            },
+        );
+        if let Ok(mut guard) = session.lock() {
+            if !guard.is_auth_scope_current(&scope) {
+                return;
+            }
+            match guard.apply_logout(&scope) {
+                Ok(true) => {
+                    let toast = guard.take_latest_toast();
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast,
+                    });
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    if err.is_transient_lock() {
+                        guard.mark_credential_store_locked(&scope);
+                    }
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: Some(ToastMessage::plain(
+                            "Sign out failed",
+                            "Could not clear stored session credentials.",
+                            ToastSeverity::Error,
+                        )),
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn logout_saved_server_async(ctx: &Rc<UiContext>, server_url: String) {
+    ctx.welcome_connect_gen.fetch_add(1, Ordering::AcqRel);
+    ctx.welcome_connect_in_flight
+        .store(false, Ordering::Release);
+    let store = match ctx.session.lock() {
+        Ok(guard) => guard.credential_store(),
+        Err(_) => return,
+    };
+    spawn_background_task(ctx, move |session, tx| {
+        if let Ok(Some(stored)) = store.load_auth_session(&server_url) {
+            if let Ok(client) = MumboApiClient::new(&server_url) {
+                let _ = client.logout_auth_session(
+                    stored.access_token.as_deref(),
+                    &AuthLogoutRequest {
+                        refresh_token: Some(stored.refresh_token),
+                    },
+                );
+            }
+        }
+        if let Ok(mut guard) = session.lock() {
+            match guard.apply_logout_for_server(&server_url) {
+                Ok(()) => {
+                    let toast = guard.take_latest_toast();
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast,
+                    });
+                }
+                Err(err) => {
+                    let msg = if err.is_transient_lock() {
+                        "System keyring is locked. Unlock it before signing out."
+                    } else {
+                        "Could not clear saved credentials."
+                    };
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: Some(ToastMessage::plain(
+                            "Sign out failed",
+                            msg,
+                            ToastSeverity::Error,
+                        )),
+                    });
+                }
+            }
+        }
+    });
+}
+
+fn confirm_saved_sign_out_dialog(ctx: &Rc<UiContext>, server_url: String) {
+    if let Some(existing) = ctx
+        .sign_out_confirm_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .title("Sign Out & Clear Credentials")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.sign_out_confirm_window.borrow_mut() = Some(win.downgrade());
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    body.set_margin_top(20);
+    body.set_margin_bottom(20);
+
+    let title = gtk::Label::new(Some("Log Out & Clear Credentials?"));
+    title.add_css_class("title-4");
+    title.set_xalign(0.0);
+    let desc = gtk::Label::new(Some(
+        "This revokes your active refresh token on the server and removes all stored keyring credentials (including any remembered password) for this server.",
+    ));
+    desc.set_wrap(true);
+    desc.set_xalign(0.0);
+    desc.add_css_class("dim-label");
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let sign_out_btn = gtk::Button::with_label("Sign Out & Clear Credentials");
+    sign_out_btn.add_css_class("destructive-action");
+
+    let win_weak_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(w) = win_weak_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_weak_confirm = Rc::downgrade(ctx);
+    let win_weak_confirm = win.downgrade();
+    sign_out_btn.connect_clicked(move |_| {
+        if let Some(w) = win_weak_confirm.upgrade() {
+            w.close();
+        }
+        if let Some(ctx) = ctx_weak_confirm.upgrade() {
+            logout_saved_server_async(&ctx, server_url.clone());
+        }
+    });
+
+    let ctx_weak_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(ctx) = ctx_weak_close.upgrade() {
+            ctx.sign_out_confirm_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    actions.append(&cancel_btn);
+    actions.append(&sign_out_btn);
+    body.append(&title);
+    body.append(&desc);
+    body.append(&actions);
+    win.set_content(Some(&body));
+    win.present();
+}
+
+fn confirm_sign_out_dialog(ctx: &Rc<UiContext>) {
+    if let Some(existing) = ctx
+        .sign_out_confirm_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .title("Sign Out & Clear Credentials")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.sign_out_confirm_window.borrow_mut() = Some(win.downgrade());
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    body.set_margin_top(20);
+    body.set_margin_bottom(20);
+
+    let title = gtk::Label::new(Some("Log Out & Clear Credentials?"));
+    title.add_css_class("title-4");
+    title.set_xalign(0.0);
+    let desc = gtk::Label::new(Some(
+        "This revokes your active refresh token on the server and removes all stored keyring credentials (including any remembered password) for this server.",
+    ));
+    desc.set_wrap(true);
+    desc.set_xalign(0.0);
+    desc.add_css_class("dim-label");
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let sign_out_btn = gtk::Button::with_label("Sign Out & Clear Credentials");
+    sign_out_btn.add_css_class("destructive-action");
+
+    let win_weak_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(w) = win_weak_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_weak_confirm = Rc::downgrade(ctx);
+    let win_weak_confirm = win.downgrade();
+    sign_out_btn.connect_clicked(move |_| {
+        if let Some(w) = win_weak_confirm.upgrade() {
+            w.close();
+        }
+        if let Some(ctx) = ctx_weak_confirm.upgrade() {
+            execute_logout_async(&ctx);
+        }
+    });
+
+    let ctx_weak_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(ctx) = ctx_weak_close.upgrade() {
+            ctx.sign_out_confirm_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    actions.append(&cancel_btn);
+    actions.append(&sign_out_btn);
+    body.append(&title);
+    body.append(&desc);
+    body.append(&actions);
+    win.set_content(Some(&body));
+    win.present();
+}
+
+enum AuthSubmitOutcome {
+    Completed,
+    Stale,
+}
+
+fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
+    if let Some(existing) = ctx
+        .account_auth_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    if !snapshot.is_connected || snapshot.is_credential_store_locked() {
+        return;
+    }
+    let caps = snapshot.server_capabilities.clone();
+    let modes = available_modes(&caps);
+    let initial_mode = default_mode(&caps);
+    let server_name = snapshot
+        .server_info
+        .as_ref()
+        .map(|s| s.name.as_str())
+        .unwrap_or("Server");
+
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(460)
+        .resizable(false)
+        .title("Account")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.account_auth_window.borrow_mut() = Some(win.downgrade());
+
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    header.set_title_widget(Some(&adw::WindowTitle::new("Account", server_name)));
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    header.pack_start(&cancel_btn);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    body.set_margin_top(14);
+    body.set_margin_bottom(18);
+
+    if let Some(notice_text) = local_accounts_disabled_notice(&caps) {
+        let notice_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        notice_box.add_css_class("mumbo-auth-notice");
+        let notice_icon = gtk::Image::from_icon_name("dialog-information-symbolic");
+        notice_icon.set_pixel_size(14);
+        let notice_lbl = gtk::Label::new(Some(notice_text));
+        notice_lbl.set_wrap(true);
+        notice_lbl.set_xalign(0.0);
+        notice_box.append(&notice_icon);
+        notice_box.append(&notice_lbl);
+        body.append(&notice_box);
+    }
+
+    let mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mode_bar.add_css_class("linked");
+    mode_bar.set_homogeneous(true);
+    mode_bar.update_property(&[gtk::accessible::Property::Label("Authentication Method")]);
+
+    let selected_mode = Rc::new(Cell::new(initial_mode));
+    let in_flight = Rc::new(Cell::new(false));
+    let mut first_mode_btn: Option<gtk::ToggleButton> = None;
+    let mut mode_buttons: Vec<(AccountAuthMode, gtk::ToggleButton)> = Vec::new();
+    for mode in &modes {
+        let btn = gtk::ToggleButton::with_label(mode.title());
+        if let Some(ref group_lead) = first_mode_btn {
+            btn.set_group(Some(group_lead));
+        } else {
+            first_mode_btn = Some(btn.clone());
+        }
+        if *mode == initial_mode {
+            btn.set_active(true);
+        }
+        mode_bar.append(&btn);
+        mode_buttons.push((*mode, btn));
+    }
+    body.append(&mode_bar);
+
+    let username_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let username_lbl = gtk::Label::new(Some("Username"));
+    username_lbl.set_xalign(0.0);
+    username_lbl.add_css_class("caption");
+    let username_entry = gtk::Entry::new();
+    username_entry.set_placeholder_text(Some("Username (3–64 characters)"));
+    username_entry.update_property(&[gtk::accessible::Property::Label("Username")]);
+    username_box.append(&username_lbl);
+    username_box.append(&username_entry);
+    body.append(&username_box);
+
+    let password_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let password_lbl = gtk::Label::new(Some("Password"));
+    password_lbl.set_xalign(0.0);
+    password_lbl.add_css_class("caption");
+    let password_entry = gtk::PasswordEntry::new();
+    password_entry.set_show_peek_icon(true);
+    password_entry.set_placeholder_text(Some("Password"));
+    password_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+    password_box.append(&password_lbl);
+    password_box.append(&password_entry);
+    body.append(&password_box);
+
+    let display_name_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let display_name_lbl = gtk::Label::new(Some("Display Name (Optional)"));
+    display_name_lbl.set_xalign(0.0);
+    display_name_lbl.add_css_class("caption");
+    let display_name_entry = gtk::Entry::new();
+    display_name_entry.set_placeholder_text(Some("Display Name (Optional)"));
+    display_name_entry
+        .update_property(&[gtk::accessible::Property::Label("Display Name (Optional)")]);
+    display_name_box.append(&display_name_lbl);
+    display_name_box.append(&display_name_entry);
+    body.append(&display_name_box);
+
+    let invite_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let invite_lbl = gtk::Label::new(Some("Invite Code"));
+    invite_lbl.set_xalign(0.0);
+    invite_lbl.add_css_class("caption");
+    let invite_entry = gtk::PasswordEntry::new();
+    invite_entry.set_show_peek_icon(true);
+    invite_entry.set_placeholder_text(Some("Invite Code"));
+    invite_entry.update_property(&[gtk::accessible::Property::Label("Invite Code")]);
+    invite_box.append(&invite_lbl);
+    invite_box.append(&invite_entry);
+    body.append(&invite_box);
+
+    let passphrase_box = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    let passphrase_lbl = gtk::Label::new(Some("Server Passphrase"));
+    passphrase_lbl.set_xalign(0.0);
+    passphrase_lbl.add_css_class("caption");
+    let passphrase_entry = gtk::PasswordEntry::new();
+    passphrase_entry.set_show_peek_icon(true);
+    passphrase_entry.set_placeholder_text(Some("Server Passphrase"));
+    passphrase_entry.update_property(&[gtk::accessible::Property::Label("Server Passphrase")]);
+    passphrase_box.append(&passphrase_lbl);
+    passphrase_box.append(&passphrase_entry);
+    body.append(&passphrase_box);
+
+    let remember_check = gtk::CheckButton::with_label("Remember account & password");
+    remember_check.set_active(snapshot.active_has_remembered_password);
+    body.append(&remember_check);
+    let initial_remembered_pw = snapshot.active_has_remembered_password;
+    let remember_explicitly_unchecked = Rc::new(Cell::new(false));
+    {
+        let unchecked_flag = Rc::clone(&remember_explicitly_unchecked);
+        remember_check.connect_toggled(move |chk| {
+            if initial_remembered_pw && !chk.is_active() {
+                unchecked_flag.set(true);
+            } else if chk.is_active() {
+                unchecked_flag.set(false);
+            }
+        });
+    }
+
+    let hint_label = gtk::Label::new(None);
+    hint_label.add_css_class("mumbo-auth-hint");
+    hint_label.set_wrap(true);
+    hint_label.set_xalign(0.0);
+    hint_label.set_visible(false);
+    body.append(&hint_label);
+
+    let error_label = gtk::Label::new(None);
+    error_label.add_css_class("mumbo-auth-error");
+    error_label.set_wrap(true);
+    error_label.set_xalign(0.0);
+    error_label.set_visible(false);
+    body.append(&error_label);
+
+    let status_label = gtk::Label::new(None);
+    status_label.add_css_class("mumbo-auth-hint");
+    status_label.set_xalign(0.0);
+    status_label.set_visible(false);
+    body.append(&status_label);
+
+    let submit_btn = gtk::Button::with_label(initial_mode.submit_label());
+    submit_btn.add_css_class("suggested-action");
+    submit_btn.set_hexpand(true);
+    submit_btn.set_sensitive(false);
+    body.append(&submit_btn);
+
+    let pw_weak_clr = password_entry.downgrade();
+    let inv_weak_clr = invite_entry.downgrade();
+    let pass_weak_clr = passphrase_entry.downgrade();
+    let clear_secrets: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(e) = pw_weak_clr.upgrade() {
+            e.set_text("");
+        }
+        if let Some(e) = inv_weak_clr.upgrade() {
+            e.set_text("");
+        }
+        if let Some(e) = pass_weak_clr.upgrade() {
+            e.set_text("");
+        }
+    });
+
+    let caps_upd = caps.clone();
+    let mode_upd = Rc::clone(&selected_mode);
+    let busy_upd = Rc::clone(&in_flight);
+    let ubox_w = username_box.downgrade();
+    let pbox_w = password_box.downgrade();
+    let dbox_w = display_name_box.downgrade();
+    let ibox_w = invite_box.downgrade();
+    let ppbox_w = passphrase_box.downgrade();
+    let rem_w = remember_check.downgrade();
+    let u_w = username_entry.downgrade();
+    let p_w = password_entry.downgrade();
+    let i_w = invite_entry.downgrade();
+    let pp_w = passphrase_entry.downgrade();
+    let hint_w = hint_label.downgrade();
+    let submit_w = submit_btn.downgrade();
+    let mode_btn_weaks: Vec<glib::WeakRef<gtk::ToggleButton>> = mode_buttons
+        .iter()
+        .map(|(_, btn)| btn.downgrade())
+        .collect();
+    let update_form: Rc<dyn Fn()> = Rc::new(move || {
+        let mode = mode_upd.get();
+        let busy = busy_upd.get();
+        let show_user = matches!(
+            mode,
+            AccountAuthMode::LocalLogin | AccountAuthMode::LocalRegister
+        );
+        let show_invite = mode == AccountAuthMode::Invite
+            || (mode == AccountAuthMode::LocalRegister
+                && caps_upd.requires_invite_for_registration());
+        let show_pass = mode == AccountAuthMode::Passphrase
+            || (mode == AccountAuthMode::LocalRegister
+                && caps_upd.requires_passphrase_for_registration());
+
+        if let Some(w) = ubox_w.upgrade() {
+            w.set_visible(show_user);
+        }
+        if let Some(w) = pbox_w.upgrade() {
+            w.set_visible(show_user);
+        }
+        if let Some(w) = dbox_w.upgrade() {
+            w.set_visible(true);
+        }
+        if let Some(w) = ibox_w.upgrade() {
+            w.set_visible(show_invite);
+        }
+        if let Some(w) = ppbox_w.upgrade() {
+            w.set_visible(show_pass);
+        }
+        if let Some(r) = rem_w.upgrade() {
+            r.set_visible(mode == AccountAuthMode::LocalLogin);
+        }
+
+        let u_txt = u_w
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let p_txt = p_w
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let i_txt = i_w
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let pp_txt = pp_w
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+
+        if let Some(h) = hint_w.upgrade() {
+            let hint = if mode == AccountAuthMode::LocalRegister {
+                if !u_txt.trim().is_empty() {
+                    validate_username(&u_txt).or_else(|| {
+                        if !p_txt.is_empty() {
+                            validate_registration_password(&p_txt)
+                        } else {
+                            None
+                        }
+                    })
+                } else if !p_txt.is_empty() {
+                    validate_registration_password(&p_txt)
+                } else {
+                    Some(
+                        "Username: 3–64 characters ([a-z0-9_.-]). Password: at least 8 characters.",
+                    )
+                }
+            } else {
+                None
+            };
+            match hint {
+                Some(text) => {
+                    h.set_text(text);
+                    h.set_visible(true);
+                }
+                None => {
+                    h.set_text("");
+                    h.set_visible(false);
+                }
+            }
+        }
+
+        for bw in &mode_btn_weaks {
+            if let Some(b) = bw.upgrade() {
+                b.set_sensitive(!busy);
+            }
+        }
+        if let Some(sb) = submit_w.upgrade() {
+            sb.set_label(mode.submit_label());
+            sb.set_sensitive(!busy && can_submit(mode, &caps_upd, &u_txt, &p_txt, &i_txt, &pp_txt));
+        }
+    });
+
+    for (mode, btn) in mode_buttons {
+        let mode_cell = Rc::clone(&selected_mode);
+        let clear_fn = Rc::clone(&clear_secrets);
+        let update_fn = Rc::clone(&update_form);
+        let err_w = error_label.downgrade();
+        btn.connect_toggled(move |b| {
+            if !b.is_active() {
+                return;
+            }
+            clear_fn();
+            if let Some(e) = err_w.upgrade() {
+                e.set_text("");
+                e.set_visible(false);
+            }
+            mode_cell.set(mode);
+            update_fn();
+        });
+    }
+
+    let update_u = Rc::clone(&update_form);
+    username_entry.connect_changed(move |_| update_u());
+    let update_p = Rc::clone(&update_form);
+    password_entry.connect_changed(move |_| update_p());
+    let update_i = Rc::clone(&update_form);
+    invite_entry.connect_changed(move |_| update_i());
+    let update_pp = Rc::clone(&update_form);
+    passphrase_entry.connect_changed(move |_| update_pp());
+
+    let ctx_sub = Rc::downgrade(ctx);
+    let win_sub = win.downgrade();
+    let mode_sub = Rc::clone(&selected_mode);
+    let busy_sub = Rc::clone(&in_flight);
+    let caps_sub = caps.clone();
+    let u_sub = username_entry.downgrade();
+    let p_sub = password_entry.downgrade();
+    let d_sub = display_name_entry.downgrade();
+    let i_sub = invite_entry.downgrade();
+    let pp_sub = passphrase_entry.downgrade();
+    let rem_sub = remember_check.downgrade();
+    let rem_unchecked_sub = Rc::clone(&remember_explicitly_unchecked);
+    let err_sub = error_label.downgrade();
+    let status_sub = status_label.downgrade();
+    let clear_sub = Rc::clone(&clear_secrets);
+    let update_sub = Rc::clone(&update_form);
+    let submit_action: Rc<dyn Fn()> = Rc::new(move || {
+        if busy_sub.get() {
+            return;
+        }
+        let Some(ctx) = ctx_sub.upgrade() else {
+            return;
+        };
+        let mode = mode_sub.get();
+        let u_txt = u_sub
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let p_txt = p_sub
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let d_txt = d_sub
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let i_txt = i_sub
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        let pp_txt = pp_sub
+            .upgrade()
+            .map(|e| e.text().to_string())
+            .unwrap_or_default();
+        if !can_submit(mode, &caps_sub, &u_txt, &p_txt, &i_txt, &pp_txt) {
+            return;
+        }
+        let req = make_session_request(mode, &caps_sub, &u_txt, &p_txt, &d_txt, &i_txt, &pp_txt);
+        let remember_choice =
+            mode == AccountAuthMode::LocalLogin && rem_sub.upgrade().is_some_and(|c| c.is_active());
+        let explicitly_unchecked = mode == AccountAuthMode::LocalLogin && rem_unchecked_sub.get();
+        let login_user_for_pw =
+            (mode == AccountAuthMode::LocalLogin).then(|| normalized_username(&u_txt));
+        let login_pw_for_store =
+            (mode == AccountAuthMode::LocalLogin && remember_choice).then(|| p_txt.clone());
+        // Immediately wipe secret entry buffers before leaving the main thread.
+        clear_sub();
+
+        let (client, scope) = match ctx.session.lock() {
+            Ok(guard) => {
+                let Some(client) = guard.api_client() else {
+                    if let Some(el) = err_sub.upgrade() {
+                        el.set_text("Not connected to a server.");
+                        el.set_visible(true);
+                    }
+                    return;
+                };
+                (client, guard.capture_auth_scope())
+            }
+            Err(_) => return,
+        };
+
+        busy_sub.set(true);
+        if let Some(el) = err_sub.upgrade() {
+            el.set_text("");
+            el.set_visible(false);
+        }
+        if let Some(sl) = status_sub.upgrade() {
+            sl.set_text("Signing in…");
+            sl.set_visible(true);
+        }
+        update_sub();
+
+        let session = Arc::clone(&ctx.session);
+        let tx = ctx.tx.clone();
+        let busy_done = Rc::clone(&busy_sub);
+        let win_done = win_sub.clone();
+        let err_done = err_sub.clone();
+        let status_done = status_sub.clone();
+        let clear_done = Rc::clone(&clear_sub);
+        let update_done = Rc::clone(&update_sub);
+        spawn_to_main(
+            move || -> Result<AuthSubmitOutcome, Option<String>> {
+                let auth_resp = match client.create_auth_session(&req) {
+                    Ok(resp) => resp,
+                    Err(err) => {
+                        let is_current = session
+                            .lock()
+                            .map(|g| g.is_auth_scope_current(&scope))
+                            .unwrap_or(false);
+                        return if is_current {
+                            Err(Some(map_auth_error(&err)))
+                        } else {
+                            Err(None)
+                        };
+                    }
+                };
+                let (post_scope, remint_ch) = match session.lock() {
+                    Ok(mut guard) => {
+                        if !guard.is_auth_scope_current(&scope) {
+                            return Ok(AuthSubmitOutcome::Stale);
+                        }
+                        let ch = match guard.apply_auth_session(&scope, &auth_resp) {
+                            Ok(ch) => ch,
+                            Err(err) => {
+                                let msg = if err.is_transient_lock() {
+                                    "Credential storage is locked. Unlock it and try again."
+                                } else {
+                                    "Could not save session credentials."
+                                };
+                                return Err(Some(msg.to_string()));
+                            }
+                        };
+                        let pw_warn = if let Some(ref u) = login_user_for_pw {
+                            if let Some(server_url) =
+                                guard.active_bookmark().map(|b| b.base_url.clone())
+                            {
+                                guard.apply_account_auth_password_preference(
+                                    &server_url,
+                                    u,
+                                    login_pw_for_store.as_deref().unwrap_or(""),
+                                    remember_choice,
+                                    explicitly_unchecked,
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        let ps = guard.capture_auth_scope();
+                        let persist_toast = guard.take_latest_toast().or_else(|| {
+                            pw_warn.map(|w| {
+                                ToastMessage::plain(
+                                    "Password saved in memory only",
+                                    w,
+                                    ToastSeverity::Warning,
+                                )
+                            })
+                        });
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: persist_toast,
+                        });
+                        (ps, ch)
+                    }
+                    Err(_) => return Ok(AuthSubmitOutcome::Stale),
+                };
+
+                if let Some(ch_id) = remint_ch {
+                    let tok_start = Instant::now();
+                    let remint_display = preferred_display_label_parts(
+                        Some(&auth_resp.user.display_name),
+                        auth_resp.user.username.as_deref(),
+                        Some(&auth_resp.user.user_id),
+                        auth_resp.user.provider == mumbo_core::AuthIdentityProvider::Guest,
+                    )
+                    .to_string();
+                    let remint_res = client.request_join_token_with_timing_and_routing(
+                        &ch_id,
+                        &JoinTokenRequest {
+                            identity: auth_resp.user.user_id.clone(),
+                            display_name: remint_display,
+                            metadata: String::new(),
+                            password: None,
+                            passphrase: None,
+                        },
+                        Some(&auth_resp.access_token),
+                    );
+                    let tok_ms = tok_start.elapsed().as_millis() as u64;
+                    let tx_enable = match session.lock() {
+                        Ok(mut guard) => {
+                            if !guard.is_auth_scope_current(&post_scope) {
+                                return Ok(AuthSubmitOutcome::Stale);
+                            }
+                            match remint_res {
+                                Ok((tok, routing, timing)) => {
+                                    match guard.apply_post_auth_join_token(
+                                        &post_scope,
+                                        &ch_id,
+                                        &tok,
+                                        &routing,
+                                        timing,
+                                        tok_ms,
+                                    ) {
+                                        Ok(true) => {
+                                            let ep = guard.connection_epoch();
+                                            let gen = guard.switch_generation();
+                                            let _ = tx.send(UiUpdate {
+                                                snapshot: guard.snapshot(),
+                                                toast: Some(ToastMessage::plain(
+                                                    "Signed in",
+                                                    "Signed in and refreshed channel session.",
+                                                    ToastSeverity::Success,
+                                                )),
+                                            });
+                                            Some((ep, gen))
+                                        }
+                                        Ok(false) => None,
+                                        Err(_) => {
+                                            guard.clear_stale_session_after_remint_failure(
+                                                &post_scope,
+                                            );
+                                            let _ = tx.send(UiUpdate {
+                                                snapshot: guard.snapshot(),
+                                                toast: Some(ToastMessage::plain(
+                                                    "Signed in",
+                                                    "Signed in, but could not refresh the active channel session. Please rejoin the channel.",
+                                                    ToastSeverity::Warning,
+                                                )),
+                                            });
+                                            None
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    guard.clear_stale_session_after_remint_failure(&post_scope);
+                                    let _ = tx.send(UiUpdate {
+                                        snapshot: guard.snapshot(),
+                                        toast: Some(ToastMessage::plain(
+                                            "Signed in",
+                                            "Signed in, but could not refresh the active channel session. Please rejoin the channel.",
+                                            ToastSeverity::Warning,
+                                        )),
+                                    });
+                                    None
+                                }
+                            }
+                        }
+                        Err(_) => None,
+                    };
+                    if let Some((ep, gen)) = tx_enable {
+                        if let Ok(mut guard) = session.lock() {
+                            if let Ok(true) =
+                                guard.enable_post_connect_transmit_for_generation(ep, gen)
+                            {
+                                let _ = tx.send(UiUpdate {
+                                    snapshot: guard.snapshot(),
+                                    toast: None,
+                                });
+                            }
+                        }
+                    }
+                } else if let Ok(guard) = session.lock() {
+                    if guard.is_auth_scope_current(&post_scope) {
+                        let _ = tx.send(UiUpdate {
+                            snapshot: guard.snapshot(),
+                            toast: Some(ToastMessage::plain(
+                                "Signed in",
+                                "Signed in to your account.",
+                                ToastSeverity::Success,
+                            )),
+                        });
+                    }
+                }
+                Ok(AuthSubmitOutcome::Completed)
+            },
+            move |outcome| {
+                busy_done.set(false);
+                if let Some(sl) = status_done.upgrade() {
+                    sl.set_text("");
+                    sl.set_visible(false);
+                }
+                match outcome {
+                    Ok(AuthSubmitOutcome::Completed | AuthSubmitOutcome::Stale) | Err(None) => {
+                        clear_done();
+                        if let Some(w) = win_done.upgrade() {
+                            w.close();
+                        }
+                    }
+                    Err(Some(msg)) => {
+                        if let Some(el) = err_done.upgrade() {
+                            el.set_text(&msg);
+                            el.set_visible(true);
+                        }
+                        update_done();
+                    }
+                }
+            },
+        );
+    });
+
+    let submit_click = Rc::clone(&submit_action);
+    submit_btn.connect_clicked(move |_| submit_click());
+
+    let clear_cancel = Rc::clone(&clear_secrets);
+    let win_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        clear_cancel();
+        if let Some(w) = win_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let key_ctrl = gtk::EventControllerKey::new();
+    let clear_key = Rc::clone(&clear_secrets);
+    let win_key = win.downgrade();
+    let submit_key = Rc::clone(&submit_action);
+    let submit_btn_key = submit_btn.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            clear_key();
+            if let Some(w) = win_key.upgrade() {
+                w.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        if matches!(key, gdk::Key::Return | gdk::Key::KP_Enter)
+            && submit_btn_key.upgrade().is_some_and(|b| b.is_sensitive())
+        {
+            submit_key();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(key_ctrl);
+
+    let clear_close = Rc::clone(&clear_secrets);
+    let ctx_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        clear_close();
+        if let Some(ctx) = ctx_close.upgrade() {
+            ctx.account_auth_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&body));
+    win.set_content(Some(&toolbar));
+    update_form();
+    win.present();
+}
+
+fn sync_sidebar_identity_footer(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let vis = sidebar_footer_visibility(
+        snapshot.is_connected,
+        snapshot.is_signed_in_account(),
+        snapshot.is_credential_store_locked(),
+    );
+    ctx.widgets
+        .sidebar_leave_btn
+        .set_visible(vis.show_leave_server);
+    ctx.widgets
+        .sidebar_sign_in_btn
+        .set_visible(vis.show_sign_in);
+    if !snapshot.is_connected {
+        return;
+    }
+    if snapshot.is_credential_store_locked() {
+        let name = snapshot
+            .auth_summary
+            .as_ref()
+            .map(|s| s.preferred_display_label())
+            .or_else(|| {
+                snapshot
+                    .local_identity
+                    .as_deref()
+                    .filter(|s| !s.starts_with("usr_"))
+            })
+            .unwrap_or("Account");
+        ctx.widgets
+            .sidebar_identity_icon
+            .set_icon_name(Some("dialog-password-symbolic"));
+        ctx.widgets
+            .sidebar_identity_label
+            .set_text(&format!("{name} (locked)"));
+    } else if let Some(summary) = snapshot.auth_summary.as_ref().filter(|s| !s.is_guest) {
+        ctx.widgets
+            .sidebar_identity_icon
+            .set_icon_name(Some("security-high-symbolic"));
+        ctx.widgets
+            .sidebar_identity_label
+            .set_text(summary.preferred_display_label());
+    } else {
+        let guest =
+            preferred_display_label_parts(None, None, snapshot.local_identity.as_deref(), true);
+        ctx.widgets
+            .sidebar_identity_icon
+            .set_icon_name(Some("avatar-default-symbolic"));
+        ctx.widgets
+            .sidebar_identity_label
+            .set_text(&format!("{guest} (Guest)"));
+    }
 }
 
 fn apply_update(ctx: &Rc<UiContext>, update: UiUpdate) {
@@ -6976,8 +9670,24 @@ fn apply_update(ctx: &Rc<UiContext>, update: UiUpdate) {
         } else {
             format!("{}: {}", toast.title, toast.message)
         };
-        let widget = adw::Toast::builder().title(&text).use_markup(false).build();
-        ctx.widgets.toast_overlay.add_toast(widget);
+        match toast.action {
+            Some(ToastAction::OpenAccountAuth) => {
+                let ctx_weak = Rc::downgrade(ctx);
+                ctx.widgets.toast_banner.show_with_action(
+                    &text,
+                    toast.severity,
+                    Some("Sign In"),
+                    Some(Rc::new(move || {
+                        if let Some(ctx) = ctx_weak.upgrade() {
+                            present_account_auth_dialog(&ctx);
+                        }
+                    })),
+                );
+            }
+            None => {
+                ctx.widgets.toast_banner.show(&text, toast.severity);
+            }
+        }
     }
 }
 
@@ -7202,15 +9912,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         .set_sensitive(snapshot.is_connected);
     ctx.widgets.audio_pill.set_visible(true);
 
-    let subtitle = if let Some(info) = &snapshot.server_info {
-        match snapshot.latency_ms {
-            Some(ms) => format!("{} ({ms} ms)", info.name),
-            None => info.name.clone(),
-        }
-    } else {
-        "Disconnected".to_string()
-    };
-    ctx.widgets.sidebar_title.set_subtitle(&subtitle);
+    let subtitle = format_sidebar_subtitle(
+        snapshot.server_info.as_ref().map(|info| info.name.as_str()),
+        snapshot.latency_ms,
+    );
+    update_sidebar_subtitle_leaf(ctx, &subtitle);
 
     // Sync audio pill icons and semantic colors (Deafen red > Mute orange).
     *ctx.syncing_audio.borrow_mut() = true;
@@ -7254,6 +9960,17 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     }
 
     sync_preferences_widgets(ctx, &snapshot);
+    sync_sidebar_identity_footer(ctx, &snapshot);
+    ctx.widgets
+        .dm_guest_banner
+        .set_visible(should_show_guest_dm_banner(
+            snapshot.is_connected,
+            snapshot.active_direct_target.is_some(),
+            snapshot.is_signed_in_account(),
+            snapshot.is_credential_store_locked(),
+            snapshot.server_capabilities.guest_direct_messages,
+            snapshot.direct_message_requires_account,
+        ));
 
     ctx.widgets
         .deafen_button
@@ -7318,6 +10035,8 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         }
         sync_sidebar_search_visibility(ctx);
         ctx.last_live_fetch_channel.borrow_mut().take();
+        ctx.last_history_channel.borrow_mut().take();
+        cancel_deferred_post_join_refreshes(ctx);
         cancel_read_cursor_debounce(ctx);
         if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
             th.in_flight = None;
@@ -7330,6 +10049,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         rebuild_mention_popover(ctx);
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
         ctx.last_dm_history_peer.borrow_mut().take();
         ctx.last_dm_refresh_scope_gen.set(0);
         ctx.last_rendered_dm_peer.borrow_mut().take();
@@ -7341,6 +10061,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.last_sse_scope_gen.set(0);
         ctx.attachment_cache.clear_for_disconnect();
         ctx.texture_cache.clear_for_disconnect();
+        clear_remembered_image_dimensions();
         clear_corner_tail_cache();
         ctx.channel_tree_cache.borrow_mut().take();
         ctx.collapsed_channel_ids.borrow_mut().clear();
@@ -7357,10 +10078,17 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         }
         sync_send_button_visibility(ctx);
         sync_switch_transition_widgets(ctx, &snapshot, anim_on);
+        cancel_in_channel_health_timer(ctx);
+        sync_keyring_notice_banner(ctx, &snapshot);
+        rebuild_saved_identities(ctx, &snapshot);
         rebuild_favourites(ctx, &snapshot);
+        sync_quick_connect_status(ctx, &snapshot);
+        sync_welcome_probe_lifecycle(ctx);
         return;
     }
 
+    cancel_welcome_probe_timers(ctx);
+    sync_in_channel_health_lifecycle(ctx);
     ctx.widgets.sidebar_stack.set_visible_child_name("channels");
     ctx.widgets.content_stack.set_visible_child_name("detail");
 
@@ -7379,21 +10107,23 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     if let Some(ref dm_target) = snapshot.active_direct_target {
         let is_online = snapshot.is_identity_online(&dm_target.identity);
         let online_text = dm_online_label(is_online, locale);
-        ctx.widgets.content_title.set_title(&dm_target.display_name);
-        ctx.widgets
-            .content_title
-            .set_subtitle(&format!("@{} · {online_text}", dm_target.identity));
+        let resolved_title =
+            resolve_peer_display_label(Some(&dm_target.display_name), &dm_target.identity);
+        let resolved_subtitle = match resolve_peer_handle(&dm_target.identity) {
+            Some(handle) => format!("@{handle} · {online_text}"),
+            None => online_text.to_string(),
+        };
+        ctx.widgets.content_title.set_title(resolved_title);
+        ctx.widgets.content_title.set_subtitle(&resolved_subtitle);
         ctx.widgets
             .message_entry
-            .set_placeholder_text(Some(&format!("Message {}…", dm_target.display_name)));
+            .set_placeholder_text(Some(&format!("Message {resolved_title}")));
 
         ctx.widgets.dm_thread_header.set_visible(true);
-        ctx.widgets
-            .dm_thread_header_name
-            .set_text(&dm_target.display_name);
+        ctx.widgets.dm_thread_header_name.set_text(resolved_title);
         ctx.widgets
             .dm_thread_header_sub
-            .set_text(&format!("@{} · {online_text}", dm_target.identity));
+            .set_text(&resolved_subtitle);
         let back_lbl = format!(
             "← {}",
             dm_back_to_channel_label(&snapshot.active_channel_name(), locale)
@@ -7414,7 +10144,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             ctx,
             &snapshot,
             &dm_target.identity,
-            &dm_target.display_name,
+            resolved_title,
             conv_meta.and_then(|c| c.peer_has_avatar),
             conv_meta.and_then(|c| c.peer_avatar_etag.as_deref()),
             DM_HEADER_AVATAR_SIZE,
@@ -7425,7 +10155,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.widgets.dm_privacy_footer.set_visible(true);
         ctx.widgets
             .dm_privacy_footer_label
-            .set_text(&dm_privacy_footer_label(&dm_target.display_name, locale));
+            .set_text(&dm_privacy_footer_label(resolved_title, locale));
         ctx.widgets.composer_plus_badge.set_visible(false);
     } else {
         ctx.widgets.dm_thread_header.set_visible(false);
@@ -7443,7 +10173,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             ctx.widgets.content_title.set_subtitle(&channel.room_name);
             ctx.widgets
                 .message_entry
-                .set_placeholder_text(Some(&format!("Message #{}…", channel.name)));
+                .set_placeholder_text(Some(&format!("Message #{}", channel.name)));
             let live_count = snapshot.channel_live_count(&channel.id);
             let streams_label = if live_count > 0 {
                 format!("Streams ({live_count})")
@@ -7480,15 +10210,26 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
             .set_text("Microphone is idle on cold start. Right-click a channel to Join Voice.");
     }
 
-    let (epoch, server_url, identity) = match ctx.session.lock() {
+    let (epoch, server_url, identity, current_switch_gen) = match ctx.session.lock() {
         Ok(guard) => {
-            let (url, id) = guard
+            let url = guard
                 .active_bookmark()
-                .map(|b| (b.base_url.clone(), b.identity.clone()))
+                .map(|b| b.base_url.clone())
                 .unwrap_or_default();
-            (guard.connection_epoch(), url, id)
+            let id = guard.effective_local_identity().unwrap_or("").to_string();
+            (guard.connection_epoch(), url, id, guard.switch_generation())
         }
-        Err(_) => (ctx.last_cache_epoch.get(), String::new(), String::new()),
+        Err(_) => (
+            ctx.last_cache_epoch.get(),
+            String::new(),
+            String::new(),
+            snapshot.switch_status.switch_generation,
+        ),
+    };
+    let current_scope = DeferredPostJoinScope {
+        switch_generation: current_switch_gen,
+        connection_epoch: epoch,
+        session_scope_generation: snapshot.session_scope_generation,
     };
     let scope = (server_url, identity);
     let channel_changed_for_cache =
@@ -7497,6 +10238,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         || epoch != ctx.last_cache_epoch.get()
         || scope != *ctx.last_cache_scope.borrow()
     {
+        cancel_deferred_post_join_refreshes(ctx);
         cancel_read_cursor_debounce(ctx);
         if let Ok(mut th) = ctx.read_cursor_throttle.lock() {
             th.in_flight = None;
@@ -7507,8 +10249,11 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         cancel_editing_message(ctx, false);
         ctx.mention_state.borrow_mut().reset();
         rebuild_mention_popover(ctx);
+        ctx.last_live_fetch_channel.borrow_mut().take();
+        ctx.last_history_channel.borrow_mut().take();
         ctx.last_cursor_refresh_token.borrow_mut().take();
         ctx.last_cursor_refresh_channel.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
         ctx.last_dm_history_peer.borrow_mut().take();
         ctx.last_dm_refresh_scope_gen.set(0);
         ctx.last_rendered_dm_peer.borrow_mut().take();
@@ -7518,6 +10263,7 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         ctx.photo_stack_interaction_lock.set(false);
         ctx.attachment_cache.clear_for_server_switch();
         ctx.texture_cache.clear_for_server_switch();
+        clear_remembered_image_dimensions();
         clear_corner_tail_cache();
         ctx.channel_tree_cache.borrow_mut().take();
         ctx.collapsed_channel_ids.borrow_mut().clear();
@@ -7552,16 +10298,34 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
         gl.sync_from_session(&snapshot, &ctx.session);
     }
     restart_sse_if_scope_changed(ctx, epoch, &snapshot);
-    let ch_fetch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    cancel_deferred_post_join_if_stale(ctx, current_scope);
+    let live_ch_changed = snapshot.selected_channel_id != *ctx.last_live_fetch_channel.borrow();
+    let history_ch_changed = snapshot.selected_channel_id != *ctx.last_history_channel.borrow();
     let scope_changed_for_history =
         ctx.last_history_scope_gen.get() != snapshot.session_scope_generation;
-    if ch_fetch_changed {
-        *ctx.last_live_fetch_channel.borrow_mut() = snapshot.selected_channel_id.clone();
+    let mut deferred_tasks = Vec::new();
+    if live_ch_changed {
+        let pending_ch_mismatch = ctx.last_deferred_channel.borrow().as_deref()
+            != snapshot.selected_channel_id.as_deref();
+        let carry_presence = if pending_ch_mismatch {
+            ctx.deferred_post_join_queue
+                .borrow()
+                .has_pending_task(current_scope, &DeferredPostJoinTask::PresenceRefresh)
+        } else {
+            false
+        };
+        if pending_ch_mismatch {
+            cancel_deferred_post_join_refreshes(ctx);
+        }
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
-            fetch_channel_live_streams_async(ctx, ch_id.clone());
+            deferred_tasks.push(DeferredPostJoinTask::LiveStreams { channel_id: ch_id });
+        }
+        if carry_presence {
+            deferred_tasks.push(DeferredPostJoinTask::PresenceRefresh);
         }
     }
-    if ch_fetch_changed || scope_changed_for_history {
+    if history_ch_changed || scope_changed_for_history {
+        *ctx.last_history_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         ctx.last_history_scope_gen
             .set(snapshot.session_scope_generation);
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
@@ -7577,30 +10341,44 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     let is_joined_now = join_token_now.is_some();
     let joined_transition = !ctx.was_joined.get() && is_joined_now;
     let token_changed = join_token_now != *ctx.last_cursor_refresh_token.borrow();
+    let dm_token_changed = join_token_now != *ctx.last_dm_history_token.borrow();
     let cursor_ch_changed =
         snapshot.selected_channel_id != *ctx.last_cursor_refresh_channel.borrow();
     ctx.was_joined.set(is_joined_now);
 
-    if is_joined_now
-        && (ch_fetch_changed || cursor_ch_changed || joined_transition || token_changed)
+    if is_joined_now && (joined_transition || dm_token_changed) {
+        *ctx.last_dm_history_token.borrow_mut() = join_token_now;
+        ctx.last_dm_history_peer.borrow_mut().take();
+    }
+    if is_joined_now && (live_ch_changed || cursor_ch_changed || joined_transition || token_changed)
     {
-        *ctx.last_cursor_refresh_token.borrow_mut() = join_token_now;
-        *ctx.last_cursor_refresh_channel.borrow_mut() = snapshot.selected_channel_id.clone();
         if let Some(ch_id) = snapshot.selected_channel_id.clone() {
-            fetch_channel_read_cursors_async(ctx, ch_id);
+            deferred_tasks.push(DeferredPostJoinTask::ReadCursors { channel_id: ch_id });
         }
         if let Some(active_ch) = snapshot.active_channel_id.clone() {
             if snapshot.selected_channel_id.as_deref() != Some(active_ch.as_str()) {
-                fetch_channel_read_cursors_async(ctx, active_ch);
+                deferred_tasks.push(DeferredPostJoinTask::ReadCursors {
+                    channel_id: active_ch,
+                });
             }
         }
         if ctx.last_dm_refresh_scope_gen.get() != snapshot.session_scope_generation {
-            ctx.last_dm_refresh_scope_gen
-                .set(snapshot.session_scope_generation);
-            fetch_direct_conversations_async(ctx);
+            deferred_tasks.push(DeferredPostJoinTask::DirectConversations);
+        }
+        if joined_transition || token_changed {
+            deferred_tasks.push(DeferredPostJoinTask::PresenceRefresh);
         }
     } else if !is_joined_now {
         ctx.last_cursor_refresh_token.borrow_mut().take();
+        ctx.last_dm_history_token.borrow_mut().take();
+    }
+    if !deferred_tasks.is_empty() {
+        schedule_deferred_post_join_refreshes(
+            ctx,
+            current_scope,
+            snapshot.selected_channel_id.clone(),
+            deferred_tasks,
+        );
     }
 
     if let Some(ref dm_target) = snapshot.active_direct_target {
@@ -7619,20 +10397,508 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     }
 }
 
+fn format_sidebar_subtitle(server_name: Option<&str>, latency_ms: Option<u64>) -> String {
+    match (server_name, latency_ms) {
+        (Some(name), Some(ms)) => format!("{name} ({ms} ms)"),
+        (Some(name), None) => name.to_string(),
+        (None, _) => "Disconnected".to_string(),
+    }
+}
+
+fn update_sidebar_subtitle_leaf(ctx: &Rc<UiContext>, subtitle: &str) {
+    if ctx.last_sidebar_subtitle.borrow().as_str() == subtitle {
+        return;
+    }
+    *ctx.last_sidebar_subtitle.borrow_mut() = subtitle.to_string();
+    ctx.widgets.sidebar_title.set_subtitle(subtitle);
+}
+
+fn cancel_welcome_probe_timers(ctx: &Rc<UiContext>) {
+    let probe_timer = ctx.server_probe_timer.borrow_mut().take();
+    if let Some(id) = probe_timer {
+        id.remove();
+    }
+    let debounce_timer = ctx.quick_probe_debounce_timer.borrow_mut().take();
+    if let Some(id) = debounce_timer {
+        id.remove();
+    }
+    let health_timer = ctx.welcome_health_timer.borrow_mut().take();
+    if let Some(id) = health_timer {
+        id.remove();
+    }
+    let next_gen = ctx.welcome_health_loop_gen.get().wrapping_add(1).max(1);
+    ctx.welcome_health_loop_gen.set(next_gen);
+    ctx.welcome_health_in_flight.set(false);
+}
+
+fn cancel_in_channel_health_timer(ctx: &Rc<UiContext>) {
+    let timer = ctx.in_channel_health_timer.borrow_mut().take();
+    if let Some(id) = timer {
+        id.remove();
+    }
+    let next_gen = ctx.in_channel_health_loop_gen.get().wrapping_add(1).max(1);
+    ctx.in_channel_health_loop_gen.set(next_gen);
+    ctx.in_channel_health_in_flight.set(false);
+    ctx.in_channel_health_scope.set((0, 0));
+}
+
+fn should_run_in_channel_health_probe(ctx: &Rc<UiContext>) -> bool {
+    if !ctx.latest_snapshot.borrow().is_connected || ctx.quitting.get() {
+        return false;
+    }
+    ctx.widgets.window.is_mapped()
+        && ctx.widgets.window.is_visible()
+        && ctx.widgets.window.is_active()
+}
+
+fn schedule_in_channel_health_tick(ctx: &Rc<UiContext>, loop_gen: u64, epoch: u64, scope_gen: u64) {
+    if ctx.in_channel_health_timer.borrow().is_some()
+        || ctx.in_channel_health_in_flight.get()
+        || ctx.in_channel_health_loop_gen.get() != loop_gen
+        || !should_run_in_channel_health_probe(ctx)
+    {
+        return;
+    }
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id = glib::timeout_add_local_once(
+        Duration::from_secs(SERVER_HEALTH_POLL_INTERVAL_SECS),
+        move || {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            let _ = ctx.in_channel_health_timer.borrow_mut().take();
+            if ctx.in_channel_health_loop_gen.get() != loop_gen
+                || ctx.in_channel_health_scope.get() != (epoch, scope_gen)
+                || !should_run_in_channel_health_probe(&ctx)
+            {
+                return;
+            }
+            start_in_channel_health_probe_cycle(&ctx, loop_gen, epoch, scope_gen);
+        },
+    );
+    *ctx.in_channel_health_timer.borrow_mut() = Some(src_id);
+}
+
+fn start_in_channel_health_probe_cycle(
+    ctx: &Rc<UiContext>,
+    loop_gen: u64,
+    expected_epoch: u64,
+    expected_scope_gen: u64,
+) {
+    let target = ctx.session.lock().ok().and_then(|guard| {
+        if !guard.is_connected()
+            || guard.connection_epoch() != expected_epoch
+            || guard.session_scope_generation() != expected_scope_gen
+        {
+            return None;
+        }
+        let client = guard.api_client()?;
+        Some((client.base_url().to_string(), guard.probe_transport()))
+    });
+    let Some((base_url, transport)) = target else {
+        cancel_in_channel_health_timer(ctx);
+        return;
+    };
+
+    ctx.in_channel_health_in_flight.set(true);
+    let session = Arc::clone(&ctx.session);
+    let ctx_weak = Rc::downgrade(ctx);
+    spawn_to_main(
+        move || {
+            let Ok(rtt_ms) = probe_health_url_with_transport(&base_url, transport) else {
+                return None;
+            };
+            let mut applied = None;
+            let _ = session.lock().map(|mut guard| {
+                if guard.apply_in_channel_latency(expected_epoch, expected_scope_gen, rtt_ms) {
+                    if let Some(info) = guard.server_info() {
+                        applied = Some((info.name.clone(), rtt_ms));
+                    }
+                }
+            });
+            applied
+        },
+        move |maybe_latency| {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            if ctx.in_channel_health_loop_gen.get() != loop_gen {
+                return;
+            }
+            ctx.in_channel_health_in_flight.set(false);
+            if let Some((server_name, rtt_ms)) = maybe_latency {
+                let connected = ctx.latest_snapshot.borrow().is_connected;
+                if connected
+                    && ctx.in_channel_health_scope.get() == (expected_epoch, expected_scope_gen)
+                {
+                    {
+                        let mut snap = ctx.latest_snapshot.borrow_mut();
+                        snap.latency_ms = Some(rtt_ms);
+                    }
+                    let subtitle = format_sidebar_subtitle(Some(&server_name), Some(rtt_ms));
+                    update_sidebar_subtitle_leaf(&ctx, &subtitle);
+                }
+            }
+            if ctx.in_channel_health_loop_gen.get() == loop_gen
+                && ctx.in_channel_health_scope.get() == (expected_epoch, expected_scope_gen)
+                && should_run_in_channel_health_probe(&ctx)
+            {
+                schedule_in_channel_health_tick(&ctx, loop_gen, expected_epoch, expected_scope_gen);
+            }
+        },
+    );
+}
+
+fn sync_in_channel_health_lifecycle(ctx: &Rc<UiContext>) {
+    if !should_run_in_channel_health_probe(ctx) {
+        cancel_in_channel_health_timer(ctx);
+        return;
+    }
+    let scope = ctx.session.lock().ok().and_then(|guard| {
+        if !guard.is_connected() || guard.api_client().is_none() {
+            return None;
+        }
+        Some((guard.connection_epoch(), guard.session_scope_generation()))
+    });
+    let Some((epoch, scope_gen)) = scope else {
+        cancel_in_channel_health_timer(ctx);
+        return;
+    };
+    if ctx.in_channel_health_scope.get() != (epoch, scope_gen) {
+        cancel_in_channel_health_timer(ctx);
+        ctx.in_channel_health_scope.set((epoch, scope_gen));
+    }
+    let loop_gen = ctx.in_channel_health_loop_gen.get();
+    schedule_in_channel_health_tick(ctx, loop_gen, epoch, scope_gen);
+}
+
+fn should_run_welcome_probes(ctx: &Rc<UiContext>) -> bool {
+    if ctx.latest_snapshot.borrow().is_connected
+        || ctx.welcome_connect_in_flight.load(Ordering::Acquire)
+        || ctx.quitting.get()
+    {
+        return false;
+    }
+    if !ctx.welcome_sidebar_mapped.get() || !ctx.widgets.welcome_sidebar.is_mapped() {
+        return false;
+    }
+    if !ctx.widgets.window.is_mapped()
+        || !ctx.widgets.window.is_visible()
+        || !ctx.widgets.window.is_active()
+    {
+        return false;
+    }
+    ctx.widgets.sidebar_stack.visible_child_name().as_deref() == Some("welcome")
+}
+
+fn collect_welcome_probe_urls(ctx: &Rc<UiContext>) -> Vec<String> {
+    let mut urls = Vec::new();
+    {
+        let snap = ctx.latest_snapshot.borrow();
+        for bookmark in &snap.bookmarks {
+            urls.push(bookmark.base_url.clone());
+        }
+        for bookmark in &snap.recent_bookmarks {
+            urls.push(bookmark.base_url.clone());
+        }
+    }
+    let quick_url = ctx.widgets.server_url_entry.text().to_string();
+    if !quick_url.trim().is_empty() {
+        urls.push(quick_url);
+    }
+    urls
+}
+
+fn spawn_server_probe_targets(ctx: &Rc<UiContext>, urls: Vec<String>) {
+    if urls.is_empty() {
+        return;
+    }
+    let (targets, transport) = match ctx.session.lock() {
+        Ok(mut guard) => {
+            let now_ms = now_epoch_ms().max(0) as u64;
+            let targets = guard.prepare_server_probe_targets(urls, now_ms);
+            let transport = guard.probe_transport();
+            (targets, transport)
+        }
+        Err(_) => return,
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("mumbo-status-probe".to_string())
+        .spawn(move || {
+            for chunk in targets.chunks(4) {
+                std::thread::scope(|scope| {
+                    for (canonical_url, generation) in chunk {
+                        let url = canonical_url.clone();
+                        let gen = *generation;
+                        let session_c = Arc::clone(&session);
+                        let tx_c = tx.clone();
+                        let transport_c = Arc::clone(&transport);
+                        scope.spawn(move || {
+                            let res = probe_server_url_with_transport(&url, transport_c);
+                            let maybe_snap = match session_c.lock() {
+                                Ok(mut guard) => {
+                                    let now_ms = now_epoch_ms().max(0) as u64;
+                                    if guard.apply_server_probe_result_with_retry_info(
+                                        &url, gen, res, now_ms,
+                                    ) {
+                                        Some(guard.snapshot())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(_) => None,
+                            };
+                            if let Some(snapshot) = maybe_snap {
+                                let _ = tx_c.send(UiUpdate {
+                                    snapshot,
+                                    toast: None,
+                                });
+                            }
+                        });
+                    }
+                });
+            }
+        });
+}
+
+fn schedule_welcome_health_tick(ctx: &Rc<UiContext>, loop_gen: u64) {
+    if ctx.welcome_health_timer.borrow().is_some()
+        || ctx.welcome_health_in_flight.get()
+        || ctx.welcome_health_loop_gen.get() != loop_gen
+        || !should_run_welcome_probes(ctx)
+    {
+        return;
+    }
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id = glib::timeout_add_local_once(
+        Duration::from_secs(SERVER_HEALTH_POLL_INTERVAL_SECS),
+        move || {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            let _ = ctx.welcome_health_timer.borrow_mut().take();
+            if ctx.welcome_health_loop_gen.get() != loop_gen || !should_run_welcome_probes(&ctx) {
+                return;
+            }
+            start_welcome_health_probe_cycle(&ctx, loop_gen);
+        },
+    );
+    *ctx.welcome_health_timer.borrow_mut() = Some(src_id);
+}
+
+fn start_welcome_health_probe_cycle(ctx: &Rc<UiContext>, loop_gen: u64) {
+    let urls = collect_welcome_probe_urls(ctx);
+    if urls.is_empty() {
+        schedule_welcome_health_tick(ctx, loop_gen);
+        return;
+    }
+    let prepared = ctx.session.lock().ok().map(|mut guard| {
+        let targets = guard.prepare_health_probe_targets(urls);
+        let transport = guard.probe_transport();
+        (targets, transport)
+    });
+    let Some((targets, transport)) = prepared else {
+        return;
+    };
+    if targets.is_empty() {
+        schedule_welcome_health_tick(ctx, loop_gen);
+        return;
+    }
+
+    ctx.welcome_health_in_flight.set(true);
+    let session = Arc::clone(&ctx.session);
+    let ctx_weak = Rc::downgrade(ctx);
+    spawn_to_main(
+        move || {
+            let mut results = Vec::with_capacity(targets.len());
+            for chunk in targets.chunks(4) {
+                std::thread::scope(|scope| {
+                    let mut handles = Vec::with_capacity(chunk.len());
+                    for (canonical_url, generation) in chunk {
+                        let url = canonical_url.clone();
+                        let gen = *generation;
+                        let transport_c = Arc::clone(&transport);
+                        handles.push(scope.spawn(move || {
+                            let res = probe_health_url_with_transport(&url, transport_c);
+                            (url, gen, res)
+                        }));
+                    }
+                    for handle in handles {
+                        if let Ok(item) = handle.join() {
+                            results.push(item);
+                        }
+                    }
+                });
+            }
+            let mut updates = Vec::new();
+            let mut recovery_urls = Vec::new();
+            let _ = session.lock().map(|mut guard| {
+                let now_ms = now_epoch_ms().max(0) as u64;
+                for (url, gen, res) in results {
+                    let outcome = guard.apply_health_probe_result(&url, gen, res, now_ms);
+                    if outcome.applied {
+                        let probe_opt = guard.server_probe(&url).cloned();
+                        let fallback_ping = guard.last_ping_ms(&url);
+                        updates.push((url.clone(), probe_opt, fallback_ping));
+                        if outcome.should_refresh_status {
+                            recovery_urls.push(url);
+                        }
+                    }
+                }
+            });
+            (updates, recovery_urls)
+        },
+        move |(updates, recovery_urls)| {
+            let Some(ctx) = ctx_weak.upgrade() else {
+                return;
+            };
+            if ctx.welcome_health_loop_gen.get() != loop_gen {
+                return;
+            }
+            ctx.welcome_health_in_flight.set(false);
+            if !updates.is_empty() {
+                {
+                    let mut snap = ctx.latest_snapshot.borrow_mut();
+                    for (url, probe_opt, fallback_ping) in &updates {
+                        if let Some(probe) = probe_opt {
+                            snap.server_probes.insert(url.clone(), probe.clone());
+                        }
+                        if let Some(ms) = fallback_ping {
+                            snap.last_ping_ms.insert(url.clone(), *ms);
+                        }
+                    }
+                }
+                apply_welcome_health_leaves(&ctx, &updates);
+            }
+            if !recovery_urls.is_empty() && should_run_welcome_probes(&ctx) {
+                spawn_server_probe_targets(&ctx, recovery_urls);
+            }
+            if ctx.welcome_health_loop_gen.get() == loop_gen && should_run_welcome_probes(&ctx) {
+                schedule_welcome_health_tick(&ctx, loop_gen);
+            }
+        },
+    );
+}
+
+fn apply_welcome_health_leaves(
+    ctx: &Rc<UiContext>,
+    updates: &[(String, Option<ServerProbeSnapshot>, Option<u64>)],
+) {
+    if updates.is_empty() {
+        return;
+    }
+    let now_ms = now_epoch_ms().max(0) as u64;
+    let quick_key = normalize_probe_url(ctx.widgets.server_url_entry.text().as_str()).ok();
+    let (bookmark_handles, recent_handles, quick_handle) = {
+        let clusters = ctx.welcome_status_clusters.borrow();
+        (
+            clusters.bookmarks.clone(),
+            clusters.recents.clone(),
+            clusters.quick_connect.clone(),
+        )
+    };
+    for (canonical_url, probe_opt, fallback_ping) in updates {
+        for (key, handle) in &bookmark_handles {
+            if key == canonical_url {
+                handle.update(probe_opt.as_ref(), *fallback_ping, "Offline", now_ms);
+            }
+        }
+        for (key, handle) in &recent_handles {
+            if key == canonical_url {
+                handle.update(probe_opt.as_ref(), *fallback_ping, "Offline", now_ms);
+            }
+        }
+        if quick_key.as_deref() == Some(canonical_url.as_str()) {
+            quick_handle.update(probe_opt.as_ref(), None, "Unreachable", now_ms);
+        }
+    }
+}
+
+fn sync_welcome_probe_lifecycle(ctx: &Rc<UiContext>) {
+    if !should_run_welcome_probes(ctx) {
+        cancel_welcome_probe_timers(ctx);
+        return;
+    }
+    let mut started_status_loop = false;
+    if ctx.server_probe_timer.borrow().is_none() {
+        let ctx_weak = Rc::downgrade(ctx);
+        let src_id = glib::timeout_add_local(
+            Duration::from_secs(SERVER_PROBE_REFRESH_INTERVAL_SECS),
+            move || {
+                let Some(ctx) = ctx_weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if !should_run_welcome_probes(&ctx) {
+                    let _ = ctx.server_probe_timer.borrow_mut().take();
+                    return glib::ControlFlow::Break;
+                }
+                let urls = collect_welcome_probe_urls(&ctx);
+                spawn_server_probe_targets(&ctx, urls);
+                glib::ControlFlow::Continue
+            },
+        );
+        *ctx.server_probe_timer.borrow_mut() = Some(src_id);
+        started_status_loop = true;
+    }
+    let loop_gen = ctx.welcome_health_loop_gen.get();
+    schedule_welcome_health_tick(ctx, loop_gen);
+    if started_status_loop {
+        let urls = collect_welcome_probe_urls(ctx);
+        spawn_server_probe_targets(ctx, urls);
+    }
+}
+
+fn lookup_server_probe<'a>(
+    snapshot: &'a SessionSnapshot,
+    raw_url: &str,
+) -> Option<&'a ServerProbeSnapshot> {
+    let canonical = normalize_probe_url(raw_url).ok()?;
+    snapshot.server_probes.get(&canonical)
+}
+
+fn lookup_fallback_ping_ms(snapshot: &SessionSnapshot, raw_url: &str) -> Option<u64> {
+    snapshot.last_ping_ms.get(raw_url).copied().or_else(|| {
+        normalize_probe_url(raw_url)
+            .ok()
+            .and_then(|norm| snapshot.last_ping_ms.get(&norm).copied())
+    })
+}
+
+fn sync_quick_connect_status(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let raw_url = ctx.widgets.server_url_entry.text();
+    let probe = lookup_server_probe(snapshot, raw_url.as_str());
+    let now_ms = now_epoch_ms().max(0) as u64;
+    let quick_handle = ctx.welcome_status_clusters.borrow().quick_connect.clone();
+    quick_handle.update(probe, None, "Unreachable", now_ms);
+}
+
 fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let now_ms = now_epoch_ms().max(0) as u64;
+    let mut bookmark_handles = Vec::with_capacity(snapshot.bookmarks.len());
     while let Some(child) = ctx.widgets.favourites_box.first_child() {
         ctx.widgets.favourites_box.remove(&child);
     }
     for bookmark in &snapshot.bookmarks {
-        let row = build_bookmark_row(
+        let key =
+            normalize_probe_url(&bookmark.base_url).unwrap_or_else(|_| bookmark.base_url.clone());
+        let (row, handles) = build_bookmark_row(
             ctx,
             bookmark,
-            snapshot.last_ping_ms.get(&bookmark.base_url).copied(),
+            lookup_server_probe(snapshot, &bookmark.base_url),
+            lookup_fallback_ping_ms(snapshot, &bookmark.base_url),
             true,
+            now_ms,
         );
+        bookmark_handles.push((key, handles));
         ctx.widgets.favourites_box.append(&row);
     }
 
+    let mut recent_handles = Vec::with_capacity(snapshot.recent_bookmarks.len());
     while let Some(child) = ctx.widgets.recent_box.first_child() {
         ctx.widgets.recent_box.remove(&child);
     }
@@ -7640,22 +10906,544 @@ fn rebuild_favourites(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         .recent_heading
         .set_visible(!snapshot.recent_bookmarks.is_empty());
     for bookmark in &snapshot.recent_bookmarks {
-        let row = build_bookmark_row(
+        let key =
+            normalize_probe_url(&bookmark.base_url).unwrap_or_else(|_| bookmark.base_url.clone());
+        let (row, handles) = build_bookmark_row(
             ctx,
             bookmark,
-            snapshot.last_ping_ms.get(&bookmark.base_url).copied(),
+            lookup_server_probe(snapshot, &bookmark.base_url),
+            lookup_fallback_ping_ms(snapshot, &bookmark.base_url),
             false,
+            now_ms,
         );
+        recent_handles.push((key, handles));
         ctx.widgets.recent_box.append(&row);
     }
+
+    {
+        let mut clusters = ctx.welcome_status_clusters.borrow_mut();
+        clusters.bookmarks = bookmark_handles;
+        clusters.recents = recent_handles;
+    }
+}
+
+fn sync_keyring_notice_banner(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    match snapshot.credential_store_fallback_notice.as_deref() {
+        Some(notice) if !notice.trim().is_empty() => {
+            ctx.widgets.keyring_notice_label.set_text(notice);
+            ctx.widgets.keyring_notice_banner.set_visible(true);
+        }
+        _ => {
+            ctx.widgets.keyring_notice_banner.set_visible(false);
+        }
+    }
+}
+
+fn rebuild_saved_identities(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    while let Some(child) = ctx.widgets.saved_identities_box.first_child() {
+        ctx.widgets.saved_identities_box.remove(&child);
+    }
+    let mut entries: Vec<_> = snapshot
+        .hydrated_identities
+        .iter()
+        .filter(|(_, s)| !s.is_guest)
+        .collect();
+    entries.sort_by_key(|(a, _)| *a);
+    let has_entries = !entries.is_empty();
+    ctx.widgets
+        .saved_identities_heading
+        .set_visible(has_entries);
+    ctx.widgets.saved_identities_box.set_visible(has_entries);
+    for (canonical_url, summary) in entries {
+        let card = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        card.add_css_class("mumbo-saved-identity-card");
+
+        let icon =
+            gtk::Image::from_icon_name(if snapshot.hydrated_locked_urls.contains(canonical_url) {
+                "dialog-password-symbolic"
+            } else {
+                "security-high-symbolic"
+            });
+        icon.set_pixel_size(14);
+        icon.set_valign(gtk::Align::Center);
+        card.append(&icon);
+
+        let col = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        col.set_hexpand(true);
+        let title = gtk::Label::new(Some(summary.preferred_display_label()));
+        title.add_css_class("heading");
+        title.set_xalign(0.0);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let sub_text = match summary.preferred_handle() {
+            Some(handle) => format!("@{handle} · {canonical_url}"),
+            None => canonical_url.clone(),
+        };
+        let sub = gtk::Label::new(Some(&sub_text));
+        sub.add_css_class("caption");
+        sub.add_css_class("dim-label");
+        sub.set_xalign(0.0);
+        sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        col.append(&title);
+        col.append(&sub);
+        card.append(&col);
+
+        let sign_out_btn = gtk::Button::with_label("Sign Out");
+        sign_out_btn.add_css_class("flat");
+        sign_out_btn.add_css_class("destructive-action");
+        sign_out_btn.set_valign(gtk::Align::Center);
+        sign_out_btn.update_property(&[gtk::accessible::Property::Label(
+            "Log out and clear credentials",
+        )]);
+        let ctx_so = Rc::clone(ctx);
+        let url_so = canonical_url.clone();
+        sign_out_btn.connect_clicked(move |_| {
+            confirm_saved_sign_out_dialog(&ctx_so, url_so.clone());
+        });
+        card.append(&sign_out_btn);
+        ctx.widgets.saved_identities_box.append(&card);
+    }
+}
+
+fn present_bookmark_editor_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    if let Some(existing) = ctx
+        .bookmark_editor_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(420)
+        .resizable(false)
+        .title("Edit Server Bookmark")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.bookmark_editor_window.borrow_mut() = Some(win.downgrade());
+
+    let header = adw::HeaderBar::new();
+    header.set_show_end_title_buttons(false);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let save_btn = gtk::Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+    header.pack_start(&cancel_btn);
+    header.pack_end(&save_btn);
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    body.set_margin_top(14);
+    body.set_margin_bottom(18);
+
+    let name_entry = gtk::Entry::new();
+    name_entry.set_placeholder_text(Some("Server label"));
+    name_entry.set_text(&bookmark.name);
+    let url_entry = gtk::Entry::new();
+    url_entry.set_placeholder_text(Some("https://voice.example.com"));
+    url_entry.set_text(&bookmark.base_url);
+
+    let mode_bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    mode_bar.add_css_class("linked");
+    mode_bar.set_homogeneous(true);
+    mode_bar.update_property(&[gtk::accessible::Property::Label("Connection Mode")]);
+    let guest_btn = gtk::ToggleButton::with_label("Guest");
+    let account_btn = gtk::ToggleButton::with_label("Account");
+    account_btn.set_group(Some(&guest_btn));
+    if bookmark.auth_mode == BookmarkAuthMode::Account {
+        account_btn.set_active(true);
+    } else {
+        guest_btn.set_active(true);
+    }
+    mode_bar.append(&guest_btn);
+    mode_bar.append(&account_btn);
+
+    let guest_identity_entry = gtk::Entry::new();
+    guest_identity_entry.set_placeholder_text(Some("Guest identity"));
+    guest_identity_entry.set_text(&bookmark.identity);
+
+    let username_entry = gtk::Entry::new();
+    username_entry.set_placeholder_text(Some("Username"));
+    username_entry.set_text(bookmark.saved_username.as_deref().unwrap_or(
+        if bookmark.auth_mode == BookmarkAuthMode::Account {
+            bookmark.identity.as_str()
+        } else {
+            ""
+        },
+    ));
+
+    let has_saved_pw = bookmark.effective_username().is_some_and(|u| {
+        normalize_server_url(&bookmark.base_url)
+            .ok()
+            .is_some_and(|c| {
+                snapshot.remembered_password_urls.contains(&c)
+                    && snapshot
+                        .account_password_owners
+                        .get(&c)
+                        .is_some_and(|o| normalized_username(o) == u)
+            })
+    });
+    let password_entry = gtk::PasswordEntry::new();
+    password_entry.set_show_peek_icon(true);
+    password_entry.set_placeholder_text(Some(if has_saved_pw {
+        "Password (saved in keyring)"
+    } else {
+        "Password"
+    }));
+    password_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+
+    let display_entry = gtk::Entry::new();
+    display_entry.set_placeholder_text(Some("Display Name (Optional)"));
+    if !bookmark.display_name.starts_with("usr_") {
+        display_entry.set_text(&bookmark.display_name);
+    }
+
+    let remember_check = gtk::CheckButton::with_label("Remember account & password");
+    remember_check.set_active(bookmark.remember_password);
+    let hint = gtk::Label::new(Some(
+        "Passwords are stored only in the system keyring when enabled and are never included in bookmarks or exports.",
+    ));
+    hint.add_css_class("mumbo-auth-hint");
+    hint.set_wrap(true);
+    hint.set_xalign(0.0);
+
+    let guest_w = guest_identity_entry.downgrade();
+    let user_w = username_entry.downgrade();
+    let pw_w = password_entry.downgrade();
+    let disp_w = display_entry.downgrade();
+    let rem_w = remember_check.downgrade();
+    let sync_mode: Rc<dyn Fn(bool)> = Rc::new(move |is_acc| {
+        if let Some(w) = guest_w.upgrade() {
+            w.set_visible(!is_acc);
+        }
+        if let Some(w) = user_w.upgrade() {
+            w.set_visible(is_acc);
+        }
+        if let Some(w) = pw_w.upgrade() {
+            w.set_text("");
+            w.set_visible(is_acc);
+        }
+        if let Some(w) = disp_w.upgrade() {
+            w.set_visible(is_acc);
+        }
+        if let Some(w) = rem_w.upgrade() {
+            w.set_visible(is_acc);
+        }
+    });
+    sync_mode(bookmark.auth_mode == BookmarkAuthMode::Account);
+    let sync_g = Rc::clone(&sync_mode);
+    guest_btn.connect_toggled(move |b| {
+        if b.is_active() {
+            sync_g(false);
+        }
+    });
+    let sync_a = Rc::clone(&sync_mode);
+    account_btn.connect_toggled(move |b| {
+        if b.is_active() {
+            sync_a(true);
+        }
+    });
+
+    // Apply password deletion strictly on Save (never on toggle) so Cancel
+    // never destroys an already-remembered keyring password.
+    let remember_explicitly_unchecked = Rc::new(Cell::new(false));
+    {
+        let initial_remember = bookmark.remember_password;
+        let unchecked_flag = Rc::clone(&remember_explicitly_unchecked);
+        remember_check.connect_toggled(move |chk| {
+            if initial_remember && !chk.is_active() {
+                unchecked_flag.set(true);
+            } else if chk.is_active() {
+                unchecked_flag.set(false);
+            }
+        });
+    }
+
+    let pw_cancel = password_entry.downgrade();
+    let win_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(p) = pw_cancel.upgrade() {
+            p.set_text("");
+        }
+        if let Some(w) = win_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_save = Rc::downgrade(ctx);
+    let win_save = win.downgrade();
+    let bm_id_save = bookmark.id.clone();
+    let name_save = name_entry.downgrade();
+    let url_save = url_entry.downgrade();
+    let acc_save = account_btn.downgrade();
+    let guest_save = guest_identity_entry.downgrade();
+    let user_save = username_entry.downgrade();
+    let pw_save = password_entry.downgrade();
+    let disp_save = display_entry.downgrade();
+    let rem_save = remember_check.downgrade();
+    let rem_unchecked_save = Rc::clone(&remember_explicitly_unchecked);
+    save_btn.connect_clicked(move |_| {
+        let Some(ctx) = ctx_save.upgrade() else {
+            return;
+        };
+        let base_url = url_save
+            .upgrade()
+            .map(|e| e.text().trim().to_string())
+            .unwrap_or_default();
+        if base_url.is_empty() {
+            return;
+        }
+        let label = name_save
+            .upgrade()
+            .map(|e| e.text().trim().to_string())
+            .unwrap_or_default();
+        let name = if label.is_empty() {
+            base_url.clone()
+        } else {
+            label
+        };
+        let is_account = acc_save.upgrade().is_some_and(|b| b.is_active());
+        let pw = pw_save
+            .upgrade()
+            .map(|e| {
+                let text = e.text().to_string();
+                e.set_text("");
+                text
+            })
+            .unwrap_or_default();
+        let updated = if is_account {
+            let username = user_save
+                .upgrade()
+                .map(|e| normalized_username(&e.text()))
+                .unwrap_or_default();
+            if username.is_empty() {
+                return;
+            }
+            let disp_raw = disp_save
+                .upgrade()
+                .map(|e| e.text().trim().to_string())
+                .unwrap_or_default();
+            let display_name = if disp_raw.is_empty() || disp_raw.starts_with("usr_") {
+                username.clone()
+            } else {
+                disp_raw
+            };
+            let remember = rem_save.upgrade().is_some_and(|c| c.is_active());
+            ServerBookmark {
+                id: bm_id_save.clone(),
+                name,
+                base_url,
+                identity: username.clone(),
+                display_name,
+                auth_mode: BookmarkAuthMode::Account,
+                saved_username: Some(username),
+                remember_password: remember,
+            }
+        } else {
+            let id_raw = guest_save
+                .upgrade()
+                .map(|e| e.text().trim().to_string())
+                .unwrap_or_default();
+            let guest_id = if id_raw.is_empty() {
+                "linux-user".to_string()
+            } else {
+                id_raw
+            };
+            ServerBookmark {
+                id: bm_id_save.clone(),
+                name,
+                base_url,
+                identity: guest_id.clone(),
+                display_name: guest_id,
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
+            }
+        };
+        let mut pw_warn: Option<String> = None;
+        let explicitly_unchecked = rem_unchecked_save.get();
+        if let Ok(mut guard) = ctx.session.lock() {
+            let url_pw = updated.base_url.clone();
+            let user_pw = updated.effective_username();
+            let rem_pw = updated.remember_password;
+            guard.add_or_update_bookmark(updated);
+            if let Some(u) = user_pw {
+                if rem_pw && !pw.is_empty() {
+                    if let Err(err) = guard.save_remembered_account_password(&url_pw, &u, &pw) {
+                        pw_warn = Some(credential_save_failure_notice(&err));
+                    }
+                } else if !rem_pw && explicitly_unchecked {
+                    let _ = guard.delete_account_password_if_unreferenced(&url_pw, Some(&u), None);
+                }
+            }
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx, snap);
+            if let Some(msg) = pw_warn {
+                ctx.widgets.toast_banner.show(&msg, ToastSeverity::Warning);
+            }
+        };
+        if let Some(w) = win_save.upgrade() {
+            w.close();
+        }
+    });
+
+    let pw_close = password_entry.downgrade();
+    let ctx_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(p) = pw_close.upgrade() {
+            p.set_text("");
+        }
+        if let Some(ctx) = ctx_close.upgrade() {
+            ctx.bookmark_editor_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    body.append(&name_entry);
+    body.append(&url_entry);
+    body.append(&mode_bar);
+    body.append(&guest_identity_entry);
+    body.append(&username_entry);
+    body.append(&password_entry);
+    body.append(&display_entry);
+    body.append(&remember_check);
+    body.append(&hint);
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&body));
+    win.set_content(Some(&toolbar));
+    win.present();
+}
+
+fn present_account_password_prompt_dialog(ctx: &Rc<UiContext>, bookmark: ServerBookmark) {
+    if let Some(existing) = ctx
+        .account_pw_prompt_window
+        .borrow()
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    {
+        existing.present();
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let win = adw::Window::builder()
+        .transient_for(&ctx.widgets.window)
+        .modal(true)
+        .default_width(380)
+        .resizable(false)
+        .title("Sign In")
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+    *ctx.account_pw_prompt_window.borrow_mut() = Some(win.downgrade());
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    body.set_margin_top(20);
+    body.set_margin_bottom(20);
+
+    let title = gtk::Label::new(Some("Enter your password to sign in to this account."));
+    title.add_css_class("title-4");
+    title.set_wrap(true);
+    title.set_xalign(0.0);
+
+    let user_lbl = gtk::Label::new(Some(&bookmark.display_subtitle_identity()));
+    user_lbl.add_css_class("dim-label");
+    user_lbl.set_xalign(0.0);
+
+    let pw_entry = gtk::PasswordEntry::new();
+    pw_entry.set_show_peek_icon(true);
+    pw_entry.set_placeholder_text(Some("Password"));
+    pw_entry.update_property(&[gtk::accessible::Property::Label("Password")]);
+
+    let rem_check = gtk::CheckButton::with_label("Remember account & password");
+    rem_check.set_active(bookmark.remember_password);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let cancel_btn = gtk::Button::with_label("Cancel");
+    let connect_btn = gtk::Button::with_label("Sign In & Connect");
+    connect_btn.add_css_class("suggested-action");
+
+    let pw_cancel = pw_entry.downgrade();
+    let win_cancel = win.downgrade();
+    cancel_btn.connect_clicked(move |_| {
+        if let Some(p) = pw_cancel.upgrade() {
+            p.set_text("");
+        }
+        if let Some(w) = win_cancel.upgrade() {
+            w.close();
+        }
+    });
+
+    let ctx_go = Rc::downgrade(ctx);
+    let win_go = win.downgrade();
+    let pw_go = pw_entry.downgrade();
+    let rem_go = rem_check.downgrade();
+    let bm_go = bookmark.clone();
+    let submit: Rc<dyn Fn()> = Rc::new(move || {
+        let Some(ctx) = ctx_go.upgrade() else {
+            return;
+        };
+        let pw = pw_go
+            .upgrade()
+            .map(|e| {
+                let text = e.text().to_string();
+                e.set_text("");
+                text
+            })
+            .unwrap_or_default();
+        if pw.is_empty() {
+            return;
+        }
+        let rem = rem_go.upgrade().is_some_and(|c| c.is_active());
+        if let Some(w) = win_go.upgrade() {
+            w.close();
+        }
+        initiate_connect_with_auth(&ctx, bm_go.clone(), Some(pw), Some(rem));
+    });
+    let submit_btn_cb = Rc::clone(&submit);
+    connect_btn.connect_clicked(move |_| submit_btn_cb());
+    let submit_key_cb = Rc::clone(&submit);
+    pw_entry.connect_activate(move |_| submit_key_cb());
+
+    let pw_close = pw_entry.downgrade();
+    let ctx_close = Rc::downgrade(ctx);
+    win.connect_close_request(move |_| {
+        if let Some(p) = pw_close.upgrade() {
+            p.set_text("");
+        }
+        if let Some(ctx) = ctx_close.upgrade() {
+            ctx.account_pw_prompt_window.borrow_mut().take();
+        }
+        glib::Propagation::Proceed
+    });
+
+    actions.append(&cancel_btn);
+    actions.append(&connect_btn);
+    body.append(&title);
+    body.append(&user_lbl);
+    body.append(&pw_entry);
+    body.append(&rem_check);
+    body.append(&actions);
+    win.set_content(Some(&body));
+    win.present();
 }
 
 fn build_bookmark_row(
     ctx: &Rc<UiContext>,
     bookmark: &ServerBookmark,
-    ping_ms: Option<u64>,
+    probe: Option<&ServerProbeSnapshot>,
+    fallback_ping_ms: Option<u64>,
     removable: bool,
-) -> gtk::Box {
+    now_ms: u64,
+) -> (gtk::Box, ServerStatusClusterHandles) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.add_css_class("mumbo-fav-row");
 
@@ -7666,7 +11454,8 @@ fn build_bookmark_row(
     title.set_xalign(0.0);
     let sub = gtk::Label::new(Some(&format!(
         "{} · {}",
-        bookmark.base_url, bookmark.identity
+        bookmark.base_url,
+        bookmark.display_subtitle_identity()
     )));
     sub.add_css_class("mumbo-fav-sub");
     sub.set_xalign(0.0);
@@ -7675,12 +11464,11 @@ fn build_bookmark_row(
     text_col.append(&sub);
     row.append(&text_col);
 
-    if let Some(ms) = ping_ms {
-        let ping_lbl = gtk::Label::new(Some(&format!("{ms} ms")));
-        ping_lbl.add_css_class(ping_quality_class(ms));
-        ping_lbl.set_valign(gtk::Align::Center);
-        row.append(&ping_lbl);
-    }
+    let status_cluster = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    status_cluster.set_valign(gtk::Align::Center);
+    let status_handles = ServerStatusClusterHandles::new(&status_cluster);
+    status_handles.update(probe, fallback_ping_ms, "Offline", now_ms);
+    row.append(&status_cluster);
 
     let join_btn = gtk::Button::from_icon_name("go-next-symbolic");
     join_btn.add_css_class("flat");
@@ -7693,6 +11481,16 @@ fn build_bookmark_row(
     row.append(&join_btn);
 
     if removable {
+        let edit_btn = gtk::Button::from_icon_name("document-edit-symbolic");
+        edit_btn.add_css_class("flat");
+        edit_btn.set_tooltip_text(Some("Edit bookmark"));
+        let ctx_e = Rc::clone(ctx);
+        let bm_e = bookmark.clone();
+        edit_btn.connect_clicked(move |_| {
+            present_bookmark_editor_dialog(&ctx_e, bm_e.clone());
+        });
+        row.append(&edit_btn);
+
         let del_btn = gtk::Button::from_icon_name("edit-delete-symbolic");
         del_btn.add_css_class("flat");
         del_btn.set_tooltip_text(Some("Remove favourite"));
@@ -7709,46 +11507,410 @@ fn build_bookmark_row(
         row.append(&del_btn);
     }
 
-    row
+    (row, status_handles)
+}
+
+fn set_css_class_if_changed<W: WidgetExt>(widget: &W, class: &str, want: bool) {
+    if widget.has_css_class(class) != want {
+        if want {
+            widget.add_css_class(class);
+        } else {
+            widget.remove_css_class(class);
+        }
+    }
+}
+
+fn set_visible_if_changed<W: WidgetExt>(widget: &W, want: bool) {
+    if widget.is_visible() != want {
+        widget.set_visible(want);
+    }
+}
+
+fn cancel_switch_progress_timer(ctx: &Rc<UiContext>) {
+    ctx.switch_ticker_generation.set(None);
+    if let Some(src_id) = ctx.switch_progress_timer.borrow_mut().take() {
+        src_id.remove();
+    }
+}
+
+/// Patches only the target channel row's switching indicator accessibility value
+/// without rebuilding the channel tree or touching sibling badges/labels.
+fn patch_channel_tree_switch_pct_leaf(
+    ctx: &Rc<UiContext>,
+    target_channel_id: Option<&str>,
+    pct: u32,
+) {
+    let Some(ch_id) = target_channel_id else {
+        return;
+    };
+    let mut cache_opt = ctx.channel_tree_cache.borrow_mut();
+    let Some(cache) = cache_opt.as_mut() else {
+        return;
+    };
+    let mut changed = false;
+    for (ch_s, ch_l, _) in &mut cache.key.channels {
+        if ch_s.channel_id == ch_id {
+            if ch_s.is_switching && ch_l.switch_progress_pct != pct {
+                ch_l.switch_progress_pct = pct;
+                changed = true;
+            }
+            break;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Some(handles) = cache.channels.get(ch_id) {
+        if let Some(ref sw) = handles.switch_indicator {
+            sw.update_property(&[
+                gtk::accessible::Property::Label("Switching channel"),
+                gtk::accessible::Property::Description(&format!("{pct} percent")),
+            ]);
+        }
+    }
+}
+
+/// Steps the switch progress bar on coarse `SWITCH_PROGRESS_STEP_MS` milestones
+/// (zero display-rate `add_tick_callback` polling or ATK storms).
+///
+/// When Reduce Motion is active (`!animations_enabled()`), snaps directly to
+/// the current phase milestone without installing a repeating timer.
+fn start_switch_progress_ticker(ctx: &Rc<UiContext>, generation: u64, initial: f32) {
+    let already_same_gen = ctx.switch_ticker_generation.get() == Some(generation);
+    let anim_on = animations_enabled();
+    if already_same_gen {
+        if !anim_on {
+            if let Some(src_id) = ctx.switch_progress_timer.borrow_mut().take() {
+                src_id.remove();
+            }
+            return;
+        }
+        if ctx.switch_progress_timer.borrow().is_some() {
+            return;
+        }
+    }
+    cancel_switch_progress_timer(ctx);
+    ctx.switch_ticker_generation.set(Some(generation));
+
+    let current = ctx.switch_stage.stage(generation);
+    let init_fraction = f64::from(initial.max(current.progress(0)).clamp(0.0, 1.0));
+    let init_pct = u32::from(quantized_switch_progress_pct(init_fraction as f32));
+    let init_phase = if current == SwitchStage::ConnectingMedia {
+        "Connecting…"
+    } else {
+        "Preparing…"
+    };
+    show_switch_progress_leaf(ctx, Some(generation), init_phase, init_fraction, init_pct);
+    if !anim_on {
+        return;
+    }
+
+    let stage = Cell::new(current);
+    let stage_since = Cell::new(Instant::now());
+    let plateau_ms =
+        SWITCH_PROGRESS_STEP_MS.saturating_mul(SWITCH_PROGRESS_CONNECT_STEPS.len() as u64);
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id =
+        glib::timeout_add_local(Duration::from_millis(SWITCH_PROGRESS_STEP_MS), move || {
+            let Some(ctx_tick) = ctx_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            if ctx_tick.switch_ticker_generation.get() != Some(generation) || !animations_enabled()
+            {
+                let _ = ctx_tick.switch_progress_timer.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            let now_stage = ctx_tick.switch_stage.stage(generation);
+            if stage.replace(now_stage) != now_stage {
+                stage_since.set(Instant::now());
+            }
+            let elapsed_ms = stage_since.get().elapsed().as_millis() as u64;
+            let target = now_stage.progress(elapsed_ms);
+            let target_pct = u32::from(quantized_switch_progress_pct(target));
+            let (phase_snap, target_channel_id) = {
+                let snap = ctx_tick.latest_snapshot.borrow();
+                (
+                    snap.switch_status.phase,
+                    snap.switch_status.target_channel_id.clone(),
+                )
+            };
+            let phase_text = if phase_snap == ChannelSwitchPhase::Finalizing {
+                "Finalizing…"
+            } else if now_stage == SwitchStage::ConnectingMedia {
+                "Connecting…"
+            } else {
+                "Preparing…"
+            };
+            if show_switch_progress_leaf(
+                &ctx_tick,
+                Some(generation),
+                phase_text,
+                f64::from(target),
+                target_pct,
+            ) {
+                patch_channel_tree_switch_pct_leaf(
+                    &ctx_tick,
+                    target_channel_id.as_deref(),
+                    target_pct,
+                );
+            }
+            if now_stage == SwitchStage::ConnectingMedia && elapsed_ms >= plateau_ms {
+                let _ = ctx_tick.switch_progress_timer.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    *ctx.switch_progress_timer.borrow_mut() = Some(src_id);
+}
+
+/// Applies leaf-only progress/phase updates to the switch bar and status pill,
+/// skipping every GTK/ATK write whose value has not changed. Returns `true`
+/// when the integer percent milestone changed.
+fn show_switch_progress_leaf(
+    ctx: &Rc<UiContext>,
+    generation: Option<u64>,
+    phase_text: &str,
+    fraction: f64,
+    pct: u32,
+) -> bool {
+    let clamped_fraction = fraction.clamp(0.0, 1.0);
+    let clamped_pct = pct.min(100);
+    let (write_progress, write_phase, write_a11y) = {
+        let mut cache = ctx.switch_leaf_cache.borrow_mut();
+        if generation.is_some() && cache.generation != generation {
+            cache.generation = generation;
+            cache.pct = None;
+            cache.fraction = 0.0;
+            cache.phase_text = None;
+            cache.pill_a11y = None;
+        }
+        // Never move backwards within the same active switch generation.
+        let prev_pct = cache.pct;
+        let effective_pct = prev_pct.map_or(clamped_pct, |p| p.max(clamped_pct));
+        let effective_fraction = clamped_fraction.max(cache.fraction);
+        let pct_changed = prev_pct != Some(effective_pct);
+        if pct_changed {
+            cache.pct = Some(effective_pct);
+            cache.fraction = effective_fraction;
+        }
+        let phase_changed = cache.phase_text.as_deref() != Some(phase_text);
+        if phase_changed {
+            cache.phase_text = Some(phase_text.to_string());
+        }
+        let next_a11y = cache
+            .label_text
+            .as_deref()
+            .map(|name| format!("{phase_text} to {name} ({effective_pct}%)"));
+        let a11y_to_write = match next_a11y {
+            Some(a11y) if cache.pill_a11y.as_deref() != Some(a11y.as_str()) => {
+                cache.pill_a11y = Some(a11y.clone());
+                Some(a11y)
+            }
+            _ => None,
+        };
+        (
+            pct_changed.then_some((effective_fraction, effective_pct)),
+            phase_changed.then_some(phase_text),
+            a11y_to_write,
+        )
+    };
+
+    let w = &ctx.widgets;
+    if let Some((next_fraction, next_pct)) = write_progress {
+        w.switch_progress_bar.set_fraction(next_fraction);
+        w.switch_progress_bar.update_property(&[
+            gtk::accessible::Property::Label("Channel switch progress"),
+            gtk::accessible::Property::Description(&format!("{next_pct} percent")),
+        ]);
+        w.switch_status_pct_label.set_text(&format!("{next_pct}%"));
+    }
+    if let Some(next_phase) = write_phase {
+        w.switch_status_phase_label.set_text(next_phase);
+    }
+    if let Some(a11y) = write_a11y {
+        w.switch_status_pill
+            .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+    }
+    write_progress.is_some()
+}
+
+/// Leaf-only handler for [`VoicePollDelta::SwitchProgressOnly`].
+/// Never calls `schedule_coalesced_snapshot`, `apply_snapshot`,
+/// `rebuild_channel_tree`, `rebuild_dm_inbox_section`, or `sync_mixer_widgets`.
+fn sync_switch_progress_leaf(ctx: &Rc<UiContext>, status: &crate::voice::ChannelSwitchStatus) {
+    let phase_text = match status.phase {
+        ChannelSwitchPhase::RequestingToken => "Preparing…",
+        ChannelSwitchPhase::ConnectingMedia => "Connecting…",
+        ChannelSwitchPhase::Finalizing => "Finalizing…",
+        _ => return,
+    };
+    ctx.latest_snapshot.borrow_mut().switch_status = status.clone();
+    let pct = u32::from(quantized_switch_progress_pct(status.progress));
+    let fraction = f64::from(status.progress.clamp(0.0, 1.0));
+    if show_switch_progress_leaf(
+        ctx,
+        Some(status.switch_generation),
+        phase_text,
+        fraction,
+        pct,
+    ) {
+        let target_id = status.target_channel_id.clone();
+        patch_channel_tree_switch_pct_leaf(ctx, target_id.as_deref(), pct);
+    }
 }
 
 fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on: bool) {
     let status = &snapshot.switch_status;
     let w = &ctx.widgets;
+    if !snapshot.is_connected
+        || !matches!(
+            status.phase,
+            ChannelSwitchPhase::RequestingToken
+                | ChannelSwitchPhase::ConnectingMedia
+                | ChannelSwitchPhase::Finalizing
+        )
+    {
+        cancel_switch_progress_timer(ctx);
+    }
     if !snapshot.is_connected {
-        w.switch_progress_bar.set_visible(false);
-        w.switch_status_pill.set_visible(false);
-        if let Some(bar) = w.switch_status_pill.parent() {
-            bar.set_visible(false);
+        let (stop_spinner, hide_bar, hide_progress, hide_pill) = {
+            let mut cache = ctx.switch_leaf_cache.borrow_mut();
+            let stop_sp = cache.spinner_running != Some(false);
+            let hide_b = cache.bar_visible != Some(false);
+            let hide_pr = cache.progress_visible != Some(false);
+            let hide_pi = cache.pill_visible != Some(false);
+            *cache = SwitchProgressLeafCache {
+                bar_visible: Some(false),
+                progress_visible: Some(false),
+                pill_visible: Some(false),
+                spinner_running: Some(false),
+                ..SwitchProgressLeafCache::default()
+            };
+            (stop_sp, hide_b, hide_pr, hide_pi)
+        };
+        if hide_progress {
+            set_visible_if_changed(&w.switch_progress_bar, false);
         }
-        w.switch_status_spinner.stop();
+        if hide_pill {
+            set_visible_if_changed(&w.switch_status_pill, false);
+        }
+        if hide_bar {
+            if let Some(bar) = w.switch_status_pill.parent() {
+                set_visible_if_changed(&bar, false);
+            }
+        }
+        if stop_spinner {
+            w.switch_status_spinner.stop();
+        }
         return;
     }
-    if let Some(bar) = w.switch_status_pill.parent() {
-        bar.set_visible(!matches!(
-            status.phase,
-            ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready
-        ));
+
+    let want_bar_visible = !matches!(
+        status.phase,
+        ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready
+    );
+    let update_bar = {
+        let mut cache = ctx.switch_leaf_cache.borrow_mut();
+        if cache.bar_visible != Some(want_bar_visible) {
+            cache.bar_visible = Some(want_bar_visible);
+            true
+        } else {
+            false
+        }
+    };
+    if update_bar {
+        if let Some(bar) = w.switch_status_pill.parent() {
+            set_visible_if_changed(&bar, want_bar_visible);
+        }
     }
 
-    let pct = (status.progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let pct = u32::from(quantized_switch_progress_pct(status.progress));
     let target_name = snapshot.switch_target_display_name().unwrap_or("Channel");
 
     match status.phase {
         ChannelSwitchPhase::Idle | ChannelSwitchPhase::Ready => {
-            w.switch_progress_bar
-                .remove_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar.set_fraction(0.0);
-            w.switch_progress_bar.set_visible(false);
-            w.switch_status_pill
-                .remove_css_class("mumbo-switch-pill-failed");
-            w.switch_status_spinner.stop();
-            w.switch_status_spinner.set_visible(false);
-            w.switch_status_dot.set_visible(false);
-            w.switch_status_icon.set_visible(false);
-            w.switch_retry_button.set_visible(false);
-            w.switch_dismiss_button.set_visible(false);
-            w.switch_status_pill.set_visible(false);
+            let (
+                write_progress_css,
+                write_fraction,
+                write_progress_vis,
+                write_pill_css,
+                stop_spinner,
+                write_spinner_vis,
+                write_dot_vis,
+                write_icon_vis,
+                write_retry_vis,
+                write_dismiss_vis,
+                write_pill_vis,
+            ) = {
+                let mut cache = ctx.switch_leaf_cache.borrow_mut();
+                let res = (
+                    cache.progress_failed_css != Some(false),
+                    cache.pct != Some(0) || cache.fraction != 0.0,
+                    cache.progress_visible != Some(false),
+                    cache.pill_failed_css != Some(false),
+                    cache.spinner_running != Some(false),
+                    cache.spinner_visible != Some(false),
+                    cache.dot_visible != Some(false),
+                    cache.icon_visible != Some(false),
+                    cache.retry_visible != Some(false),
+                    cache.dismiss_visible != Some(false),
+                    cache.pill_visible != Some(false),
+                );
+                *cache = SwitchProgressLeafCache {
+                    bar_visible: Some(false),
+                    progress_visible: Some(false),
+                    progress_failed_css: Some(false),
+                    pill_visible: Some(false),
+                    pill_failed_css: Some(false),
+                    spinner_visible: Some(false),
+                    spinner_running: Some(false),
+                    dot_visible: Some(false),
+                    icon_visible: Some(false),
+                    retry_visible: Some(false),
+                    dismiss_visible: Some(false),
+                    pct: Some(0),
+                    fraction: 0.0,
+                    ..SwitchProgressLeafCache::default()
+                };
+                res
+            };
+            if write_progress_css {
+                set_css_class_if_changed(
+                    &w.switch_progress_bar,
+                    "mumbo-switch-progress-failed",
+                    false,
+                );
+            }
+            if write_fraction {
+                w.switch_progress_bar.set_fraction(0.0);
+            }
+            if write_progress_vis {
+                set_visible_if_changed(&w.switch_progress_bar, false);
+            }
+            if write_pill_css {
+                set_css_class_if_changed(&w.switch_status_pill, "mumbo-switch-pill-failed", false);
+            }
+            if stop_spinner {
+                w.switch_status_spinner.stop();
+            }
+            if write_spinner_vis {
+                set_visible_if_changed(&w.switch_status_spinner, false);
+            }
+            if write_dot_vis {
+                set_visible_if_changed(&w.switch_status_dot, false);
+            }
+            if write_icon_vis {
+                set_visible_if_changed(&w.switch_status_icon, false);
+            }
+            if write_retry_vis {
+                set_visible_if_changed(&w.switch_retry_button, false);
+            }
+            if write_dismiss_vis {
+                set_visible_if_changed(&w.switch_dismiss_button, false);
+            }
+            if write_pill_vis {
+                set_visible_if_changed(&w.switch_status_pill, false);
+            }
         }
         ChannelSwitchPhase::RequestingToken
         | ChannelSwitchPhase::ConnectingMedia
@@ -7759,46 +11921,135 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
                 ChannelSwitchPhase::Finalizing => "Finalizing…",
                 _ => "Switching…",
             };
-            w.switch_progress_bar
-                .remove_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar
-                .set_fraction(f64::from(status.progress.clamp(0.0, 1.0)));
-            w.switch_progress_bar.set_visible(true);
-            w.switch_progress_bar.update_property(&[
-                gtk::accessible::Property::Label("Channel switch progress"),
-                gtk::accessible::Property::Description(&format!("{pct} percent")),
-            ]);
+            let (
+                write_progress_css,
+                write_progress_vis,
+                write_pill_css,
+                write_icon_vis,
+                write_retry_vis,
+                write_dismiss_vis,
+                write_dot_vis,
+                write_spinner_vis,
+                write_spinner_run,
+                write_label_css,
+                write_label_text,
+                write_phase_vis,
+                write_pct_vis,
+                write_pill_vis,
+            ) = {
+                let mut cache = ctx.switch_leaf_cache.borrow_mut();
+                if cache.generation != Some(status.switch_generation) {
+                    cache.generation = Some(status.switch_generation);
+                    cache.pct = None;
+                    cache.fraction = 0.0;
+                    cache.phase_text = None;
+                    cache.pill_a11y = None;
+                }
+                let res = (
+                    cache.progress_failed_css != Some(false),
+                    cache.progress_visible != Some(true),
+                    cache.pill_failed_css != Some(false),
+                    cache.icon_visible != Some(false),
+                    cache.retry_visible != Some(false),
+                    cache.dismiss_visible != Some(false),
+                    cache.dot_visible != Some(!anim_on),
+                    cache.spinner_visible != Some(anim_on),
+                    cache.spinner_running != Some(anim_on),
+                    cache.label_is_error_css != Some(false),
+                    cache.label_text.as_deref() != Some(target_name),
+                    cache.phase_visible != Some(true),
+                    cache.pct_visible != Some(true),
+                    cache.pill_visible != Some(true),
+                );
+                cache.progress_failed_css = Some(false);
+                cache.progress_visible = Some(true);
+                cache.pill_failed_css = Some(false);
+                cache.icon_visible = Some(false);
+                cache.retry_visible = Some(false);
+                cache.dismiss_visible = Some(false);
+                cache.dot_visible = Some(!anim_on);
+                cache.spinner_visible = Some(anim_on);
+                cache.spinner_running = Some(anim_on);
+                cache.label_is_error_css = Some(false);
+                if res.10 {
+                    cache.label_text = Some(target_name.to_string());
+                }
+                cache.phase_visible = Some(true);
+                cache.pct_visible = Some(true);
+                cache.pill_visible = Some(true);
+                res
+            };
 
-            w.switch_status_pill
-                .remove_css_class("mumbo-switch-pill-failed");
-            w.switch_status_icon.set_visible(false);
-            w.switch_retry_button.set_visible(false);
-            w.switch_dismiss_button.set_visible(false);
+            if write_progress_css {
+                set_css_class_if_changed(
+                    &w.switch_progress_bar,
+                    "mumbo-switch-progress-failed",
+                    false,
+                );
+            }
+            if write_progress_vis {
+                set_visible_if_changed(&w.switch_progress_bar, true);
+            }
+            start_switch_progress_ticker(ctx, status.switch_generation, status.progress);
 
-            if anim_on {
-                w.switch_status_dot.set_visible(false);
-                w.switch_status_spinner.set_visible(true);
-                w.switch_status_spinner.start();
-            } else {
-                w.switch_status_spinner.stop();
-                w.switch_status_spinner.set_visible(false);
-                w.switch_status_dot.set_visible(true);
+            if write_pill_css {
+                set_css_class_if_changed(&w.switch_status_pill, "mumbo-switch-pill-failed", false);
+            }
+            if write_icon_vis {
+                set_visible_if_changed(&w.switch_status_icon, false);
+            }
+            if write_retry_vis {
+                set_visible_if_changed(&w.switch_retry_button, false);
+            }
+            if write_dismiss_vis {
+                set_visible_if_changed(&w.switch_dismiss_button, false);
             }
 
-            w.switch_status_label
-                .remove_css_class("mumbo-switch-pill-error");
-            w.switch_status_label
-                .add_css_class("mumbo-switch-pill-name");
-            w.switch_status_label.set_text(target_name);
-            w.switch_status_phase_label.set_text(phase_text);
-            w.switch_status_phase_label.set_visible(true);
-            w.switch_status_pct_label.set_text(&format!("{pct}%"));
-            w.switch_status_pct_label.set_visible(true);
+            if anim_on {
+                if write_dot_vis {
+                    set_visible_if_changed(&w.switch_status_dot, false);
+                }
+                if write_spinner_vis {
+                    set_visible_if_changed(&w.switch_status_spinner, true);
+                }
+                if write_spinner_run {
+                    w.switch_status_spinner.start();
+                }
+            } else {
+                if write_spinner_run {
+                    w.switch_status_spinner.stop();
+                }
+                if write_spinner_vis {
+                    set_visible_if_changed(&w.switch_status_spinner, false);
+                }
+                if write_dot_vis {
+                    set_visible_if_changed(&w.switch_status_dot, true);
+                }
+            }
 
-            let a11y = format!("{phase_text} to {target_name} ({pct}%)");
-            w.switch_status_pill
-                .update_property(&[gtk::accessible::Property::Label(&a11y)]);
-            w.switch_status_pill.set_visible(true);
+            if write_label_css {
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-error", false);
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-name", true);
+            }
+            if write_label_text {
+                w.switch_status_label.set_text(target_name);
+            }
+            if write_phase_vis {
+                set_visible_if_changed(&w.switch_status_phase_label, true);
+            }
+            if write_pct_vis {
+                set_visible_if_changed(&w.switch_status_pct_label, true);
+            }
+            show_switch_progress_leaf(
+                ctx,
+                Some(status.switch_generation),
+                phase_text,
+                f64::from(status.progress.clamp(0.0, 1.0)),
+                pct,
+            );
+            if write_pill_vis {
+                set_visible_if_changed(&w.switch_status_pill, true);
+            }
         }
         ChannelSwitchPhase::Failed => {
             let reason = status
@@ -7806,34 +12057,123 @@ fn sync_switch_transition_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapsho
                 .as_deref()
                 .map(sanitize_switch_error)
                 .unwrap_or_else(|| "Channel switch failed. Please retry.".to_string());
-            w.switch_progress_bar
-                .add_css_class("mumbo-switch-progress-failed");
-            w.switch_progress_bar
-                .set_fraction(f64::from(status.progress.clamp(0.15, 1.0)));
-            w.switch_progress_bar.set_visible(true);
-
-            w.switch_status_pill
-                .add_css_class("mumbo-switch-pill-failed");
-            w.switch_status_spinner.stop();
-            w.switch_status_spinner.set_visible(false);
-            w.switch_status_dot.set_visible(false);
-            w.switch_status_icon.set_visible(true);
-
-            w.switch_status_label
-                .remove_css_class("mumbo-switch-pill-name");
-            w.switch_status_label
-                .add_css_class("mumbo-switch-pill-error");
-            w.switch_status_label.set_text(&reason);
-            w.switch_status_phase_label.set_visible(false);
-            w.switch_status_pct_label.set_visible(false);
-            w.switch_retry_button
-                .set_visible(status.target_channel_id.is_some());
-            w.switch_dismiss_button.set_visible(true);
-
+            let fail_fraction = f64::from(status.progress.clamp(0.15, 1.0));
+            let fail_pct = u32::from(quantized_switch_progress_pct(fail_fraction as f32));
+            let want_retry = status.target_channel_id.is_some();
             let a11y = format!("Channel switch to {target_name} failed: {reason}");
-            w.switch_status_pill
-                .update_property(&[gtk::accessible::Property::Label(&a11y)]);
-            w.switch_status_pill.set_visible(true);
+
+            let (
+                write_progress_css,
+                write_fraction,
+                write_progress_vis,
+                write_pill_css,
+                stop_spinner,
+                write_spinner_vis,
+                write_dot_vis,
+                write_icon_vis,
+                write_label_css,
+                write_label_text,
+                write_phase_vis,
+                write_pct_vis,
+                write_retry_vis,
+                write_dismiss_vis,
+                write_a11y,
+                write_pill_vis,
+            ) = {
+                let mut cache = ctx.switch_leaf_cache.borrow_mut();
+                let res = (
+                    cache.progress_failed_css != Some(true),
+                    cache.pct != Some(fail_pct) || (cache.fraction - fail_fraction).abs() > 0.005,
+                    cache.progress_visible != Some(true),
+                    cache.pill_failed_css != Some(true),
+                    cache.spinner_running != Some(false),
+                    cache.spinner_visible != Some(false),
+                    cache.dot_visible != Some(false),
+                    cache.icon_visible != Some(true),
+                    cache.label_is_error_css != Some(true),
+                    cache.label_text.as_deref() != Some(reason.as_str()),
+                    cache.phase_visible != Some(false),
+                    cache.pct_visible != Some(false),
+                    cache.retry_visible != Some(want_retry),
+                    cache.dismiss_visible != Some(true),
+                    cache.pill_a11y.as_deref() != Some(a11y.as_str()),
+                    cache.pill_visible != Some(true),
+                );
+                cache.generation = Some(status.switch_generation);
+                cache.progress_failed_css = Some(true);
+                cache.pct = Some(fail_pct);
+                cache.fraction = fail_fraction;
+                cache.progress_visible = Some(true);
+                cache.pill_failed_css = Some(true);
+                cache.spinner_running = Some(false);
+                cache.spinner_visible = Some(false);
+                cache.dot_visible = Some(false);
+                cache.icon_visible = Some(true);
+                cache.label_is_error_css = Some(true);
+                cache.label_text = Some(reason.clone());
+                cache.phase_visible = Some(false);
+                cache.pct_visible = Some(false);
+                cache.retry_visible = Some(want_retry);
+                cache.dismiss_visible = Some(true);
+                cache.pill_a11y = Some(a11y.clone());
+                cache.pill_visible = Some(true);
+                res
+            };
+
+            if write_progress_css {
+                set_css_class_if_changed(
+                    &w.switch_progress_bar,
+                    "mumbo-switch-progress-failed",
+                    true,
+                );
+            }
+            if write_fraction {
+                w.switch_progress_bar.set_fraction(fail_fraction);
+            }
+            if write_progress_vis {
+                set_visible_if_changed(&w.switch_progress_bar, true);
+            }
+            if write_pill_css {
+                set_css_class_if_changed(&w.switch_status_pill, "mumbo-switch-pill-failed", true);
+            }
+            if stop_spinner {
+                w.switch_status_spinner.stop();
+            }
+            if write_spinner_vis {
+                set_visible_if_changed(&w.switch_status_spinner, false);
+            }
+            if write_dot_vis {
+                set_visible_if_changed(&w.switch_status_dot, false);
+            }
+            if write_icon_vis {
+                set_visible_if_changed(&w.switch_status_icon, true);
+            }
+            if write_label_css {
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-name", false);
+                set_css_class_if_changed(&w.switch_status_label, "mumbo-switch-pill-error", true);
+            }
+            if write_label_text {
+                w.switch_status_label.set_text(&reason);
+            }
+            if write_phase_vis {
+                set_visible_if_changed(&w.switch_status_phase_label, false);
+            }
+            if write_pct_vis {
+                set_visible_if_changed(&w.switch_status_pct_label, false);
+            }
+            if write_retry_vis {
+                set_visible_if_changed(&w.switch_retry_button, want_retry);
+            }
+            if write_dismiss_vis {
+                set_visible_if_changed(&w.switch_dismiss_button, true);
+            }
+            if write_a11y {
+                w.switch_status_pill
+                    .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+            }
+            if write_pill_vis {
+                set_visible_if_changed(&w.switch_status_pill, true);
+            }
         }
     }
 }
@@ -7978,70 +12318,76 @@ fn build_channel_tree_snapshot_key(
 
 fn apply_channel_leaf_handles(
     handles: &ChannelRowHandles,
+    prev: Option<&ChannelRowLeafKey>,
     leaf: &ChannelRowLeafKey,
     locale: ReaderLocale,
 ) {
-    if let Some(ref sw) = handles.switch_indicator {
-        sw.update_property(&[
-            gtk::accessible::Property::Label("Switching channel"),
-            gtk::accessible::Property::Description(&format!(
-                "{} percent",
-                leaf.switch_progress_pct
-            )),
-        ]);
+    if prev.is_none_or(|p| p.switch_progress_pct != leaf.switch_progress_pct) {
+        if let Some(ref sw) = handles.switch_indicator {
+            sw.update_property(&[
+                gtk::accessible::Property::Label("Switching channel"),
+                gtk::accessible::Property::Description(&format!(
+                    "{} percent",
+                    leaf.switch_progress_pct
+                )),
+            ]);
+        }
     }
-    if leaf.live_count > 0 {
-        let live_text = if leaf.live_count > 1 {
-            format!("LIVE {}", leaf.live_count)
-        } else {
-            "LIVE".to_string()
-        };
-        handles.live_lbl.set_text(&live_text);
-        handles
-            .live_pill
-            .update_property(&[gtk::accessible::Property::Label(&if leaf.live_count > 1 {
-                format!("{} live streams active", leaf.live_count)
+    if prev.is_none_or(|p| p.live_count != leaf.live_count) {
+        if leaf.live_count > 0 {
+            let live_text = if leaf.live_count > 1 {
+                format!("LIVE {}", leaf.live_count)
             } else {
-                "1 live stream active".to_string()
-            })]);
-        handles.live_pill.set_visible(true);
-    } else {
-        handles.live_pill.set_visible(false);
+                "LIVE".to_string()
+            };
+            handles.live_lbl.set_text(&live_text);
+            handles
+                .live_pill
+                .update_property(&[gtk::accessible::Property::Label(&if leaf.live_count > 1 {
+                    format!("{} live streams active", leaf.live_count)
+                } else {
+                    "1 live stream active".to_string()
+                })]);
+            set_visible_if_changed(&handles.live_pill, true);
+        } else {
+            set_visible_if_changed(&handles.live_pill, false);
+        }
     }
-    if leaf.mention_count > 0 {
-        handles
-            .mention_lbl
-            .update_property(
-                &[gtk::accessible::Property::Label(&mention_badge_a11y_label(
-                    leaf.mention_count,
-                    locale,
-                ))],
-            );
-        handles.mention_lbl.set_visible(true);
-    } else {
-        handles.mention_lbl.set_visible(false);
+    if prev.is_none_or(|p| p.mention_count != leaf.mention_count) {
+        if leaf.mention_count > 0 {
+            handles
+                .mention_lbl
+                .update_property(
+                    &[gtk::accessible::Property::Label(&mention_badge_a11y_label(
+                        leaf.mention_count,
+                        locale,
+                    ))],
+                );
+            set_visible_if_changed(&handles.mention_lbl, true);
+        } else {
+            set_visible_if_changed(&handles.mention_lbl, false);
+        }
     }
-    if let Some(badge_text) = format_unread_badge(leaf.unread_count) {
-        handles.unread_lbl.set_text(&badge_text);
-        handles
-            .unread_lbl
-            .update_property(&[gtk::accessible::Property::Label(&format!(
-                "{} unread messages",
-                leaf.unread_count
-            ))]);
-        handles.unread_lbl.set_visible(true);
-    } else {
-        handles.unread_lbl.set_visible(false);
+    if prev.is_none_or(|p| p.unread_count != leaf.unread_count) {
+        if let Some(badge_text) = format_unread_badge(leaf.unread_count) {
+            handles.unread_lbl.set_text(&badge_text);
+            handles
+                .unread_lbl
+                .update_property(&[gtk::accessible::Property::Label(&format!(
+                    "{} unread messages",
+                    leaf.unread_count
+                ))]);
+            set_visible_if_changed(&handles.unread_lbl, true);
+        } else {
+            set_visible_if_changed(&handles.unread_lbl, false);
+        }
     }
-    let (count_text, is_full) = format_user_count(leaf.participant_count, handles.max_users);
-    handles.count_lbl.set_text(&count_text);
-    handles.count_lbl.remove_css_class("mumbo-count-full");
-    handles.count_lbl.remove_css_class("mumbo-count-pill");
-    handles.count_lbl.add_css_class(if is_full {
-        "mumbo-count-full"
-    } else {
-        "mumbo-count-pill"
-    });
+    if prev.is_none_or(|p| p.participant_count != leaf.participant_count) {
+        let (count_text, is_full) = format_user_count(leaf.participant_count, handles.max_users);
+        handles.count_lbl.set_text(&count_text);
+        set_css_class_if_changed(&handles.count_lbl, "mumbo-count-full", is_full);
+        set_css_class_if_changed(&handles.count_lbl, "mumbo-count-pill", !is_full);
+    }
 }
 
 fn apply_participant_leaf_handles(handles: &ParticipantRowHandles, leaf: &ParticipantRowLeafKey) {
@@ -8085,6 +12431,12 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
         } => {
             if let Some(cache) = ctx.channel_tree_cache.borrow_mut().as_mut() {
                 for ch_id in &channel_ids {
+                    let prev_leaf = cache
+                        .key
+                        .channels
+                        .iter()
+                        .find(|(cs, _, _)| &cs.channel_id == ch_id)
+                        .map(|(_, leaf, _)| leaf.clone());
                     if let (Some(handles), Some((_, leaf, _))) = (
                         cache.channels.get(ch_id),
                         next_key
@@ -8092,7 +12444,12 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                             .iter()
                             .find(|(cs, _, _)| &cs.channel_id == ch_id),
                     ) {
-                        apply_channel_leaf_handles(handles, leaf, ctx.reader_locale);
+                        apply_channel_leaf_handles(
+                            handles,
+                            prev_leaf.as_ref(),
+                            leaf,
+                            ctx.reader_locale,
+                        );
                     }
                 }
                 for (ch_id, identity) in &participants {
@@ -8329,7 +12686,7 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 0
             },
         };
-        apply_channel_leaf_handles(&ch_handles, &init_leaf, ctx.reader_locale);
+        apply_channel_leaf_handles(&ch_handles, None, &init_leaf, ctx.reader_locale);
         channel_handles.insert(ch.id.clone(), ch_handles);
 
         row_btn.set_child(Some(&row_box));
@@ -8449,25 +12806,29 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 let ch_w = ch_id_menu.clone();
                 watch_item.connect_clicked(move |_| {
                     pop_w.popdown();
-                    let (snap, need_join_notice) = if let Ok(mut guard) = ctx_w.session.lock() {
+                    let need_join_notice = if let Ok(mut guard) = ctx_w.session.lock() {
                         guard.set_selected_channel_id(Some(ch_w.clone()));
                         let in_channel = guard.active_channel_id() == Some(ch_w.as_str());
                         if in_channel {
-                            if let Err(err) = guard.watch_live_stream(&sid) {
-                                guard.set_live_error(Some(err.to_string()));
-                            }
+                            let snap = guard.snapshot();
+                            drop(guard);
+                            apply_snapshot(&ctx_w, snap);
+                            request_watch_live_stream(&ctx_w, sid.clone());
+                            false
+                        } else {
+                            let snap = guard.snapshot();
+                            drop(guard);
+                            apply_snapshot(&ctx_w, snap);
+                            true
                         }
-                        (guard.snapshot(), !in_channel)
                     } else {
                         return;
                     };
-                    apply_snapshot(&ctx_w, snap);
                     if need_join_notice {
-                        let toast = adw::Toast::builder()
-                            .title("Join voice in this channel to watch the live stream.")
-                            .use_markup(false)
-                            .build();
-                        ctx_w.widgets.toast_overlay.add_toast(toast);
+                        ctx_w.widgets.toast_banner.show(
+                            "Join voice in this channel to watch the live stream.",
+                            ToastSeverity::Info,
+                        );
                     }
                 });
                 menu_box.append(&watch_item);
@@ -8494,11 +12855,12 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
             let edit_item = make_overflow_menu_button("Edit Channel…", false);
             let pop_ed = popover.clone();
             let ctx_ed = Rc::clone(&ctx_menu);
+            let ch_ed = ch_id_menu.clone();
             let name_ed = ch_name_menu.clone();
             let desc_ed = ch_desc_menu.clone();
             edit_item.connect_clicked(move |_| {
                 pop_ed.popdown();
-                open_edit_channel_info_dialog(&ctx_ed, &name_ed, &desc_ed);
+                open_edit_channel_info_dialog(&ctx_ed, ch_ed.clone(), &name_ed, &desc_ed);
             });
             menu_box.append(&edit_item);
 
@@ -8588,11 +12950,10 @@ fn rebuild_channel_tree(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot, anim_on
                 }
                 Err(reject) => {
                     if reject != crate::state::MoveRejectReason::SameChannel {
-                        let toast = adw::Toast::builder()
-                            .title(reject.user_message())
-                            .use_markup(false)
-                            .build();
-                        ctx_drop.widgets.toast_overlay.add_toast(toast);
+                        ctx_drop
+                            .widgets
+                            .toast_banner
+                            .show(reject.user_message(), ToastSeverity::Warning);
                     }
                     false
                 }
@@ -8911,6 +13272,7 @@ fn execute_participant_move_async(
                         if let Some(m) = meta {
                             guard.apply_refreshed_channels(m.channels);
                             guard.set_channel_capabilities(m.capabilities);
+                            guard.set_channel_node_routing(m.node_routing);
                             guard.set_channel_move_permissions(m.move_permissions);
                             guard.apply_channel_read_summaries(&m.read_summaries);
                         }
@@ -8923,11 +13285,11 @@ fn execute_participant_move_async(
                 };
                 let _ = tx.send(UiUpdate {
                     snapshot,
-                    toast: Some(ToastMessage {
-                        title: "Participant moved".to_string(),
-                        message: "Moved participant to target channel.".to_string(),
-                        severity: ToastSeverity::Info,
-                    }),
+                    toast: Some(ToastMessage::plain(
+                        "Participant moved",
+                        "Moved participant to target channel.",
+                        ToastSeverity::Info,
+                    )),
                 });
             }
             Err(err) => {
@@ -8952,11 +13314,11 @@ fn execute_participant_move_async(
                 }
                 let _ = tx.send(UiUpdate {
                     snapshot,
-                    toast: Some(ToastMessage {
-                        title: "Move failed".to_string(),
-                        message: describe_move_error(&err),
-                        severity: ToastSeverity::Error,
-                    }),
+                    toast: Some(ToastMessage::plain(
+                        "Move failed",
+                        describe_move_error(&err),
+                        ToastSeverity::Error,
+                    )),
                 });
             }
         }
@@ -9307,9 +13669,9 @@ fn build_timeline_render_keys(
         let shows_tail = if msg.is_system {
             false
         } else if !msg.body.is_empty() {
-            position.effective_shows_tail(!valid_ids.is_empty())
+            position.shows_text_tail()
         } else {
-            valid_ids.len() == 1 && position.shows_tail()
+            valid_ids.len() == 1 && position.shows_image_tail(true)
         };
         let (
             delivery_caption,
@@ -9436,10 +13798,11 @@ fn build_message_media_group(
     let retention_seconds = snapshot.attachment_retention_seconds();
     let (server_url, identity, api_client, bearer_token, metadata) = match ctx.session.lock() {
         Ok(guard) => {
-            let (url, id) = guard
+            let url = guard
                 .active_bookmark()
-                .map(|b| (b.base_url.clone(), b.identity.clone()))
+                .map(|b| b.base_url.clone())
                 .unwrap_or_default();
+            let id = guard.effective_local_identity().unwrap_or("").to_string();
             (
                 url,
                 id,
@@ -9464,10 +13827,11 @@ fn build_message_media_group(
             open_retention,
         ) = match ctx_open.session.lock() {
             Ok(guard) => {
-                let (u, i) = guard
+                let u = guard
                     .active_bookmark()
-                    .map(|b| (b.base_url.clone(), b.identity.clone()))
+                    .map(|b| b.base_url.clone())
                     .unwrap_or_default();
+                let i = guard.effective_local_identity().unwrap_or("").to_string();
                 let snap = guard.snapshot();
                 let ch_e2ee = snap.active_direct_target.is_none()
                     && snap
@@ -9514,9 +13878,10 @@ fn build_message_media_group(
         );
     });
     let show_single_image_tail =
-        valid_ids.len() == 1 && msg.body.is_empty() && position.shows_tail();
+        valid_ids.len() == 1 && position.shows_image_tail(msg.body.is_empty());
     let is_multi_stack = valid_ids.len() >= 2;
     let lock_slot = Rc::clone(&ctx.photo_stack_interaction_lock);
+    let ctx_height = Rc::clone(ctx);
     let media_group = build_media_group(
         &ctx.widgets.window,
         PhotoStackOptions {
@@ -9547,6 +13912,9 @@ fn build_message_media_group(
             ),
             on_drag_active: Some(Rc::new(move |active| {
                 lock_slot.set(active);
+            })),
+            on_height_change: Some(Rc::new(move |card, delta| {
+                compensate_media_height_change(&ctx_height, card, delta);
             })),
         },
         on_open,
@@ -9737,6 +14105,7 @@ fn build_timeline_row(
         pill.set_wrap(true);
         ctx.widgets.messages_box.append(&pill);
         return TimelineRowHandles {
+            leading: Some(pill.upcast()),
             group: None,
             bubble_row: None,
             media_group: None,
@@ -9744,6 +14113,7 @@ fn build_timeline_row(
         };
     }
 
+    let mut leading = None;
     if key.structural.show_time_separator {
         let sep_text = format_time_separator_label(&msg.timestamp_label);
         if !sep_text.is_empty() {
@@ -9751,6 +14121,7 @@ fn build_timeline_row(
             sep.add_css_class("mumbo-time-separator");
             sep.set_halign(gtk::Align::Center);
             ctx.widgets.messages_box.append(&sep);
+            leading = Some(sep.upcast());
         }
     }
 
@@ -9871,6 +14242,25 @@ fn build_timeline_row(
     }
 
     let valid_ids = key.structural.attachment_ids.clone();
+    // Attachments sit above the text bubble, which then owns the tail.
+    let media_group: Option<gtk::Widget> = if !valid_ids.is_empty() {
+        let mg = build_message_media_group(
+            ctx,
+            snapshot,
+            msg,
+            valid_ids,
+            key.position,
+            is_rtl,
+            reduced_motion,
+            is_new_msg,
+            locale,
+        );
+        group.append(&mg);
+        Some(mg)
+    } else {
+        None
+    };
+
     let bubble_row: Option<gtk::Widget> = if !msg.body.is_empty() {
         let row = build_message_bubble_row(
             ctx,
@@ -9894,24 +14284,6 @@ fn build_timeline_row(
         None
     };
 
-    let media_group: Option<gtk::Widget> = if !valid_ids.is_empty() {
-        let mg = build_message_media_group(
-            ctx,
-            snapshot,
-            msg,
-            valid_ids,
-            key.position,
-            is_rtl,
-            reduced_motion,
-            is_new_msg,
-            locale,
-        );
-        group.append(&mg);
-        Some(mg)
-    } else {
-        None
-    };
-
     let footer = build_message_footer(
         ctx,
         snapshot,
@@ -9929,11 +14301,22 @@ fn build_timeline_row(
 
     ctx.widgets.messages_box.append(&group);
     TimelineRowHandles {
+        leading,
         group: Some(group),
         bubble_row,
         media_group,
         footer,
     }
+}
+
+/// Messages of the open conversation, without those of ignored senders.
+fn visible_timeline(snapshot: &SessionSnapshot) -> Vec<ChannelMessage> {
+    snapshot
+        .current_timeline_messages()
+        .iter()
+        .filter(|m| m.is_system || m.is_local || !snapshot.is_ignored(&m.sender_identity))
+        .cloned()
+        .collect()
 }
 
 fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
@@ -9970,18 +14353,23 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let is_dm_view = snapshot.active_direct_target.is_some();
     let locale = ctx.reader_locale;
 
-    let timeline: Vec<ChannelMessage> = snapshot
-        .current_timeline_messages()
-        .iter()
-        .filter(|m| m.is_system || m.is_local || !snapshot.is_ignored(&m.sender_identity))
-        .cloned()
-        .collect();
+    let timeline = visible_timeline(snapshot);
+    if channel_changed {
+        ctx.timeline_window.borrow_mut().reset();
+        cancel_auto_fold(ctx);
+    }
+    // Rows before `window_start` stay folded; the cache only covers mounted rows.
+    let window_start = {
+        let ids: Vec<u64> = timeline.iter().map(|m| m.id).collect();
+        ctx.timeline_window.borrow_mut().start_index(&ids)
+    };
 
     let mut need_eager_download = false;
     if timeline.is_empty() {
         while let Some(child) = ctx.widgets.messages_box.first_child() {
             ctx.widgets.messages_box.remove(&child);
         }
+        ctx.show_earlier_button.borrow_mut().take();
         ctx.active_photo_stack_widgets.borrow_mut().clear();
         ctx.timeline_cache.borrow_mut().keys.clear();
         ctx.timeline_cache.borrow_mut().rows.clear();
@@ -9996,26 +14384,22 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 .direct_conversations
                 .iter()
                 .find(|c| c.peer_identity == dm_target.identity);
+            let resolved_title =
+                resolve_peer_display_label(Some(&dm_target.display_name), &dm_target.identity);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &dm_target.identity,
-                &dm_target.display_name,
+                resolved_title,
                 conv_meta.and_then(|c| c.peer_has_avatar),
                 conv_meta.and_then(|c| c.peer_avatar_etag.as_deref()),
                 DM_EMPTY_AVATAR_SIZE,
                 false,
             );
             avatar.set_halign(gtk::Align::Center);
-            let title = gtk::Label::new(Some(&dm_empty_thread_title(
-                &dm_target.display_name,
-                locale,
-            )));
+            let title = gtk::Label::new(Some(&dm_empty_thread_title(resolved_title, locale)));
             title.add_css_class("title-4");
-            let sub = gtk::Label::new(Some(&dm_privacy_footer_label(
-                &dm_target.display_name,
-                locale,
-            )));
+            let sub = gtk::Label::new(Some(&dm_privacy_footer_label(resolved_title, locale)));
             sub.add_css_class("dim-label");
             sub.add_css_class("caption");
             sub.set_wrap(true);
@@ -10058,7 +14442,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                     .as_deref()
                     .is_some_and(|peer| snapshot.is_direct_message_read_by_peer(peer, m))
         });
-        let next_keys = build_timeline_render_keys(
+        // Keys need the full timeline for grouping, then only the window is mounted.
+        let mut next_keys = build_timeline_render_keys(
             snapshot,
             &timeline,
             &positions,
@@ -10068,6 +14453,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             latest_read_dm_outgoing_idx,
             locale,
         );
+        next_keys.drain(..window_start);
         let diff_op = if channel_changed {
             TimelineDiffOp::Reset
         } else {
@@ -10088,7 +14474,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
                 // Patch tail-neighbor bubble corners (preserving multi-image Photo Stacks alive).
                 for idx in updated_tail_indices {
-                    let (Some(msg), Some(key)) = (timeline.get(idx), next_keys.get(idx)) else {
+                    let (Some(msg), Some(key)) =
+                        (timeline.get(window_start + idx), next_keys.get(idx))
+                    else {
                         continue;
                     };
                     let (group_opt, old_bubble_opt, old_media_opt) = {
@@ -10151,7 +14539,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
 
                 // Patch receipt/watermark/delivery footers strictly in place.
                 for idx in updated_receipt_indices {
-                    let Some(msg) = timeline.get(idx) else {
+                    let Some(msg) = timeline.get(window_start + idx) else {
                         continue;
                     };
                     let (group_opt, old_footer_opt) = {
@@ -10171,7 +14559,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                         ctx,
                         snapshot,
                         &timeline,
-                        idx,
+                        window_start + idx,
                         msg,
                         &watermarks,
                         latest_read_outgoing_idx,
@@ -10187,10 +14575,10 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 }
 
                 // Append newly arrived message groups without removing existing rows.
-                if appended_start < timeline.len() {
+                if appended_start < next_keys.len() {
                     need_eager_download = true;
-                    let mut new_rows = Vec::with_capacity(timeline.len() - appended_start);
-                    for (idx, (msg, key)) in timeline
+                    let mut new_rows = Vec::with_capacity(next_keys.len() - appended_start);
+                    for (idx, (msg, key)) in timeline[window_start..]
                         .iter()
                         .zip(next_keys.iter())
                         .enumerate()
@@ -10201,7 +14589,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                             ctx,
                             snapshot,
                             &timeline,
-                            idx,
+                            window_start + idx,
                             msg,
                             key,
                             &watermarks,
@@ -10219,6 +14607,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 ctx.timeline_cache.borrow_mut().keys = next_keys;
             }
             TimelineDiffOp::Reset => {
+                ctx.show_earlier_button.borrow_mut().take();
                 while let Some(child) = ctx.widgets.messages_box.first_child() {
                     ctx.widgets.messages_box.remove(&child);
                 }
@@ -10227,14 +14616,19 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 ctx.timeline_cache.borrow_mut().rows.clear();
                 need_eager_download = true;
 
-                let mut rows = Vec::with_capacity(timeline.len());
-                for (idx, (msg, key)) in timeline.iter().zip(next_keys.iter()).enumerate() {
+                sync_show_earlier_button(ctx, window_start);
+                let mut rows = Vec::with_capacity(next_keys.len());
+                for (idx, (msg, key)) in timeline[window_start..]
+                    .iter()
+                    .zip(next_keys.iter())
+                    .enumerate()
+                {
                     let is_new_msg = should_animate_new && !prev_seen.contains(&msg.id);
                     rows.push(build_timeline_row(
                         ctx,
                         snapshot,
                         &timeline,
-                        idx,
+                        window_start + idx,
                         msg,
                         key,
                         &watermarks,
@@ -10259,7 +14653,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         if need_eager_download {
             let mut eager_ids: Vec<String> = Vec::new();
             let mut eager_seen: HashSet<String> = HashSet::new();
-            for msg in timeline.iter().rev() {
+            for msg in timeline[window_start..].iter().rev() {
                 for att_id in &msg.attachment_ids {
                     if is_valid_attachment_id(att_id) && eager_seen.insert(att_id.clone()) {
                         eager_ids.push(att_id.clone());
@@ -10274,10 +14668,11 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             if !eager_ids.is_empty() && !is_e2ee_channel {
                 let (server_url, identity, api_client, bearer_token) = match ctx.session.lock() {
                     Ok(guard) => {
-                        let (url, id) = guard
+                        let url = guard
                             .active_bookmark()
-                            .map(|b| (b.base_url.clone(), b.identity.clone()))
+                            .map(|b| b.base_url.clone())
                             .unwrap_or_default();
+                        let id = guard.effective_local_identity().unwrap_or("").to_string();
                         (
                             url,
                             id,
@@ -10324,19 +14719,12 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     if should_scroll {
         let adj = ctx.widgets.messages_scroll.vadjustment();
         if is_channel_open {
-            let target = (adj.upper() - adj.page_size()).max(0.0);
-            adj.set_value(target);
-            let adj_next = adj.clone();
-            glib::idle_add_local_once(move || {
-                let settled = (adj_next.upper() - adj_next.page_size()).max(0.0);
-                adj_next.set_value(settled);
-            });
-        } else {
-            glib::idle_add_local_once(move || {
-                let settled = (adj.upper() - adj.page_size()).max(0.0);
-                adj.set_value(settled);
-            });
+            adj.set_value((adj.upper() - adj.page_size()).max(0.0));
         }
+        // An idle callback can run before the new rows are laid out and stop short.
+        after_next_layout(&ctx.widgets.messages_scroll, move || {
+            adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+        });
     }
 }
 
@@ -10384,8 +14772,7 @@ fn compute_pending_signature(items: &[PendingAttachmentItem]) -> String {
 
 fn show_attachment_toast(ctx: &Rc<UiContext>, title: &str, message: &str) {
     let text = format!("{title}: {message}");
-    let widget = adw::Toast::builder().title(&text).use_markup(false).build();
-    ctx.widgets.toast_overlay.add_toast(widget);
+    ctx.widgets.toast_banner.show(&text, ToastSeverity::Warning);
 }
 
 fn build_message_bubble_row(
@@ -10409,33 +14796,47 @@ fn build_message_bubble_row(
     hover_time.set_valign(gtk::Align::End);
     hover_time.set_margin_bottom(3);
 
-    let local_id = snapshot.local_identity.as_deref().unwrap_or("");
-    let is_mentioned_self_or_all = if !msg.is_local && !msg.is_direct && !local_id.is_empty() {
-        let core_msg = mumbo_core::ChatMessage {
-            id: msg.server_id.clone().unwrap_or_default(),
-            seq: msg.seq.unwrap_or(0),
-            client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
-            scope: mumbo_core::MessageScope::Channel,
-            channel_id: Some(msg.channel_id.clone()),
-            sender_identity: msg.sender_identity.clone(),
-            sender_display_name: Some(msg.sender_display_name.clone()),
-            recipient_identity: None,
-            body: msg.body.clone(),
-            format: mumbo_core::MessageFormat::Plain,
-            reply_to_id: None,
-            tree_root_id: None,
-            attachment_ids: msg.attachment_ids.clone(),
-            mention_identities: msg.mention_identities.clone(),
-            mention_all: msg.mention_all,
-            created_at: msg.timestamp_label.clone(),
-            edited_at: msg.edited_at.clone(),
-            deleted_at: msg.deleted_at.clone(),
-            reactions: Vec::new(),
-        };
-        is_message_mentioning_user(&core_msg, local_id)
+    let emoji_kind = if msg.is_system {
+        EmojiOnlyKind::Standard
     } else {
-        false
+        classify_emoji_only(
+            &msg.body,
+            msg.deleted_at.is_some(),
+            !msg.attachment_ids.is_empty(),
+            false,
+        )
     };
+    let is_emoji_only = emoji_kind != EmojiOnlyKind::Standard;
+    let shows_tail = shows_tail && !is_emoji_only;
+
+    let local_id = snapshot.local_identity.as_deref().unwrap_or("");
+    let is_mentioned_self_or_all =
+        if !is_emoji_only && !msg.is_local && !msg.is_direct && !local_id.is_empty() {
+            let core_msg = mumbo_core::ChatMessage {
+                id: msg.server_id.clone().unwrap_or_default(),
+                seq: msg.seq.unwrap_or(0),
+                client_msg_id: msg.client_msg_id.clone().unwrap_or_default(),
+                scope: mumbo_core::MessageScope::Channel,
+                channel_id: Some(msg.channel_id.clone()),
+                sender_identity: msg.sender_identity.clone(),
+                sender_display_name: Some(msg.sender_display_name.clone()),
+                recipient_identity: None,
+                body: msg.body.clone(),
+                format: mumbo_core::MessageFormat::Plain,
+                reply_to_id: None,
+                tree_root_id: None,
+                attachment_ids: msg.attachment_ids.clone(),
+                mention_identities: msg.mention_identities.clone(),
+                mention_all: msg.mention_all,
+                created_at: msg.timestamp_label.clone(),
+                edited_at: msg.edited_at.clone(),
+                deleted_at: msg.deleted_at.clone(),
+                reactions: Vec::new(),
+            };
+            is_message_mentioning_user(&core_msg, local_id)
+        } else {
+            false
+        };
 
     let bubble_overlay = gtk::Overlay::new();
     let bubble = gtk::Label::new(None);
@@ -10444,13 +14845,13 @@ fn build_message_bubble_row(
     bubble.set_selectable(true);
     bubble.set_xalign(0.0);
     let viewport_w = ctx.widgets.messages_scroll.width();
-    if viewport_w > 120 {
-        let max_px = max_bubble_width_for_hover(viewport_w);
+    if !is_emoji_only && viewport_w > 120 {
+        let max_px = max_bubble_width(viewport_w);
         bubble.set_max_width_chars((max_px / 7).max(16));
     }
 
-    let has_structured_mentions =
-        !msg.mention_identities.is_empty() || (!msg.is_direct && msg.mention_all);
+    let has_structured_mentions = !is_emoji_only
+        && (!msg.mention_identities.is_empty() || (!msg.is_direct && msg.mention_all));
     if has_structured_mentions {
         let markup = build_mention_pango_markup(
             &msg.body,
@@ -10471,14 +14872,22 @@ fn build_message_bubble_row(
                         .presence
                         .iter()
                         .find(|p| p.identity == target_id)
-                        .map(|p| p.display_name.clone())
+                        .map(|p| {
+                            resolve_peer_display_label(Some(&p.display_name), target_id).to_string()
+                        })
                         .or_else(|| {
                             snap.direct_conversations
                                 .iter()
                                 .find(|c| c.peer_identity == target_id)
-                                .and_then(|c| c.peer_display_name.clone())
+                                .map(|c| {
+                                    resolve_peer_display_label(
+                                        c.peer_display_name.as_deref(),
+                                        target_id,
+                                    )
+                                    .to_string()
+                                })
                         })
-                        .unwrap_or_else(|| target_id.to_string());
+                        .unwrap_or_else(|| resolve_peer_display_label(None, target_id).to_string());
                     present_user_profile_popover(&ctx_link, &anchor, target_id, &disp);
                 }
                 return glib::Propagation::Stop;
@@ -10486,29 +14895,36 @@ fn build_message_bubble_row(
             glib::Propagation::Proceed
         });
     } else {
+        // Keep exact raw `msg.body` on the selectable label so GTK4's built-in
+        // `clipboard.copy` action, Ctrl+C, primary selection, and AT-SPI always
+        // preserve raw text (e.g. `" 😀  🔥 "`).
         bubble.set_text(&msg.body);
     }
 
-    // Dedicated 1:1 DM thread uses standard iMessage blue/gray bubbles (matching Apple #572).
-    bubble.add_css_class(if msg.is_local {
-        "mumbo-msg-outgoing"
+    if let Some(emoji_css) = emoji_kind.css_class() {
+        bubble.add_css_class(emoji_css);
     } else {
-        "mumbo-msg-incoming"
-    });
-    bubble.add_css_class(if msg.is_local {
-        "mumbo-bubble-outgoing"
-    } else {
-        "mumbo-bubble-incoming"
-    });
-    if is_mentioned_self_or_all {
-        bubble.add_css_class("mumbo-msg-mention-highlight");
-    }
-    bubble.add_css_class(position.css_class());
-    if is_rtl {
-        bubble.add_css_class("mumbo-msg-rtl");
-    }
-    if shows_tail {
-        bubble.add_css_class("mumbo-tail-shown");
+        // Dedicated 1:1 DM thread uses standard iMessage blue/gray bubbles (matching Apple #572).
+        bubble.add_css_class(if msg.is_local {
+            "mumbo-msg-outgoing"
+        } else {
+            "mumbo-msg-incoming"
+        });
+        bubble.add_css_class(if msg.is_local {
+            "mumbo-bubble-outgoing"
+        } else {
+            "mumbo-bubble-incoming"
+        });
+        if is_mentioned_self_or_all {
+            bubble.add_css_class("mumbo-msg-mention-highlight");
+        }
+        bubble.add_css_class(position.css_class());
+        if is_rtl {
+            bubble.add_css_class("mumbo-msg-rtl");
+        }
+        if shows_tail {
+            bubble.add_css_class("mumbo-tail-shown");
+        }
     }
 
     // Reserve `TAIL_WIDTH` on the sender edge so every bubble shares a crisp vertical spine.
@@ -10534,7 +14950,15 @@ fn build_message_bubble_row(
         } else {
             None
         };
-        attach_label_read_by_context_menu(ctx, &bubble, target, edit_target, ctx.reader_locale);
+        attach_label_read_by_context_menu(
+            ctx,
+            &bubble,
+            target,
+            edit_target,
+            msg.body.clone(),
+            msg.deleted_at.is_some(),
+            ctx.reader_locale,
+        );
     }
 
     if shows_tail {
@@ -10583,11 +15007,15 @@ fn build_message_bubble_row(
     let hover_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
     let timer_enter = Rc::clone(&hover_timer);
     let row_enter = row.downgrade();
+    // Text wraps at 90% while the timestamp shows; the resting cap comes back on leave.
+    let resting_chars = bubble.max_width_chars();
+    let bubble_enter = bubble.downgrade();
     motion.connect_enter(move |_, _, _| {
         if let Some(prev) = timer_enter.borrow_mut().take() {
             prev.remove();
         }
         let row_fire = row_enter.clone();
+        let bubble_fire = bubble_enter.clone();
         let timer_slot = Rc::clone(&timer_enter);
         let id = glib::timeout_add_local_once(
             Duration::from_millis(HOVER_TIMESTAMP_DWELL_MS),
@@ -10596,18 +15024,25 @@ fn build_message_bubble_row(
                 if let Some(r) = row_fire.upgrade() {
                     r.add_css_class("mumbo-msg-row-hovered");
                 }
+                if let Some(b) = bubble_fire.upgrade().filter(|_| resting_chars > 0) {
+                    b.set_max_width_chars(hover_max_width_chars(resting_chars));
+                }
             },
         );
         *timer_enter.borrow_mut() = Some(id);
     });
     let timer_leave = Rc::clone(&hover_timer);
     let row_leave = row.downgrade();
+    let bubble_leave = bubble.downgrade();
     motion.connect_leave(move |_| {
         if let Some(prev) = timer_leave.borrow_mut().take() {
             prev.remove();
         }
         if let Some(r) = row_leave.upgrade() {
             r.remove_css_class("mumbo-msg-row-hovered");
+        }
+        if let Some(b) = bubble_leave.upgrade() {
+            b.set_max_width_chars(resting_chars);
         }
     });
     row.add_controller(motion);
@@ -10746,39 +15181,203 @@ fn install_blank_area_blur<W: IsA<gtk::Widget>>(widget: &W, window: &adw::Applic
     widget.add_controller(click);
 }
 
-fn scroll_messages_to_bottom(ctx: &Rc<UiContext>) {
+/// Updates the jump button and the auto-fold timer for the current scroll position.
+fn sync_timeline_scroll_position(ctx: &Rc<UiContext>) {
     let adj = ctx.widgets.messages_scroll.vadjustment();
-    let target = (adj.upper() - adj.page_size()).max(0.0);
-    if !animations_enabled() {
-        adj.set_value(target);
+    let (upper, value, page_size) = (adj.upper(), adj.value(), adj.page_size());
+    ctx.widgets.scroll_to_bottom_wrap.set_visible(
+        !ctx.jumping_to_bottom.get() && should_show_scroll_to_bottom(upper, value, page_size),
+    );
+    if is_locked_to_bottom(upper, value, page_size) {
+        schedule_auto_fold(ctx);
+    } else {
+        cancel_auto_fold(ctx);
+    }
+}
+
+fn cancel_auto_fold(ctx: &Rc<UiContext>) {
+    if let Some(source) = ctx.auto_fold_source.borrow_mut().take() {
+        source.remove();
+    }
+}
+
+/// Folds older mounted messages once the timeline has rested at the bottom.
+fn schedule_auto_fold(ctx: &Rc<UiContext>) {
+    if ctx.auto_fold_source.borrow().is_some()
+        || ctx.timeline_cache.borrow().rows.len() <= AUTO_FOLD_MESSAGE_WINDOW
+    {
         return;
     }
-    let start_val = adj.value();
-    if (target - start_val).abs() < 1.0 {
-        adj.set_value(target);
-        return;
-    }
-    let start_time: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
-    let scroll_for_tick = ctx.widgets.messages_scroll.clone();
-    scroll_for_tick.add_tick_callback(move |_, clock| {
-        let now = clock.frame_time();
-        let st = match start_time.get() {
-            Some(t) => t,
-            None => {
-                start_time.set(Some(now));
-                now
+    let ctx_fire = Rc::clone(ctx);
+    let source =
+        glib::timeout_add_local_once(Duration::from_millis(AUTO_FOLD_IDLE_DELAY_MS), move || {
+            ctx_fire.auto_fold_source.borrow_mut().take();
+            if is_gallery_open() {
+                schedule_auto_fold(&ctx_fire);
+            } else {
+                fold_older_messages(&ctx_fire);
             }
+        });
+    *ctx.auto_fold_source.borrow_mut() = Some(source);
+}
+
+fn is_gallery_open() -> bool {
+    gtk::Window::list_toplevels()
+        .iter()
+        .any(|w| w.has_css_class("mumbo-gallery-window") && w.is_visible())
+}
+
+/// Unmounts rows above the newest window in place, keeping the remaining widgets.
+fn fold_older_messages(ctx: &Rc<UiContext>) {
+    let ids: Vec<u64> = visible_timeline(&ctx.latest_snapshot.borrow())
+        .iter()
+        .map(|m| m.id)
+        .collect();
+    let dropped = {
+        let mut cache = ctx.timeline_cache.borrow_mut();
+        let start = TimelineWindow::folded_start(ids.len());
+        // Only fold rows that are really the ones above the new window.
+        let Some(count) = cache
+            .keys
+            .iter()
+            .position(|k| Some(&k.structural.id) == ids.get(start))
+        else {
+            return;
         };
-        let t = ((now - st) as f64 / 280_000.0).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
-        let cur_target = (adj.upper() - adj.page_size()).max(0.0);
-        adj.set_value(start_val + (cur_target - start_val) * eased);
-        if t >= 1.0 {
-            glib::ControlFlow::Break
-        } else {
-            glib::ControlFlow::Continue
+        ctx.timeline_window.borrow_mut().fold(&ids);
+        cache.keys.drain(..count);
+        cache.rows.drain(..count).collect::<Vec<_>>()
+    };
+    let messages_box = &ctx.widgets.messages_box;
+    for row in dropped {
+        if let Some(leading) = row.leading {
+            messages_box.remove(&leading);
         }
+        if let Some(group) = row.group {
+            messages_box.remove(&group);
+        }
+    }
+    sync_show_earlier_button(ctx, TimelineWindow::folded_start(ids.len()));
+}
+
+/// Shows, updates, or removes the `Show earlier messages (N)` button.
+fn sync_show_earlier_button(ctx: &Rc<UiContext>, hidden_count: usize) {
+    let messages_box = &ctx.widgets.messages_box;
+    let existing = ctx.show_earlier_button.borrow_mut().take();
+    if hidden_count == 0 {
+        if let Some(button) = existing.filter(|b| b.parent().is_some()) {
+            messages_box.remove(&button);
+        }
+        return;
+    }
+    let button = existing.unwrap_or_else(|| {
+        let button = gtk::Button::new();
+        button.add_css_class("flat");
+        button.add_css_class("mumbo-show-earlier");
+        button.set_halign(gtk::Align::Center);
+        let ctx_click = Rc::clone(ctx);
+        button.connect_clicked(move |_| show_earlier_messages(&ctx_click));
+        button
     });
+    button.set_label(&format!("Show earlier messages ({hidden_count})"));
+    if button.parent().is_none() {
+        messages_box.prepend(&button);
+    }
+    *ctx.show_earlier_button.borrow_mut() = Some(button);
+}
+
+/// Mounts one more window of history without moving what the user is reading.
+fn show_earlier_messages(ctx: &Rc<UiContext>) {
+    // A second click before layout would anchor against stale scroll metrics.
+    if ctx.showing_earlier.replace(true) {
+        return;
+    }
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let ids: Vec<u64> = visible_timeline(&snapshot).iter().map(|m| m.id).collect();
+    ctx.timeline_window.borrow_mut().show_earlier(&ids);
+    cancel_auto_fold(ctx);
+
+    let adj = ctx.widgets.messages_scroll.vadjustment();
+    let from_bottom = adj.upper() - adj.value();
+    ctx.last_rendered_msg_sig.borrow_mut().clear();
+    rebuild_messages(ctx, &snapshot);
+    let ctx_done = Rc::clone(ctx);
+    after_next_layout(&ctx.widgets.messages_scroll, move || {
+        ctx_done.showing_earlier.set(false);
+        adj.set_value(adj.upper() - from_bottom);
+    });
+}
+
+/// Runs `action` once the pending layout pass has produced new adjustments.
+fn after_next_layout<F: FnOnce() + 'static>(widget: &gtk::ScrolledWindow, action: F) {
+    let action = Cell::new(Some(action));
+    let frames = Cell::new(0);
+    // Tick callbacks run before layout, so the second one sees the new sizes.
+    widget.add_tick_callback(move |_, _| {
+        frames.set(frames.get() + 1);
+        if frames.get() < 2 {
+            return glib::ControlFlow::Continue;
+        }
+        if let Some(action) = action.take() {
+            action();
+        }
+        glib::ControlFlow::Break
+    });
+}
+
+/// Keeps the viewport still when an image above it turns out taller or shorter
+/// than reserved, and keeps following the newest message when resting there.
+fn compensate_media_height_change(ctx: &Rc<UiContext>, card: &gtk::Widget, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let scroll = &ctx.widgets.messages_scroll;
+    let adj = scroll.vadjustment();
+    let is_above_viewport = card
+        .compute_bounds(scroll)
+        .is_some_and(|b| b.height() > 0.0 && b.y() + b.height() <= 0.0);
+    if is_locked_to_bottom(adj.upper(), adj.value(), adj.page_size()) {
+        after_next_layout(scroll, move || {
+            adj.set_value(adj.upper() - adj.page_size());
+        });
+    } else if is_above_viewport {
+        after_next_layout(scroll, move || {
+            adj.set_value(adj.value() + f64::from(delta));
+        });
+    }
+}
+
+fn scroll_messages_to_bottom(ctx: &Rc<UiContext>) {
+    // Hide the button right away instead of when the animation arrives.
+    ctx.jumping_to_bottom.set(true);
+    ctx.widgets.scroll_to_bottom_wrap.set_visible(false);
+    let adj = ctx.widgets.messages_scroll.vadjustment();
+    let start_val = adj.value();
+    let animate = animations_enabled();
+    let start_time: Cell<Option<i64>> = Cell::new(None);
+    let ctx_tick = Rc::clone(ctx);
+    ctx.widgets
+        .messages_scroll
+        .add_tick_callback(move |_, clock| {
+            let now = clock.frame_time();
+            let started = start_time.get().unwrap_or(now);
+            start_time.set(Some(started));
+            let t = if animate {
+                ((now - started) as f64 / 280_000.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let target = (adj.upper() - adj.page_size()).max(0.0);
+            adj.set_value(start_val + (target - start_val) * eased);
+            if t >= 1.0 {
+                ctx_tick.jumping_to_bottom.set(false);
+                sync_timeline_scroll_position(&ctx_tick);
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
 }
 
 fn current_typing_target(snapshot: &SessionSnapshot) -> Option<TypingTarget> {
@@ -11064,13 +15663,11 @@ fn rebuild_pending_attachments(ctx: &Rc<UiContext>) {
     }
 
     if items.is_empty() {
-        ctx.widgets.pending_attachments_scroll.set_visible(false);
-        ctx.widgets.pending_attachments_fade.set_visible(false);
+        ctx.widgets.pending_attachments_section.set_visible(false);
         return;
     }
 
-    ctx.widgets.pending_attachments_scroll.set_visible(true);
-    ctx.widgets.pending_attachments_fade.set_visible(true);
+    ctx.widgets.pending_attachments_section.set_visible(true);
     let (srv_url, local_id) = {
         let snap = ctx.latest_snapshot.borrow();
         (
@@ -11225,9 +15822,11 @@ fn sync_send_button_visibility(ctx: &Rc<UiContext>) {
         .lock()
         .map(|g| g.pending_attachments().len())
         .unwrap_or(0);
+    let can_send = should_show_send_button(text.as_str(), pending_count);
+    ctx.widgets.message_send_button.set_visible(can_send);
     ctx.widgets
-        .message_send_button
-        .set_visible(should_show_send_button(text.as_str(), pending_count));
+        .message_entry
+        .set_margin_end(if can_send { 0 } else { 14 });
 }
 
 fn open_generic_file_dialog(ctx: &Rc<UiContext>) {
@@ -11273,12 +15872,92 @@ fn open_generic_file_dialog(ctx: &Rc<UiContext>) {
     );
 }
 
-fn open_edit_channel_info_dialog(ctx: &Rc<UiContext>, name: &str, description: &str) {
+fn build_node_picker_items(
+    nodes: &[MediaNode],
+    for_stream: bool,
+    current_id: Option<&str>,
+) -> (Vec<String>, Vec<String>, u32) {
+    let normalized_cur = current_id.map(str::trim).filter(|s| !s.is_empty());
+    let mut ids = vec![String::new()];
+    let mut labels = vec!["Default Node".to_string()];
+    for node in nodes {
+        let cap_ok = if for_stream {
+            node.supports_stream()
+        } else {
+            node.supports_voice()
+        };
+        let is_current = normalized_cur == Some(node.id.as_str());
+        if (node.enabled && cap_ok) || is_current {
+            ids.push(node.id.clone());
+            labels.push(node.picker_label());
+        }
+    }
+    if let Some(cur) = normalized_cur {
+        if !ids.iter().any(|id| id == cur) {
+            ids.push(cur.to_string());
+            labels.push(format!("{cur} (current)"));
+        }
+    }
+    let selected_idx = normalized_cur
+        .and_then(|cur| ids.iter().position(|id| id == cur))
+        .unwrap_or(0) as u32;
+    (ids, labels, selected_idx)
+}
+
+fn sync_node_dropdown(
+    dropdown: &gtk::DropDown,
+    ids_slot: &Rc<RefCell<Vec<String>>>,
+    nodes: &[MediaNode],
+    for_stream: bool,
+    current_id: Option<&str>,
+) {
+    let (ids, labels, selected_idx) = build_node_picker_items(nodes, for_stream, current_id);
+    let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    dropdown.set_model(Some(&gtk::StringList::new(&label_refs)));
+    dropdown.set_selected(selected_idx);
+    *ids_slot.borrow_mut() = ids;
+}
+
+fn update_split_routing_callout(
+    voice_ids: &[String],
+    voice_idx: u32,
+    stream_ids: &[String],
+    stream_idx: u32,
+    callout: &gtk::Label,
+) {
+    let voice_id = voice_ids
+        .get(voice_idx as usize)
+        .map(String::as_str)
+        .unwrap_or("");
+    let stream_id = stream_ids
+        .get(stream_idx as usize)
+        .map(String::as_str)
+        .unwrap_or("");
+    callout.set_visible(!stream_id.is_empty() && stream_id != voice_id);
+}
+
+fn open_edit_channel_info_dialog(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    name: &str,
+    description: &str,
+) {
+    let (can_edit, cached_nodes, current_routing) = match ctx.session.lock() {
+        Ok(guard) => (
+            guard.can_edit_media_nodes(),
+            guard.admin_media_nodes().to_vec(),
+            guard.channel_node_routing(&channel_id),
+        ),
+        Err(_) => return,
+    };
+    let initial_voice = current_routing.voice_node_id.clone().unwrap_or_default();
+    let initial_stream = current_routing.stream_node_id.clone().unwrap_or_default();
+
     let win = gtk::Window::new();
     win.set_title(Some("Edit Channel"));
     win.set_modal(true);
     win.set_transient_for(Some(&ctx.widgets.window));
-    win.set_default_size(380, 220);
+    win.set_default_size(430, 360);
 
     let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
     body.set_margin_start(18);
@@ -11301,22 +15980,391 @@ fn open_edit_channel_info_dialog(ctx: &Rc<UiContext>, name: &str, description: &
     desc.set_wrap(true);
     body.append(&desc);
 
-    let note = gtk::Label::new(Some(
-        "Channel metadata & ACL changes require server admin authorization.",
+    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    // Apple-aligned Media Nodes section (docs/ui-reference/distributed-media-nodes/README.md).
+    let section_hdr = gtk::Label::new(Some("Media Nodes"));
+    section_hdr.add_css_class("heading");
+    section_hdr.set_xalign(0.0);
+    body.append(&section_hdr);
+
+    let voice_lbl = gtk::Label::new(Some("Voice Node"));
+    voice_lbl.add_css_class("caption");
+    voice_lbl.set_xalign(0.0);
+    let voice_dd = gtk::DropDown::from_strings(&["Default Node"]);
+    voice_dd.set_hexpand(true);
+    voice_dd.update_property(&[gtk::accessible::Property::Label("Voice Node")]);
+
+    let stream_lbl = gtk::Label::new(Some("Live-Stream Node"));
+    stream_lbl.add_css_class("caption");
+    stream_lbl.set_xalign(0.0);
+    let stream_dd = gtk::DropDown::from_strings(&["Default Node"]);
+    stream_dd.set_hexpand(true);
+    stream_dd.update_property(&[gtk::accessible::Property::Label("Live-Stream Node")]);
+
+    let voice_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![String::new()]));
+    let stream_ids: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(vec![String::new()]));
+    let syncing = Rc::new(Cell::new(true));
+
+    sync_node_dropdown(
+        &voice_dd,
+        &voice_ids,
+        &cached_nodes,
+        false,
+        current_routing.voice_node_id.as_deref(),
+    );
+    sync_node_dropdown(
+        &stream_dd,
+        &stream_ids,
+        &cached_nodes,
+        true,
+        current_routing.stream_node_id.as_deref(),
+    );
+
+    let has_nodes = !cached_nodes.is_empty();
+    voice_dd.set_sensitive(can_edit && has_nodes);
+    stream_dd.set_sensitive(can_edit && has_nodes);
+
+    body.append(&voice_lbl);
+    body.append(&voice_dd);
+    body.append(&stream_lbl);
+    body.append(&stream_dd);
+
+    let split_callout = gtk::Label::new(Some(
+        "Split routing active: live streams use a separate media node.",
     ));
+    split_callout.add_css_class("mumbo-split-badge");
+    split_callout.set_halign(gtk::Align::Start);
+    split_callout.set_wrap(true);
+    update_split_routing_callout(
+        &voice_ids.borrow(),
+        voice_dd.selected(),
+        &stream_ids.borrow(),
+        stream_dd.selected(),
+        &split_callout,
+    );
+    body.append(&split_callout);
+
+    let note_text = if !can_edit {
+        "Changing media node routing requires server admin authorization."
+    } else if has_nodes {
+        "Default uses the primary server node; assigning a distinct Live-Stream node isolates high-bitrate streams."
+    } else {
+        "Loading media nodes or single-node server (default routing active)."
+    };
+    let note = gtk::Label::new(Some(note_text));
     note.add_css_class("caption");
     note.add_css_class("dim-label");
     note.set_xalign(0.0);
     note.set_wrap(true);
     body.append(&note);
 
-    let close_btn = gtk::Button::with_label("Close");
-    close_btn.set_halign(gtk::Align::End);
-    let win_c = win.clone();
+    let status_label = gtk::Label::new(None);
+    status_label.add_css_class("caption");
+    status_label.add_css_class("mumbo-golive-error");
+    status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.set_visible(false);
+    body.append(&status_label);
+
+    let actions = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    actions.set_halign(gtk::Align::End);
+    let close_btn = gtk::Button::with_label(if can_edit { "Cancel" } else { "Close" });
+    let win_close_w = win.downgrade();
     close_btn.connect_clicked(move |_| {
-        win_c.close();
+        if let Some(w) = win_close_w.upgrade() {
+            w.close();
+        }
     });
-    body.append(&close_btn);
+    actions.append(&close_btn);
+
+    let save_btn = gtk::Button::with_label("Save");
+    save_btn.add_css_class("suggested-action");
+    save_btn.set_visible(can_edit);
+    save_btn.set_sensitive(false);
+    actions.append(&save_btn);
+    body.append(&actions);
+
+    syncing.set(false);
+
+    // Wire selection change handlers strictly using WeakRefs (zero GObject cycles).
+    {
+        let sync_v = Rc::clone(&syncing);
+        let v_ids = Rc::clone(&voice_ids);
+        let s_ids = Rc::clone(&stream_ids);
+        let s_dd_w = stream_dd.downgrade();
+        let callout_w = split_callout.downgrade();
+        let save_w = save_btn.downgrade();
+        let init_v = initial_voice.clone();
+        let init_s = initial_stream.clone();
+        voice_dd.connect_selected_notify(move |dd| {
+            if sync_v.get() {
+                return;
+            }
+            let Some(s_dd) = s_dd_w.upgrade() else {
+                return;
+            };
+            let v_list = v_ids.borrow();
+            let s_list = s_ids.borrow();
+            if let Some(callout) = callout_w.upgrade() {
+                update_split_routing_callout(
+                    &v_list,
+                    dd.selected(),
+                    &s_list,
+                    s_dd.selected(),
+                    &callout,
+                );
+            }
+            let cur_v = v_list
+                .get(dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            let cur_s = s_list
+                .get(s_dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if let Some(btn) = save_w.upgrade() {
+                btn.set_sensitive(cur_v != init_v || cur_s != init_s);
+            }
+        });
+    }
+    {
+        let sync_s = Rc::clone(&syncing);
+        let v_ids = Rc::clone(&voice_ids);
+        let s_ids = Rc::clone(&stream_ids);
+        let v_dd_w = voice_dd.downgrade();
+        let callout_w = split_callout.downgrade();
+        let save_w = save_btn.downgrade();
+        let init_v = initial_voice.clone();
+        let init_s = initial_stream.clone();
+        stream_dd.connect_selected_notify(move |dd| {
+            if sync_s.get() {
+                return;
+            }
+            let Some(v_dd) = v_dd_w.upgrade() else {
+                return;
+            };
+            let v_list = v_ids.borrow();
+            let s_list = s_ids.borrow();
+            if let Some(callout) = callout_w.upgrade() {
+                update_split_routing_callout(
+                    &v_list,
+                    v_dd.selected(),
+                    &s_list,
+                    dd.selected(),
+                    &callout,
+                );
+            }
+            let cur_v = v_list
+                .get(v_dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            let cur_s = s_list
+                .get(dd.selected() as usize)
+                .map(String::as_str)
+                .unwrap_or("");
+            if let Some(btn) = save_w.upgrade() {
+                btn.set_sensitive(cur_v != init_v || cur_s != init_s);
+            }
+        });
+    }
+
+    if can_edit {
+        let session_save = Arc::clone(&ctx.session);
+        let tx_save = ctx.tx.clone();
+        let ch_save = channel_id.clone();
+        let v_ids_save = Rc::clone(&voice_ids);
+        let s_ids_save = Rc::clone(&stream_ids);
+        let v_dd_save_w = voice_dd.downgrade();
+        let s_dd_save_w = stream_dd.downgrade();
+        let win_save_w = win.downgrade();
+        let save_btn_w = save_btn.downgrade();
+        let status_save_w = status_label.downgrade();
+        let init_v = initial_voice.clone();
+        let init_s = initial_stream.clone();
+        save_btn.connect_clicked(move |btn| {
+            let (Some(v_dd), Some(s_dd)) = (v_dd_save_w.upgrade(), s_dd_save_w.upgrade()) else {
+                return;
+            };
+            let next_v = v_ids_save
+                .borrow()
+                .get(v_dd.selected() as usize)
+                .cloned()
+                .unwrap_or_default();
+            let next_s = s_ids_save
+                .borrow()
+                .get(s_dd.selected() as usize)
+                .cloned()
+                .unwrap_or_default();
+            let req = UpdateChannelRequest {
+                name: None,
+                description: None,
+                voice_node_id: (next_v != init_v).then_some(next_v),
+                stream_node_id: (next_s != init_s).then_some(next_s),
+            };
+            if req.voice_node_id.is_none() && req.stream_node_id.is_none() {
+                if let Some(w) = win_save_w.upgrade() {
+                    w.close();
+                }
+                return;
+            }
+            btn.set_sensitive(false);
+            if let Some(lbl) = status_save_w.upgrade() {
+                lbl.set_visible(false);
+            }
+            let session_bg = Arc::clone(&session_save);
+            let tx_bg = tx_save.clone();
+            let ch_bg = ch_save.clone();
+            let win_done_w = win_save_w.clone();
+            let save_done_w = save_btn_w.clone();
+            let status_done_w = status_save_w.clone();
+            spawn_to_main(
+                move || -> Result<(), String> {
+                    let (client, mut admin_tok, join_tok, epoch, scope_gen) =
+                        match session_bg.lock() {
+                            Ok(g) => match (g.api_client(), g.admin_move_bearer_token()) {
+                                (Some(c), Some(tok)) => (
+                                    c,
+                                    tok.to_string(),
+                                    g.active_join_token().map(str::to_string),
+                                    g.connection_epoch(),
+                                    g.session_scope_generation(),
+                                ),
+                                _ => return Err("Admin authorization required.".to_string()),
+                            },
+                            Err(_) => return Err("Session lock unavailable.".to_string()),
+                        };
+                    let patch_res = client.admin_update_channel(&ch_bg, &admin_tok, &req);
+                    mumbo_voice::zeroize_string(&mut admin_tok);
+                    let (updated, updated_routing) =
+                        patch_res.map_err(|err| sanitize_switch_error(&err.to_string()))?;
+                    let meta = client
+                        .list_channels_with_metadata(join_tok.as_deref())
+                        .map_err(|err| sanitize_switch_error(&err.to_string()))?;
+                    let (snap, toast) = match session_bg.lock() {
+                        Ok(mut guard) => {
+                            if guard.connection_epoch() != epoch
+                                || guard.session_scope_generation() != scope_gen
+                            {
+                                return Ok(());
+                            }
+                            guard.apply_updated_channel(updated, updated_routing, meta.channels);
+                            guard.set_channel_capabilities(meta.capabilities);
+                            guard.set_channel_node_routing(meta.node_routing);
+                            guard.set_channel_move_permissions(meta.move_permissions);
+                            guard.apply_channel_read_summaries(&meta.read_summaries);
+                            (guard.snapshot(), guard.take_latest_toast())
+                        }
+                        Err(_) => return Ok(()),
+                    };
+                    let _ = tx_bg.send(UiUpdate {
+                        snapshot: snap,
+                        toast,
+                    });
+                    Ok(())
+                },
+                move |res| match res {
+                    Ok(()) => {
+                        if let Some(w) = win_done_w.upgrade() {
+                            w.close();
+                        }
+                    }
+                    Err(msg) => {
+                        if let Some(b) = save_done_w.upgrade() {
+                            b.set_sensitive(true);
+                        }
+                        if let Some(lbl) = status_done_w.upgrade() {
+                            lbl.set_text(&msg);
+                            lbl.set_visible(true);
+                        }
+                    }
+                },
+            );
+        });
+
+        // Refresh media node list in background (handles single-node / offline cleanly).
+        let session_nodes = Arc::clone(&ctx.session);
+        let sync_nodes = Rc::clone(&syncing);
+        let v_ids_nodes = Rc::clone(&voice_ids);
+        let s_ids_nodes = Rc::clone(&stream_ids);
+        let v_dd_nodes_w = voice_dd.downgrade();
+        let s_dd_nodes_w = stream_dd.downgrade();
+        let callout_nodes_w = split_callout.downgrade();
+        let note_nodes_w = note.downgrade();
+        let status_nodes_w = status_label.downgrade();
+        let cur_v_ref = current_routing.voice_node_id.clone();
+        let cur_s_ref = current_routing.stream_node_id.clone();
+        spawn_to_main(
+            move || -> Result<Vec<MediaNode>, String> {
+                let (client, mut admin_tok, epoch) = match session_nodes.lock() {
+                    Ok(g) => match (g.api_client(), g.admin_move_bearer_token()) {
+                        (Some(c), Some(tok)) => (c, tok.to_string(), g.connection_epoch()),
+                        _ => return Ok(Vec::new()),
+                    },
+                    Err(_) => return Ok(Vec::new()),
+                };
+                let res = client.admin_list_media_nodes(&admin_tok);
+                mumbo_voice::zeroize_string(&mut admin_tok);
+                let nodes = res.map_err(|err| sanitize_switch_error(&err.to_string()))?;
+                if let Ok(mut guard) = session_nodes.lock() {
+                    if guard.connection_epoch() == epoch {
+                        guard.set_admin_media_nodes(nodes.clone());
+                    }
+                }
+                Ok(nodes)
+            },
+            move |res| {
+                let (Some(v_dd), Some(s_dd)) = (v_dd_nodes_w.upgrade(), s_dd_nodes_w.upgrade())
+                else {
+                    return;
+                };
+                match res {
+                    Ok(nodes) if !nodes.is_empty() => {
+                        sync_nodes.set(true);
+                        sync_node_dropdown(
+                            &v_dd,
+                            &v_ids_nodes,
+                            &nodes,
+                            false,
+                            cur_v_ref.as_deref(),
+                        );
+                        sync_node_dropdown(&s_dd, &s_ids_nodes, &nodes, true, cur_s_ref.as_deref());
+                        v_dd.set_sensitive(true);
+                        s_dd.set_sensitive(true);
+                        if let Some(callout) = callout_nodes_w.upgrade() {
+                            update_split_routing_callout(
+                                &v_ids_nodes.borrow(),
+                                v_dd.selected(),
+                                &s_ids_nodes.borrow(),
+                                s_dd.selected(),
+                                &callout,
+                            );
+                        }
+                        if let Some(n) = note_nodes_w.upgrade() {
+                            n.set_text("Default uses the primary server node; assigning a distinct Live-Stream node isolates high-bitrate streams.");
+                        }
+                        sync_nodes.set(false);
+                    }
+                    Ok(_) => {
+                        v_dd.set_sensitive(false);
+                        s_dd.set_sensitive(false);
+                        if let Some(n) = note_nodes_w.upgrade() {
+                            n.set_text("Single-node server (default routing active).");
+                        }
+                    }
+                    Err(msg) => {
+                        if let Some(lbl) = status_nodes_w.upgrade() {
+                            lbl.set_text(&msg);
+                            lbl.set_visible(true);
+                        }
+                        if let Some(n) = note_nodes_w.upgrade() {
+                            n.set_text("Media node registry unavailable; showing current binding read-only.");
+                        }
+                    }
+                }
+            },
+        );
+    }
 
     win.set_child(Some(&body));
     win.present();
@@ -11394,6 +16442,7 @@ fn open_delete_channel_confirm_dialog(ctx: &Rc<UiContext>, channel_id: String, n
                     return Ok(());
                 }
                 guard.set_channel_capabilities(meta.capabilities);
+                guard.set_channel_node_routing(meta.node_routing);
                 guard.set_channel_move_permissions(meta.move_permissions);
                 guard.apply_channel_read_summaries(&meta.read_summaries);
                 guard.apply_deleted_channel(&ch_id, meta.channels)
@@ -11832,11 +16881,11 @@ fn start_pending_attachment_upload(ctx: &Rc<UiContext>, local_id: &str) {
                             &lid,
                             PendingAttachmentStatus::Failed { error: msg.clone() },
                         );
-                        Some(ToastMessage {
-                            title: "Upload failed".to_string(),
-                            message: msg,
-                            severity: ToastSeverity::Error,
-                        })
+                        Some(ToastMessage::plain(
+                            "Upload failed",
+                            msg,
+                            ToastSeverity::Error,
+                        ))
                     }
                 };
                 (guard.snapshot(), toast)
@@ -11954,12 +17003,186 @@ fn fetch_channel_history_async(ctx: &Rc<UiContext>, channel_id: String) {
     });
 }
 
-fn fetch_channel_read_cursors_async(ctx: &Rc<UiContext>, channel_id: String) {
+fn cancel_deferred_post_join_refreshes(ctx: &Rc<UiContext>) {
+    if let Some(src_id) = ctx.deferred_post_join_timer.borrow_mut().take() {
+        src_id.remove();
+    }
+    let _ = ctx.deferred_post_join_queue.borrow_mut().cancel_all();
+    ctx.last_deferred_channel.borrow_mut().take();
+}
+
+fn cancel_deferred_post_join_if_stale(ctx: &Rc<UiContext>, current_scope: DeferredPostJoinScope) {
+    if ctx
+        .deferred_post_join_queue
+        .borrow_mut()
+        .cancel_if_stale(current_scope)
+    {
+        if let Some(src_id) = ctx.deferred_post_join_timer.borrow_mut().take() {
+            src_id.remove();
+        }
+        ctx.last_deferred_channel.borrow_mut().take();
+    }
+}
+
+fn arm_deferred_post_join_timer(ctx: &Rc<UiContext>, delay_ms: u64) {
+    if let Some(src_id) = ctx.deferred_post_join_timer.borrow_mut().take() {
+        src_id.remove();
+    }
+    let ctx_weak = Rc::downgrade(ctx);
+    let src_id = glib::timeout_add_local_once(Duration::from_millis(delay_ms.max(1)), move || {
+        let Some(ctx) = ctx_weak.upgrade() else {
+            return;
+        };
+        let _ = ctx.deferred_post_join_timer.borrow_mut().take();
+        let (current_scope, join_token_now, selected_ch_now) = match ctx.session.lock() {
+            Ok(guard) => {
+                if !guard.is_connected() {
+                    let _ = ctx.deferred_post_join_queue.borrow_mut().cancel_all();
+                    ctx.last_deferred_channel.borrow_mut().take();
+                    return;
+                }
+                (
+                    guard.deferred_post_join_scope(),
+                    guard.active_join_token().map(str::to_string),
+                    guard.selected_channel_id().map(str::to_string),
+                )
+            }
+            Err(_) => return,
+        };
+        let now_ms = ctx.search_clock_origin.elapsed().as_millis() as u64;
+        let ready = ctx
+            .deferred_post_join_queue
+            .borrow_mut()
+            .take_ready(now_ms, current_scope);
+        if ready.is_empty() {
+            let remaining = ctx
+                .deferred_post_join_queue
+                .borrow()
+                .pending_deadline_ms()
+                .map(|deadline| deadline.saturating_sub(now_ms));
+            if let Some(rem) = remaining {
+                arm_deferred_post_join_timer(&ctx, rem.max(1));
+            } else {
+                ctx.last_deferred_channel.borrow_mut().take();
+            }
+            return;
+        }
+        ctx.last_deferred_channel.borrow_mut().take();
+        // Commit refresh-dedup markers only when the deferred batch actually fires
+        // so cancelling a superseded batch never permanently drops pending refreshes.
+        for task in ready {
+            match task {
+                DeferredPostJoinTask::LiveStreams { channel_id } => {
+                    *ctx.last_live_fetch_channel.borrow_mut() = Some(channel_id.clone());
+                    fetch_channel_live_streams_async(&ctx, channel_id, Some(current_scope));
+                }
+                DeferredPostJoinTask::ReadCursors { channel_id } => {
+                    if let Some(ref tok) = join_token_now {
+                        *ctx.last_cursor_refresh_token.borrow_mut() = Some(tok.clone());
+                        *ctx.last_cursor_refresh_channel.borrow_mut() = selected_ch_now.clone();
+                    }
+                    fetch_channel_read_cursors_async(&ctx, channel_id, Some(current_scope));
+                }
+                DeferredPostJoinTask::DirectConversations => {
+                    ctx.last_dm_refresh_scope_gen
+                        .set(current_scope.session_scope_generation);
+                    fetch_direct_conversations_async(&ctx, Some(current_scope));
+                }
+                DeferredPostJoinTask::PresenceRefresh => {
+                    if let Some(ref tok) = join_token_now {
+                        *ctx.last_cursor_refresh_token.borrow_mut() = Some(tok.clone());
+                    }
+                    fetch_presence_refresh_async(&ctx, current_scope);
+                }
+            }
+        }
+    });
+    *ctx.deferred_post_join_timer.borrow_mut() = Some(src_id);
+}
+
+fn schedule_deferred_post_join_refreshes(
+    ctx: &Rc<UiContext>,
+    scope: DeferredPostJoinScope,
+    selected_channel_id: Option<String>,
+    tasks: Vec<DeferredPostJoinTask>,
+) {
+    let now_ms = ctx.search_clock_origin.elapsed().as_millis() as u64;
+    let should_arm = ctx.deferred_post_join_queue.borrow_mut().schedule(
+        scope,
+        now_ms,
+        POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+        tasks,
+    );
+    *ctx.last_deferred_channel.borrow_mut() = selected_channel_id;
+    if should_arm || ctx.deferred_post_join_timer.borrow().is_none() {
+        arm_deferred_post_join_timer(ctx, POST_JOIN_DEFERRED_REFRESH_DELAY_MS);
+    }
+}
+
+fn fetch_presence_refresh_async(ctx: &Rc<UiContext>, expected_scope: DeferredPostJoinScope) {
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let (client, server_key, identity, token) = match session.lock() {
+            Ok(guard) => {
+                if !guard.is_connected() || guard.deferred_post_join_scope() != expected_scope {
+                    return;
+                }
+                let Some(client) = guard.api_client() else {
+                    return;
+                };
+                (
+                    client,
+                    guard.server_key(),
+                    guard.local_identity().map(str::to_string),
+                    guard.active_join_token().map(str::to_string),
+                )
+            }
+            Err(_) => return,
+        };
+        let Ok(presence) = client.list_presence() else {
+            return;
+        };
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                if !guard.is_connected()
+                    || !DeferredPostJoinQueue::can_commit_response(
+                        expected_scope,
+                        guard.deferred_post_join_scope(),
+                    )
+                    || guard.server_key() != server_key
+                    || guard.local_identity().map(str::to_string) != identity
+                    || guard.active_join_token().map(str::to_string) != token
+                {
+                    return;
+                }
+                if !guard.apply_refreshed_presence_if_changed(presence) {
+                    return;
+                }
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
+    });
+}
+
+fn fetch_channel_read_cursors_async(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    expected_scope: Option<DeferredPostJoinScope>,
+) {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     std::thread::spawn(move || {
         let (client, epoch, scope_gen, server_key, identity, token) = match session.lock() {
             Ok(guard) => {
+                if expected_scope.is_some_and(|s| guard.deferred_post_join_scope() != s) {
+                    return;
+                }
                 let Some(client) = guard.api_client() else {
                     return;
                 };
@@ -11982,7 +17205,9 @@ fn fetch_channel_read_cursors_async(ctx: &Rc<UiContext>, channel_id: String) {
         };
         let snapshot = match session.lock() {
             Ok(mut guard) => {
-                if guard.connection_epoch() != epoch
+                if expected_scope.is_some_and(|s| {
+                    !DeferredPostJoinQueue::can_commit_response(s, guard.deferred_post_join_scope())
+                }) || guard.connection_epoch() != epoch
                     || guard.session_scope_generation() != scope_gen
                     || guard.server_key() != server_key
                     || guard.local_identity().map(str::to_string) != identity
@@ -12339,35 +17564,124 @@ fn attach_label_read_by_context_menu(
     label: &gtk::Label,
     target: InspectedMessageTarget,
     edit_target: Option<ChannelMessage>,
+    raw_body: String,
+    is_deleted: bool,
     locale: ReaderLocale,
 ) {
-    let group = gio::SimpleActionGroup::new();
-    let menu = gio::Menu::new();
-    if let Some(edit_msg) = edit_target {
-        let edit_action = gio::SimpleAction::new("edit-message", None);
-        let ctx_e = Rc::clone(ctx);
-        edit_action.connect_activate(move |_, _| {
-            start_editing_message(&ctx_e, edit_msg.clone());
-        });
-        group.add_action(&edit_action);
-        menu.append(
-            Some(menu_edit_message_label(locale)),
-            Some("mumbo.edit-message"),
-        );
-    }
-    let action = gio::SimpleAction::new("read-by", None);
-    let ctx_a = Rc::clone(ctx);
-    let lbl_weak = label.downgrade();
-    action.connect_activate(move |_, _| {
-        if let Some(anchor) = lbl_weak.upgrade() {
-            open_reader_inspector_popover(&ctx_a, &anchor, target.clone());
-        }
-    });
-    group.add_action(&action);
-    label.insert_action_group("mumbo", Some(&group));
+    let right_click = gtk::GestureClick::new();
+    right_click.set_button(3);
+    right_click.set_propagation_phase(gtk::PropagationPhase::Capture);
 
-    menu.append(Some(menu_read_by_label(locale)), Some("mumbo.read-by"));
-    label.set_extra_menu(Some(&menu));
+    let ctx_rc = Rc::clone(ctx);
+    let lbl_weak = label.downgrade();
+    let raw_body_rc = Rc::new(raw_body);
+    let active_popover: Rc<RefCell<Option<glib::WeakRef<gtk::Popover>>>> =
+        Rc::new(RefCell::new(None));
+
+    right_click.connect_pressed(move |gesture, _, x, y| {
+        let Some(anchor) = lbl_weak.upgrade() else {
+            return;
+        };
+        // Claim button-3 in capture phase so GtkLabel's built-in menu never runs,
+        // never auto-selects the word under the cursor, and preserves any selection.
+        gesture.set_state(gtk::EventSequenceState::Claimed);
+
+        let prev = active_popover.borrow_mut().take();
+        if let Some(prev_pop) = prev.and_then(|w| w.upgrade()) {
+            prev_pop.popdown();
+        }
+
+        let selected_text = anchor
+            .selection_bounds()
+            .and_then(|(s, e)| extract_label_selected_text(anchor.text().as_str(), s, e));
+        let copy_action =
+            resolve_message_copy_action(raw_body_rc.as_str(), is_deleted, selected_text.as_deref());
+
+        let menu_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        menu_box.set_margin_start(6);
+        menu_box.set_margin_end(6);
+        menu_box.set_margin_top(6);
+        menu_box.set_margin_bottom(6);
+
+        let popover = gtk::Popover::new();
+        popover.set_parent(&anchor);
+        popover.set_has_arrow(false);
+        popover.set_autohide(true);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+
+        if let Some(copy_label) = copy_action.menu_label(locale) {
+            let copy_item = make_overflow_menu_button(copy_label, false);
+            let pop_copy = popover.clone();
+            let lbl_copy = anchor.downgrade();
+            let raw_body_copy = Rc::clone(&raw_body_rc);
+            copy_item.connect_clicked(move |_| {
+                // Re-read the live UTF-8 selection right on click (never capture a stale slice).
+                if let Some(live_label) = lbl_copy.upgrade() {
+                    let live_selected = live_label.selection_bounds().and_then(|(s, e)| {
+                        extract_label_selected_text(live_label.text().as_str(), s, e)
+                    });
+                    let live_action = resolve_message_copy_action(
+                        raw_body_copy.as_str(),
+                        is_deleted,
+                        live_selected.as_deref(),
+                    );
+                    if let Some((payload, display)) = live_action
+                        .payload()
+                        .and_then(|p| gdk::Display::default().map(|d| (p, d)))
+                    {
+                        display.clipboard().set_text(payload);
+                    }
+                }
+                pop_copy.popdown();
+            });
+            menu_box.append(&copy_item);
+        }
+
+        if let Some(edit_msg) = edit_target.clone() {
+            let edit_item = make_overflow_menu_button(menu_edit_message_label(locale), false);
+            let pop_edit = popover.clone();
+            let ctx_edit = Rc::clone(&ctx_rc);
+            edit_item.connect_clicked(move |_| {
+                pop_edit.popdown();
+                start_editing_message(&ctx_edit, edit_msg.clone());
+            });
+            menu_box.append(&edit_item);
+        }
+
+        let read_by_item = make_overflow_menu_button(menu_read_by_label(locale), false);
+        let pop_read_by = popover.clone();
+        let ctx_open = Rc::clone(&ctx_rc);
+        let target_open = target.clone();
+        let anchor_open = anchor.downgrade();
+        read_by_item.connect_clicked(move |_| {
+            pop_read_by.popdown();
+            if let Some(a) = anchor_open.upgrade() {
+                open_reader_inspector_popover(&ctx_open, &a, target_open.clone());
+            }
+        });
+        menu_box.append(&read_by_item);
+
+        let active_pop_closed = Rc::clone(&active_popover);
+        popover.connect_closed(move |closed_pop| {
+            let is_current = active_pop_closed
+                .borrow()
+                .as_ref()
+                .and_then(glib::WeakRef::upgrade)
+                .as_ref()
+                .is_some_and(|p| p == closed_pop);
+            if is_current {
+                *active_pop_closed.borrow_mut() = None;
+            }
+            if closed_pop.parent().is_some() {
+                closed_pop.unparent();
+            }
+        });
+        *active_popover.borrow_mut() = Some(popover.downgrade());
+        popover.set_child(Some(&menu_box));
+        popover.popup();
+    });
+
+    label.add_controller(right_click);
 }
 
 fn clear_edit_highlight(ctx: &Rc<UiContext>) {
@@ -12683,13 +17997,16 @@ fn populate_reader_inspector_box(
         read_section.append(&empty_row);
     } else {
         for reader in &model.readers {
+            let safe_disp =
+                resolve_peer_display_label(Some(&reader.display_name), &reader.identity);
+            let safe_handle = resolve_peer_handle(&reader.identity);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_valign(gtk::Align::Center);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &reader.identity,
-                &reader.display_name,
+                safe_disp,
                 reader.has_avatar,
                 reader.avatar_etag.as_deref(),
                 INSPECTOR_AVATAR_SIZE,
@@ -12698,18 +18015,20 @@ fn populate_reader_inspector_box(
             let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk::Align::Center);
-            let name_lbl = gtk::Label::new(Some(&reader.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("mumbo-reader-inspector-name");
             name_lbl.set_xalign(0.0);
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name_lbl.set_single_line_mode(true);
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", reader.identity)));
-            handle_lbl.add_css_class("mumbo-reader-inspector-handle");
-            handle_lbl.set_xalign(0.0);
-            handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            handle_lbl.set_single_line_mode(true);
             text_col.append(&name_lbl);
-            text_col.append(&handle_lbl);
+            if let Some(handle) = safe_handle {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("mumbo-reader-inspector-handle");
+                handle_lbl.set_xalign(0.0);
+                handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                handle_lbl.set_single_line_mode(true);
+                text_col.append(&handle_lbl);
+            }
 
             row.append(&avatar);
             row.append(&text_col);
@@ -12720,9 +18039,11 @@ fn populate_reader_inspector_box(
                 time_lbl.set_valign(gtk::Align::Center);
                 row.append(&time_lbl);
             }
-            let a11y = match time_text {
-                Some(ref hhmm) => format!("{}, @{}, {hhmm}", reader.display_name, reader.identity),
-                None => format!("{}, @{}", reader.display_name, reader.identity),
+            let a11y = match (safe_handle, time_text.as_deref()) {
+                (Some(handle), Some(hhmm)) => format!("{safe_disp}, @{handle}, {hhmm}"),
+                (Some(handle), None) => format!("{safe_disp}, @{handle}"),
+                (None, Some(hhmm)) => format!("{safe_disp}, {hhmm}"),
+                (None, None) => safe_disp.to_string(),
             };
             row.update_property(&[gtk::accessible::Property::Label(&a11y)]);
             read_section.append(&row);
@@ -12743,13 +18064,16 @@ fn populate_reader_inspector_box(
         unread_section.append(&unread_header);
 
         for member in &model.unread_participants {
+            let safe_disp =
+                resolve_peer_display_label(Some(&member.display_name), &member.identity);
+            let safe_handle = resolve_peer_handle(&member.identity);
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
             row.set_valign(gtk::Align::Center);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 snapshot,
                 &member.identity,
-                &member.display_name,
+                safe_disp,
                 None,
                 None,
                 INSPECTOR_AVATAR_SIZE,
@@ -12758,21 +18082,26 @@ fn populate_reader_inspector_box(
             let text_col = gtk::Box::new(gtk::Orientation::Vertical, 1);
             text_col.set_hexpand(true);
             text_col.set_valign(gtk::Align::Center);
-            let name_lbl = gtk::Label::new(Some(&member.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("mumbo-reader-inspector-name");
             name_lbl.set_xalign(0.0);
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             name_lbl.set_single_line_mode(true);
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", member.identity)));
-            handle_lbl.add_css_class("mumbo-reader-inspector-handle");
-            handle_lbl.set_xalign(0.0);
-            handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            handle_lbl.set_single_line_mode(true);
             text_col.append(&name_lbl);
-            text_col.append(&handle_lbl);
+            if let Some(handle) = safe_handle {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("mumbo-reader-inspector-handle");
+                handle_lbl.set_xalign(0.0);
+                handle_lbl.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                handle_lbl.set_single_line_mode(true);
+                text_col.append(&handle_lbl);
+            }
             row.append(&avatar);
             row.append(&text_col);
-            let a11y = format!("{}, @{}", member.display_name, member.identity);
+            let a11y = match safe_handle {
+                Some(handle) => format!("{safe_disp}, @{handle}"),
+                None => safe_disp.to_string(),
+            };
             row.update_property(&[gtk::accessible::Property::Label(&a11y)]);
             unread_section.append(&row);
         }
@@ -13166,14 +18495,16 @@ fn apply_sse_event_and_emit(
                 return;
             }
             let notif = guard.drain_mention_notifications().into_iter().next();
-            let toast = notif.map(|n| ToastMessage {
-                title: if n.is_mention_all {
-                    format!("{} mentioned @all", n.sender_display_name)
-                } else {
-                    format!("{} mentioned you", n.sender_display_name)
-                },
-                message: String::new(),
-                severity: ToastSeverity::Info,
+            let toast = notif.map(|n| {
+                ToastMessage::plain(
+                    if n.is_mention_all {
+                        format!("{} mentioned @all", n.sender_display_name)
+                    } else {
+                        format!("{} mentioned you", n.sender_display_name)
+                    },
+                    String::new(),
+                    ToastSeverity::Info,
+                )
             });
             (guard.snapshot(), toast)
         }
@@ -13225,6 +18556,7 @@ fn fallback_poll_sync(
             }
             guard.apply_refreshed_channels(meta.channels);
             guard.set_channel_capabilities(meta.capabilities);
+            guard.set_channel_node_routing(meta.node_routing);
             guard.set_channel_move_permissions(meta.move_permissions);
             guard.apply_channel_read_summaries(&meta.read_summaries);
             if let Some(p) = presence {
@@ -13243,12 +18575,19 @@ fn fallback_poll_sync(
     });
 }
 
-fn fetch_channel_live_streams_async(ctx: &Rc<UiContext>, channel_id: String) {
+fn fetch_channel_live_streams_async(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    expected_scope: Option<DeferredPostJoinScope>,
+) {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     std::thread::spawn(move || {
         let (client, epoch, token) = match session.lock() {
             Ok(guard) => {
+                if expected_scope.is_some_and(|s| guard.deferred_post_join_scope() != s) {
+                    return;
+                }
                 let Some(client) = guard.api_client() else {
                     return;
                 };
@@ -13265,10 +18604,15 @@ fn fetch_channel_live_streams_async(ctx: &Rc<UiContext>, channel_id: String) {
         };
         let snapshot = match session.lock() {
             Ok(mut guard) => {
-                if guard.connection_epoch() != epoch {
+                if expected_scope.is_some_and(|s| {
+                    !DeferredPostJoinQueue::can_commit_response(s, guard.deferred_post_join_scope())
+                }) || guard.connection_epoch() != epoch
+                {
                     return;
                 }
-                guard.apply_channel_live_response(resp);
+                if !guard.apply_channel_live_response(resp) {
+                    return;
+                }
                 guard.snapshot()
             }
             Err(_) => return,
@@ -13284,6 +18628,147 @@ fn spawn_whip_delete(client: MumboApiClient, ch_id: String, ing_id: String, mut 
     std::thread::spawn(move || {
         let _ = client.delete_whip_ingress(&ch_id, &token, &ing_id);
         mumbo_voice::zeroize_string(&mut token);
+    });
+}
+
+fn request_watch_live_stream(ctx: &Rc<UiContext>, track_sid: String) {
+    let split_target = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if guard.needs_split_stream_token(LiveStreamTokenRole::Viewer) {
+                guard.active_channel_id().map(str::to_string)
+            } else {
+                if let Err(err) = guard.watch_live_stream(&track_sid) {
+                    guard.set_live_error(Some(err.to_string()));
+                }
+                let snap = guard.snapshot();
+                drop(guard);
+                apply_snapshot(ctx, snap);
+                return;
+            }
+        }
+        Err(_) => return,
+    };
+    if let Some(ch_id) = split_target {
+        spawn_split_stream_connect(
+            ctx,
+            ch_id,
+            LiveStreamTokenRole::Viewer,
+            Some(track_sid),
+            None,
+        );
+    }
+}
+
+fn request_toggle_screen_share(ctx: &Rc<UiContext>, enable: bool, preset_json: String) {
+    if !enable {
+        if let Ok(mut guard) = ctx.session.lock() {
+            let _ = guard.set_screen_share_enabled(false, Some(&preset_json));
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(ctx, snap);
+        }
+        return;
+    }
+    let split_target = match ctx.session.lock() {
+        Ok(mut guard) => {
+            if guard.needs_split_stream_token(LiveStreamTokenRole::Broadcaster) {
+                guard.active_channel_id().map(str::to_string)
+            } else {
+                let _ = guard.set_screen_share_enabled(true, Some(&preset_json));
+                let snap = guard.snapshot();
+                drop(guard);
+                apply_snapshot(ctx, snap);
+                return;
+            }
+        }
+        Err(_) => return,
+    };
+    if let Some(ch_id) = split_target {
+        spawn_split_stream_connect(
+            ctx,
+            ch_id,
+            LiveStreamTokenRole::Broadcaster,
+            None,
+            Some(preset_json),
+        );
+    }
+}
+
+fn spawn_split_stream_connect(
+    ctx: &Rc<UiContext>,
+    channel_id: String,
+    role: LiveStreamTokenRole,
+    pending_watch_sid: Option<String>,
+    pending_share_preset: Option<String>,
+) {
+    let session = Arc::clone(&ctx.session);
+    let tx = ctx.tx.clone();
+    std::thread::spawn(move || {
+        let (client, epoch, mut join_token) = match session.lock() {
+            Ok(mut guard) => {
+                if guard.active_channel_id() != Some(channel_id.as_str()) {
+                    return;
+                }
+                let (Some(client), Some(tok)) = (
+                    guard.api_client(),
+                    guard.active_join_token().map(str::to_string),
+                ) else {
+                    guard.set_split_stream_error(Some(
+                        "Join voice before connecting to the live-stream node.".to_string(),
+                    ));
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: None,
+                    });
+                    return;
+                };
+                (client, guard.connection_epoch(), tok)
+            }
+            Err(_) => return,
+        };
+        let res = client.request_live_stream_token(&channel_id, &join_token, role);
+        mumbo_voice::zeroize_string(&mut join_token);
+        let snapshot = match session.lock() {
+            Ok(mut guard) => {
+                if guard.connection_epoch() != epoch
+                    || guard.active_channel_id() != Some(channel_id.as_str())
+                {
+                    return;
+                }
+                match res {
+                    Ok(live_tok) => {
+                        if guard.apply_live_stream_token(live_tok).is_ok() {
+                            if let Some(sid) = pending_watch_sid.as_deref() {
+                                if let Err(err) = guard.watch_live_stream(sid) {
+                                    guard.set_live_error(Some(err.to_string()));
+                                }
+                            } else if let Some(preset) = pending_share_preset.as_deref() {
+                                let _ = guard.set_screen_share_enabled(true, Some(preset));
+                            }
+                        }
+                    }
+                    Err(err) if is_stream_not_split_error(&err) => {
+                        guard.handle_live_token_fallback_not_split();
+                        if let Some(sid) = pending_watch_sid.as_deref() {
+                            if let Err(e) = guard.watch_live_stream(sid) {
+                                guard.set_live_error(Some(e.to_string()));
+                            }
+                        } else if let Some(preset) = pending_share_preset.as_deref() {
+                            let _ = guard.set_screen_share_enabled(true, Some(preset));
+                        }
+                    }
+                    Err(err) => {
+                        guard.set_split_stream_error(Some(map_live_api_error(&err)));
+                    }
+                }
+                guard.snapshot()
+            }
+            Err(_) => return,
+        };
+        let _ = tx.send(UiUpdate {
+            snapshot,
+            toast: None,
+        });
     });
 }
 
@@ -13373,12 +18858,7 @@ fn open_go_live_dialog(ctx: &Rc<UiContext>) {
         &ctx.widgets.window,
         GoLiveCallbacks {
             on_toggle_screen_share: Rc::new(move |enable, preset_json| {
-                if let Ok(mut guard) = ctx_share.session.lock() {
-                    let _ = guard.set_screen_share_enabled(enable, Some(&preset_json));
-                    let snap = guard.snapshot();
-                    drop(guard);
-                    apply_snapshot(&ctx_share, snap);
-                }
+                request_toggle_screen_share(&ctx_share, enable, preset_json);
             }),
             on_create_whip: Rc::new(move |req, preset| {
                 spawn_whip_create(&ctx_create, req, preset);
@@ -13594,10 +19074,8 @@ fn collect_mention_users(snapshot: &SessionSnapshot) -> Vec<MentionUserInfo> {
             .entry(id.to_string())
             .or_insert_with(|| MentionUserInfo {
                 identity: id.to_string(),
-                display_name: conv
-                    .peer_display_name
-                    .clone()
-                    .unwrap_or_else(|| id.to_string()),
+                display_name: resolve_peer_display_label(conv.peer_display_name.as_deref(), id)
+                    .to_string(),
                 alias: snapshot.social_aliases.get(id).cloned(),
                 is_in_active_channel: false,
                 is_online: false,
@@ -13660,11 +19138,12 @@ fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
             hbox.append(&tag);
             row_btn.update_property(&[gtk::accessible::Property::Label("Mention everyone (@all)")]);
         } else {
+            let safe_disp = resolve_peer_display_label(Some(&cand.display_name), &cand.identity);
             let avatar = build_reader_avatar_widget(
                 ctx,
                 &snap,
                 &cand.identity,
-                &cand.display_name,
+                safe_disp,
                 None,
                 None,
                 MENTION_POPOVER_AVATAR_SIZE,
@@ -13672,17 +19151,24 @@ fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
             );
             hbox.append(&avatar);
 
-            let name_lbl = gtk::Label::new(Some(&cand.display_name));
+            let name_lbl = gtk::Label::new(Some(safe_disp));
             name_lbl.add_css_class("heading");
             name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
             hbox.append(&name_lbl);
 
-            let handle_lbl = gtk::Label::new(Some(&format!("@{}", cand.identity)));
-            handle_lbl.add_css_class("caption");
-            handle_lbl.add_css_class("dim-label");
-            handle_lbl.set_hexpand(true);
-            handle_lbl.set_xalign(0.0);
-            hbox.append(&handle_lbl);
+            let a11y = if let Some(handle) = resolve_peer_handle(&cand.identity) {
+                let handle_lbl = gtk::Label::new(Some(&format!("@{handle}")));
+                handle_lbl.add_css_class("caption");
+                handle_lbl.add_css_class("dim-label");
+                handle_lbl.set_hexpand(true);
+                handle_lbl.set_xalign(0.0);
+                hbox.append(&handle_lbl);
+                format!("{safe_disp}, @{handle}")
+            } else {
+                name_lbl.set_hexpand(true);
+                name_lbl.set_xalign(0.0);
+                safe_disp.to_string()
+            };
 
             if cand.is_in_active_channel {
                 let dot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
@@ -13690,7 +19176,6 @@ fn rebuild_mention_popover(ctx: &Rc<UiContext>) {
                 dot.set_valign(gtk::Align::Center);
                 hbox.append(&dot);
             }
-            let a11y = format!("{}, @{}", cand.display_name, cand.identity);
             row_btn.update_property(&[gtk::accessible::Property::Label(&a11y)]);
         }
 
@@ -13838,12 +19323,8 @@ fn rebuild_dm_inbox_section(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     let local_id = snapshot.local_identity.as_deref().unwrap_or("");
 
     for conv in visible_convs {
-        let display_name = conv
-            .peer_display_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(conv.peer_identity.as_str());
+        let display_name =
+            resolve_peer_display_label(conv.peer_display_name.as_deref(), &conv.peer_identity);
         let is_online = snapshot.is_identity_online(&conv.peer_identity);
         let is_selected = active_peer == Some(conv.peer_identity.as_str());
         let unread = snapshot
@@ -14003,7 +19484,9 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
                 row_btn.add_css_class("mumbo-dm-row");
                 row_btn.set_size_request(-1, DM_PICKER_ROW_HEIGHT);
                 let hbox = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-                let disp = u.effective_display_name().to_string();
+                let disp =
+                    resolve_peer_display_label(Some(u.effective_display_name()), &u.identity)
+                        .to_string();
                 let avatar = build_dm_avatar_with_presence(
                     &ctx_p,
                     &snap,
@@ -14021,12 +19504,14 @@ fn rebuild_dm_picker_popover(ctx: &Rc<UiContext>, pop: &gtk::Popover) {
                 name_lbl.add_css_class("heading");
                 name_lbl.set_xalign(0.0);
                 name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
-                let handle = gtk::Label::new(Some(&format!("@{}", u.identity)));
-                handle.add_css_class("caption");
-                handle.add_css_class("dim-label");
-                handle.set_xalign(0.0);
                 col.append(&name_lbl);
-                col.append(&handle);
+                if let Some(handle_str) = resolve_peer_handle(&u.identity) {
+                    let handle = gtk::Label::new(Some(&format!("@{handle_str}")));
+                    handle.add_css_class("caption");
+                    handle.add_css_class("dim-label");
+                    handle.set_xalign(0.0);
+                    col.append(&handle);
+                }
                 hbox.append(&col);
                 if u.is_ignored {
                     let pill = gtk::Label::new(Some(dm_ignored_label(locale)));
@@ -14184,21 +19669,24 @@ fn present_user_profile_popover(
     body.add_css_class("mumbo-profile-popover-body");
     body.set_size_request(PROFILE_POPOVER_WIDTH, -1);
 
+    let safe_display = resolve_peer_display_label(Some(display_name), user_id);
     let header = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     let avatar =
-        build_reader_avatar_widget(ctx, &snap, user_id, display_name, None, None, 48, false);
+        build_reader_avatar_widget(ctx, &snap, user_id, safe_display, None, None, 48, false);
     header.append(&avatar);
     let info_col = gtk::Box::new(gtk::Orientation::Vertical, 2);
     info_col.set_valign(gtk::Align::Center);
-    let name_lbl = gtk::Label::new(Some(display_name));
+    let name_lbl = gtk::Label::new(Some(safe_display));
     name_lbl.add_css_class("title-4");
     name_lbl.set_xalign(0.0);
-    let handle_lbl = gtk::Label::new(Some(&format!("@{user_id}")));
-    handle_lbl.add_css_class("caption");
-    handle_lbl.add_css_class("dim-label");
-    handle_lbl.set_xalign(0.0);
     info_col.append(&name_lbl);
-    info_col.append(&handle_lbl);
+    if let Some(handle_str) = resolve_peer_handle(user_id) {
+        let handle_lbl = gtk::Label::new(Some(&format!("@{handle_str}")));
+        handle_lbl.add_css_class("caption");
+        handle_lbl.add_css_class("dim-label");
+        handle_lbl.set_xalign(0.0);
+        info_col.append(&handle_lbl);
+    }
     header.append(&info_col);
     body.append(&header);
 
@@ -14306,10 +19794,16 @@ fn attach_sender_dm_context_menu(
     anchor.add_controller(right_click);
 }
 
-fn fetch_direct_conversations_async(ctx: &Rc<UiContext>) {
+fn fetch_direct_conversations_async(
+    ctx: &Rc<UiContext>,
+    expected_scope: Option<DeferredPostJoinScope>,
+) {
     let (client, token, epoch, scope_gen, server_key, identity, request_gen) =
         match ctx.session.lock() {
             Ok(g) => {
+                if expected_scope.is_some_and(|s| g.deferred_post_join_scope() != s) {
+                    return;
+                }
                 let (Some(c), Some(tok)) =
                     (g.api_client(), g.active_join_token().map(str::to_string))
                 else {
@@ -14330,11 +19824,21 @@ fn fetch_direct_conversations_async(ctx: &Rc<UiContext>) {
     let session = Arc::clone(&ctx.session);
     let tx = ctx.tx.clone();
     std::thread::spawn(move || {
+        if let Some(s) = expected_scope {
+            if let Ok(guard) = session.lock() {
+                if !guard.is_connected() || guard.deferred_post_join_scope() != s {
+                    return;
+                }
+            }
+        }
         let Ok(resp) = client.list_direct_conversations(&token, Some(50)) else {
             return;
         };
         if let Ok(mut guard) = session.lock() {
             if !guard.is_connected()
+                || expected_scope.is_some_and(|s| {
+                    !DeferredPostJoinQueue::can_commit_response(s, guard.deferred_post_join_scope())
+                })
                 || guard.connection_epoch() != epoch
                 || guard.session_scope_generation() != scope_gen
                 || guard.server_key() != server_key

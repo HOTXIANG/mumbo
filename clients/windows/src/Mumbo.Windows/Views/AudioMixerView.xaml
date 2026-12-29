@@ -9,46 +9,52 @@
         <ResourceDictionary>
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
-                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FF161618" />
-                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E61C1C1E" />
-                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#B31E1E22" />
-                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#330A84FF" />
-                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#1FFFFFFF" />
-                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#880A84FF" />
-                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FF2C2F33" />
+                    <SolidColorBrush x:Key="MixerSidebarBgBrush" Color="#FF272728" />
+                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E6292A2A" />
+                    <SolidColorBrush x:Key="MixerBottomBarBgBrush" Color="#FF3C3C3D" />
+                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#E62C2C30" />
+                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#334B7EF7" />
+                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#884B7EF7" />
+                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#24FFFFFF" />
                     <SolidColorBrush x:Key="MixerPrimaryTextBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF8E8E93" />
+                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="MixerPillBgBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="MixerMeterTrackBrush" Color="#26FFFFFF" />
-                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF0A84FF" />
+                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF4B7EF7" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Dark">
-                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FF161618" />
-                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E61C1C1E" />
-                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#B31E1E22" />
-                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#330A84FF" />
-                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#1FFFFFFF" />
-                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#880A84FF" />
-                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FF2C2F33" />
+                    <SolidColorBrush x:Key="MixerSidebarBgBrush" Color="#FF272728" />
+                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E6292A2A" />
+                    <SolidColorBrush x:Key="MixerBottomBarBgBrush" Color="#FF3C3C3D" />
+                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#E62C2C30" />
+                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#334B7EF7" />
+                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#884B7EF7" />
+                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#24FFFFFF" />
                     <SolidColorBrush x:Key="MixerPrimaryTextBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF8E8E93" />
+                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="MixerPillBgBrush" Color="#1FFFFFFF" />
                     <SolidColorBrush x:Key="MixerMeterTrackBrush" Color="#26FFFFFF" />
-                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF0A84FF" />
+                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF4B7EF7" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#E6FFFFFF" />
-                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#CCFFFFFF" />
-                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#29007AFF" />
-                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#1A000000" />
-                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#80007AFF" />
-                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="MixerRootBgBrush" Color="#FFEAECF1" />
+                    <SolidColorBrush x:Key="MixerSidebarBgBrush" Color="#FFEDEDED" />
+                    <SolidColorBrush x:Key="MixerHeaderBgBrush" Color="#EBF5F5F7" />
+                    <SolidColorBrush x:Key="MixerBottomBarBgBrush" Color="#FFDADADB" />
+                    <SolidColorBrush x:Key="MixerCardBgBrush" Color="#FFFDFDFD" />
+                    <SolidColorBrush x:Key="MixerSelectedCardBgBrush" Color="#294B7EF7" />
+                    <SolidColorBrush x:Key="MixerCardBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="MixerSelectedBorderBrush" Color="#804B7EF7" />
+                    <SolidColorBrush x:Key="MixerDividerBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="MixerPrimaryTextBrush" Color="#FF1C1C1E" />
-                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF6E6E73" />
+                    <SolidColorBrush x:Key="MixerMutedTextBrush" Color="#FF5A5A5F" />
                     <SolidColorBrush x:Key="MixerPillBgBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="MixerMeterTrackBrush" Color="#1A000000" />
-                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF007AFF" />
+                    <SolidColorBrush x:Key="MixerAccentBrush" Color="#FF4B7EF7" />
                 </ResourceDictionary>
             </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
@@ -65,7 +71,7 @@
         <Border x:Name="SplitSidebarBorder"
                 Grid.Column="0"
                 Visibility="Collapsed"
-                Background="{ThemeResource MixerHeaderBgBrush}">
+                Background="{ThemeResource MixerSidebarBgBrush}">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="*" />
@@ -437,7 +443,7 @@
             <!-- Row 3: Legacy Status Footer OR Split-View Bottom Preset Bar -->
             <Border x:Name="LegacyFooterBorder"
                     Grid.Row="3"
-                    Background="{ThemeResource MixerHeaderBgBrush}"
+                    Background="{ThemeResource MixerBottomBarBgBrush}"
                     BorderBrush="{ThemeResource MixerDividerBrush}"
                     BorderThickness="0,1,0,0"
                     Padding="16,8">
@@ -467,7 +473,7 @@
             <Border x:Name="SplitPresetBarBorder"
                     Grid.Row="3"
                     Visibility="Collapsed"
-                    Background="{ThemeResource MixerHeaderBgBrush}"
+                    Background="{ThemeResource MixerBottomBarBgBrush}"
                     BorderBrush="{ThemeResource MixerDividerBrush}"
                     BorderThickness="0,1,0,0"
                     Padding="16,9">

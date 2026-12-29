@@ -19,8 +19,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -61,6 +63,30 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
 
         val isMessageDeleted: Boolean
             get() = statusCode == 409 && code == "message_deleted"
+
+        val isAccountRequired: Boolean
+            get() = statusCode == 403 && code == "account_required"
+
+        val isAuthSessionInvalid: Boolean
+            get() {
+                val normalized = code.trim().lowercase(java.util.Locale.US)
+                return when (statusCode) {
+                    401 -> normalized in setOf(
+                        "unauthorized",
+                        "session_revoked",
+                        "refresh_token_reused",
+                        "refresh_token_expired",
+                        "invalid_refresh_token",
+                    )
+                    403 -> normalized in setOf(
+                        "session_revoked",
+                        "refresh_token_reused",
+                        "refresh_token_expired",
+                        "invalid_refresh_token",
+                    )
+                    else -> false
+                }
+            }
     }
 
     class DecodingError(reason: String, cause: Throwable? = null) :
@@ -75,12 +101,47 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
  */
 interface MumboControlPlaneClient {
     suspend fun healthz(): HealthResponse
+
+    /**
+     * Lightweight anonymous `GET /healthz` probe used for `1 s` RTT polling.
+     * Implementations force network validation (`CacheControl.FORCE_NETWORK`), send zero
+     * auth/cookie/identity headers, and enforce a bounded call timeout (`~2.5 s`).
+     */
+    suspend fun healthzProbe(): HealthResponse = healthz()
+
+    /**
+     * Lightweight anonymous public status probe (`GET /api/v1/status`).
+     * Default fallback calls [healthz] without fabricating user counts (`null`).
+     */
+    suspend fun getPublicStatus(): PublicStatusResponse {
+        val health = healthz()
+        return PublicStatusResponse(
+            status = health.status,
+            version = "",
+            channelCount = 0,
+            activeUsers = null,
+            maxUsers = null,
+            allowAnonymous = false,
+            serverLoopbackEnabled = null,
+            serverTime = "",
+        )
+    }
+
     suspend fun getServerInfo(): ServerInfo
     suspend fun listChannels(): List<Channel>
     suspend fun listChannels(bearerToken: String?): List<Channel> = listChannels()
     suspend fun createChannel(request: CreateChannelRequest): Channel
     suspend fun deleteChannel(id: String)
     suspend fun createChannelToken(channelId: String, request: CreateTokenRequest): JoinTokenResponse
+
+    /**
+     * Optional authenticated variant sending [bearerToken] via header-only `Authorization: Bearer`.
+     */
+    suspend fun createChannelToken(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResponse = createChannelToken(channelId, request)
 
     /**
      * Fetches a signed LiveKit join token paired with privacy-safe numeric `Server-Timing`
@@ -94,6 +155,39 @@ interface MumboControlPlaneClient {
         val token = createChannelToken(channelId, request)
         val elapsedMs = ((System.nanoTime() - startNs).coerceAtLeast(0L)) / 1_000_000.0
         return JoinTokenResult(token = token, serverTiming = null, tokenMintMs = elapsedMs)
+    }
+
+    /**
+     * Optional authenticated variant sending [bearerToken] via header-only `Authorization: Bearer`
+     * and `Cache-Control: no-store`.
+     */
+    suspend fun createChannelTokenWithTiming(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResult = createChannelTokenWithTiming(channelId, request)
+
+    /** Creates an authenticated user session via `POST /api/v1/auth/session`. */
+    suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {
+        throw UnsupportedOperationException("createAuthSession is not implemented")
+    }
+
+    /** Rotates a single-use refresh token via `POST /api/v1/auth/refresh`. */
+    suspend fun refreshAuthSession(request: AuthRefreshRequest): AuthSessionResponse {
+        throw UnsupportedOperationException("refreshAuthSession is not implemented")
+    }
+
+    /** Revokes the current session token family via `POST /api/v1/auth/logout`. */
+    suspend fun logoutAuthSession(
+        bearerToken: String? = null,
+        refreshToken: String? = null,
+    ) {
+        throw UnsupportedOperationException("logoutAuthSession is not implemented")
+    }
+
+    /** Reads the currently authenticated user session via `GET /api/v1/auth/me`. */
+    suspend fun getAuthMe(bearerToken: String): AuthMeResponse {
+        throw UnsupportedOperationException("getAuthMe is not implemented")
     }
 
     /**
@@ -159,6 +253,19 @@ interface MumboControlPlaneClient {
         rangeHeader: String? = null,
     ): AttachmentDownloadResult {
         throw UnsupportedOperationException("downloadAttachment is not implemented")
+    }
+
+    /** Reads a user's public profile via `GET /api/v1/users/{id}/profile`. */
+    suspend fun getUserProfile(joinToken: String, userId: String): UserProfile {
+        throw UnsupportedOperationException("getUserProfile is not implemented")
+    }
+
+    /**
+     * Reads avatar image bytes via `GET /api/v1/users/{id}/avatar`.
+     * Returns null when the user has no avatar (HTTP 404).
+     */
+    suspend fun getUserAvatar(joinToken: String, userId: String): ByteArray? {
+        throw UnsupportedOperationException("getUserAvatar is not implemented")
     }
 
     /**
@@ -429,8 +536,74 @@ class MumboApiClient(
     private val parsedBaseUrl: HttpUrl = baseUrl.trim().trimEnd('/').toHttpUrlOrNull()
         ?: throw MumboApiException.InvalidUrl(baseUrl)
 
+    // Shares the caller's ConnectionPool and Dispatcher while enforcing a bounded probe timeout
+    // and zero cookies; reuses the singleton wrapper when backed by [sharedHttpClient].
+    internal val healthzClient: OkHttpClient by lazy {
+        if (client === sharedPooledHttpClient) {
+            sharedHealthzProbeClient
+        } else {
+            client.newBuilder()
+                .callTimeout(HEALTHZ_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .build()
+        }
+    }
+
     override suspend fun healthz(): HealthResponse {
         return get(HealthResponse.serializer(), "healthz")
+    }
+
+    override suspend fun healthzProbe(): HealthResponse =
+        healthzProbe(timeoutMs = HEALTHZ_PROBE_TIMEOUT_MS)
+
+    suspend fun healthzProbe(timeoutMs: Long): HealthResponse {
+        val safeTimeoutMs = timeoutMs.coerceIn(1L, 30_000L)
+        val probeClient = if (safeTimeoutMs == HEALTHZ_PROBE_TIMEOUT_MS) {
+            healthzClient
+        } else {
+            client.newBuilder()
+                .callTimeout(safeTimeoutMs, TimeUnit.MILLISECONDS)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .build()
+        }
+        val request = Request.Builder()
+            .url(buildUrl("healthz"))
+            .cacheControl(CacheControl.FORCE_NETWORK)
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .get()
+            .build()
+        val body = executeWithClient(probeClient, request)
+        return decode(HealthResponse.serializer(), body)
+    }
+
+    override suspend fun getPublicStatus(): PublicStatusResponse {
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "status"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .get()
+            .build()
+        return try {
+            val body = execute(request)
+            decode(PublicStatusResponse.serializer(), body)
+        } catch (err: MumboApiException.HttpError) {
+            if (err.statusCode == 404) {
+                val health = healthzProbe()
+                PublicStatusResponse(
+                    status = health.status,
+                    version = "",
+                    channelCount = 0,
+                    activeUsers = null,
+                    maxUsers = null,
+                    allowAnonymous = false,
+                    serverLoopbackEnabled = null,
+                    serverTime = "",
+                )
+            } else {
+                // Propagate HTTP 429 and all other non-404 errors without internal retry loops.
+                throw err
+            }
+        }
     }
 
     override suspend fun getServerInfo(): ServerInfo {
@@ -483,11 +656,23 @@ class MumboApiClient(
     override suspend fun createChannelToken(
         channelId: String,
         request: CreateTokenRequest,
-    ): JoinTokenResponse = createChannelTokenWithTiming(channelId, request).token
+    ): JoinTokenResponse = createChannelToken(channelId, request, bearerToken = null)
+
+    override suspend fun createChannelToken(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResponse = createChannelTokenWithTiming(channelId, request, bearerToken).token
 
     override suspend fun createChannelTokenWithTiming(
         channelId: String,
         request: CreateTokenRequest,
+    ): JoinTokenResult = createChannelTokenWithTiming(channelId, request, bearerToken = null)
+
+    override suspend fun createChannelTokenWithTiming(
+        channelId: String,
+        request: CreateTokenRequest,
+        bearerToken: String?,
     ): JoinTokenResult {
         require(channelId.isNotBlank()) { "Channel id must not be blank" }
         val startNs = System.nanoTime()
@@ -495,6 +680,7 @@ class MumboApiClient(
             requestSerializer = CreateTokenRequest.serializer(),
             requestBody = request,
             responseSerializer = JoinTokenResponse.serializer(),
+            bearerToken = bearerToken,
             "api",
             "v1",
             "channels",
@@ -507,6 +693,77 @@ class MumboApiClient(
             serverTiming = serverTiming,
             tokenMintMs = elapsedMs,
         )
+    }
+
+    override suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {
+        val encoded = json.encodeToString(AuthSessionRequest.serializer(), request)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "session"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val secrets = listOfNotNull(
+            request.password?.takeIf { it.isNotEmpty() },
+            request.passphrase?.takeIf { it.isNotEmpty() },
+            request.inviteCode?.takeIf { it.isNotEmpty() },
+        )
+        val body = execute(httpRequest, redactSecret = null, extraSecrets = secrets)
+        return decode(AuthSessionResponse.serializer(), body)
+    }
+
+    override suspend fun refreshAuthSession(request: AuthRefreshRequest): AuthSessionResponse {
+        val cleanRefresh = request.refreshToken.trim()
+        require(cleanRefresh.isNotEmpty()) { "Refresh token must not be blank" }
+        val encoded = json.encodeToString(
+            AuthRefreshRequest.serializer(),
+            AuthRefreshRequest(refreshToken = cleanRefresh),
+        )
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "refresh"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanRefresh)
+        return decode(AuthSessionResponse.serializer(), body)
+    }
+
+    override suspend fun logoutAuthSession(
+        bearerToken: String?,
+        refreshToken: String?,
+    ) {
+        val cleanBearer = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanRefresh = refreshToken?.trim()?.takeIf { it.isNotEmpty() }
+        val encoded = json.encodeToString(
+            AuthLogoutRequest.serializer(),
+            AuthLogoutRequest(refreshToken = cleanRefresh),
+        )
+        val reqBuilder = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "logout"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+        cleanBearer?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        execute(
+            request = reqBuilder.build(),
+            redactSecret = cleanBearer,
+            extraSecrets = listOfNotNull(cleanRefresh),
+        )
+    }
+
+    override suspend fun getAuthMe(bearerToken: String): AuthMeResponse {
+        val cleanBearer = bearerToken.trim()
+        require(cleanBearer.isNotEmpty()) { "Bearer token must not be blank" }
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "auth", "me"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanBearer")
+            .get()
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanBearer)
+        return decode(AuthMeResponse.serializer(), body)
     }
 
     override suspend fun prewarmSfuHost(livekitUrl: String): Boolean =
@@ -1388,20 +1645,25 @@ class MumboApiClient(
         requestSerializer: SerializationStrategy<Req>,
         requestBody: Req,
         responseSerializer: DeserializationStrategy<Resp>,
+        bearerToken: String? = null,
         vararg segments: String,
     ): Pair<Resp, TokenServerTiming?> {
         val encoded = json.encodeToString(requestSerializer, requestBody)
-        val request = Request.Builder()
+        val cleanToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val reqBuilder = Request.Builder()
             .url(buildUrl(*segments))
             .header("Accept", JSON_MEDIA_TYPE_VALUE)
             .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-        val call = client.newCall(request)
+        if (cleanToken != null) {
+            reqBuilder.header("Cache-Control", "no-store")
+            reqBuilder.header("Authorization", "Bearer $cleanToken")
+        }
+        val call = client.newCall(reqBuilder.build())
         val response = call.await()
         val (rawBody, serverTiming) = response.use { res ->
             val bodyText = res.body?.string().orEmpty()
             if (!res.isSuccessful) {
-                throw parseHttpError(res.code, res.message, bodyText)
+                throw parseHttpError(res.code, res.message, bodyText, redactSecret = cleanToken)
             }
             val timingHeader = res.headers("Server-Timing")
                 .takeIf { it.isNotEmpty() }
@@ -1409,6 +1671,53 @@ class MumboApiClient(
             bodyText to TokenServerTiming.parse(timingHeader)
         }
         return decode(responseSerializer, rawBody) to serverTiming
+    }
+
+    override suspend fun getUserProfile(joinToken: String, userId: String): UserProfile {
+        val cleanToken = joinToken.trim()
+        val request = userRequest(cleanToken, userId, "profile")
+        return decode(UserProfile.serializer(), execute(request, cleanToken))
+    }
+
+    override suspend fun getUserAvatar(joinToken: String, userId: String): ByteArray? {
+        val cleanToken = joinToken.trim()
+        val response = client.newCall(userRequest(cleanToken, userId, "avatar")).await()
+        return response.use { res ->
+            if (res.code == 404) return@use null
+            if (!res.isSuccessful) {
+                val rawBody = res.body?.byteStream()?.use { stream ->
+                    readBoundedBytes(stream, MAX_ERROR_BODY_BYTES).toString(Charsets.UTF_8)
+                }.orEmpty()
+                throw parseHttpError(res.code, res.message, rawBody, cleanToken)
+            }
+            val contentType = res.header("Content-Type")
+                ?.substringBefore(';')
+                ?.trim()
+                ?.lowercase(java.util.Locale.US)
+                .orEmpty()
+            if (contentType !in ALLOWED_AVATAR_MIME_TYPES) {
+                throw MumboApiException.DecodingError("Unsupported avatar content type: $contentType")
+            }
+            try {
+                res.body?.byteStream()?.use { readBoundedBytes(it, MAX_AVATAR_BYTES) }
+            } catch (err: AttachmentSizeExceededException) {
+                throw MumboApiException.NetworkError("Avatar response exceeds $MAX_AVATAR_BYTES byte cap", err)
+            } catch (err: IOException) {
+                throw MumboApiException.NetworkError(err.message ?: "Failed to read avatar body", err)
+            }
+        }
+    }
+
+    private fun userRequest(joinToken: String, userId: String, resource: String): Request {
+        val cleanId = userId.trim()
+        require(joinToken.isNotEmpty()) { "Join token must not be blank" }
+        // OkHttp resolves dot segments, which would change the request path.
+        require(cleanId.isNotEmpty() && cleanId != "." && cleanId != "..") { "Invalid user ID" }
+        return Request.Builder()
+            .url(buildUrl("api", "v1", "users", cleanId, resource))
+            .header("Authorization", "Bearer $joinToken")
+            .get()
+            .build()
     }
 
     private fun buildUrl(vararg segments: String): HttpUrl {
@@ -1423,8 +1732,15 @@ class MumboApiClient(
         request: Request,
         redactSecret: String? = null,
         extraSecrets: List<String> = emptyList(),
+    ): String = executeWithClient(client, request, redactSecret, extraSecrets)
+
+    private suspend fun executeWithClient(
+        targetClient: OkHttpClient,
+        request: Request,
+        redactSecret: String? = null,
+        extraSecrets: List<String> = emptyList(),
     ): String {
-        val call = client.newCall(request)
+        val call = targetClient.newCall(request)
         val response = call.await()
         return response.use { res ->
             val rawBody = res.body?.string().orEmpty()
@@ -1527,9 +1843,13 @@ class MumboApiClient(
         private const val INITIAL_SSE_BACKOFF_MS = 1_000L
         private const val MAX_SSE_BACKOFF_MS = 30_000L
         private const val MAX_ERROR_BODY_BYTES = 64 * 1024
+        private const val MAX_AVATAR_BYTES = 8 * 1024 * 1024
+        private val ALLOWED_AVATAR_MIME_TYPES = setOf("image/png", "image/jpeg", "image/webp")
         internal const val SFU_PREWARM_TIMEOUT_MS = 2_000
+        const val HEALTHZ_PROBE_TIMEOUT_MS = 2_500L
         private val JSON_MEDIA_TYPE = JSON_MEDIA_TYPE_VALUE.toMediaType()
         private val JWT_TOKEN_REGEX = Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+")
+        private val SESSION_TOKEN_REGEX = Regex("mb[sr]_[A-Za-z0-9_-]+")
 
         /**
          * Validated SFU endpoint coordinates with path, query, fragment, and userinfo stripped.
@@ -1654,7 +1974,10 @@ class MumboApiClient(
                     cleaned = cleaned.replace(candidate, "<redacted>")
                 }
             }
-            return JWT_TOKEN_REGEX.replace(cleaned, "<redacted>")
+            return SESSION_TOKEN_REGEX.replace(
+                JWT_TOKEN_REGEX.replace(cleaned, "<redacted>"),
+                "<redacted>",
+            )
         }
 
         private fun sanitizeMultipartFilename(raw: String, defaultName: String = "image.jpg"): String {
@@ -1787,6 +2110,28 @@ class MumboApiClient(
             encodeDefaults = true
             explicitNulls = false
         }
+
+        private val sharedPooledHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val sharedHealthzProbeClient: OkHttpClient by lazy {
+            sharedPooledHttpClient.newBuilder()
+                .callTimeout(HEALTHZ_PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .cookieJar(CookieJar.NO_COOKIES)
+                .build()
+        }
+
+        /**
+         * Returns the process-wide pooled [OkHttpClient] shared across probes and default
+         * API clients so `1 Hz` `/healthz` ticks reuse keep-alive connections without
+         * allocating a fresh connection pool or dispatcher per probe.
+         */
+        fun sharedHttpClient(): OkHttpClient = sharedPooledHttpClient
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)

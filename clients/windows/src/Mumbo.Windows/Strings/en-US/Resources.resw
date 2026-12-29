@@ -53,4 +53,77 @@
   <data name="UpdateReadOnlyFallbackBanner" xml:space="preserve"><value>This install directory is read-only. Your verified update ZIP was saved to a writable folder without requiring administrator elevation.</value></data>
   <data name="UpdateCustomMirrorError" xml:space="preserve"><value>Manifest URL must start with https:// and contain no embedded credentials or whitespace.</value></data>
   <data name="UpdateSha256VerifiedPrefix" xml:space="preserve"><value>SHA-256 verified</value></data>
+  <data name="AuthDialogTitle" xml:space="preserve"><value>Account</value></data>
+  <data name="AuthSignIn" xml:space="preserve"><value>Sign In</value></data>
+  <data name="AuthSignInOrRegister" xml:space="preserve"><value>Sign In / Create Account</value></data>
+  <data name="AuthCreateAccount" xml:space="preserve"><value>Create Account</value></data>
+  <data name="AuthInviteCode" xml:space="preserve"><value>Invite Code</value></data>
+  <data name="AuthPassphrase" xml:space="preserve"><value>Passphrase</value></data>
+  <data name="AuthServerPassphrase" xml:space="preserve"><value>Server Passphrase</value></data>
+  <data name="AuthRedeemInvite" xml:space="preserve"><value>Redeem Invite</value></data>
+  <data name="AuthContinue" xml:space="preserve"><value>Continue</value></data>
+  <data name="AuthSignOut" xml:space="preserve"><value>Sign Out</value></data>
+  <data name="AuthSignOutAndClear" xml:space="preserve"><value>Sign Out &amp; Clear Credentials</value></data>
+  <data name="AuthLeaveServer" xml:space="preserve"><value>Leave Server</value></data>
+  <data name="AuthLeaveShort" xml:space="preserve"><value>Leave</value></data>
+  <data name="AuthDisconnectFromServer" xml:space="preserve"><value>Disconnect from Server</value></data>
+  <data name="AuthConnectionMode" xml:space="preserve"><value>Connection Mode</value></data>
+  <data name="AuthModeGuest" xml:space="preserve"><value>Guest</value></data>
+  <data name="AuthModeAccount" xml:space="preserve"><value>Account</value></data>
+  <data name="AuthRememberAccountPassword" xml:space="preserve"><value>Remember account &amp; password</value></data>
+  <data name="AuthRememberedPassword" xml:space="preserve"><value>Remembered Password</value></data>
+  <data name="AuthRememberedPasswordLabel" xml:space="preserve"><value>Remembered Password:</value></data>
+  <data name="AuthSavedInVault" xml:space="preserve"><value>Saved in secure storage</value></data>
+  <data name="AuthNotSaved" xml:space="preserve"><value>Not saved</value></data>
+  <data name="AuthPasswordSavedPlaceholder" xml:space="preserve"><value>Password (saved in secure storage)</value></data>
+  <data name="AuthPasswordStorageNote" xml:space="preserve"><value>Passwords are stored only in Windows DPAPI (CurrentUser) when enabled and are never included in bookmarks or exports.</value></data>
+  <data name="AuthPasswordRequired" xml:space="preserve"><value>Please enter your account password to sign in.</value></data>
+  <data name="AuthPasswordPromptBody" xml:space="preserve"><value>Enter your password to sign in to this account.</value></data>
+  <data name="AuthSessionExpired" xml:space="preserve"><value>Your session expired. Please sign in again.</value></data>
+  <data name="AuthUserIdLabel" xml:space="preserve"><value>User ID:</value></data>
+  <data name="AuthUsernameLabel" xml:space="preserve"><value>Username:</value></data>
+  <data name="AuthMemberFallback" xml:space="preserve"><value>Member</value></data>
+  <data name="AuthNotSignedIn" xml:space="preserve"><value>Not signed in</value></data>
+  <data name="AuthStayConnectedAsGuest" xml:space="preserve"><value>Stay Connected as Guest</value></data>
+  <data name="AuthSignOutConfirmTitle" xml:space="preserve"><value>Sign Out &amp; Clear Credentials?</value></data>
+  <data name="AuthSignOutConfirmBody" xml:space="preserve"><value>This revokes your active session on the server and removes all stored Windows secure storage credentials (including any remembered password) for this server.</value></data>
+  <data name="AuthCancel" xml:space="preserve"><value>Cancel</value></data>
+  <data name="AuthUsername" xml:space="preserve"><value>Username</value></data>
+  <data name="AuthPassword" xml:space="preserve"><value>Password</value></data>
+  <data name="AuthDisplayNameOptional" xml:space="preserve"><value>Display Name (Optional)</value></data>
+  <data name="AuthLocalAccountFooter" xml:space="preserve"><value>Credentials are exchanged for a device session encrypted with Windows DPAPI (CurrentUser).</value></data>
+  <data name="AuthRegisterFooter" xml:space="preserve"><value>Use 3–64 characters (a–z, 0–9, '_', '-', '.') and a password of 8–128 characters.</value></data>
+  <data name="AuthInviteFooter" xml:space="preserve"><value>Redeem a single-use or multi-use invite issued by the server administrator.</value></data>
+  <data name="AuthPassphraseFooter" xml:space="preserve"><value>Enter the shared passphrase configured by the server administrator.</value></data>
+  <data name="AuthConnectRequired" xml:space="preserve"><value>Connect to a server to sign in or create an account.</value></data>
+  <data name="AuthVaultLocked" xml:space="preserve"><value>Waiting for secure storage to unlock before reconnecting.</value></data>
+  <data name="AuthGuestDmBanner" xml:space="preserve"><value>Direct messages require a signed-in account.</value></data>
+  <data name="AuthSignInRequired" xml:space="preserve"><value>Sign in required</value></data>
+  <data name="AuthLocalDisabledInvite" xml:space="preserve"><value>Local accounts are disabled on this server. Redeem an invite code to sign in.</value></data>
+  <data name="AuthLocalDisabledPassphrase" xml:space="preserve"><value>Local accounts are disabled on this server. Enter the server passphrase to sign in.</value></data>
+  <data name="AuthLocalDisabledDefault" xml:space="preserve"><value>Local accounts are disabled on this server. Use an invite code or server passphrase instead.</value></data>
+  <data name="AuthErrInvalidCredentials" xml:space="preserve"><value>Invalid username or password.</value></data>
+  <data name="AuthErrUsernameTaken" xml:space="preserve"><value>That username is already taken.</value></data>
+  <data name="AuthErrInvalidInvite" xml:space="preserve"><value>The invite code is invalid.</value></data>
+  <data name="AuthErrInviteRequired" xml:space="preserve"><value>An invite code is required for this server.</value></data>
+  <data name="AuthErrInviteExpired" xml:space="preserve"><value>This invite code has expired.</value></data>
+  <data name="AuthErrInviteRevoked" xml:space="preserve"><value>This invite code has been revoked.</value></data>
+  <data name="AuthErrInviteExhausted" xml:space="preserve"><value>This invite code has reached its usage limit.</value></data>
+  <data name="AuthErrLocalAccountsDisabled" xml:space="preserve"><value>Local accounts are disabled on this server.</value></data>
+  <data name="AuthErrPassphraseRequired" xml:space="preserve"><value>A server passphrase is required.</value></data>
+  <data name="AuthErrInvalidPassphrase" xml:space="preserve"><value>The server passphrase is incorrect.</value></data>
+  <data name="AuthErrInvalidInput" xml:space="preserve"><value>Please check your details and try again.</value></data>
+  <data name="AuthErrRateLimited" xml:space="preserve"><value>Too many attempts. Please wait and try again.</value></data>
+  <data name="AuthErrAuthUnavailable" xml:space="preserve"><value>Authentication is temporarily unavailable on this server.</value></data>
+  <data name="AuthErrFederationNotImplemented" xml:space="preserve"><value>External sign-in is not supported on this server.</value></data>
+  <data name="AuthErrUnauthorized" xml:space="preserve"><value>Your session is not authorized. Please sign in again.</value></data>
+  <data name="AuthErrNetwork" xml:space="preserve"><value>Unable to reach the server. Please check your connection and try again.</value></data>
+  <data name="OperatorAboutHeader" xml:space="preserve"><value>About Operator Tokens</value></data>
+  <data name="OperatorAboutBody" xml:space="preserve"><value>An Operator Token (MUMBO_ADMIN_BOOTSTRAP_TOKEN) is for server administration and is separate from a normal user account password.</value></data>
+  <data name="OperatorUnavailableTitle" xml:space="preserve"><value>Admin API Unavailable on This Listener</value></data>
+  <data name="OperatorUnavailableBody" xml:space="preserve"><value>Admin API is not mounted on the main client listener. Enable MUMBO_ADMIN_ENABLED=true and set MUMBO_ADMIN_LISTEN_ADDR="" on the server to use Operator Token moderation here. Operator Tokens are separate from normal user account passwords.</value></data>
+  <data name="OperatorNotFoundBody" xml:space="preserve"><value>Admin API endpoint was not found (HTTP 404). It may be disabled or bound to a dedicated loopback listener (MUMBO_ADMIN_LISTEN_ADDR). Enable MUMBO_ADMIN_ENABLED=true and set MUMBO_ADMIN_LISTEN_ADDR="" to expose it here.</value></data>
+  <data name="OperatorMenuUnavailable" xml:space="preserve"><value>Operator Sign In (Unavailable)…</value></data>
+  <data name="OperatorMenuDefault" xml:space="preserve"><value>Moderation Console…</value></data>
+  <data name="OperatorTokenPlaceholder" xml:space="preserve"><value>Operator Token (MUMBO_ADMIN_BOOTSTRAP_TOKEN, memory only)</value></data>
 </root>

@@ -14,6 +14,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/channel"
 	"github.com/mumbo-org/mumbo/server/internal/config"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/rbac"
 	"github.com/mumbo-org/mumbo/server/internal/users"
 )
 
@@ -414,4 +415,63 @@ func TestDirectMessageEditAndDeleteEventsReachParticipants(t *testing.T) {
 			t.Fatalf("%s was dropped", evType)
 		}
 	}
+}
+
+func TestGuestDoesNotInheritNamedGrants(t *testing.T) {
+	e := newAccessEnv(t, auth.AuthModeOptional)
+	ctx := context.Background()
+	if _, err := e.users.Create(ctx, users.CreateInput{Identity: "boss", Roles: []string{rbac.RoleOwner}}); err != nil {
+		t.Fatal(err)
+	}
+	ownerID, ownerSession := e.account(t, rbac.RoleOwner)
+	staff, err := e.store.Create(channel.CreateRequest{Name: "Staff"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := e.store.Create(channel.CreateRequest{ParentID: staff.ID, Name: "Private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, in := range []acl.PutInput{
+		{ChannelID: staff.ID, InheritParentACL: true, Rules: []acl.Rule{
+			{TargetType: acl.TargetEveryone, InheritToChildren: true, Deny: []acl.Permission{acl.PermEnter}},
+		}},
+		{ChannelID: private.ID, InheritParentACL: true, Rules: []acl.Rule{
+			{TargetType: acl.TargetIdentity, Target: "boss", Allow: []acl.Permission{acl.PermEnter}},
+			{TargetType: acl.TargetIdentity, Target: ownerID, Allow: []acl.Permission{acl.PermEnter}},
+		}},
+	} {
+		if _, err := e.acl.Put(ctx, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.acl.Put(ctx, acl.PutInput{ChannelID: e.open.ID, InheritParentACL: true, Rules: []acl.Rule{
+		{TargetType: acl.TargetIdentity, Target: "muted", Deny: []acl.Permission{acl.PermTextMessage}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	e.want(t, "guest named in private ACL", "POST", "/api/v1/channels/"+private.ID+"/token", "", `{"identity":"boss"}`, 403)
+	e.want(t, "account named in private ACL", "POST", "/api/v1/channels/"+private.ID+"/token", ownerSession, `{}`, 200)
+
+	messages := "/api/v1/channels/" + e.open.ID + "/messages"
+	author := mintBearerForTest(t, e.minter, "alice", e.open.RoomName())
+	rec := e.want(t, "send", "POST", messages, author, msgBody(1, "hello"), 201)
+	var sent messageMutationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &sent); err != nil {
+		t.Fatal(err)
+	}
+	boss := mintBearerForTest(t, e.minter, "boss", e.open.RoomName())
+	owner := mintBearerForTest(t, e.minter, ownerID, e.open.RoomName())
+	e.want(t, "guest moderator delete", "DELETE", messages+"/"+sent.Message.ID, boss, "", 403)
+	move := "/api/v1/channels/" + e.open.ID + "/participants/alice/move"
+	rec = e.want(t, "guest move", "POST", move, boss, `{"target_channel_id":"root"}`, 403)
+	if !strings.Contains(rec.Body.String(), "move_permission_denied") {
+		t.Fatalf("unexpected error: %s", rec.Body.String())
+	}
+	e.want(t, "account moderator delete", "DELETE", messages+"/"+sent.Message.ID, owner, "", 200)
+
+	// Restrictions on a guest name still apply.
+	muted := mintBearerForTest(t, e.minter, "muted", e.open.RoomName())
+	e.want(t, "restricted guest", "POST", messages, muted, msgBody(2, "x"), 403)
 }

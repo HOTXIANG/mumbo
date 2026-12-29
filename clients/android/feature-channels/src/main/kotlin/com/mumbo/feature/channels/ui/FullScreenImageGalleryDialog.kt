@@ -6,8 +6,10 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -84,6 +86,7 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.MumboApiException
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.feature.channels.ImageSizeMemory
 import com.mumbo.feature.channels.ReadReceiptPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -438,6 +441,7 @@ fun FullScreenImageGalleryDialog(
         return
     }
 
+    val palette = rememberNeoMumblePalette()
     val isChinese = remember { ReadReceiptPolicy.isChineseLocale() }
     val safeInitialIndex = IMessageChatPresentation.clampPagerIndex(initialIndex, attachmentIds.size)
     val pagerState = rememberPagerState(
@@ -600,6 +604,8 @@ fun FullScreenImageGalleryDialog(
     val closeGallery: () -> Unit = {
         if (!isClosing) {
             isClosing = true
+            scale = 1f
+            panOffset = Offset.Zero
             coroutineScope.launch {
                 try {
                     if (reducedMotion) {
@@ -752,7 +758,11 @@ fun FullScreenImageGalleryDialog(
                         // (kept translucent dark scrim without backdrop capture to preserve API 34+ HDR gainmaps).
                         Surface(
                             shape = g2CapsuleShape(),
-                            color = Color.White.copy(alpha = 0.14f),
+                            color = palette.overPhotoChromeBg,
+                            border = BorderStroke(
+                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                color = palette.imessagePhotoBadgeBorder,
+                            ),
                         ) {
                             Text(
                                 text = "${safePageIndex + 1} / ${attachmentIds.size}",
@@ -777,7 +787,12 @@ fun FullScreenImageGalleryDialog(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(32.dp)
-                            .background(Color.White.copy(alpha = 0.16f), g2CapsuleShape())
+                            .background(palette.overPhotoChromeBg, g2CapsuleShape())
+                            .border(
+                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                color = palette.imessagePhotoBadgeBorder,
+                                shape = g2CapsuleShape(),
+                            )
                             .clickable(onClick = closeGallery)
                             .semantics { contentDescription = "Close gallery" },
                     ) {
@@ -803,7 +818,11 @@ fun FullScreenImageGalleryDialog(
                                 }
                             }
                         }
-                        .offset { IntOffset(0, animatedDismissY.roundToInt()) },
+                        .offset {
+                            // Fold the drag back in while closing so the image lands on its thumbnail.
+                            val dragShare = if (isClosing) safeProgress else 1f
+                            IntOffset(0, (animatedDismissY * dragShare).roundToInt())
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
                     val stageMaxWidth = maxWidth
@@ -812,15 +831,20 @@ fun FullScreenImageGalleryDialog(
                     val maxHeightPx = with(density) { stageMaxHeight.toPx() }.coerceAtLeast(1f)
 
                     val currentThumbPreview = currentId?.let { thumbnailImages[it] }
+                    val currentRememberedSize = remember(currentId) {
+                        currentId?.let { ImageSizeMemory.shared.get(it) }
+                    }
                     val currentSourceW = when {
                         currentDecoded != null && currentDecoded.width > 0 -> currentDecoded.width.toFloat()
                         currentMeta != null && currentMeta.width > 0 -> currentMeta.width.toFloat()
+                        currentRememberedSize != null -> currentRememberedSize.width.toFloat()
                         currentThumbPreview != null && currentThumbPreview.width > 0 -> currentThumbPreview.width.toFloat()
                         else -> 0f
                     }
                     val currentSourceH = when {
                         currentDecoded != null && currentDecoded.height > 0 -> currentDecoded.height.toFloat()
                         currentMeta != null && currentMeta.height > 0 -> currentMeta.height.toFloat()
+                        currentRememberedSize != null -> currentRememberedSize.height.toFloat()
                         currentThumbPreview != null && currentThumbPreview.height > 0 -> currentThumbPreview.height.toFloat()
                         else -> 0f
                     }
@@ -946,15 +970,18 @@ fun FullScreenImageGalleryDialog(
                             }
                         }
 
+                        val rememberedSize = remember(id) { ImageSizeMemory.shared.get(id) }
                         val sourceW = when {
                             decoded != null && decoded.width > 0 -> decoded.width.toFloat()
                             pageMeta != null && pageMeta.width > 0 -> pageMeta.width.toFloat()
+                            rememberedSize != null -> rememberedSize.width.toFloat()
                             thumbPreview != null && thumbPreview.width > 0 -> thumbPreview.width.toFloat()
                             else -> 0f
                         }
                         val sourceH = when {
                             decoded != null && decoded.height > 0 -> decoded.height.toFloat()
                             pageMeta != null && pageMeta.height > 0 -> pageMeta.height.toFloat()
+                            rememberedSize != null -> rememberedSize.height.toFloat()
                             thumbPreview != null && thumbPreview.height > 0 -> thumbPreview.height.toFloat()
                             else -> 0f
                         }
@@ -1180,7 +1207,12 @@ fun FullScreenImageGalleryDialog(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .alpha(if (canPrev) 0.9f else 0.25f)
-                                    .background(Color.Black.copy(alpha = 0.45f), g2CapsuleShape())
+                                    .background(palette.overPhotoChromeBg, g2CapsuleShape())
+                                    .border(
+                                        width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                        color = palette.imessagePhotoBadgeBorder,
+                                        shape = g2CapsuleShape(),
+                                    )
                                     .clickable(enabled = canPrev) {
                                         coroutineScope.launch {
                                             pagerState.animateScrollToPage(pagerState.currentPage - 1)
@@ -1201,7 +1233,12 @@ fun FullScreenImageGalleryDialog(
                                 modifier = Modifier
                                     .size(40.dp)
                                     .alpha(if (canNext) 0.9f else 0.25f)
-                                    .background(Color.Black.copy(alpha = 0.45f), g2CapsuleShape())
+                                    .background(palette.overPhotoChromeBg, g2CapsuleShape())
+                                    .border(
+                                        width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                        color = palette.imessagePhotoBadgeBorder,
+                                        shape = g2CapsuleShape(),
+                                    )
                                     .clickable(enabled = canNext) {
                                         coroutineScope.launch {
                                             pagerState.animateScrollToPage(pagerState.currentPage + 1)
@@ -1269,7 +1306,11 @@ fun FullScreenImageGalleryDialog(
                         }
                         Surface(
                             shape = g2CapsuleShape(),
-                            color = Color.White.copy(alpha = 0.16f),
+                            color = palette.overPhotoChromeBg,
+                            border = BorderStroke(
+                                width = NeoMumbleTokens.IMessageSingleImageStrokeWidth,
+                                color = palette.imessagePhotoBadgeBorder,
+                            ),
                             modifier = Modifier
                                 .clickable(onClick = playOrReplayLivePhoto)
                                 .semantics {

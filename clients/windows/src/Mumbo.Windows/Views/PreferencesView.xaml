@@ -11,11 +11,11 @@
             <ResourceDictionary.ThemeDictionaries>
                 <ResourceDictionary x:Key="Default">
                     <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FF1F2020" />
-                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FF272828" />
-                    <SolidColorBrush x:Key="PrefCardBrush" Color="#B31E1E22" />
+                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FF292A2A" />
+                    <SolidColorBrush x:Key="PrefCardBrush" Color="#FF2E2F2F" />
                     <SolidColorBrush x:Key="PrefSubCardBrush" Color="#6626262B" />
-                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#1FFFFFFF" />
-                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#1FFFFFFF" />
+                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#24FFFFFF" />
+                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#24FFFFFF" />
                     <SolidColorBrush x:Key="PrefPrimaryTextBrush" Color="#FFF5F5F7" />
                     <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FFA6A6AA" />
                     <SolidColorBrush x:Key="PrefAccentBlueBrush" Color="#FF0A84FF" />
@@ -38,14 +38,14 @@
                     <SolidColorBrush x:Key="PrefContinuousBannerBorderBrush" Color="#66FF9F0A" />
                 </ResourceDictionary>
                 <ResourceDictionary x:Key="Light">
-                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FFF5F5F7" />
-                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#E6FFFFFF" />
-                    <SolidColorBrush x:Key="PrefCardBrush" Color="#CCFFFFFF" />
+                    <SolidColorBrush x:Key="PrefWindowBgBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="PrefHeaderBgBrush" Color="#FFFFFFFF" />
+                    <SolidColorBrush x:Key="PrefCardBrush" Color="#FFF0F0F0" />
                     <SolidColorBrush x:Key="PrefSubCardBrush" Color="#0D000000" />
-                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#1A000000" />
-                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#1A000000" />
+                    <SolidColorBrush x:Key="PrefCardBorderBrush" Color="#14000000" />
+                    <SolidColorBrush x:Key="PrefDividerBrush" Color="#14000000" />
                     <SolidColorBrush x:Key="PrefPrimaryTextBrush" Color="#FF1C1C1E" />
-                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FF6E6E73" />
+                    <SolidColorBrush x:Key="PrefSecondaryTextBrush" Color="#FF5A5A5F" />
                     <SolidColorBrush x:Key="PrefAccentBlueBrush" Color="#FF007AFF" />
                     <SolidColorBrush x:Key="PrefAccentIndigoBrush" Color="#FF5856D6" />
                     <SolidColorBrush x:Key="PrefGreenBrush" Color="#FF34C759" />
@@ -399,6 +399,8 @@
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <TextBlock Grid.Row="0" Grid.Column="0"
@@ -414,8 +416,9 @@
                                        FontWeight="SemiBold"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
-                            <TextBlock Grid.Row="1" Grid.Column="0"
-                                       Text="Identity:"
+                            <TextBlock x:Name="AccountUserIdLabel"
+                                       Grid.Row="1" Grid.Column="0"
+                                       Text="User ID:"
                                        FontSize="12"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
@@ -425,6 +428,7 @@
                                        Text="—"
                                        FontSize="12"
                                        FontFamily="Consolas"
+                                       IsTextSelectionEnabled="True"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
                             <TextBlock Grid.Row="2" Grid.Column="0"
@@ -439,20 +443,111 @@
                                        FontSize="12"
                                        Foreground="{ThemeResource PrefPrimaryTextBrush}" />
 
-                            <TextBlock Grid.Row="3" Grid.Column="0"
+                            <TextBlock x:Name="AccountUsernameLabel"
+                                       Grid.Row="3" Grid.Column="0"
+                                       Text="Username:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <TextBlock x:Name="AccountUsernameText"
+                                       Grid.Row="3" Grid.Column="1"
+                                       Text="—"
+                                       FontSize="12"
+                                       FontFamily="Consolas"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <TextBlock x:Name="AccountRememberedPasswordLabel"
+                                       Grid.Row="4" Grid.Column="0"
+                                       Text="Remembered Password:"
+                                       FontSize="12"
+                                       HorizontalAlignment="Right"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <StackPanel Grid.Row="4" Grid.Column="1"
+                                        Orientation="Horizontal"
+                                        Spacing="6"
+                                        VerticalAlignment="Center">
+                                <FontIcon x:Name="AccountRememberedPasswordIcon"
+                                          Glyph="&#xE8D7;"
+                                          FontSize="12"
+                                          Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                          VerticalAlignment="Center" />
+                                <TextBlock x:Name="AccountRememberedPasswordText"
+                                           Text="Not saved"
+                                           FontSize="12"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                           VerticalAlignment="Center" />
+                            </StackPanel>
+
+                            <TextBlock Grid.Row="5" Grid.Column="0"
                                        Text="Server Scope:"
                                        FontSize="12"
                                        HorizontalAlignment="Right"
                                        VerticalAlignment="Center"
                                        Foreground="{ThemeResource PrefSecondaryTextBrush}" />
                             <TextBlock x:Name="AccountServerUrlText"
-                                       Grid.Row="3" Grid.Column="1"
+                                       Grid.Row="5" Grid.Column="1"
                                        Text="Not connected"
                                        FontSize="11"
                                        FontFamily="Consolas"
                                        TextTrimming="CharacterEllipsis"
                                        Foreground="{ThemeResource PrefSecondaryTextBrush}" />
                         </Grid>
+                    </Border>
+
+                    <!-- Account Session Actions Card (matches Apple PreferencesView Account tab) -->
+                    <Border CornerRadius="12"
+                            Padding="20,14"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="8">
+                            <StackPanel x:Name="AccountVaultLockedNotice"
+                                        Visibility="Collapsed"
+                                        Orientation="Horizontal"
+                                        Spacing="8">
+                                <FontIcon Glyph="&#xE72E;" FontSize="13" Foreground="{ThemeResource PrefOrangeBrush}" VerticalAlignment="Center" />
+                                <TextBlock x:Name="AccountVaultLockedText"
+                                           Text="Waiting for secure storage to unlock before reconnecting."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefOrangeBrush}" />
+                            </StackPanel>
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="AccountSignInButton"
+                                        CornerRadius="8"
+                                        Padding="14,6"
+                                        Background="{ThemeResource PrefAccentBlueBrush}"
+                                        Foreground="White"
+                                        BorderThickness="0"
+                                        Click="AccountSignInButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE8FA;" FontSize="13" Foreground="White" />
+                                        <TextBlock x:Name="AccountSignInButtonText" Text="Sign In / Create Account" FontSize="12" FontWeight="SemiBold" Foreground="White" />
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="AccountSignOutButton"
+                                        Visibility="Collapsed"
+                                        CornerRadius="8"
+                                        Padding="14,6"
+                                        Click="AccountSignOutButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xF3B1;" FontSize="13" Foreground="{ThemeResource PrefRedBrush}" />
+                                        <TextBlock x:Name="AccountSignOutButtonText" Text="Sign Out &amp; Clear Credentials" FontSize="12" FontWeight="SemiBold" Foreground="{ThemeResource PrefRedBrush}" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+
+                            <TextBlock x:Name="AccountConnectRequiredText"
+                                       Visibility="Collapsed"
+                                       Text="Connect to a server to sign in or create an account."
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                        </StackPanel>
                     </Border>
 
                     <!-- Social Lists Card (Local-Only: Friends, Ignored, Aliases & Notes) -->
@@ -1406,6 +1501,109 @@
                                               MinWidth="0"
                                               AutomationProperties.Name="Auto Gain Control"
                                               Toggled="AutoGainControlToggle_Toggled" />
+                            </Grid>
+
+                            <Border Height="1" Background="{ThemeResource PrefDividerBrush}" />
+
+                            <!-- Audio Role & Software AEC3 (Apple #738 / desktop-non-ducking-audio parity) -->
+                            <Grid ColumnSpacing="16" RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0"
+                                           Text="Audio Role:"
+                                           FontSize="13"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <ComboBox x:Name="AudioRoleComboBox"
+                                          Grid.Row="0" Grid.Column="1"
+                                          MinWidth="240"
+                                          HorizontalAlignment="Left"
+                                          AutomationProperties.Name="Audio Role"
+                                          SelectionChanged="AudioRoleComboBox_SelectionChanged" />
+                                <TextBlock x:Name="AudioRoleDescriptionText"
+                                           Grid.Row="1" Grid.Column="1"
+                                           Text="Uses in-app WebRTC software AEC3 / noise suppression on the Windows eConsole role so other apps keep full volume. Turn off to use OS System Call Mode (ducks other apps)."
+                                           FontSize="11"
+                                           TextWrapping="Wrap"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            </Grid>
+
+                            <Grid ColumnSpacing="16">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" Spacing="2">
+                                    <TextBlock Text="Non-Ducking Desktop Voice Mode"
+                                               FontSize="13"
+                                               Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    <TextBlock x:Name="SoftwareAecToggleDescriptionText"
+                                               Text="Uses in-app WebRTC software AEC3 / noise suppression on the Windows eConsole role so other apps keep full volume. Turn off to use OS System Call Mode (ducks other apps)."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </StackPanel>
+                                <ToggleSwitch x:Name="SoftwareAecToggle"
+                                              Grid.Column="1"
+                                              IsOn="True"
+                                              OnContent=""
+                                              OffContent=""
+                                              MinWidth="0"
+                                              AutomationProperties.Name="Non-Ducking Desktop Voice Mode"
+                                              Toggled="SoftwareAecToggle_Toggled" />
+                            </Grid>
+
+                            <Grid ColumnSpacing="16" RowSpacing="4">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock Grid.Row="0" Grid.Column="0"
+                                           Text="Voice Processing Backend:"
+                                           FontSize="12"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <TextBlock x:Name="ActiveAecModeText"
+                                           Grid.Row="0" Grid.Column="1"
+                                           Text="Configured: WebRTC software AEC3 (non-ducking when connected)"
+                                           FontSize="11"
+                                           FontFamily="Consolas"
+                                           HorizontalAlignment="Right"
+                                           TextAlignment="Right"
+                                           TextWrapping="Wrap"
+                                           VerticalAlignment="Center"
+                                           AutomationProperties.Name="Voice Processing Backend"
+                                           Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+
+                                <Border x:Name="EndpointPinBadge"
+                                        Grid.Row="1" Grid.Column="1"
+                                        HorizontalAlignment="Right"
+                                        CornerRadius="8"
+                                        Padding="8,2"
+                                        BorderThickness="1"
+                                        Background="{ThemeResource PrefSubCardBrush}"
+                                        BorderBrush="{ThemeResource PrefCardBorderBrush}">
+                                    <TextBlock x:Name="EndpointPinBadgeText"
+                                               Text="System default (unpinned)"
+                                               FontSize="11"
+                                               FontWeight="Medium"
+                                               AutomationProperties.Name="Windows Endpoint Pin Status"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </Border>
                             </Grid>
                         </StackPanel>
                     </Border>

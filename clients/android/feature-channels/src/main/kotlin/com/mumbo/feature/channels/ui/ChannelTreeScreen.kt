@@ -7,8 +7,13 @@ import android.provider.Settings
 import android.view.View
 import java.io.File
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -95,7 +100,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -129,6 +133,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -147,6 +152,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -158,6 +164,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStreamPreset
@@ -166,7 +173,7 @@ import com.mumbo.core.network.MediaNodeHealthStatus
 import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.UpdateChannel
-import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.network.UserProfile
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceConnectionState
@@ -176,10 +183,14 @@ import ui.feice.mochi.effect.glass.mochiBackdropSource
 import ui.feice.mochi.effect.glass.rememberMochiBackdrop
 import com.mumbo.feature.channels.ChannelListContentType
 import com.mumbo.feature.channels.ChannelSessionUiState
+import com.mumbo.feature.channels.ChannelSwitchUiState
 import com.mumbo.feature.channels.ChannelTab
+import com.mumbo.feature.channels.ChatHistoryWindowState
+import com.mumbo.feature.channels.FeedbackAction
 import com.mumbo.feature.channels.GoLiveTab
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ReadReceiptPolicy
+import com.mumbo.feature.channels.ResolvedAccountSummary
 import com.mumbo.feature.channels.SidebarSearchState
 import com.mumbo.feature.channels.SpeakingState
 import com.mumbo.feature.channels.ToolbarControlSlot
@@ -190,7 +201,9 @@ import com.mumbo.feature.channels.channelRowContentType
 import com.mumbo.feature.channels.conversationScrollStateKey
 import com.mumbo.feature.channels.precomputeParentChannelIds
 import com.mumbo.feature.channels.resolveToolbarControlOrder
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlin.math.abs
@@ -515,6 +528,7 @@ fun ChannelTreeScreen(
     onSendChatMessage: (String) -> Unit = {},
     onPickImages: () -> Unit = {},
     onPickFile: () -> Unit = onPickImages,
+    onTakePhoto: () -> Unit = {},
     onPrefetchOriginal: (suspend (attachmentId: String) -> ByteArray?)? = null,
     originalStatesById: Map<String, OriginalDownloadState> = emptyMap(),
     onEnqueueEagerOriginals: ((List<String>) -> Unit)? = null,
@@ -525,11 +539,15 @@ fun ChannelTreeScreen(
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
     speakingStateFlow: StateFlow<SpeakingState>? = null,
+    serverRttMsFlow: StateFlow<Long?>? = null,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>? = null,
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onRemovePendingAttachment: (String) -> Unit = {},
     onRetryPendingAttachment: (String) -> Unit = {},
     loadAttachmentBytes: (suspend (attachmentId: String, variant: AttachmentVariant) -> ByteArray)? = null,
+    loadUserProfile: (suspend (userId: String) -> UserProfile)? = null,
+    loadUserAvatar: (suspend (userId: String) -> ByteArray?)? = null,
     onDismissFeedback: () -> Unit = {},
     onVadModeChange: (VadDetectionMode) -> Unit = {},
     onVadThresholdsChange: (Float, Float) -> Unit = { _, _ -> },
@@ -571,6 +589,13 @@ fun ChannelTreeScreen(
     onOpenUnknownSourcesSettings: () -> Unit = {},
     onRetrySplitStream: () -> Unit = {},
     onCreateChannelWithNodes: ((parentId: String, name: String, description: String, voiceNodeId: String?, streamNodeId: String?) -> Unit)? = null,
+    onOpenAccountAuth: () -> Unit = {},
+    onDismissAccountAuth: () -> Unit = {},
+    onClearAccountAuthError: () -> Unit = {},
+    onSubmitAccountAuth: (AuthSessionRequest) -> Unit = {},
+    onSubmitAccountAuthWithOptions: ((AuthSessionRequest, rememberPassword: Boolean?) -> Unit)? = null,
+    onSignOutAccount: () -> Unit = {},
+    onFeedbackAction: (FeedbackAction) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -586,7 +611,7 @@ fun ChannelTreeScreen(
     var showMoreMenu by remember { mutableStateOf(false) }
     var selectedUserForAudio by remember { mutableStateOf<VoiceParticipant?>(null) }
     var inspectedMessageId by remember { mutableStateOf<String?>(null) }
-    var inspectedMentionProfile by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var inspectedProfile by remember { mutableStateOf<ProfileInspectorTarget?>(null) }
     var collapsedChannelIds by rememberSaveable(
         stateSaver = listSaver<Set<String>, String>(
             save = { it.toList() },
@@ -622,17 +647,21 @@ fun ChannelTreeScreen(
         )
     }
     val chatListState = rememberSaveable(chatViewKey, saver = LazyListState.Saver) { LazyListState() }
+    // Kept next to the scroll position: a saved row index is only valid for the same history window.
+    val chatHistoryWindow = rememberSaveable(chatViewKey, saver = ChatHistoryWindowState.Saver) {
+        ChatHistoryWindowState()
+    }
     val activeDirectConv = activeDirectPeerId?.let { peerId ->
         state.directConversations.firstOrNull { it.peerIdentity == peerId }
     }
-    val localIdentity = state.activeBookmark?.identity?.trim()
+    val localIdentity = state.effectiveLocalIdentity
     val watermarkReadersByMsg = remember(
         activeChatChannelId,
         state.chatMessagesByChannel,
         state.channelReadCursorsByChannel,
         state.presenceParticipants,
         state.voiceParticipants,
-        state.activeBookmark?.identity,
+        state.effectiveLocalIdentity,
     ) {
         activeChatChannelId?.let { state.watermarkReadersByMessage(it) }.orEmpty()
     }
@@ -645,7 +674,7 @@ fun ChannelTreeScreen(
         state.chatMessagesByChannel,
         state.directMessagesByPeer,
         state.ignoredIdentities,
-        state.activeBookmark?.identity,
+        state.effectiveLocalIdentity,
     ) {
         state.buildMentionCandidates(
             isDirectMessage = isViewingDm,
@@ -656,7 +685,7 @@ fun ChannelTreeScreen(
     // Dismiss any open Reader Inspector or profile sheet when switching rooms/DM peers.
     LaunchedEffect(activeChatChannelId, activeDirectPeerId) {
         inspectedMessageId = null
-        inspectedMentionProfile = null
+        inspectedProfile = null
     }
 
     // Ensure PTT mic is released immediately whenever leaving PTT mode or channel.
@@ -708,6 +737,7 @@ fun ChannelTreeScreen(
                 serverName = state.serverInfo?.name ?: state.activeBookmark?.name ?: "Channels",
                 connectionState = state.connectionState,
                 channelCount = state.channels.size,
+                serverRttMsFlow = serverRttMsFlow,
                 isMuted = state.isMuted,
                 isDeafened = state.isDeafened,
                 isInChannel = state.activeChannelId != null,
@@ -732,11 +762,15 @@ fun ChannelTreeScreen(
                 onOpenStats = { showStatsSheet = true },
                 onOpenUpdates = onOpenUpdateSheet,
                 onOpenGoLive = onOpenGoLive,
+                activeAuthAccount = state.activeAuthAccount,
+                isAuthSessionLocked = state.isAuthSessionLocked,
+                onOpenAccountAuth = onOpenAccountAuth,
+                onSignOutAccount = onSignOutAccount,
             )
 
             // Apple-benchmark hairline progress indicator + translucent phase status capsule
             ChannelSwitchTransitionBanner(
-                switchStatus = state.switchStatus,
+                channelSwitchStateFlow = channelSwitchStateFlow,
                 reducedMotion = reducedMotion,
                 horizontalPadding = metrics.paneHorizontalPadding,
                 onRetry = onRetryChannelSwitch,
@@ -782,6 +816,7 @@ fun ChannelTreeScreen(
                     GlassToastBanner(
                         feedback = feedback,
                         onDismiss = onDismissFeedback,
+                        onAction = onFeedbackAction,
                     )
                 }
             }
@@ -807,6 +842,7 @@ fun ChannelTreeScreen(
                         collapsedChannelIds = collapsedChannelIds,
                         onToggleCollapseChannel = onToggleCollapseChannel,
                         speakingStateFlow = speakingStateFlow,
+                        channelSwitchStateFlow = channelSwitchStateFlow,
                         onSearchQueryChange = onSearchQueryChange,
                         onJoinChannel = onRequestJoinChannel,
                         onDeleteChannel = onDeleteChannel,
@@ -825,6 +861,9 @@ fun ChannelTreeScreen(
                             onOpenDirectConversation?.invoke(peerId, displayName)
                         },
                         onToggleIgnoreUser = onToggleIgnoreUser,
+                        onOpenAccountAuth = onOpenAccountAuth,
+                        onSignOutAccount = onSignOutAccount,
+                        onBackToServers = onBack,
                         modifier = Modifier
                             .width(sidebarWidth)
                             .fillMaxHeight(),
@@ -866,6 +905,7 @@ fun ChannelTreeScreen(
                             channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                             messages = dmMessages,
                             listState = chatListState,
+                            historyWindow = chatHistoryWindow,
                             conversationKey = chatViewKey,
                             typingEntries = state.activeTypingEntries(
                                 channelId = activeChatChannelId,
@@ -912,6 +952,7 @@ fun ChannelTreeScreen(
                             attachmentMetadataById = state.attachmentMetadataById,
                             onPickImages = onPickImages,
                             onPickFile = onPickFile,
+                            onTakePhoto = onTakePhoto,
                             onOpenGoLive = onOpenGoLive,
                             onOpenStreams = {
                                 val first = state.currentChannelLiveStreams.firstOrNull()
@@ -922,6 +963,7 @@ fun ChannelTreeScreen(
                                 }
                             },
                             isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
+                            isInVoiceCall = state.connectionState is VoiceConnectionState.Connected,
                             isScreenSharing = state.isScreenSharing,
                             activeStreamCount = state.currentChannelLiveStreams.size,
                             isDirectChat = isViewingDm,
@@ -956,8 +998,13 @@ fun ChannelTreeScreen(
                             ignoredIdentities = state.ignoredIdentities,
                             onOpenDirectMessage = onOpenDirectConversation,
                             onTapMentionUser = { id, displayName ->
-                                inspectedMentionProfile = id to displayName
+                                inspectedProfile = ProfileInspectorTarget(id, displayName)
                             },
+                            onInspectSender = { id, displayName, anchor ->
+                                inspectedProfile = ProfileInspectorTarget(id, displayName, anchor)
+                            },
+                            showGuestDirectMessageBanner = state.shouldShowGuestDirectMessageBanner,
+                            onOpenAccountAuth = onOpenAccountAuth,
                             onToggleIgnoreUser = onToggleIgnoreUser,
                             watermarkReadersLookup = { msg ->
                                 if (isViewingDm) emptyList() else watermarkReadersByMsg[msg.id].orEmpty()
@@ -1015,6 +1062,7 @@ fun ChannelTreeScreen(
                                 collapsedChannelIds = collapsedChannelIds,
                                 onToggleCollapseChannel = onToggleCollapseChannel,
                                 speakingStateFlow = speakingStateFlow,
+                                channelSwitchStateFlow = channelSwitchStateFlow,
                                 onSearchQueryChange = onSearchQueryChange,
                                 onJoinChannel = onRequestJoinChannel,
                                 onDeleteChannel = onDeleteChannel,
@@ -1033,6 +1081,9 @@ fun ChannelTreeScreen(
                                     onOpenDirectConversation?.invoke(peerId, displayName)
                                 },
                                 onToggleIgnoreUser = onToggleIgnoreUser,
+                                onOpenAccountAuth = onOpenAccountAuth,
+                                onSignOutAccount = onSignOutAccount,
+                                onBackToServers = onBack,
                                 modifier = Modifier.fillMaxSize(),
                             )
                         }
@@ -1065,6 +1116,7 @@ fun ChannelTreeScreen(
                                     channelName = if (isViewingDm) (activeDirectPeerName ?: activeDirectPeerId.orEmpty()) else chatChannelName,
                                     messages = dmMessages,
                                     listState = chatListState,
+                                    historyWindow = chatHistoryWindow,
                                     conversationKey = chatViewKey,
                                     typingEntries = state.activeTypingEntries(
                                         channelId = activeChatChannelId,
@@ -1111,6 +1163,7 @@ fun ChannelTreeScreen(
                                     attachmentMetadataById = state.attachmentMetadataById,
                                     onPickImages = onPickImages,
                                     onPickFile = onPickFile,
+                                    onTakePhoto = onTakePhoto,
                                     onOpenGoLive = onOpenGoLive,
                                     onOpenStreams = {
                                         val first = state.currentChannelLiveStreams.firstOrNull()
@@ -1121,6 +1174,7 @@ fun ChannelTreeScreen(
                                         }
                                     },
                                     isInVoiceChannel = state.activeChannelId != null && state.allowScreenShare,
+                                    isInVoiceCall = state.connectionState is VoiceConnectionState.Connected,
                                     isScreenSharing = state.isScreenSharing,
                                     activeStreamCount = state.currentChannelLiveStreams.size,
                                     isDirectChat = isViewingDm,
@@ -1155,8 +1209,13 @@ fun ChannelTreeScreen(
                                     ignoredIdentities = state.ignoredIdentities,
                                     onOpenDirectMessage = onOpenDirectConversation,
                                     onTapMentionUser = { id, displayName ->
-                                        inspectedMentionProfile = id to displayName
+                                        inspectedProfile = ProfileInspectorTarget(id, displayName)
                                     },
+                                    onInspectSender = { id, displayName, _ ->
+                                        inspectedProfile = ProfileInspectorTarget(id, displayName)
+                                    },
+                                    showGuestDirectMessageBanner = state.shouldShowGuestDirectMessageBanner,
+                                    onOpenAccountAuth = onOpenAccountAuth,
                                     onToggleIgnoreUser = onToggleIgnoreUser,
                                     watermarkReadersLookup = { msg ->
                                         if (isViewingDm) emptyList() else watermarkReadersByMsg[msg.id].orEmpty()
@@ -1268,7 +1327,31 @@ fun ChannelTreeScreen(
                 showAudioSettings = false
                 onOpenUpdateSheet()
             },
+            activeAuthAccount = state.activeAuthAccount,
+            isAuthSessionLocked = state.isAuthSessionLocked,
+            hasRememberedPassword = state.hasMatchingRememberedPassword,
+            onOpenAccountAuth = {
+                showAudioSettings = false
+                onOpenAccountAuth()
+            },
+            onSignOutAccount = {
+                showAudioSettings = false
+                onSignOutAccount()
+            },
             onDismiss = { showAudioSettings = false },
+        )
+    }
+
+    if (state.isAccountAuthSheetVisible) {
+        AccountAuthSheet(
+            serverInfo = state.serverInfo,
+            defaultDisplayName = state.effectiveLocalDisplayName.takeUnless { it == "You" || it.startsWith("usr_") }.orEmpty(),
+            isSubmitting = state.isAuthenticatingAccount,
+            errorMessage = state.accountAuthError,
+            onClearError = onClearAccountAuthError,
+            onSubmit = onSubmitAccountAuth,
+            onSubmitWithOptions = onSubmitAccountAuthWithOptions,
+            onDismiss = onDismissAccountAuth,
         )
     }
 
@@ -1352,22 +1435,24 @@ fun ChannelTreeScreen(
         )
     }
 
-    val openMentionProfile = inspectedMentionProfile
-    if (openMentionProfile != null) {
-        val (mentionId, mentionName) = openMentionProfile
-        MentionProfileSheet(
-            identity = mentionId,
-            displayName = mentionName,
-            isSelf = !localIdentity.isNullOrBlank() && mentionId.trim() == localIdentity,
-            isIgnored = mentionId.trim() in state.ignoredIdentities,
-            isOnline = state.isPeerOnline(mentionId),
+    inspectedProfile?.let { target ->
+        val identity = target.identity.trim()
+        val voiceParticipant = state.voiceParticipants.firstOrNull { it.id == identity }
+        UserProfileInspector(
+            target = target,
+            isSelf = !localIdentity.isNullOrBlank() && identity == localIdentity,
+            isIgnored = identity in state.ignoredIdentities,
+            isOnline = state.isPeerOnline(identity),
             onStartDirectMessage = {
-                onOpenDirectConversation?.invoke(mentionId, mentionName)
+                onOpenDirectConversation?.invoke(target.identity, target.displayName)
             },
+            onOpenAudioSettings = voiceParticipant?.let { { selectedUserForAudio = it } },
             onToggleIgnore = {
-                onToggleIgnoreUser?.invoke(mentionId)
+                onToggleIgnoreUser?.invoke(target.identity)
             },
-            onDismiss = { inspectedMentionProfile = null },
+            onDismiss = { inspectedProfile = null },
+            loadProfile = loadUserProfile,
+            loadAvatar = loadUserAvatar,
         )
     }
 
@@ -1460,11 +1545,54 @@ private fun LiveKitVideoSurface(
     )
 }
 
+/**
+ * Leaf composable displaying live `1 s` control-plane HTTP `/healthz` RTT next to the
+ * top-bar subtitle. Replicates Apple's `SidebarLatencyBadgeView` tokens from
+ * `docs/ui-reference/welcome-server-status/README.md`: `6 dp` tier-colored dot +
+ * `3 dp` spacing + tabular-numeral `"<N> ms"` label (`maxLines = 1`, `softWrap = false`),
+ * with merged accessibility semantics. Collects [serverRttMsFlow] strictly inside this
+ * leaf scope so `1 Hz` updates never recompose parent screens, channel lists, or chat rows.
+ */
+@Composable
+private fun ServerRttBadge(
+    serverRttMsFlow: StateFlow<Long?>,
+    modifier: Modifier = Modifier,
+) {
+    val rttMs by serverRttMsFlow.collectAsStateWithLifecycle()
+    val value = rttMs ?: return
+    val palette = rememberNeoMumblePalette()
+    val dotColor = NeoMumbleTokens.latencyColor(value.toDouble(), palette)
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = modifier.clearAndSetSemantics {
+            contentDescription = "Server latency $value ms"
+        },
+    ) {
+        Box(
+            modifier = Modifier
+                .size(6.dp)
+                .clip(CircleShape)
+                .background(dotColor),
+        )
+        Text(
+            text = "$value ms",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFeatureSettings = "tnum",
+            ),
+            color = palette.labelSecondary,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
 @Composable
 private fun NeoChannelTopBar(
     serverName: String,
     connectionState: VoiceConnectionState,
     channelCount: Int,
+    serverRttMsFlow: StateFlow<Long?>? = null,
     isMuted: Boolean,
     isDeafened: Boolean,
     isInChannel: Boolean,
@@ -1483,8 +1611,13 @@ private fun NeoChannelTopBar(
     onOpenStats: () -> Unit,
     onOpenUpdates: () -> Unit = {},
     onOpenGoLive: () -> Unit,
+    activeAuthAccount: ResolvedAccountSummary? = null,
+    isAuthSessionLocked: Boolean = false,
+    onOpenAccountAuth: () -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
 ) {
     val palette = rememberNeoMumblePalette()
+    var showOverflowSignOutConfirm by remember { mutableStateOf(false) }
     val subtitle = when (connectionState) {
         is VoiceConnectionState.Connected -> "Connected"
         is VoiceConnectionState.Connecting -> "Connecting…"
@@ -1522,17 +1655,26 @@ private fun NeoChannelTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.labelSmall,
-                color = when (connectionState) {
-                    is VoiceConnectionState.Connected -> palette.activeGreen
-                    is VoiceConnectionState.Failed -> palette.dangerRed
-                    else -> palette.labelSecondary
-                },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (connectionState) {
+                        is VoiceConnectionState.Connected -> palette.activeGreen
+                        is VoiceConnectionState.Failed -> palette.dangerRed
+                        else -> palette.labelSecondary
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (serverRttMsFlow != null) {
+                    ServerRttBadge(serverRttMsFlow = serverRttMsFlow)
+                }
+            }
         }
 
         // Apple `#610` concentric 3-button voice pill `[Deafen | Mute | Leave]` (`36dp` height,
@@ -1658,6 +1800,44 @@ private fun NeoChannelTopBar(
                         onOpenAudioSettings()
                     },
                 )
+                val isChineseMenu = ReadReceiptPolicy.isChineseLocale()
+                if (activeAuthAccount?.isSignedInAccount == true) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isChineseMenu) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
+                                color = palette.dangerRed,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.Lock, contentDescription = null, tint = palette.dangerRed)
+                        },
+                        onClick = {
+                            onMoreMenuChange(false)
+                            showOverflowSignOutConfirm = true
+                        },
+                    )
+                } else {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isChineseMenu) "登录 / 创建账号" else "Sign In / Create Account",
+                                color = palette.labelPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.Login,
+                                contentDescription = null,
+                                tint = if (isAuthSessionLocked) palette.warningOrange else palette.accentBlue,
+                            )
+                        },
+                        onClick = {
+                            onMoreMenuChange(false)
+                            onOpenAccountAuth()
+                        },
+                    )
+                }
                 DropdownMenuItem(
                     text = {
                         Text(
@@ -1759,6 +1939,51 @@ private fun NeoChannelTopBar(
             }
         }
     }
+
+    if (showOverflowSignOutConfirm) {
+        val isChineseConfirm = ReadReceiptPolicy.isChineseLocale()
+        AlertDialog(
+            onDismissRequest = { showOverflowSignOutConfirm = false },
+            containerColor = palette.secondaryBackground,
+            title = {
+                Text(
+                    text = if (isChineseConfirm) "退出登录并清除凭据？" else "Log Out & Clear Credentials?",
+                    color = palette.labelPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = if (isChineseConfirm) {
+                        "这将在服务器上吊销当前刷新令牌，并清除此服务器在 Keystore 中保存的所有凭据（包括已记住的密码）。"
+                    } else {
+                        "This revokes your active refresh token on the server and removes all stored Keystore credentials (including any remembered password) for this server."
+                    },
+                    color = palette.labelSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showOverflowSignOutConfirm = false
+                        onSignOutAccount()
+                    },
+                ) {
+                    Text(
+                        text = if (isChineseConfirm) "退出登录并清除凭据" else "Sign Out & Clear Credentials",
+                        color = palette.dangerRed,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showOverflowSignOutConfirm = false }) {
+                    Text(
+                        text = if (isChineseConfirm) "取消" else "Cancel",
+                        color = palette.labelSecondary,
+                    )
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -1776,10 +2001,14 @@ private fun ChannelListPane(
     onOpenNewDm: () -> Unit = {},
     onOpenDmConversation: (peerIdentity: String, displayName: String?) -> Unit = { _, _ -> },
     onToggleIgnoreUser: ((String) -> Unit)? = null,
+    onOpenAccountAuth: () -> Unit = {},
+    onSignOutAccount: () -> Unit = {},
+    onBackToServers: () -> Unit = {},
     listState: LazyListState = rememberLazyListState(),
     collapsedChannelIds: Set<String> = emptySet(),
     onToggleCollapseChannel: (String) -> Unit = {},
     speakingStateFlow: StateFlow<SpeakingState>? = null,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>? = null,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -2034,8 +2263,6 @@ private fun ChannelListPane(
                     },
                 ) { row ->
                     val isActive = row.channel.id == state.activeChannelId
-                    val isSwitchingTarget = row.channel.id == state.switchStatus.targetChannelId &&
-                        state.switchStatus.isActive
                     val participants = participantsMap[row.channel.id].orEmpty()
                     val hasChildren = row.channel.id in parentChannelIds
                     val isCollapsed = !isSearching && hasChildren && row.channel.id in collapsedChannelIds
@@ -2044,7 +2271,7 @@ private fun ChannelListPane(
                         depth = row.depth,
                         metrics = metrics,
                         isActive = isActive,
-                        isSwitchingTarget = isSwitchingTarget,
+                        channelSwitchStateFlow = channelSwitchStateFlow,
                         reducedMotion = reducedMotion,
                         hasChildren = hasChildren,
                         isCollapsed = isCollapsed,
@@ -2055,7 +2282,7 @@ private fun ChannelListPane(
                         allowScreenShare = state.allowScreenShare,
                         participants = if (isCollapsed) emptyList() else participants,
                         speakingStateFlow = speakingStateFlow,
-                        localIdentity = state.activeBookmark?.identity,
+                        localIdentity = state.effectiveLocalIdentity,
                         ignoredIdentities = state.ignoredIdentities,
                         audioOverrideLookup = { state.userAudioOverride(it) },
                         onJoin = { onJoinChannel(row.channel) },
@@ -2079,7 +2306,7 @@ private fun ChannelListPane(
                     DirectMessageSection(
                         conversations = state.directConversations,
                         activeDirectPeer = state.activeDirectPeer,
-                        localIdentity = state.activeBookmark?.identity,
+                        localIdentity = state.effectiveLocalIdentity,
                         isExpanded = state.isDmSectionExpanded,
                         totalUnreadCount = state.totalDirectUnreadCount,
                         unreadCountLookup = { peerId -> state.unreadCountForDirectPeer(peerId) },
@@ -2099,27 +2326,70 @@ private fun ChannelListPane(
                 modifier = Modifier.fillMaxSize(),
             )
         }
+
+        // Entrypoint 1: compact static workspace/sidebar identity footer (zero per-row shaders).
+        AccountIdentityFooter(
+            effectiveLocalIdentity = state.effectiveLocalIdentity,
+            activeAuthAccount = state.activeAuthAccount,
+            isAuthSessionLocked = state.isAuthSessionLocked,
+            onOpenAccountAuth = onOpenAccountAuth,
+            onSignOutAccount = onSignOutAccount,
+            onBackToServers = onBackToServers,
+        )
     }
 }
 
 @Composable
 private fun rememberReducedMotionEnabled(): Boolean = rememberMochiReducedMotion()
 
+private val EmptyChannelSwitchStateFlow: StateFlow<ChannelSwitchUiState> =
+    MutableStateFlow(ChannelSwitchUiState()).asStateFlow()
+
+/**
+ * Leaf collector isolating boolean target-highlight changes per channel row so
+ * progress float ticks never recompose unrelated rows, participants, or the LazyColumn.
+ */
+@Composable
+private fun ChannelRowSwitchTargetScope(
+    channelId: String,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>?,
+    content: @Composable (isSwitchingTarget: Boolean) -> Unit,
+) {
+    val flow = channelSwitchStateFlow
+    val isSwitchingTarget = if (flow != null) {
+        val perChannelFlow = remember(flow, channelId) {
+            flow.map { it.isTargeting(channelId) }.distinctUntilChanged()
+        }
+        val active by perChannelFlow.collectAsStateWithLifecycle(
+            initialValue = flow.value.isTargeting(channelId),
+        )
+        active
+    } else {
+        false
+    }
+    content(isSwitchingTarget)
+}
+
 /**
  * Replicates `docs/ui-reference/channel-switch-transition/README.md`:
- * - Hairline `2.5.dp` `LinearProgressIndicator` (`accentBlue` when switching, `warningOrange` on failure)
+ * - Hairline `2.5.dp` GPU-composited progress bar (`accentBlue` when switching, `warningOrange` on failure)
  * - Translucent phase status capsule (`12.dp` continuous radius, `10.dp`/`5.dp` padding, `6.dp` spacing)
  * - Human-readable channel display name only (never raw `roomName`)
- * - Reduced-motion fallback (`ANIMATOR_DURATION_SCALE == 0f`): opacity-only enter/exit, static dot, deterministic fill.
+ * - Reduced-motion fallback (`ANIMATOR_DURATION_SCALE == 0f`): opacity-only enter/exit, static dot, deterministic fill, no shimmer.
  */
 @Composable
 private fun ChannelSwitchTransitionBanner(
-    switchStatus: ChannelSwitchStatus,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>?,
     reducedMotion: Boolean,
     horizontalPadding: androidx.compose.ui.unit.Dp,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val switchSource = remember(channelSwitchStateFlow) {
+        channelSwitchStateFlow ?: EmptyChannelSwitchStateFlow
+    }
+    val switchState by switchSource.collectAsStateWithLifecycle()
+    val switchStatus = switchState.status
     val palette = rememberNeoMumblePalette()
     var lastVisibleStatus by remember { mutableStateOf(switchStatus) }
     if (switchStatus.isVisible) {
@@ -2133,15 +2403,6 @@ private fun ChannelSwitchTransitionBanner(
         Color.Black.copy(alpha = 0.10f)
     }
     val targetProgress = displayStatus.clampedProgress
-    val animatedProgress by animateFloatAsState(
-        targetValue = targetProgress,
-        animationSpec = if (reducedMotion) {
-            tween(durationMillis = 160)
-        } else {
-            spring(dampingRatio = 0.86f, stiffness = Spring.StiffnessMediumLow)
-        },
-        label = "channelSwitchProgress",
-    )
 
     AnimatedVisibility(
         visible = switchStatus.isVisible,
@@ -2252,21 +2513,96 @@ private fun ChannelSwitchTransitionBanner(
                 }
             }
 
-            LinearProgressIndicator(
-                progress = { if (reducedMotion) targetProgress else animatedProgress },
-                color = tint,
+            ChannelSwitchProgressBar(
+                targetProgress = targetProgress,
+                tint = tint,
                 trackColor = trackColor,
-                strokeCap = StrokeCap.Round,
-                gapSize = 0.dp,
-                drawStopIndicator = {},
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .semantics {
-                        contentDescription = "Channel switch progress"
-                        stateDescription = "${(targetProgress * 100f).roundToInt()} percent"
-                    },
+                isFailed = displayStatus.isFailed,
+                reducedMotion = reducedMotion,
             )
+        }
+    }
+}
+
+@Composable
+private fun ChannelSwitchProgressBar(
+    targetProgress: Float,
+    tint: Color,
+    trackColor: Color,
+    isFailed: Boolean,
+    reducedMotion: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val animatedProgress = animateFloatAsState(
+        targetValue = targetProgress,
+        animationSpec = if (reducedMotion) {
+            tween(durationMillis = 160)
+        } else {
+            // SwiftUI `spring(response: 0.42, dampingFraction: 0.92)`.
+            spring(dampingRatio = 0.92f, stiffness = 224f)
+        },
+        label = "channelSwitchProgress",
+    )
+    val showShimmer = !reducedMotion && !isFailed
+    val shimmerProgress = if (showShimmer) {
+        val transition = rememberInfiniteTransition(label = "channelSwitchShimmer")
+        transition.animateFloat(
+            initialValue = -0.32f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 1100, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "channelSwitchShimmerOffset",
+        )
+    } else {
+        null
+    }
+    val shimmerBrush = remember {
+        Brush.horizontalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0f),
+                Color.White.copy(alpha = 0.55f),
+                Color.White.copy(alpha = 0f),
+            ),
+        )
+    }
+    val percentInt = (targetProgress * 100f).roundToInt()
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(2.5.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .semantics {
+                contentDescription = "Channel switch progress"
+                stateDescription = "$percentInt percent"
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = (if (reducedMotion) targetProgress else animatedProgress.value)
+                        .coerceIn(0f, 1f)
+                    transformOrigin = TransformOrigin(0f, 0.5f)
+                }
+                .clip(CircleShape)
+                .background(tint),
+        ) {
+            if (shimmerProgress != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth(0.32f)
+                        .graphicsLayer {
+                            val parentSpan = size.width / 0.32f
+                            translationX = shimmerProgress.value * parentSpan
+                        }
+                        .background(shimmerBrush),
+                )
+            }
         }
     }
 }
@@ -2349,7 +2685,7 @@ private fun ChannelRowCard(
     depth: Int,
     metrics: NeoMumbleMetrics,
     isActive: Boolean,
-    isSwitchingTarget: Boolean,
+    channelSwitchStateFlow: StateFlow<ChannelSwitchUiState>? = null,
     reducedMotion: Boolean,
     hasChildren: Boolean,
     isCollapsed: Boolean = false,
@@ -2384,35 +2720,7 @@ private fun ChannelRowCard(
             isCollapsed = isCollapsed,
         )
     }
-    val isHighlighted = isActive || isSwitchingTarget
-    val showsCardSurface = presentation.usesCardSurfaceWhenUnselected || isHighlighted
-    val rowBg = when {
-        isActive || isSwitchingTarget -> palette.activeChannelTint
-        showsCardSurface -> palette.normalRowTint
-        else -> Color.Transparent
-    }
-    val borderColor = when {
-        isActive -> palette.activeChannelBorder
-        isSwitchingTarget -> palette.accentBlue.copy(alpha = 0.45f)
-        else -> palette.glassBorder
-    }
-    val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
     val isFull = channel.maxUsers > 0 && participants.size >= channel.maxUsers
-    val channelTitleColor = when {
-        isActive -> palette.activeGreen
-        isSwitchingTarget -> palette.accentBlue
-        presentation.usesSecondaryTitle -> palette.labelSecondary
-        else -> palette.labelPrimary
-    }
-    val leadingIconTint = when {
-        isActive -> palette.activeGreen
-        isSwitchingTarget -> palette.accentBlue
-        presentation.kind == ChannelPresentationKind.CATEGORY_FOLDER ->
-            palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
-        presentation.kind == ChannelPresentationKind.RESTRICTED_CHANNEL ->
-            palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
-        else -> palette.labelPrimary
-    }
     val baseTitleSize = MaterialTheme.typography.bodyLarge.fontSize
         .takeIf { it != TextUnit.Unspecified } ?: 16.sp
     val titleFontSize = (baseTitleSize.value + presentation.titleFontSizeDeltaSp).sp
@@ -2448,7 +2756,39 @@ private fun ChannelRowCard(
             .padding(start = metrics.indentUnit * depth, top = presentation.topPaddingDp.dp),
         verticalArrangement = Arrangement.spacedBy(metrics.rowSpacing),
     ) {
-        Box {
+        ChannelRowSwitchTargetScope(
+            channelId = channel.id,
+            channelSwitchStateFlow = channelSwitchStateFlow,
+        ) { isSwitchingTarget ->
+            val isHighlighted = isActive || isSwitchingTarget
+            val showsCardSurface = presentation.usesCardSurfaceWhenUnselected || isHighlighted
+            val rowBg = when {
+                isActive || isSwitchingTarget -> palette.activeChannelTint
+                showsCardSurface -> palette.normalRowTint
+                else -> Color.Transparent
+            }
+            val borderColor = when {
+                isActive -> palette.activeChannelBorder
+                isSwitchingTarget -> palette.accentBlue.copy(alpha = 0.45f)
+                else -> palette.glassBorder
+            }
+            val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
+            val channelTitleColor = when {
+                isActive -> palette.activeChannelTitle
+                isSwitchingTarget -> palette.accentBlue
+                presentation.usesSecondaryTitle -> palette.labelSecondary
+                else -> palette.labelPrimary
+            }
+            val leadingIconTint = when {
+                isActive -> palette.activeChannelTitle
+                isSwitchingTarget -> palette.accentBlue
+                presentation.kind == ChannelPresentationKind.CATEGORY_FOLDER ->
+                    palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
+                presentation.kind == ChannelPresentationKind.RESTRICTED_CHANNEL ->
+                    palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
+                else -> palette.labelPrimary
+            }
+            Box {
             Surface(
                 shape = shape,
                 color = rowBg,
@@ -2763,6 +3103,7 @@ private fun ChannelRowCard(
                     },
                 )
             }
+        }
         }
 
         if (showDeleteConfirm) {

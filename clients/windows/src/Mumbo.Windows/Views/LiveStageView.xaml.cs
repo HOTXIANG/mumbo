@@ -42,6 +42,8 @@ public sealed partial class LiveStageView : UserControl
     private static readonly SolidColorBrush BrushLightSecondaryText = BrushFromArgb(0x99, 0x3C, 0x3C, 0x43);
     private static readonly SolidColorBrush BrushThumbActiveBorder = BrushFromArgb(0xFF, 0x0A, 0x84, 0xFF);
     private static readonly SolidColorBrush BrushMutedRed = BrushFromArgb(0xFF, 0xFF, 0x45, 0x3A);
+    private static readonly SolidColorBrush BrushSplitBannerLightFill = BrushFromArgb(0x1A, 0xFF, 0x95, 0x00);
+    private static readonly SolidColorBrush BrushSplitBannerDarkFill = BrushFromArgb(0x24, 0xFF, 0x95, 0x00);
     private static readonly SolidColorBrush BrushWhite = new(Colors.White);
     private static readonly SolidColorBrush BrushSecondaryWhite = BrushFromArgb(0xB8, 0xFF, 0xFF, 0xFF);
 
@@ -105,7 +107,10 @@ public sealed partial class LiveStageView : UserControl
             : _session.GetLiveStreamsForChannel(targetChannelId);
         IReadOnlyList<string> subscribedIds = _session.SubscribedStreamIds;
         bool isLocalSharing = _session.IsScreenShareEnabled;
-        bool hasAnyContent = channelStreams.Count > 0 || subscribedIds.Count > 0 || isLocalSharing;
+        string? splitError = _session.SplitStreamError;
+        bool hasSplitError = !string.IsNullOrWhiteSpace(splitError);
+        string? splitBadgeLabel = _session.SplitNodeBadgeLabel;
+        bool hasAnyContent = channelStreams.Count > 0 || subscribedIds.Count > 0 || isLocalSharing || hasSplitError;
 
         Visibility = hasAnyContent ? Visibility.Visible : Visibility.Collapsed;
         if (!hasAnyContent)
@@ -114,6 +119,9 @@ public sealed partial class LiveStageView : UserControl
             ClearVideoSurface();
             return;
         }
+
+        UpdateSplitErrorBanner(splitError, splitBadgeLabel);
+        UpdateSplitBadges(splitBadgeLabel);
 
         LocalShareBanner.Visibility = isLocalSharing ? Visibility.Visible : Visibility.Collapsed;
         if (isLocalSharing)
@@ -640,6 +648,67 @@ public sealed partial class LiveStageView : UserControl
             StringComparison.Ordinal)
             ? "Hard mute only (gain pending)"
             : backend;
+
+        string? voiceBadge = _session.ActiveVoiceNodeBadgeLabel;
+        string originMetadata = _session.SplitStreamOriginMetadata;
+        StatsRoutingText.Text = string.IsNullOrWhiteSpace(voiceBadge) || _session.IsActiveChannelStreamSplit
+            ? originMetadata
+            : $"{voiceBadge} · {originMetadata}";
+    }
+
+    private void UpdateSplitErrorBanner(string? splitError, string? splitBadgeLabel)
+    {
+        bool showError = !string.IsNullOrWhiteSpace(splitError);
+        SplitStreamErrorBanner.Visibility = showError ? Visibility.Visible : Visibility.Collapsed;
+        if (!showError)
+        {
+            return;
+        }
+
+        bool isLight = ActualTheme == ElementTheme.Light;
+        SplitStreamErrorBanner.Background = isLight ? BrushSplitBannerLightFill : BrushSplitBannerDarkFill;
+        SplitStreamErrorTitleText.Foreground = isLight ? BrushLightPrimaryText : BrushWhite;
+        SplitStreamErrorBodyText.Foreground = isLight ? BrushLightSecondaryText : BrushSecondaryWhite;
+        SplitStreamErrorBadgeText.Text = string.IsNullOrWhiteSpace(splitBadgeLabel) ? "Split Live" : splitBadgeLabel;
+        SplitStreamErrorBodyText.Text = $"Voice remains connected. {ChannelSwitchStatus.SanitizeError(splitError)}";
+    }
+
+    private void UpdateSplitBadges(string? splitBadgeLabel)
+    {
+        bool showBadge = !string.IsNullOrWhiteSpace(splitBadgeLabel);
+        Visibility vis = showBadge ? Visibility.Visible : Visibility.Collapsed;
+        LocalShareSplitBadge.Visibility = vis;
+        OnDemandSplitBadge.Visibility = vis;
+        StageSplitBadge.Visibility = vis;
+        if (showBadge)
+        {
+            LocalShareSplitBadgeText.Text = splitBadgeLabel!;
+            OnDemandSplitBadgeText.Text = splitBadgeLabel!;
+            StageSplitBadgeText.Text = splitBadgeLabel!;
+        }
+    }
+
+    private async void RetrySplitStreamButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_session is null)
+        {
+            return;
+        }
+
+        RetrySplitStreamButton.IsEnabled = false;
+        try
+        {
+            await _session.RetrySplitStreamConnectionAsync();
+        }
+        catch
+        {
+            // Non-destructive error state is captured by MumboSessionStore.SplitStreamError.
+        }
+        finally
+        {
+            RetrySplitStreamButton.IsEnabled = true;
+            RefreshFromSession(_currentChannelId);
+        }
     }
 
     private async void StopLocalShareButton_Click(object sender, RoutedEventArgs e)

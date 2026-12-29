@@ -874,7 +874,7 @@ public struct SelfProfilePreferencesSection: View {
     }
 
     private var selfIdentity: String? {
-        guard let id = store.activeBookmark?.identity.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let id = store.effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
               !id.isEmpty else {
             return nil
         }
@@ -1124,7 +1124,7 @@ public struct SelfProfilePreferencesSection: View {
     }
 
     private func syncDraftsFromProfile(_ profile: MumboUserProfile?) {
-        displayNameDraft = profile?.displayName ?? store.activeBookmark?.displayName ?? ""
+        displayNameDraft = profile?.displayName ?? store.effectiveLocalDisplayName ?? ""
         bioDraft = profile?.bio ?? ""
     }
 

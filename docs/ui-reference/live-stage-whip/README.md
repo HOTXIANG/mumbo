@@ -31,15 +31,31 @@
 
 ## 2. Screenshots (Synthetic Demo Data — 2× Retina Light & Dark)
 
-| Surface / State | Light Mode | Dark Mode |
-| --- | :---: | :---: |
-| On-Demand Watch Cards (default, unsubscribed) | ![On-Demand Light](screenshots/live-stage-ondemand-light.png) | ![On-Demand Dark](screenshots/live-stage-ondemand-dark.png) |
-| Active Dual-Stream LiveStage + QoS Stats HUD | ![Active Stage Light](screenshots/live-stage-active-stats-light.png) | ![Active Stage Dark](screenshots/live-stage-active-stats-dark.png) |
-| Go Live Sheet — Quick Share Tab (E2EE compatible) | ![Quick Share Light](screenshots/go-live-quick-share-light.png) | ![Quick Share Dark](screenshots/go-live-quick-share-dark.png) |
-| Go Live Sheet — WHIP Stream Tab (Masked One-Time Key) | ![WHIP Masked Light](screenshots/go-live-whip-masked-light.png) | ![WHIP Masked Dark](screenshots/go-live-whip-masked-dark.png) |
-| Go Live Sheet — WHIP Tab Disabled on E2EE Channel | ![WHIP E2EE Disabled Light](screenshots/go-live-whip-e2ee-disabled-light.png) | ![WHIP E2EE Disabled Dark](screenshots/go-live-whip-e2ee-disabled-dark.png) |
+| Surface / State | Light Mode | Dark Mode | Real `MumboApp` Scene / PNG (`px`, 2×) |
+| --- | :---: | :---: | :---: |
+| On-Demand Watch Cards (default, unsubscribed) (`live-stage-ondemand`) | ![On-Demand Light](screenshots/live-stage-ondemand-light.png) | ![On-Demand Dark](screenshots/live-stage-ondemand-dark.png) | `WindowGroup(Mumbo)/LiveStageView(onDemand)` (`2200 × 1640` px) |
+| Active Dual-Stream LiveStage + QoS Stats HUD (`live-stage-active-stats`) | ![Active Stage Light](screenshots/live-stage-active-stats-light.png) | ![Active Stage Dark](screenshots/live-stage-active-stats-dark.png) | `WindowGroup(Mumbo)/LiveStageView(activeStats)` (`2200 × 1640` px) |
+| Go Live Sheet — Quick Share Tab (E2EE compatible) (`go-live-direct`) | ![Quick Share Light](screenshots/go-live-quick-share-light.png) | ![Quick Share Dark](screenshots/go-live-quick-share-dark.png) | `WindowGroup(Mumbo)/Sheet(GoLiveSheetView.quickShare)` (`2200 × 1640` px) |
+| Go Live Sheet — WHIP Stream Tab (Masked One-Time Key) (`go-live-whip`) | ![WHIP Masked Light](screenshots/go-live-whip-masked-light.png) | ![WHIP Masked Dark](screenshots/go-live-whip-masked-dark.png) | `WindowGroup(Mumbo)/Sheet(GoLiveSheetView.whipStream)` (`2200 × 1640` px) |
+| Go Live Sheet — WHIP Tab Disabled on E2EE Channel (`go-live-whip-e2ee`) | ![WHIP E2EE Disabled Light](screenshots/go-live-whip-e2ee-disabled-light.png) | ![WHIP E2EE Disabled Dark](screenshots/go-live-whip-e2ee-disabled-dark.png) | `WindowGroup(Mumbo)/Sheet(GoLiveSheetView.whipStream.e2ee)` (`2200 × 1640` px) |
 
-> All captures are produced directly from real `MumboUI` views on macOS `27.3.1` (`26C91`) via `MacReferenceScreenshotHarness` (`MUMBO_CAPTURE_LIVESTAGE_DIR`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) using WindowServer capture (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / unfocused fallback; losslessly optimized 2× PNGs at `1360 × 280`, `1360 × 740`, and `960 × 1080` px) with strictly synthetic demo data (`Demo Server`, `Studio A`, `Lobby`, `Alice`, `Bob`, `whip.demo.local`). Zero real hostnames, tokens, stream keys, or PII appear in any image.
+### Capture Provenance & Parity Check (`#787`)
+
+- **Capture environment:** Real `MumboApp` executable via staged `MumboUIReferenceCapture.app` (`host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64), `/usr/sbin/screencapture -x -o -l <windowNumber>` via WindowServer composition (zero `cacheDisplay` / `ImageRenderer` fallback, `--backdrop gradient`).
+- **Reproducible commands:**
+  - `scripts/capture-macos-ui-reference.sh --scenario live-stage-ondemand --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario live-stage-active-stats --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario go-live-direct --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario go-live-whip --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario go-live-whip-e2ee --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+- **Window & assertion log (`NSApp.isActive == true && window.isKeyWindow == true` for all 10 captures):**
+  - `live-stage-ondemand`: light `windowNumber=31261`, `814536` B; dark `windowNumber=31267`, `840814` B.
+  - `live-stage-active-stats`: light `windowNumber=31281`, `1556159` B; dark `windowNumber=31296`, `1437964` B.
+  - `go-live-direct`: light `windowNumber=31320`, `508142` B; dark `windowNumber=31336`, `635618` B.
+  - `go-live-whip`: light `windowNumber=31352`, `529768` B; dark `windowNumber=31368`, `659497` B.
+  - `go-live-whip-e2ee`: light `windowNumber=31384`, `513487` B; dark `windowNumber=31400`, `642533` B.
+- **Layout & control-placement parity check:** Visually inspected all 10 Light & Dark PNGs. `live-stage-ondemand` and `live-stage-active-stats` show active full-color red/yellow/green traffic lights, unclipped `Deafen | Mute | Leave` Liquid Glass pill, `LIVE 2` badge, Watch cards, `STREAM STATS AV1 1920x1080 60 4.8 Mbps` QoS HUD, `100%` volume slider, and live Liquid Glass frosting over scrolled chat under the composer. The three `go-live-*` captures show real attached macOS `.sheet` key windows (`windowIsKey=true`; parent window traffic lights dim behind an attached sheet per standard macOS behavior), clean green E2EE badge, masked one-time WHIP key dots (`https://whip.demo.local/w`), and orange E2EE-disabled warning.
+- **Synthetic fixture attestation:** 100% synthetic demo data (`Demo Server`, `Studio A`, `Lobby (E2EE)`, `Alex`, `Maya`, `Bob`, `whip.demo.local`, redacted placeholder key). Zero real hostnames, tokens, stream keys, local paths, or PII.
 
 ---
 

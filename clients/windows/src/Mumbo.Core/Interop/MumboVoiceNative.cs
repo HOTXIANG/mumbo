@@ -11,7 +11,7 @@ namespace Mumbo.Core.Interop;
 /// <list type="bullet">
 ///   <item><see cref="mumbo_voice_version"/> returns a static UTF-8 pointer and must never be freed.</item>
 ///   <item>Opaque handles returned by <see cref="mumbo_voice_create"/> must be released with <see cref="mumbo_voice_destroy"/>.</item>
-///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, and <see cref="mumbo_voice_live_tracks_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
+///   <item>Heap-allocated pointers returned by <see cref="mumbo_voice_state_json"/>, <see cref="mumbo_voice_qos_json"/>, <see cref="mumbo_voice_noise_suppression_status_json"/>, <see cref="mumbo_voice_audio_role_status_json"/>, <see cref="mumbo_voice_list_audio_devices_json"/>, <see cref="mumbo_voice_poll_channel_switch_json"/>, <see cref="mumbo_voice_switch_status_json"/>, <see cref="mumbo_voice_handle_channel_switch_rpc"/>, <see cref="mumbo_voice_live_tracks_json"/>, and <see cref="mumbo_voice_stream_room_status_json"/> must be released with <see cref="mumbo_voice_free_string"/>.</item>
 /// </list>
 /// </remarks>
 public static partial class MumboVoiceNative
@@ -130,6 +130,12 @@ public static partial class MumboVoiceNative
         [MarshalAs(UnmanagedType.U1)] bool hiResAudio,
         [MarshalAs(UnmanagedType.U1)] bool postVadAgcEnabled);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_set_audio_role")]
+    private static partial int mumbo_voice_set_audio_role(nint handle, nint roleNameUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_audio_role_status_json")]
+    private static partial nint mumbo_voice_audio_role_status_json(nint handle);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_handle_channel_switch_rpc")]
     private static partial int mumbo_voice_handle_channel_switch_rpc(
         nint handle,
@@ -235,8 +241,124 @@ public static partial class MumboVoiceNative
         [MarshalAs(UnmanagedType.I1)] bool enabled,
         nint presetJsonUtf8);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_connect_stream_room")]
+    private static partial int mumbo_voice_connect_stream_room(nint handle, nint tokenJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_disconnect_stream_room")]
+    private static partial int mumbo_voice_disconnect_stream_room(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_stream_room_status_json")]
+    private static partial nint mumbo_voice_stream_room_status_json(nint handle);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
+
+    private sealed unsafe class NoiseSuppressionExports
+    {
+        public readonly delegate* unmanaged[Cdecl]<nint, byte, int> SetNoiseSuppression;
+        public readonly delegate* unmanaged[Cdecl]<nint, nint> NoiseSuppressionStatusJson;
+        public readonly delegate* unmanaged[Cdecl]<nint, void> FreeString;
+
+        private NoiseSuppressionExports(
+            delegate* unmanaged[Cdecl]<nint, byte, int> setNoiseSuppression,
+            delegate* unmanaged[Cdecl]<nint, nint> noiseSuppressionStatusJson,
+            delegate* unmanaged[Cdecl]<nint, void> freeString)
+        {
+            SetNoiseSuppression = setNoiseSuppression;
+            NoiseSuppressionStatusJson = noiseSuppressionStatusJson;
+            FreeString = freeString;
+        }
+
+        public static NoiseSuppressionExports? TryResolve()
+        {
+            if (!NativeLibrary.TryLoad(LibraryName, typeof(MumboVoiceNative).Assembly, null, out nint libraryHandle))
+            {
+                return null;
+            }
+
+            if (!NativeLibrary.TryGetExport(libraryHandle, "mumbo_voice_set_noise_suppression", out nint setFn)
+                || !NativeLibrary.TryGetExport(libraryHandle, "mumbo_voice_noise_suppression_status_json", out nint statusFn)
+                || !NativeLibrary.TryGetExport(libraryHandle, "mumbo_voice_free_string", out nint freeFn))
+            {
+                return null;
+            }
+
+            return new NoiseSuppressionExports(
+                (delegate* unmanaged[Cdecl]<nint, byte, int>)setFn,
+                (delegate* unmanaged[Cdecl]<nint, nint>)statusFn,
+                (delegate* unmanaged[Cdecl]<nint, void>)freeFn);
+        }
+    }
+
+    private static readonly Lazy<NoiseSuppressionExports?> OptionalNoiseSuppressionExports =
+        new(NoiseSuppressionExports.TryResolve, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    /// <summary>
+    /// Returns <see langword="true"/> when the loaded <c>mumbo_voice</c> library exports
+    /// <c>mumbo_voice_set_noise_suppression</c> and <c>mumbo_voice_noise_suppression_status_json</c>.
+    /// </summary>
+    public static bool SupportsNoiseSuppressionStatus =>
+        OptionalNoiseSuppressionExports.Value is not null;
+
+    /// <summary>
+    /// Optionally calls <c>mumbo_voice_set_noise_suppression</c> resolved via
+    /// <see cref="NativeLibrary.TryGetExport"/>. Returns <see langword="false"/> without
+    /// throwing when the library or export is unavailable or <paramref name="handle"/> is zero.
+    /// </summary>
+    public static unsafe bool TrySetNoiseSuppression(nint handle, bool enabled, out int statusCode)
+    {
+        statusCode = ErrNull;
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
+        NoiseSuppressionExports? exports = OptionalNoiseSuppressionExports.Value;
+        if (exports is null)
+        {
+            return false;
+        }
+
+        statusCode = exports.SetNoiseSuppression(handle, enabled ? (byte)1 : (byte)0);
+        return true;
+    }
+
+    /// <summary>
+    /// Optionally calls <c>mumbo_voice_noise_suppression_status_json</c> resolved via
+    /// <see cref="NativeLibrary.TryGetExport"/> and releases the returned string with
+    /// <c>mumbo_voice_free_string</c>. Returns <see langword="false"/> without throwing when
+    /// the library or export is unavailable or <paramref name="handle"/> is zero.
+    /// </summary>
+    public static unsafe bool TryGetNoiseSuppressionStatusJson(nint handle, out string? statusJson)
+    {
+        statusJson = null;
+        if (handle == nint.Zero)
+        {
+            return false;
+        }
+
+        NoiseSuppressionExports? exports = OptionalNoiseSuppressionExports.Value;
+        if (exports is null)
+        {
+            return false;
+        }
+
+        nint ptr = exports.NoiseSuppressionStatusJson(handle);
+        if (ptr == nint.Zero)
+        {
+            return true;
+        }
+
+        try
+        {
+            statusJson = Marshal.PtrToStringUTF8(ptr);
+            return true;
+        }
+        finally
+        {
+            exports.FreeString(ptr);
+        }
+    }
 
     /// <summary>Returns the semantic version of the loaded native <c>mumbo_voice</c> library.</summary>
     public static string GetVersion()
@@ -529,6 +651,45 @@ public static partial class MumboVoiceNative
         handle == nint.Zero
             ? -1
             : mumbo_voice_set_audio_quality(handle, targetBitrateBps, hiResAudio, postVadAgcEnabled);
+
+    /// <summary>
+    /// Sets the desktop audio session role (<c>"non_ducking_media"</c> or <c>"system_call_mode"</c>)
+    /// on <paramref name="handle"/>. Returns <see cref="StatusOk"/> (0) on success and a negative
+    /// error code on failure.
+    /// </summary>
+    public static int SetAudioRole(nint handle, string roleName)
+    {
+        ArgumentNullException.ThrowIfNull(roleName);
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        if (string.IsNullOrWhiteSpace(roleName))
+        {
+            return ErrInvalidArg;
+        }
+
+        nint rolePtr = AllocUtf8OrZero(roleName.Trim());
+        try
+        {
+            return mumbo_voice_set_audio_role(handle, rolePtr);
+        }
+        finally
+        {
+            if (rolePtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(rolePtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Queries the strictly redacted <c>AudioRoleStatus</c> JSON snapshot from <paramref name="handle"/>.
+    /// Heap-allocated native strings are released via <c>mumbo_voice_free_string</c>.
+    /// </summary>
+    public static string? GetAudioRoleStatusJson(nint handle) =>
+        ReadAndFreeNativeString(handle == nint.Zero ? nint.Zero : mumbo_voice_audio_role_status_json(handle));
 
     /// <summary>Validates an inbound <c>mumbo.channel.switch</c> RPC payload and returns the redacted acknowledgement JSON.</summary>
     public static (int StatusCode, string? AckJson) HandleChannelSwitchRpc(
@@ -914,6 +1075,101 @@ public static partial class MumboVoiceNative
                 Marshal.FreeHGlobal(presetPtr);
             }
         }
+    }
+
+    /// <summary>
+    /// Connects an independent secondary Live-Stream room on a split media node using
+    /// UTF-8 JSON matching <c>StreamRoomJoinParams</c>. Never starts microphone capture;
+    /// zeroes the temporary UTF-8 token buffer before releasing memory on every exit path.
+    /// Returns <see cref="ErrTransport"/> gracefully when an older or missing native library lacks this export.
+    /// </summary>
+    public static unsafe int ConnectStreamRoom(nint handle, string tokenJson)
+    {
+        if (handle == nint.Zero || string.IsNullOrWhiteSpace(tokenJson))
+        {
+            return handle == nint.Zero ? ErrNull : ErrInvalidArg;
+        }
+
+        byte[] utf8 = Encoding.UTF8.GetBytes(tokenJson);
+        nint jsonPtr = nint.Zero;
+        try
+        {
+            jsonPtr = Marshal.AllocHGlobal(utf8.Length + 1);
+            Marshal.Copy(utf8, 0, jsonPtr, utf8.Length);
+            Marshal.WriteByte(jsonPtr, utf8.Length, 0);
+            return mumbo_voice_connect_stream_room(handle, jsonPtr);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ErrTransport;
+        }
+        catch (DllNotFoundException)
+        {
+            return ErrTransport;
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(utf8);
+            if (jsonPtr != nint.Zero)
+            {
+                new Span<byte>((void*)jsonPtr, utf8.Length + 1).Clear();
+                Marshal.FreeHGlobal(jsonPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Disconnects the secondary Live-Stream room without disturbing the active primary voice session.
+    /// Returns <see cref="ErrTransport"/> gracefully when an older or missing native library lacks this export.
+    /// </summary>
+    public static int DisconnectStreamRoom(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        try
+        {
+            return mumbo_voice_disconnect_stream_room(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ErrTransport;
+        }
+        catch (DllNotFoundException)
+        {
+            return ErrTransport;
+        }
+    }
+
+    /// <summary>
+    /// Queries the strictly redacted <c>StreamRoomStatusSnapshot</c> JSON from <paramref name="handle"/>.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c> inside <c>try/finally</c>.
+    /// Returns <see langword="null"/> gracefully when unavailable or on older/missing native libraries.
+    /// </summary>
+    public static string? GetStreamRoomStatusJson(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return null;
+        }
+
+        nint ptr;
+        try
+        {
+            ptr = mumbo_voice_stream_room_status_json(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+        catch (DllNotFoundException)
+        {
+            return null;
+        }
+
+        return ReadAndFreeNativeString(ptr);
     }
 
     private static string? ReadAndFreeNativeString(nint ptr)

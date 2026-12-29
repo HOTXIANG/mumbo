@@ -23,10 +23,14 @@ import {
   VAD_HOLD_MIN_MS,
   VOLUME_MAX,
   VOLUME_MIN,
+  WEB_SESSION_MEMORY_NOTICE,
   audioDevicePickerSelection,
   detectPreferredLocale,
   formattedDbfs,
   getMentionLabels,
+  isSignedInToAccount,
+  preferredDisplayLabel,
+  preferredHandle,
   systemDefaultDeviceLabel,
 } from "./state.ts";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
@@ -40,8 +44,10 @@ import {
   IconMoon,
   IconRefresh,
   IconSettings,
+  IconShieldCheck,
   IconSliders,
   IconSun,
+  IconUser,
   IconWaveform,
 } from "./Icons.tsx";
 
@@ -49,6 +55,7 @@ interface PreferencesModalProps {
   state: WebAppViewState;
   getLocalMicPreviewState?: () => LocalMicPreviewState;
   subscribeLocalMicPreview?: (listener: (preview: LocalMicPreviewState) => void) => () => void;
+  subscribeServerRtt?: (listener: (rttMs: number | null) => void) => () => void;
   serverLoopbackDisabledReason: string | null;
   onSelectTab: (tab: PreferencesTab) => void;
   onThemeChange: (theme: ThemePreference) => void;
@@ -67,6 +74,9 @@ interface PreferencesModalProps {
   onLoopbackGainChange: (gain: number) => void;
   onLoopbackStop: () => void;
   onOpenMixer: () => void;
+  onOpenAccountAuth?: () => void;
+  onSignOutAccount?: () => void;
+  onKeepSignedInChange?: (enabled: boolean) => void;
   onCheckForUpdates?: () => void;
   onUpdateChannelChange?: (channel: UpdateChannel) => void;
   onCustomManifestUrlApply?: (
@@ -102,10 +112,36 @@ function previewStatusLabel(
   }
 }
 
+function LiveControlRttValue({
+  initialRttMs,
+  subscribeServerRtt,
+}: {
+  initialRttMs: number | null;
+  subscribeServerRtt?: (listener: (rttMs: number | null) => void) => () => void;
+}) {
+  const [liveRttMs, setLiveRttMs] = useState<number | null>(initialRttMs);
+
+  useEffect(() => {
+    if (!subscribeServerRtt) {
+      setLiveRttMs(initialRttMs);
+      return;
+    }
+    return subscribeServerRtt(setLiveRttMs);
+  }, [subscribeServerRtt, initialRttMs]);
+
+  const displayedRttMs = subscribeServerRtt ? liveRttMs : initialRttMs;
+  return (
+    <span class="mono-val">
+      {displayedRttMs !== null ? `${displayedRttMs} ms` : "—"}
+    </span>
+  );
+}
+
 export function PreferencesModal({
   state,
   getLocalMicPreviewState,
   subscribeLocalMicPreview,
+  subscribeServerRtt,
   serverLoopbackDisabledReason,
   onSelectTab,
   onThemeChange,
@@ -124,6 +160,9 @@ export function PreferencesModal({
   onLoopbackGainChange,
   onLoopbackStop,
   onOpenMixer,
+  onOpenAccountAuth,
+  onSignOutAccount,
+  onKeepSignedInChange,
   onCheckForUpdates,
   onUpdateChannelChange,
   onCustomManifestUrlApply,
@@ -192,6 +231,8 @@ export function PreferencesModal({
   const [customUrlDraft, setCustomUrlDraft] = useState(update.customManifestUrl);
   const [customUrlError, setCustomUrlError] = useState<string | null>(null);
   const [confirmingVoiceReload, setConfirmingVoiceReload] = useState(false);
+  const [confirmingSignOut, setConfirmingSignOut] = useState(false);
+  const signedInAccount = isSignedInToAccount(state.accountSummary) ? state.accountSummary : null;
 
   useEffect(() => {
     setCustomUrlDraft(update.customManifestUrl);
@@ -271,7 +312,12 @@ export function PreferencesModal({
       aria-label="Preferences"
       onClick={onClose}
     >
-      <div class="prefs-modal" onClick={(e) => e.stopPropagation()}>
+      <div
+        class="prefs-modal"
+        data-glass-surface="static-chrome"
+        data-glass-role="modal"
+        onClick={(e) => e.stopPropagation()}
+      >
         <header class="prefs-header">
           <div class="prefs-title">
             <IconSettings size={16} />
@@ -288,6 +334,16 @@ export function PreferencesModal({
             >
               <IconSun size={13} />
               <span>General</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={state.preferencesTab === "account"}
+              class={`prefs-tab-btn${state.preferencesTab === "account" ? " active" : ""}`}
+              onClick={() => onSelectTab("account")}
+            >
+              {signedInAccount ? <IconShieldCheck size={13} /> : <IconUser size={13} />}
+              <span>Account</span>
             </button>
             <button
               type="button"
@@ -379,9 +435,10 @@ export function PreferencesModal({
                 </div>
                 <div class="prefs-kv-row">
                   <span>Control RTT</span>
-                  <span class="mono-val">
-                    {state.serverRttMs !== null ? `${state.serverRttMs} ms` : "—"}
-                  </span>
+                  <LiveControlRttValue
+                    initialRttMs={state.serverRttMs}
+                    subscribeServerRtt={subscribeServerRtt}
+                  />
                 </div>
                 {state.serverInfo?.version && (
                   <div class="prefs-kv-row">
@@ -409,6 +466,125 @@ export function PreferencesModal({
                   All audio, VAD, transmit mode, and loopback settings are consolidated in the
                   Audio tab.
                 </p>
+              </section>
+            </div>
+          ) : state.preferencesTab === "account" ? (
+            <div class="prefs-section-stack" role="tabpanel" aria-label="Account preferences">
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">Server Account</h3>
+                {signedInAccount ? (() => {
+                  const accountDisplayLabel = preferredDisplayLabel({
+                    displayName: signedInAccount.display_name,
+                    username: signedInAccount.username,
+                    userId: signedInAccount.user_id,
+                    isGuest: false,
+                  });
+                  const accountHandle = preferredHandle(signedInAccount.username);
+                  return (
+                  <>
+                    <div class="prefs-kv-row">
+                      <span>Status</span>
+                      <span class="account-badge-signed-in">
+                        <IconShieldCheck size={12} /> Signed in
+                      </span>
+                    </div>
+                    <div class="prefs-kv-row">
+                      <span>Display Name</span>
+                      <strong>{accountDisplayLabel}</strong>
+                    </div>
+                    {accountHandle && (
+                      <div class="prefs-kv-row">
+                        <span>Username</span>
+                        <span class="mono-val">@{accountHandle}</span>
+                      </div>
+                    )}
+                    <div class="prefs-kv-row">
+                      <span>User ID</span>
+                      <span class="mono-val">{signedInAccount.user_id}</span>
+                    </div>
+                    <div class="prefs-kv-row">
+                      <span>Method</span>
+                      <span class="mono-val">{signedInAccount.auth_method}</span>
+                    </div>
+                    <label class="prefs-toggle-row prefs-switch-row" for="prefs-keep-signed-in">
+                      <span>Keep me signed in (this session)</span>
+                      <span class="apple-switch">
+                        <input
+                          id="prefs-keep-signed-in"
+                          type="checkbox"
+                          role="switch"
+                          checked={state.keepSignedInThisSession}
+                          aria-checked={state.keepSignedInThisSession}
+                          onChange={(e) =>
+                            onKeepSignedInChange?.((e.currentTarget as HTMLInputElement).checked)
+                          }
+                        />
+                        <span class="apple-switch-track" aria-hidden="true">
+                          <span class="apple-switch-thumb" />
+                        </span>
+                      </span>
+                    </label>
+                    <p class="prefs-caption">{WEB_SESSION_MEMORY_NOTICE}</p>
+                    {confirmingSignOut ? (
+                      <div class="account-signout-confirm" role="alertdialog" aria-label="Confirm sign out">
+                        <span>Sign out and clear this tab&apos;s session?</span>
+                        <div class="account-signout-confirm-actions">
+                          <button
+                            type="button"
+                            class="btn-ghost"
+                            onClick={() => setConfirmingSignOut(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-danger"
+                            onClick={() => {
+                              setConfirmingSignOut(false);
+                              onSignOutAccount?.();
+                            }}
+                          >
+                            Sign Out
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div>
+                        <button
+                          type="button"
+                          class="btn-danger"
+                          onClick={() => setConfirmingSignOut(true)}
+                          aria-label="Sign Out"
+                        >
+                          Sign Out
+                        </button>
+                      </div>
+                    )}
+                  </>
+                  );
+                })() : (
+                  <>
+                    <div class="prefs-kv-row">
+                      <span>Status</span>
+                      <span class="account-badge-guest">
+                        <IconUser size={12} /> Guest session
+                      </span>
+                    </div>
+                    <p class="prefs-caption">{WEB_SESSION_MEMORY_NOTICE}</p>
+                    {onOpenAccountAuth && (
+                      <div>
+                        <button
+                          type="button"
+                          class="btn-primary"
+                          onClick={onOpenAccountAuth}
+                          aria-label="Sign In / Create Account"
+                        >
+                          Sign In / Create Account
+                        </button>
+                      </div>
+                    )}
+                  </>
+                )}
               </section>
             </div>
           ) : state.preferencesTab === "audio" ? (

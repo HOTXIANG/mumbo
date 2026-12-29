@@ -12,12 +12,23 @@
 
 ## 1. Light & Dark Synthetic Reference Screenshots
 
-All screenshots are captured directly from real `MumboUI` views (`MessagesView`, `MumboComposerActionBannerView`, `MumboReactionPillsView`, `MumboQuickReactionPickerView`, `MumboQuotedReplyHeaderView`, `MumboDeletedMessageBubbleView`) on macOS `27.3.1` (`26C91`) via `MacReferenceScreenshotHarness` (`MUMBO_CAPTURE_MESSAGE_ACTIONS_SCREENSHOTS=1`) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) using WindowServer capture (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / unfocused fallback; losslessly optimized 2× PNGs at `1280 × 1040` and `1040 × 1000` px) with **100% synthetic data** (`Maya`, `Alex`, `Sam`, `Pat`, `#Studio-Lobby`). Zero real credentials, hostnames, or PII.
+Recaptured directly from real `MumboApp` production windows (replacing the retired hand-assembled `statesShowcase` `VStack` and detached view harness) via staged `MumboUIReferenceCapture.app` (`host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64) in verified focused active key-window state (`NSApp.isActive == true && window.isKeyWindow == true`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / `ImageRenderer` fallback, `--backdrop gradient`) with **100% synthetic data**. Stored directly under `docs/ui-reference/message-actions/` (no `screenshots/` subdirectory).
 
-| View / State | Light Mode | Dark Mode | Logical Size (pt) / PNG Scale |
+| View / State | Light Mode | Dark Mode | Real `MumboApp` Scene / PNG (`px`, 2×) |
 | --- | :---: | :---: | :---: |
-| **Message timeline with quote, `(edited)`, reactions & deleted tombstone** | ![Timeline Light](message-actions-timeline-light.png) | ![Timeline Dark](message-actions-timeline-dark.png) | `640 × 520` pt (`2x`) |
-| **Standalone action states** (reply banner, edit banner, active/inactive reaction pills, quick reaction picker, deleted quote, tombstone) | ![States Light](message-actions-states-light.png) | ![States Dark](message-actions-states-dark.png) | `520 × 500` pt (`2x`) |
+| **Message timeline with active Reply banner, quote, `(edited)`, reactions & deleted tombstone** (`message-actions`) | ![Timeline Light](message-actions-timeline-light.png) | ![Timeline Dark](message-actions-timeline-dark.png) | `WindowGroup(Mumbo)/MessagesView/ComposerActionBanner` (`2200 × 1640` px) |
+| **Message timeline with active Edit banner, quote, `(edited)`, reactions & deleted tombstone** (`message-actions-states`) | ![States Light](message-actions-states-light.png) | ![States Dark](message-actions-states-dark.png) | `WindowGroup(Mumbo)/MessagesView/ActionStatesBanner` (`2200 × 1640` px) |
+
+### Capture Provenance & Parity Check (`#787`)
+
+- **Reproducible commands:**
+  - `scripts/capture-macos-ui-reference.sh --scenario message-actions --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario message-actions-states --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+- **Window & assertion log (`host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `method="screencapture -x -o -l"`):**
+  - `message-actions`: light `windowNumber=31161`, `appIsActive=true`, `windowIsKey=true`, `857037` B; dark `windowNumber=31176`, `appIsActive=true`, `windowIsKey=true`, `809536` B.
+  - `message-actions-states`: light `windowNumber=31191`, `appIsActive=true`, `windowIsKey=true`, `856232` B; dark `windowNumber=31206`, `appIsActive=true`, `windowIsKey=true`, `809594` B.
+- **Layout & control-placement parity check:** Visually inspected all 4 Light & Dark PNGs — active full-color red/yellow/green traffic lights, unclipped `Deafen | Mute | Leave` toolbar pill, `Replying to Maya` blue accent banner (`message-actions`) and `Editing message` orange accent banner (`message-actions-states`) docked cleanly above the `18 pt` composer capsule, flat scroll-safe quoted reply / reaction pills / tombstone bubble (zero per-row shaders), and authentic `MumboApp` sidebar & chrome.
+- **Synthetic fixture attestation:** 100% synthetic identities (`Alex`, `Maya`, `Sam`, `Pat`, `Bob`), channels (`Mumbo HQ`, `Studio A`, `Lobby (E2EE)`), messages, and procedural PNG artwork. Zero real hosts, credentials, tokens, stream keys, local paths, or PII.
 
 ---
 
@@ -57,10 +68,27 @@ Source: `clients/apple/Sources/MumboUI/MessageActionsUI.swift`
 
 ## 3. Interaction & State Logic
 
-1. **Context Menu (Native):**
-   - macOS: right-click context menu; iOS: long-press context menu.
-   - Available on non-system, `.sent`, non-deleted messages with a `serverMessageID`.
-   - Menu order: `Add Reaction` submenu (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, divider, `More Emoji…`), `Reply`, `Edit` (author-only), `Delete` (destructive; author OR channel `manage_messages`, never for another user's DM), divider, `Read by…`.
+1. **Unified Bubble Context Menu & Text Selection Contract (Native):**
+   - **Entry points:** macOS right-click / Ctrl-click (both directly on message text via `MumboSelectableMessageTextView` and on bubble padding, containers, quote headers, reaction rows, or bubbleless 1–3 emoji messages via `MumboUnifiedBubbleContextMenuModifier`); iOS/iPadOS long-press / secondary-click via the same unified SwiftUI `.contextMenu`.
+   - **Right-click non-auto-selection & selection preservation (macOS):**
+     - `MumboSelectableMessageTextView` (`NSTextView` subclass `MumboMessageNSTextView`, zero blur/shaders) preserves native left-drag, double-click, triple-click, `Cmd+C`, Markdown formatting, auto-links, `mumbo-mention://` click callbacks, and pointing-hand hover cursors.
+     - Overriding `rightMouseDown(with:)`, Ctrl-click handling in `mouseDown(with:)`, and `menu(for:)` skips AppKit's default word auto-selection and never shows macOS's generic text menu (`Look Up` / `Services`) in place of the bubble menu.
+     - Any existing non-empty user selection (`selectedRange().length > 0`) inside the bubble is preserved across secondary-click. Right-clicking bubble padding or container space reads the active selection inside that same bubble's text view via `MumboMessageSelectionRegistry` (per-row invalidation fires only when selection presence flips empty ↔ non-empty, keeping scrolling unaffected). Focusing another message bubble in the same window clears the prior bubble's stale selection.
+   - **iOS/iPadOS gesture deconfliction:**
+     - When `RestrictedMessageBodyView` renders inside a bubble with the unified `.contextMenu` (`bubbleMenu != nil`), inner SwiftUI `.textSelection(.enabled)` is disabled so long-press / secondary-click always presents the full unified bubble menu without being hijacked by the generic `Copy` / `Share` bar. Links and `mumbo-mention://` taps stay interactive, and standalone `RestrictedMessageBodyView` instances (`bubbleMenu == nil`) retain `.textSelection(.enabled)`.
+   - **Dynamic `Copy` vs `Copy Selected Text` semantics (`MumboMessageCopyAction`):**
+     - System events, deleted tombstones, and empty full bodies omit the copy item (`.none`).
+     - When the same bubble has a non-empty selection (`selectedText` extracted safely with UTF-16 clamping and surrogate-pair safety), the first item reads `"Copy Selected Text"` / `"复制所选文本"` and copies **only** the selected substring.
+     - When nothing is selected in that bubble (including bubbleless 1–3 emoji messages), the first item reads `"Copy"` / `"复制"` and copies the full raw `message.body`.
+   - **Canonical unified menu order** (shared descriptor, identical across text `NSMenu` and container `.contextMenu`):
+     1. `"Copy Selected Text"` / `"Copy"` (when `MumboMessageCopyAction != .none`, SF Symbol `doc.on.doc`)
+     2. `Add Reaction` submenu (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`, divider, `More Emoji…`) — when `.sent`, non-system, non-deleted, and `serverMessageID != nil`
+     3. `Reply` — when `.sent`, non-system, non-deleted, and `serverMessageID != nil`
+     4. `Edit` — author-only (`senderID == localIdentity`)
+     5. `Delete` — destructive; author OR channel `manage_messages`, never for another user's DM
+     6. Divider
+     7. `Read by…` — on `.sent`, non-system, non-deleted messages
+   - **Non-Apple parity note:** Android, Windows, Linux, and Web must replicate this exact single unified menu order, right-click/secondary-click non-auto-selection, selection preservation, and dynamic `Copy` vs `Copy Selected Text` label/payload contract using their native UI SDKs.
 2. **Quoted Reply:**
    - Selecting `Reply` opens `MumboComposerActionBannerView` (`.reply`) above the composer and focuses input.
    - Pressing `Escape` or clicking `×` cancels the reply.

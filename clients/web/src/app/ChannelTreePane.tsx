@@ -16,12 +16,18 @@ import {
   canMoveParticipant,
   classifyChannelPresentationKind,
   detectPreferredLocale,
+  effectiveLocalIdentityFromState,
   formatAudioProfileBadge,
   formatRelativeDirectTime,
   getActiveLiveStreams,
+  getActiveSwitchingChannelId,
   getChannelRowPresentation,
   getDirectMessageLabels,
   getMentionLabels,
+  isInternalUserId,
+  isSignedInToAccount,
+  preferredDisplayLabel,
+  preferredHandle,
   reduceSidebarSearchState,
   resolveChannelRowAction,
   resolveParticipantDragMove,
@@ -32,6 +38,7 @@ import type {
   ChannelPresentationInput,
   ChannelRowAction,
   ChannelRowComparable,
+  ChannelSwitchState,
   ParticipantRowComparable,
   SidebarSearchState,
   SpeakingStateSnapshot,
@@ -52,12 +59,14 @@ import {
   IconHash,
   IconLink,
   IconLock,
+  IconLogOut,
   IconMessage,
   IconMicOff,
   IconPhone,
   IconPlay,
   IconPlus,
   IconSearch,
+  IconShieldCheck,
   IconSliders,
   IconSpeakerOff,
   IconUser,
@@ -365,7 +374,7 @@ class ParticipantRow extends Component<ParticipantRowProps> {
 
     return (
       <div
-        class={`participant-row${isDraggingThis ? " dragging" : ""}`}
+        class={`participant-row${isSelf ? " self" : ""}${isDraggingThis ? " dragging" : ""}`}
         style={{
           marginLeft: `calc(${depth + 1} * var(--indent-unit) + 6px)`,
         }}
@@ -420,10 +429,41 @@ class ParticipantRow extends Component<ParticipantRowProps> {
   }
 }
 
+interface SubscribedChannelRowProps extends Omit<ChannelRowProps, "isSwitching"> {
+  getChannelSwitchState?: () => ChannelSwitchState;
+  subscribeChannelSwitch?: (listener: (sw: ChannelSwitchState) => void) => () => void;
+}
+
+function SubscribedChannelRow({
+  getChannelSwitchState,
+  subscribeChannelSwitch,
+  ...rowProps
+}: SubscribedChannelRowProps) {
+  const { channelId } = rowProps;
+  const [isSwitchingTarget, setIsSwitchingTarget] = useState<boolean>(() =>
+    getChannelSwitchState
+      ? getActiveSwitchingChannelId(getChannelSwitchState()) === channelId
+      : false,
+  );
+
+  useEffect(() => {
+    if (!subscribeChannelSwitch) return;
+    return subscribeChannelSwitch((sw) => {
+      const next = getActiveSwitchingChannelId(sw) === channelId;
+      setIsSwitchingTarget((prev) => (prev === next ? prev : next));
+    });
+  }, [subscribeChannelSwitch, channelId]);
+
+  const effectiveIsSwitching = subscribeChannelSwitch ? isSwitchingTarget : false;
+  return <ChannelRow {...rowProps} isSwitching={effectiveIsSwitching} />;
+}
+
 interface ChannelTreePaneProps {
   state: WebAppViewState;
   getSpeakingState?: () => SpeakingStateSnapshot;
   subscribeSpeakingState?: (listener: (speaking: SpeakingStateSnapshot) => void) => () => void;
+  getChannelSwitchState?: () => ChannelSwitchState;
+  subscribeChannelSwitch?: (listener: (sw: ChannelSwitchState) => void) => () => void;
   searchRevealSignal?: number;
   onQueryChange: (query: string) => void;
   onToggleCollapse: (channelId: string) => void;
@@ -443,6 +483,8 @@ interface ChannelTreePaneProps {
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onToggleDirectSection?: () => void;
   onToggleIgnoreUser?: (identity: string, ignored: boolean) => void;
+  onOpenAccountAuth?: () => void;
+  onDisconnectServer?: () => void;
   getCachedUserAvatarUrl?: (userId: string, knownETag?: string) => string | null;
   onLoadUserAvatarUrl?: (userId: string, knownETag?: string) => Promise<string | null>;
 }
@@ -451,6 +493,8 @@ export function ChannelTreePane({
   state,
   getSpeakingState,
   subscribeSpeakingState,
+  getChannelSwitchState,
+  subscribeChannelSwitch,
   searchRevealSignal = 0,
   onQueryChange,
   onToggleCollapse,
@@ -466,6 +510,8 @@ export function ChannelTreePane({
   onOpenDirectMessage,
   onToggleDirectSection,
   onToggleIgnoreUser,
+  onOpenAccountAuth,
+  onDisconnectServer,
   getCachedUserAvatarUrl,
   onLoadUserAvatarUrl,
 }: ChannelTreePaneProps) {
@@ -722,6 +768,8 @@ export function ChannelTreePane({
   };
 
   const locale = detectPreferredLocale();
+  const selfIdentity = effectiveLocalIdentityFromState(state);
+  const signedInAccount = isSignedInToAccount(state.accountSummary) ? state.accountSummary : null;
   const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
   const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
   const participantMap = useMemo(
@@ -749,11 +797,6 @@ export function ChannelTreePane({
     [activeSpeaking.activeSpeakerIds],
   );
   const hasQuery = state.channelQuery.trim().length > 0;
-  const isSwitchActive =
-    state.channelSwitch.phase === "requesting_token" ||
-    state.channelSwitch.phase === "connecting_media" ||
-    state.channelSwitch.phase === "finalizing";
-  const switchingTargetId = isSwitchActive ? state.channelSwitch.targetChannelId : null;
   const totalDmUnread = useMemo(
     () => sumDirectUnreadCount(state.directConversations, state.unreadCountByPeer),
     [state.directConversations, state.unreadCountByPeer],
@@ -778,13 +821,17 @@ export function ChannelTreePane({
         avatarUrl?: string;
       }
     >();
-    const selfId = state.identity.trim();
+    const selfId = selfIdentity.trim();
     for (const p of state.participants) {
       const id = p.identity.trim();
       if (!id || id === selfId) continue;
       seen.set(id, {
         identity: id,
-        displayName: p.display_name?.trim() || id,
+        displayName: preferredDisplayLabel({
+          displayName: p.display_name,
+          userId: id,
+          isGuest: !isInternalUserId(id),
+        }),
         isOnline: true,
         isIgnored: ignoredSet.has(id),
         ...(p.avatar_url ? { avatarUrl: p.avatar_url } : {}),
@@ -797,13 +844,23 @@ export function ChannelTreePane({
       if (existing) {
         if (conv.peer_has_avatar !== undefined) existing.hasAvatar = conv.peer_has_avatar;
         if (conv.peer_avatar_etag) existing.avatarETag = conv.peer_avatar_etag;
-        if (conv.peer_display_name && existing.displayName === id) {
-          existing.displayName = conv.peer_display_name;
+        if (
+          conv.peer_display_name &&
+          !isInternalUserId(conv.peer_display_name) &&
+          (existing.displayName === id ||
+            existing.displayName === "Member" ||
+            isInternalUserId(existing.displayName))
+        ) {
+          existing.displayName = conv.peer_display_name.trim();
         }
       } else {
         seen.set(id, {
           identity: id,
-          displayName: conv.peer_display_name?.trim() || id,
+          displayName: preferredDisplayLabel({
+            displayName: conv.peer_display_name,
+            userId: id,
+            isGuest: !isInternalUserId(id),
+          }),
           isOnline: onlineParticipantById.has(id),
           isIgnored: ignoredSet.has(id),
           hasAvatar: conv.peer_has_avatar,
@@ -824,7 +881,7 @@ export function ChannelTreePane({
         if (an !== bn) return an < bn ? -1 : 1;
         return a.identity < b.identity ? -1 : 1;
       });
-  }, [state.identity, state.participants, state.directConversations, ignoredSet, onlineParticipantById, dmPickerQuery]);
+  }, [selfIdentity, state.participants, state.directConversations, ignoredSet, onlineParticipantById, dmPickerQuery]);
 
   const renderNode = (node: ChannelNode, depth: number) => {
     const ch = node.channel;
@@ -838,7 +895,6 @@ export function ChannelTreePane({
     const isExpanded = hasQuery || !collapsed.has(ch.id);
     const isSelected = state.activeDirectPeer === null && state.selectedChannelId === ch.id;
     const isCurrent = state.joinedChannelId === ch.id;
-    const isSwitching = switchingTargetId === ch.id;
     const activeStreams = getActiveLiveStreams(state.liveStreamsByChannel[ch.id]);
     const liveCount = activeStreams.length;
     const unreadCount = state.unreadCountByChannel[ch.id] ?? 0;
@@ -848,7 +904,7 @@ export function ChannelTreePane({
 
     return (
       <div key={ch.id} class="channel-branch">
-        <ChannelRow
+        <SubscribedChannelRow
           channelId={ch.id}
           name={ch.name}
           description={ch.description}
@@ -863,7 +919,8 @@ export function ChannelTreePane({
           isExpanded={isExpanded}
           isSelected={isSelected}
           isCurrent={isCurrent}
-          isSwitching={isSwitching}
+          getChannelSwitchState={getChannelSwitchState}
+          subscribeChannelSwitch={subscribeChannelSwitch}
           liveCount={liveCount}
           unreadCount={unreadCount}
           mentionUnreadCount={mentionUnreadCount}
@@ -891,7 +948,7 @@ export function ChannelTreePane({
               sourceChannelId: drag.sourceChannelId,
               targetChannelId: ch.id,
               identity: drag.identity,
-              selfIdentity: state.identity,
+              selfIdentity,
               channels: state.channels,
               canModerateParticipants: state.canModerateParticipants,
             });
@@ -923,7 +980,7 @@ export function ChannelTreePane({
               sourceChannelId: drag.sourceChannelId,
               targetChannelId: ch.id,
               identity: drag.identity,
-              selfIdentity: state.identity,
+              selfIdentity,
               channels: state.channels,
               canModerateParticipants: state.canModerateParticipants,
             });
@@ -935,14 +992,14 @@ export function ChannelTreePane({
         {isExpanded && members.length > 0 && (
           <div class="channel-members">
             {members.map((member) => {
-              const isSelf = member.identity === state.identity;
+              const isSelf = member.identity === selfIdentity;
               const isTalking = isSelf
                 ? activeSpeaking.isLocalSpeaking
                 : speaking.has(member.identity);
               const localMix = state.participantAudio[member.identity];
               const canDragMove = canMoveParticipant({
                 participantIdentity: member.identity,
-                selfIdentity: state.identity,
+                selfIdentity,
                 sourceChannelId: ch.id,
                 channels: state.channels,
                 canModerateParticipants: state.canModerateParticipants,
@@ -1183,8 +1240,13 @@ export function ChannelTreePane({
                   const isActiveDm = state.activeDirectPeer === conv.peer_identity;
                   const livePeer = onlineParticipantById.get(conv.peer_identity);
                   const isOnline = Boolean(livePeer);
-                  const peerName =
-                    conv.peer_display_name || livePeer?.display_name || conv.peer_identity;
+                  const peerName = preferredDisplayLabel({
+                    displayName:
+                      (!isInternalUserId(conv.peer_display_name) ? conv.peer_display_name : "") ||
+                      (!isInternalUserId(livePeer?.display_name) ? livePeer?.display_name : ""),
+                    userId: conv.peer_identity,
+                    isGuest: !isInternalUserId(conv.peer_identity),
+                  });
                   const unreadCount = Math.max(
                     0,
                     isActiveDm
@@ -1197,7 +1259,7 @@ export function ChannelTreePane({
                       ? dmLabels.imagePreviewFallback
                       : conv.last_message_preview;
                   const previewText =
-                    conv.last_message_sender_identity === state.identity
+                    conv.last_message_sender_identity === selfIdentity
                       ? dmLabels.youPrefix(rawPreview)
                       : rawPreview;
                   const relTime = formatRelativeDirectTime(conv.last_message_at);
@@ -1321,7 +1383,10 @@ export function ChannelTreePane({
                   </span>
                   <span class="dm-picker-row-text">
                     <span class="dm-picker-name">{user.displayName}</span>
-                    <span class="dm-picker-handle">@{user.identity}</span>
+                    {(() => {
+                      const handle = preferredHandle(undefined, user.identity);
+                      return handle ? <span class="dm-picker-handle">@{handle}</span> : null;
+                    })()}
                   </span>
                   {user.isIgnored && (
                     <span class="dm-ignored-pill">{dmLabels.ignored}</span>
@@ -1334,10 +1399,66 @@ export function ChannelTreePane({
       )}
 
       <footer class="channels-footer">
-        <span>
-          {state.participants.length} online · SSE: {state.eventStreamState}
-        </span>
-        {state.e2eeEnabled && <span class="tone-good">E2EE On</span>}
+        <div class="channels-footer-account">
+          {signedInAccount ? (() => {
+            const footerSignedInLabel = preferredDisplayLabel({
+              displayName: signedInAccount.display_name,
+              username: signedInAccount.username,
+              isGuest: false,
+            });
+            const footerSignedInHandle = preferredHandle(signedInAccount.username);
+            return (
+              <span
+                class="account-badge-signed-in"
+                title={footerSignedInHandle ? `@${footerSignedInHandle}` : footerSignedInLabel}
+              >
+                <IconShieldCheck size={12} />
+                <span class="account-footer-name">{footerSignedInLabel}</span>
+              </span>
+            );
+          })() : (() => {
+            const footerGuestLabel = preferredDisplayLabel({
+              displayName: state.displayName,
+              userId: selfIdentity,
+              isGuest: true,
+            });
+            return (
+              <span class="account-badge-guest" title={footerGuestLabel}>
+                <IconUser size={12} />
+                <span class="account-footer-name">{footerGuestLabel}</span>
+              </span>
+            );
+          })()}
+          <div class="channels-footer-actions">
+            {!signedInAccount && onOpenAccountAuth && (
+              <button
+                type="button"
+                class="btn-signin-mini"
+                onClick={onOpenAccountAuth}
+                aria-label="Sign In"
+              >
+                Sign In
+              </button>
+            )}
+            {onDisconnectServer && (
+              <button
+                type="button"
+                class="btn-leave-server-mini"
+                onClick={onDisconnectServer}
+                aria-label="Leave Server"
+                title="Disconnect from Server"
+              >
+                <IconLogOut size={12} />
+              </button>
+            )}
+          </div>
+        </div>
+        <div class="channels-footer-meta">
+          <span>
+            {state.participants.length} online · SSE: {state.eventStreamState}
+          </span>
+          {state.e2eeEnabled && <span class="tone-good">E2EE On</span>}
+        </div>
       </footer>
 
       {contextMenu?.kind === "channel" && (() => {
@@ -1445,11 +1566,11 @@ export function ChannelTreePane({
 
       {contextMenu?.kind === "participant" && (() => {
         const target = contextMenu.participant;
-        const isSelf = target.identity === state.identity;
+        const isSelf = target.identity === selfIdentity;
         const displayName = target.display_name || target.identity;
         const canMoveAny = canMoveParticipant({
           participantIdentity: target.identity,
-          selfIdentity: state.identity,
+          selfIdentity,
           sourceChannelId: target.channel_id,
           channels: state.channels,
           canModerateParticipants: state.canModerateParticipants,

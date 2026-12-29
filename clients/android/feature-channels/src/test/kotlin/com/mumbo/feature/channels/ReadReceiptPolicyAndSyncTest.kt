@@ -237,6 +237,7 @@ class ReadReceiptPolicyAndSyncTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
         vm.connectToServer(bookmark)
@@ -388,6 +389,7 @@ class ReadReceiptPolicyAndSyncTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
         vm.connectToServer(bookmark)
@@ -423,6 +425,7 @@ class ReadReceiptPolicyAndSyncTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
         vm.connectToServer(bookmark)
@@ -676,6 +679,7 @@ class ReadReceiptPolicyAndSyncTest {
         val vm = ChannelSessionViewModel(
             voiceTransport = fakeVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
         vm.connectToServer(bookmark)

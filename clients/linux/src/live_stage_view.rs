@@ -55,12 +55,24 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     padding: 12px;
 }
 .mumbo-dark .mumbo-live-shelf {
-    background-color: rgba(34, 36, 40, 0.86);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(38, 38, 39, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.20);
+}
+.mumbo-dark .mumbo-live-shelf:backdrop {
+    background-color: rgba(34, 34, 36, 0.82);
+    border-color: rgba(255, 255, 255, 0.08);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-live-shelf {
     background-color: rgba(255, 255, 255, 0.86);
     border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-live-shelf:backdrop {
+    background-color: rgba(242, 242, 245, 0.84);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-live-card {
     border-radius: 12px;
@@ -68,11 +80,19 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-live-card {
     background-color: rgba(48, 50, 56, 0.90);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-dark .mumbo-live-card:backdrop {
+    background-color: rgba(42, 43, 47, 0.88);
+    border-color: rgba(255, 255, 255, 0.07);
 }
 .mumbo-light .mumbo-live-card {
     background-color: rgba(242, 244, 247, 0.94);
-    border: 1px solid rgba(0, 0, 0, 0.07);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-light .mumbo-live-card:backdrop {
+    background-color: rgba(235, 237, 240, 0.92);
+    border-color: rgba(0, 0, 0, 0.06);
 }
 .mumbo-live-card-icon {
     min-width: 40px;
@@ -89,14 +109,23 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 .mumbo-live-stage-frame {
     border-radius: 14px;
     background: linear-gradient(180deg, #101827, #172033);
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-live-stage-frame:backdrop {
+    border-color: rgba(255, 255, 255, 0.06);
 }
 .mumbo-live-overlay-pill {
     border-radius: 999px;
     background-color: rgba(0, 0, 0, 0.52);
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.22);
     color: #ffffff;
     padding: 4px 10px;
+}
+.mumbo-live-overlay-pill:backdrop {
+    background-color: rgba(0, 0, 0, 0.40);
+    border-color: rgba(255, 255, 255, 0.10);
+    box-shadow: none;
 }
 .mumbo-live-overlay-btn {
     min-width: 28px;
@@ -119,6 +148,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     border: 1px solid rgba(255, 255, 255, 0.14);
     color: #ffffff;
     padding: 8px 10px;
+}
+.mumbo-live-stats-hud:backdrop {
+    background-color: rgba(0, 0, 0, 0.56);
+    border-color: rgba(255, 255, 255, 0.08);
 }
 .mumbo-live-stats-codec {
     color: #5ac8fa;
@@ -159,9 +192,19 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 }
 .mumbo-dark .mumbo-golive-segmented {
     background-color: rgba(44, 44, 48, 0.90);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+.mumbo-dark .mumbo-golive-segmented:backdrop {
+    background-color: rgba(38, 38, 40, 0.86);
+    border-color: rgba(255, 255, 255, 0.06);
 }
 .mumbo-light .mumbo-golive-segmented {
     background-color: rgba(229, 229, 234, 0.92);
+    border: 1px solid rgba(0, 0, 0, 0.06);
+}
+.mumbo-light .mumbo-golive-segmented:backdrop {
+    background-color: rgba(224, 224, 228, 0.88);
+    border-color: rgba(0, 0, 0, 0.05);
 }
 .mumbo-golive-tab {
     border-radius: 8px;
@@ -174,12 +217,24 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     padding: 12px;
 }
 .mumbo-dark .mumbo-golive-card {
-    background-color: rgba(40, 42, 46, 0.92);
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(46, 47, 47, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.18);
+}
+.mumbo-dark .mumbo-golive-card:backdrop {
+    background-color: rgba(40, 40, 42, 0.90);
+    border-color: rgba(255, 255, 255, 0.07);
+    box-shadow: none;
 }
 .mumbo-light .mumbo-golive-card {
-    background-color: rgba(242, 244, 247, 0.96);
+    background-color: rgba(240, 240, 240, 0.96);
     border: 1px solid rgba(0, 0, 0, 0.08);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.85), 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.mumbo-light .mumbo-golive-card:backdrop {
+    background-color: rgba(235, 235, 238, 0.94);
+    border-color: rgba(0, 0, 0, 0.06);
+    box-shadow: none;
 }
 .mumbo-golive-e2ee-ok {
     border-radius: 10px;
@@ -189,6 +244,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     color: #30d158;
     font-weight: 600;
     font-size: 12px;
+}
+.mumbo-light .mumbo-golive-e2ee-ok {
+    color: #166534;
+    border-color: rgba(22, 101, 52, 0.28);
 }
 .mumbo-golive-e2ee-warn {
     border-radius: 12px;
@@ -204,6 +263,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     color: #ff6975;
     font-size: 12px;
 }
+.mumbo-light .mumbo-golive-error {
+    color: #b91c1c;
+    border-color: rgba(185, 28, 28, 0.30);
+}
 .mumbo-golive-stop {
     background-color: #eb3845;
     color: #ffffff;
@@ -212,6 +275,69 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 .mumbo-golive-orange-note {
     color: #ff9f0a;
     font-size: 11px;
+    font-weight: 600;
+}
+.mumbo-light .mumbo-golive-orange-note {
+    color: #9a4b00;
+}
+.mumbo-node-pill {
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 600;
+}
+.mumbo-dark .mumbo-node-pill {
+    background-color: rgba(255, 255, 255, 0.10);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #f5f5f7;
+}
+.mumbo-light .mumbo-node-pill {
+    background-color: rgba(0, 0, 0, 0.06);
+    border: 1px solid rgba(0, 0, 0, 0.12);
+    color: #1c1c1e;
+}
+.mumbo-split-badge {
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    background-color: rgba(10, 132, 255, 0.14);
+    border: 1px solid rgba(10, 132, 255, 0.28);
+    color: #64b5ff;
+}
+.mumbo-light .mumbo-split-badge {
+    color: #0059b3;
+}
+.mumbo-split-badge-error {
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 10px;
+    font-weight: 600;
+    background-color: rgba(255, 149, 0, 0.14);
+    border: 1px solid rgba(255, 149, 0, 0.28);
+    color: #ff9f0a;
+}
+.mumbo-light .mumbo-split-badge-error {
+    color: #9a4b00;
+}
+.mumbo-stream-error-banner {
+    border-radius: 12px;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 149, 0, 0.32);
+}
+.mumbo-dark .mumbo-stream-error-banner {
+    background-color: rgba(255, 149, 0, 0.14);
+}
+.mumbo-light .mumbo-stream-error-banner {
+    background-color: rgba(255, 149, 0, 0.10);
+}
+.mumbo-stream-error-icon {
+    color: #ff9f0a;
+}
+.mumbo-stream-retry-btn {
+    background-color: #ff9500;
+    color: #ffffff;
+    border-radius: 8px;
     font-weight: 600;
 }
 .mumbo-reduced-motion .mumbo-live-stage-frame,
@@ -228,15 +354,22 @@ pub(crate) enum LiveStageAction {
     UnwatchStream(String),
     FocusStream(String),
     SetStreamAudioVolume { track_sid: String, volume: f32 },
+    RetrySplitStream,
     OpenGoLive,
 }
 
 #[derive(Clone)]
 pub(crate) struct LiveStageWidgets {
     pub(crate) root: gtk::Box,
+    stream_error_banner: gtk::Box,
+    stream_error_badge_label: gtk::Label,
+    stream_error_body_label: gtk::Label,
     shelf_box: gtk::Box,
     shelf_badge_label: gtk::Label,
     shelf_title_label: gtk::Label,
+    voice_node_pill: gtk::Label,
+    split_badge: gtk::Box,
+    split_badge_label: gtk::Label,
     shelf_cards_box: gtk::Box,
     stage_container: gtk::Box,
     stage_overlay: gtk::Overlay,
@@ -245,6 +378,7 @@ pub(crate) struct LiveStageWidgets {
     stage_source_label: gtk::Label,
     stage_title_label: gtk::Label,
     stage_res_label: gtk::Label,
+    stage_node_pill: gtk::Label,
     stats_button: gtk::ToggleButton,
     theater_button: gtk::ToggleButton,
     fullscreen_button: gtk::ToggleButton,
@@ -291,6 +425,59 @@ impl LiveStageWidgets {
         root.set_margin_bottom(4);
         root.set_visible(false);
 
+        // --- Non-destructive Node B Stream-Node Error Banner (keeps Voice alive) ---
+        let err_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        err_icon.add_css_class("mumbo-stream-error-icon");
+        err_icon.set_valign(gtk::Align::Center);
+
+        let err_title = gtk::Label::new(Some("Live-Stream node unavailable"));
+        err_title.add_css_class("caption");
+        err_title.add_css_class("heading");
+        err_title.set_xalign(0.0);
+
+        let err_badge_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        err_badge_icon.set_pixel_size(10);
+        let stream_error_badge_label = gtk::Label::new(Some("Stream · Split"));
+        let err_badge = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        err_badge.add_css_class("mumbo-split-badge-error");
+        err_badge.set_valign(gtk::Align::Center);
+        err_badge.append(&err_badge_icon);
+        err_badge.append(&stream_error_badge_label);
+
+        let err_title_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        err_title_row.append(&err_title);
+        err_title_row.append(&err_badge);
+
+        let stream_error_body_label = gtk::Label::new(Some("Voice remains connected."));
+        stream_error_body_label.add_css_class("caption");
+        stream_error_body_label.add_css_class("dim-label");
+        stream_error_body_label.set_xalign(0.0);
+        stream_error_body_label.set_wrap(true);
+        stream_error_body_label.set_lines(2);
+        stream_error_body_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+        let err_labels = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        err_labels.set_hexpand(true);
+        err_labels.append(&err_title_row);
+        err_labels.append(&stream_error_body_label);
+
+        let stream_retry_btn = gtk::Button::with_label("Retry");
+        stream_retry_btn.add_css_class("mumbo-stream-retry-btn");
+        stream_retry_btn.set_valign(gtk::Align::Center);
+        stream_retry_btn
+            .update_property(&[gtk::accessible::Property::Label("Retry live-stream node")]);
+        {
+            let cb = Rc::clone(&on_action);
+            stream_retry_btn.connect_clicked(move |_| cb(LiveStageAction::RetrySplitStream));
+        }
+
+        let stream_error_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        stream_error_banner.add_css_class("mumbo-stream-error-banner");
+        stream_error_banner.append(&err_icon);
+        stream_error_banner.append(&err_labels);
+        stream_error_banner.append(&stream_retry_btn);
+        stream_error_banner.set_visible(false);
+
         // --- On-Demand Watch Cards Shelf (default unsubscribed state) ---
         let shelf_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let shelf_badge = gtk::Box::new(gtk::Orientation::Horizontal, 4);
@@ -309,6 +496,21 @@ impl LiveStageWidgets {
         shelf_title_label.set_hexpand(true);
         shelf_title_label.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
+        let voice_node_pill = gtk::Label::new(None);
+        voice_node_pill.add_css_class("mumbo-node-pill");
+        voice_node_pill.set_valign(gtk::Align::Center);
+        voice_node_pill.set_visible(false);
+
+        let split_badge_icon = gtk::Image::from_icon_name("media-playlist-shuffle-symbolic");
+        split_badge_icon.set_pixel_size(10);
+        let split_badge_label = gtk::Label::new(Some("Stream · Split"));
+        let split_badge = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        split_badge.add_css_class("mumbo-split-badge");
+        split_badge.set_valign(gtk::Align::Center);
+        split_badge.append(&split_badge_icon);
+        split_badge.append(&split_badge_label);
+        split_badge.set_visible(false);
+
         let shelf_hint = gtk::Label::new(Some("On-demand · click Watch to subscribe"));
         shelf_hint.add_css_class("dim-label");
         shelf_hint.add_css_class("caption");
@@ -324,6 +526,8 @@ impl LiveStageWidgets {
 
         shelf_header.append(&shelf_badge);
         shelf_header.append(&shelf_title_label);
+        shelf_header.append(&voice_node_pill);
+        shelf_header.append(&split_badge);
         shelf_header.append(&shelf_hint);
         shelf_header.append(&shelf_go_live_btn);
 
@@ -378,6 +582,11 @@ impl LiveStageWidgets {
         stage_res_label.add_css_class("numeric");
         stage_res_label.set_opacity(0.78);
 
+        let stage_node_pill = gtk::Label::new(None);
+        stage_node_pill.add_css_class("mumbo-split-badge");
+        stage_node_pill.set_valign(gtk::Align::Center);
+        stage_node_pill.set_visible(false);
+
         let top_left_pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         top_left_pill.add_css_class("mumbo-live-overlay-pill");
         top_left_pill.set_halign(gtk::Align::Start);
@@ -388,6 +597,7 @@ impl LiveStageWidgets {
         top_left_pill.append(&stage_source_label);
         top_left_pill.append(&stage_title_label);
         top_left_pill.append(&stage_res_label);
+        top_left_pill.append(&stage_node_pill);
         stage_overlay.add_overlay(&top_left_pill);
 
         // Top-right controls pill
@@ -515,6 +725,7 @@ impl LiveStageWidgets {
         stage_container.append(&thumbs_scroll);
         stage_container.set_visible(false);
 
+        root.append(&stream_error_banner);
         root.append(&shelf_box);
         root.append(&stage_container);
 
@@ -632,9 +843,15 @@ impl LiveStageWidgets {
 
         Self {
             root,
+            stream_error_banner,
+            stream_error_badge_label,
+            stream_error_body_label,
             shelf_box,
             shelf_badge_label,
             shelf_title_label,
+            voice_node_pill,
+            split_badge,
+            split_badge_label,
             shelf_cards_box,
             stage_container,
             stage_overlay,
@@ -643,6 +860,7 @@ impl LiveStageWidgets {
             stage_source_label,
             stage_title_label,
             stage_res_label,
+            stage_node_pill,
             stats_button,
             theater_button,
             fullscreen_button,
@@ -676,14 +894,19 @@ impl LiveStageWidgets {
     pub(crate) fn apply_snapshot(&self, snapshot: &SessionSnapshot) {
         if !snapshot.is_connected {
             self.root.set_visible(false);
+            self.stream_error_banner.set_visible(false);
             self.shelf_box.set_visible(false);
             self.stage_container.set_visible(false);
+            self.voice_node_pill.set_visible(false);
+            self.split_badge.set_visible(false);
+            self.stage_node_pill.set_visible(false);
             *self.focused_track_sid.borrow_mut() = None;
             return;
         }
 
         let Some(selected_ch_id) = snapshot.selected_channel_id.as_deref() else {
             self.root.set_visible(false);
+            self.stream_error_banner.set_visible(false);
             return;
         };
         let channel_name = snapshot
@@ -706,9 +929,52 @@ impl LiveStageWidgets {
             None
         };
 
+        let voice_badge = if in_selected_voice {
+            snapshot.active_routing.voice_badge_label()
+        } else {
+            None
+        };
+        let split_label = snapshot.split_node_badge_label(selected_ch_id);
+        if let Some(ref label) = voice_badge {
+            self.voice_node_pill.set_text(label);
+            self.voice_node_pill.set_visible(true);
+        } else {
+            self.voice_node_pill.set_visible(false);
+        }
+        if let Some(ref label) = split_label {
+            self.split_badge_label.set_text(label);
+            self.split_badge.set_visible(true);
+            self.stage_node_pill.set_text(label);
+            self.stage_node_pill.set_visible(true);
+        } else {
+            self.split_badge.set_visible(false);
+            self.stage_node_pill.set_visible(false);
+        }
+
+        let stream_err = if in_selected_voice {
+            snapshot
+                .active_routing
+                .stream_room_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        if let Some(err_msg) = stream_err {
+            self.stream_error_badge_label
+                .set_text(split_label.as_deref().unwrap_or("Stream · Split"));
+            self.stream_error_body_label
+                .set_text(&format!("Voice remains connected. {err_msg}"));
+            self.stream_error_banner.set_visible(true);
+        } else {
+            self.stream_error_banner.set_visible(false);
+        }
+
         let show_stage = watched_sid.is_some();
         let show_shelf = !show_stage && !streams.is_empty();
-        self.root.set_visible(show_stage || show_shelf);
+        self.root
+            .set_visible(show_stage || show_shelf || stream_err.is_some());
         self.shelf_box.set_visible(show_shelf);
         self.stage_container.set_visible(show_stage);
 
@@ -1113,6 +1379,8 @@ pub(crate) struct GoLiveCallbacks {
 pub(crate) struct GoLiveDialog {
     pub(crate) window: adw::Window,
     subtitle_label: gtk::Label,
+    split_badge: gtk::Box,
+    split_badge_label: gtk::Label,
     active_pill_label: gtk::Label,
     tab_quick: gtk::ToggleButton,
     tab_whip: gtk::ToggleButton,
@@ -1156,6 +1424,8 @@ impl GoLiveDialog {
             .default_width(480)
             .default_height(540)
             .build();
+        window.add_css_class("mumbo-glass-dialog");
+        sync_go_live_appearance(&window, parent);
 
         // Header bar area (matching Apple GoLiveSheetView 480x540 layout)
         let header_icon = gtk::Image::from_icon_name("network-wireless-symbolic");
@@ -1172,6 +1442,16 @@ impl GoLiveDialog {
         header_labels.append(&header_title);
         header_labels.append(&subtitle_label);
 
+        let split_badge_icon = gtk::Image::from_icon_name("media-playlist-shuffle-symbolic");
+        split_badge_icon.set_pixel_size(10);
+        let split_badge_label = gtk::Label::new(Some("Stream · Split"));
+        let split_badge = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+        split_badge.add_css_class("mumbo-split-badge");
+        split_badge.set_valign(gtk::Align::Center);
+        split_badge.append(&split_badge_icon);
+        split_badge.append(&split_badge_label);
+        split_badge.set_visible(false);
+
         let active_pill_label = gtk::Label::new(Some("0/2 active"));
         active_pill_label.add_css_class("mumbo-pill");
         active_pill_label.add_css_class("caption");
@@ -1185,6 +1465,7 @@ impl GoLiveDialog {
         header.set_margin_bottom(12);
         header.append(&header_icon);
         header.append(&header_labels);
+        header.append(&split_badge);
         header.append(&active_pill_label);
 
         // Segmented tabs: Quick Share / WHIP Stream
@@ -1639,6 +1920,8 @@ impl GoLiveDialog {
         Self {
             window,
             subtitle_label,
+            split_badge,
+            split_badge_label,
             active_pill_label,
             tab_quick,
             tab_whip,
@@ -1669,6 +1952,9 @@ impl GoLiveDialog {
     }
 
     pub(crate) fn present(&self) {
+        if let Some(parent) = self.window.transient_for() {
+            sync_go_live_appearance(&self.window, &parent);
+        }
         self.window.present();
     }
 
@@ -1679,6 +1965,9 @@ impl GoLiveDialog {
         snapshot: &SessionSnapshot,
         session: &Arc<Mutex<MumboSessionState>>,
     ) {
+        if let Some(parent) = self.window.transient_for() {
+            sync_go_live_appearance(&self.window, &parent);
+        }
         self.syncing_state.set(true);
         let ch_id = snapshot
             .active_channel_id
@@ -1707,6 +1996,16 @@ impl GoLiveDialog {
         });
         self.active_pill_label
             .set_text(&format!("{active_count}/{max_streams} active"));
+        if !ch_id.is_empty() {
+            if let Some(split_lbl) = snapshot.split_node_badge_label(ch_id) {
+                self.split_badge_label.set_text(&split_lbl);
+                self.split_badge.set_visible(true);
+            } else {
+                self.split_badge.set_visible(false);
+            }
+        } else {
+            self.split_badge.set_visible(false);
+        }
 
         // Quick Share state
         let LiveTracksSnapshot {
@@ -1796,6 +2095,23 @@ impl GoLiveDialog {
             &self.callbacks,
         );
         self.syncing_state.set(false);
+    }
+}
+
+fn sync_go_live_appearance<W: IsA<gtk::Widget>>(dialog: &adw::Window, parent: &W) {
+    let is_dark = if parent.has_css_class("mumbo-dark") {
+        true
+    } else if parent.has_css_class("mumbo-light") {
+        false
+    } else {
+        adw::StyleManager::default().is_dark()
+    };
+    if is_dark {
+        dialog.remove_css_class("mumbo-light");
+        dialog.add_css_class("mumbo-dark");
+    } else {
+        dialog.remove_css_class("mumbo-dark");
+        dialog.add_css_class("mumbo-light");
     }
 }
 

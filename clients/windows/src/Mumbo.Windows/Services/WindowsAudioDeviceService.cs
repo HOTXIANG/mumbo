@@ -26,6 +26,7 @@ public sealed class WindowsAudioDeviceService : IAudioDeviceEnumerator, IDisposa
     private WinRtDeviceWatcher? _renderWatcher;
     private bool _captureEnumerationCompleted;
     private bool _renderEnumerationCompleted;
+    private int _preferredAudioRole = (int)AudioRole.NonDuckingMedia;
     private bool _disposed;
 
     public WindowsAudioDeviceService(bool autoStartWatching = false)
@@ -128,6 +129,29 @@ public sealed class WindowsAudioDeviceService : IAudioDeviceEnumerator, IDisposa
         }
     }
 
+    /// <summary>Gets or sets the audio role used to order default capture/render endpoint lookups.</summary>
+    public AudioRole PreferredAudioRole
+    {
+        get => (AudioRole)Volatile.Read(ref _preferredAudioRole);
+        set => Interlocked.Exchange(ref _preferredAudioRole, (int)value);
+    }
+
+    public void SetPreferredAudioRole(AudioRole role) => PreferredAudioRole = role;
+
+    public string? ResolveDefaultInputDeviceId(AudioRole role) =>
+        TryGetDefaultDeviceId(WinRtMediaDevice.GetDefaultAudioCaptureId, role);
+
+    public string? ResolveDefaultOutputDeviceId(AudioRole role) =>
+        TryGetDefaultDeviceId(WinRtMediaDevice.GetDefaultAudioRenderId, role);
+
+    public Task<AudioDeviceList> EnumerateDevicesAsync(
+        AudioRole audioRole,
+        CancellationToken cancellationToken = default)
+    {
+        SetPreferredAudioRole(audioRole);
+        return EnumerateDevicesAsync(cancellationToken);
+    }
+
     /// <summary>
     /// Asynchronously enumerates enabled Windows audio capture (microphone) and render
     /// (speaker/headset) endpoints via WinRT <see cref="WinRtDeviceInformation.FindAllAsync(string)"/>.
@@ -136,6 +160,8 @@ public sealed class WindowsAudioDeviceService : IAudioDeviceEnumerator, IDisposa
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
+
+        AudioRole activeRole = PreferredAudioRole;
 
         WinRtDeviceInformationCollection captureCollection = await WinRtDeviceInformation
             .FindAllAsync(WinRtMediaDevice.GetAudioCaptureSelector())
@@ -150,8 +176,8 @@ public sealed class WindowsAudioDeviceService : IAudioDeviceEnumerator, IDisposa
             .AsTask(cancellationToken)
             .ConfigureAwait(false);
 
-        string? defaultCaptureId = TryGetDefaultDeviceId(WinRtMediaDevice.GetDefaultAudioCaptureId);
-        string? defaultRenderId = TryGetDefaultDeviceId(WinRtMediaDevice.GetDefaultAudioRenderId);
+        string? defaultCaptureId = TryGetDefaultDeviceId(WinRtMediaDevice.GetDefaultAudioCaptureId, activeRole);
+        string? defaultRenderId = TryGetDefaultDeviceId(WinRtMediaDevice.GetDefaultAudioRenderId, activeRole);
 
         IReadOnlyList<AudioDeviceInfo> inputs = MapDevices(captureCollection, "input", defaultCaptureId);
         IReadOnlyList<AudioDeviceInfo> outputs = MapDevices(renderCollection, "output", defaultRenderId);
@@ -255,37 +281,15 @@ public sealed class WindowsAudioDeviceService : IAudioDeviceEnumerator, IDisposa
         return devices.AsReadOnly();
     }
 
-    private static string? TryGetDefaultDeviceId(Func<WinRtAudioDeviceRole, string> getter)
-    {
-        try
-        {
-            string communicationsId = getter(WinRtAudioDeviceRole.Communications);
-            if (!string.IsNullOrWhiteSpace(communicationsId))
-            {
-                string normalized = NormalizeEndpointId(communicationsId);
-                if (!string.IsNullOrWhiteSpace(normalized))
-                {
-                    return normalized;
-                }
-            }
-
-            string defaultId = getter(WinRtAudioDeviceRole.Default);
-            if (!string.IsNullOrWhiteSpace(defaultId))
-            {
-                string normalized = NormalizeEndpointId(defaultId);
-                if (!string.IsNullOrWhiteSpace(normalized))
-                {
-                    return normalized;
-                }
-            }
-        }
-        catch
-        {
-            // Headless hosts or disabled Windows Audio service may have no default endpoint.
-        }
-
-        return null;
-    }
+    internal static string? TryGetDefaultDeviceId(
+        Func<WinRtAudioDeviceRole, string> getter,
+        AudioRole role = AudioRole.NonDuckingMedia) =>
+        AudioRoleDefaults.ResolveDefaultDeviceId(
+            role,
+            lookup => getter(lookup == AudioDeviceRoleLookup.Communications
+                ? WinRtAudioDeviceRole.Communications
+                : WinRtAudioDeviceRole.Default),
+            NormalizeEndpointId);
 
     private void DetachAndStopWatcher(WinRtDeviceWatcher watcher, bool isCapture)
     {

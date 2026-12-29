@@ -120,7 +120,14 @@ public sealed class ChatUxHelpersTests
         Assert.True(ComposerLayoutHelper.ShouldShowInlineSendButton(null, 2));
 
         Assert.Equal(14.0, ComposerLayoutHelper.GetFieldTrailingPadding(false));
-        Assert.Equal(4.0, ComposerLayoutHelper.GetFieldTrailingPadding(true));
+        Assert.Equal(ComposerLayoutHelper.SendButtonInset, ComposerLayoutHelper.GetFieldTrailingPadding(true));
+
+        // The send button is concentric with the capsule: equal inset on every side.
+        Assert.Equal(
+            ComposerLayoutHelper.SendButtonInset,
+            (ComposerLayoutHelper.FieldMinHeight - ComposerLayoutHelper.EmbeddedSendButtonSize) / 2.0);
+        Assert.Equal(ComposerLayoutHelper.FieldCornerRadius, ComposerLayoutHelper.FieldMinHeight / 2.0);
+        Assert.Equal(ComposerLayoutHelper.FieldMinHeight, ComposerLayoutHelper.PlusButtonSize);
     }
 
     [Fact]
@@ -150,16 +157,126 @@ public sealed class ChatUxHelpersTests
     }
 
     [Fact]
-    public void ShouldShowTail_ShowsOnlyOnSingleOrLastAndSuppressesWhenTrailingAttachmentsExist()
+    public void Tail_BelongsToTextBubbleAndOnlyToImageWithoutText()
     {
-        Assert.True(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Single, hasTrailingAttachments: false));
-        Assert.True(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Last, hasTrailingAttachments: false));
-        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.First, hasTrailingAttachments: false));
-        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Middle, hasTrailingAttachments: false));
+        Assert.True(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Single));
+        Assert.True(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Last));
+        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.First));
+        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Middle));
 
-        // Tail suppressed when image attachments immediately follow the text inside the same message.
-        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Single, hasTrailingAttachments: true));
-        Assert.False(BubbleGroupingHelper.ShouldShowTail(BubbleGroupPosition.Last, hasTrailingAttachments: true));
+        Assert.True(BubbleGroupingHelper.ShouldShowSingleImageTail(BubbleGroupPosition.Last, "", 1));
+        Assert.False(BubbleGroupingHelper.ShouldShowSingleImageTail(BubbleGroupPosition.Last, "caption", 1));
+        Assert.False(BubbleGroupingHelper.ShouldShowSingleImageTail(BubbleGroupPosition.Middle, "", 1));
+        Assert.False(BubbleGroupingHelper.ShouldShowSingleImageTail(BubbleGroupPosition.Single, "", 2));
+    }
+
+    [Theory]
+    [InlineData(true, "general", "Message #general")]
+    [InlineData(true, "", "Message")]
+    [InlineData(false, "general", "Join channel to send messages…")]
+    [InlineData(false, null, "Join channel to send messages…")]
+    public void ComposerPlaceholder_HasNoShortcutHint(bool isJoined, string? channel, string expected) =>
+        Assert.Equal(expected, ComposerLayoutHelper.FormatPlaceholder(isJoined, channel));
+
+    [Theory]
+    [InlineData(0, 10, true, false)]
+    [InlineData(24, 10, true, false)]
+    [InlineData(25, 10, false, false)]
+    [InlineData(151.9, 10, false, false)]
+    [InlineData(152, 10, false, true)]
+    [InlineData(500, 0, false, false)]
+    public void TimelineScroll_LocksAt24AndRevealsJumpButtonAt152(
+        double distance, int messageCount, bool locked, bool showsButton)
+    {
+        Assert.Equal(locked, TimelineScrollPolicy.IsLockedToBottom(distance));
+        Assert.Equal(showsButton, TimelineScrollPolicy.ShouldShowJumpButton(distance, messageCount));
+    }
+
+    [Fact]
+    public void TimelineFold_KeepsNewest50AndRevealsOneWindowAtATime()
+    {
+        Assert.Equal(0, TimelineScrollPolicy.ComputeFoldedCount(50));
+        Assert.Equal(70, TimelineScrollPolicy.ComputeFoldedCount(120));
+        Assert.Equal(20, TimelineScrollPolicy.RevealOlder(70));
+        Assert.Equal(0, TimelineScrollPolicy.RevealOlder(20));
+    }
+
+    [Fact]
+    public void TimelineFold_PreservesFirstRenderedMessageWhenHistoryIsReplaced()
+    {
+        ChatMessage[] history = Enumerable.Range(0, 120).Select(i => Msg($"m{i}", "maya", "Hi", i)).ToArray();
+
+        // The user had revealed messages from m20 on: keep them rendered.
+        Assert.Equal(20, TimelineScrollPolicy.PreserveFoldedCount(history, "m20"));
+
+        // Older history arrived in front of a short timeline: still render a full window.
+        Assert.Equal(70, TimelineScrollPolicy.PreserveFoldedCount(history, "m117"));
+
+        // Another conversation starts from a fresh window.
+        Assert.Equal(70, TimelineScrollPolicy.PreserveFoldedCount(history, "other"));
+        Assert.Equal(70, TimelineScrollPolicy.PreserveFoldedCount(history, null));
+        Assert.Equal(0, TimelineScrollPolicy.PreserveFoldedCount([], "m20"));
+    }
+
+    [Fact]
+    public void QuickLookPanel_ShowsImageAtFullScaleInsideChrome()
+    {
+        // 1600x1000 px at 2x is 800x500 logical, plus the lightbox bars.
+        Assert.Equal((824.0, 604.0), PhotoStackMath.ComputeQuickLookPanelSize(1600, 1000, 2, 1440, 900, 24, 104));
+
+        // Tiny images keep the minimum panel; huge ones stop at 78% of the window.
+        Assert.Equal((360.0, 280.0), PhotoStackMath.ComputeQuickLookPanelSize(200, 200, 2, 1440, 900, 24, 104));
+        (double w, double h) = PhotoStackMath.ComputeQuickLookPanelSize(6000, 4000, 2, 1440, 900, 24, 104);
+        Assert.Equal(702.0, h);
+        Assert.InRange(w, 360.0, 1123.0);
+        Assert.Equal(1.5, (w - 24) / (h - 104), 2);
+
+        Assert.Equal((640.0, 480.0), PhotoStackMath.ComputeQuickLookPanelSize(0, 0, 1, 1440, 900, 24, 104));
+
+        // 1920x1080 and 2560x1440 @ 1x allow the full 78% viewport clamp without capping at 1400x1000.
+        (double w1080, double h1080) = PhotoStackMath.ComputeQuickLookPanelSize(3840, 1600, 1, 1920, 1080, 24, 104);
+        Assert.Equal(1497.0, w1080);
+        Assert.Equal(718.0, h1080);
+        (double w1440, double h1440) = PhotoStackMath.ComputeQuickLookPanelSize(3840, 2160, 1, 2560, 1440, 24, 104);
+        Assert.Equal(1123.0, h1440);
+        Assert.InRange(w1440, 1800.0, 1996.0);
+    }
+
+    [Fact]
+    public void AttachmentDimensionCache_PreservesMeasuredDimsWithLruAndMetadataPrecedence()
+    {
+        Assert.Equal(512, AttachmentDimensionCache.DefaultMaxEntries);
+        Assert.Throws<ArgumentOutOfRangeException>(() => new AttachmentDimensionCache(0));
+
+        var cache = new AttachmentDimensionCache(maxEntries: 2);
+        cache.Record("att-1", 800, 600);
+        cache.Record("att-2", 1200, 900);
+        Assert.Equal(2, cache.Count);
+
+        // Ignore invalid inputs without disturbing existing entries.
+        cache.Record("", 100, 100);
+        cache.Record("att-bad", 0, 100);
+        cache.Record("att-bad", 100, -5);
+        Assert.Equal(2, cache.Count);
+
+        // Access att-1 so att-2 becomes least-recently-used and gets evicted on insert.
+        Assert.True(cache.TryGet("att-1", out int w1, out int h1));
+        Assert.Equal((800, 600), (w1, h1));
+        cache.Record("att-3", 640, 480);
+
+        Assert.Equal(2, cache.Count);
+        Assert.False(cache.TryGet("att-2", out _, out _));
+        Assert.Equal((800, 600), cache.Resolve("att-1", 0, 0));
+        Assert.Equal((1600, 1200), cache.Resolve("att-1", 1600, 1200));
+        Assert.Null(cache.Resolve("att-missing", 0, 0));
+
+        // Re-recording updates dimensions in place.
+        cache.Record("att-3", 1024, 768);
+        Assert.Equal((1024, 768), cache.Resolve("att-3", 0, 0));
+
+        cache.Clear();
+        Assert.Equal(0, cache.Count);
+        Assert.Null(cache.Resolve("att-1", 0, 0));
     }
 
     [Fact]
@@ -447,6 +564,15 @@ public sealed class ChatUxHelpersTests
         Assert.Equal(m.UniformInset, localB + borderThickness, precision: 6);
         Assert.Equal(m.TrailingPadding, localL + borderThickness, precision: 6);
     }
+
+    [Theory]
+    [InlineData(0.0, 30.0)]
+    [InlineData(16.0, 30.0)]
+    [InlineData(24.0, 30.0)]
+    [InlineData(36.0, 42.0)]
+    [InlineData(double.NaN, 30.0)]
+    public void ConcentricSenderPillMath_HeightForText_GrowsOnlyWithLargeText(double textHeight, double expected) =>
+        Assert.Equal(expected, ConcentricSenderPillMath.HeightForText(textHeight, minHeight: 30.0), precision: 6);
 
     [Fact]
     public void ConcentricSenderPillMath_HandlesThickBorderAndBadInputs()

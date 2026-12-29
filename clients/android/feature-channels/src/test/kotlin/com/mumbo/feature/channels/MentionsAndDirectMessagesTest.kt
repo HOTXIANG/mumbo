@@ -398,7 +398,8 @@ class MentionsAndDirectMessagesTest {
         advanceUntilIdle()
         val lobby = Channel(id = "lobby", parentId = "root", name = "Lobby", roomName = "r-lobby", createdAt = isoOffset(System.currentTimeMillis(), -3_600_000L))
         vm.joinChannel(lobby)
-        // Let join complete and start the in-flight GET /api/v1/direct-messages.
+        // Let join complete and advance past post-join deferral so GET /api/v1/direct-messages is in-flight.
+        testDispatcher.scheduler.advanceTimeBy(ChannelSessionViewModel.POST_JOIN_REFRESH_DELAY_MS)
         testDispatcher.scheduler.runCurrent()
         val nowMs = System.currentTimeMillis()
         fakeApi.events.emit(

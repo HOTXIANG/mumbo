@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels
 
+import androidx.lifecycle.ViewModelStore
 import com.mumbo.core.mcp.MediaConnectionQuality
 import com.mumbo.core.mcp.MediaICEState
 import com.mumbo.core.mcp.MediaQoSSnapshot
@@ -8,11 +9,13 @@ import com.mumbo.core.network.AdminMoveRequest
 import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.DirectMessageListResponse
 import com.mumbo.core.network.EffectivePermissions
 import com.mumbo.core.network.HealthResponse
 import com.mumbo.core.network.JoinTokenResponse
@@ -39,25 +42,35 @@ import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.core.voice.VoiceTransport
+import com.mumbo.feature.channels.camera.CameraTempFilePolicy
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.File
+import java.nio.file.Files
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ChannelSessionViewModelTest {
@@ -404,6 +417,7 @@ class ChannelSessionViewModelTest {
         val freshVm = ChannelSessionViewModel(
             voiceTransport = freshVoice,
             apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
         )
         assertEquals(0, freshVoice.connectCallCount)
         assertNull(freshVm.uiState.value.activeBookmark)
@@ -475,7 +489,7 @@ class ChannelSessionViewModelTest {
         // Speculative token reused without issuing a second token RPC.
         assertEquals(1, fakeApi.tokenCallCount)
         assertEquals("general", viewModel.uiState.value.activeChannelId)
-        val timing = viewModel.uiState.value.switchStatus.timing
+        val timing = viewModel.channelSwitchState.value.timing
         assertEquals(0.2, timing?.serverAclMs ?: -1.0, 0.0001)
         assertEquals(0.4, timing?.serverConflictMs ?: -1.0, 0.0001)
         assertEquals(1.1, timing?.serverMintMs ?: -1.0, 0.0001)
@@ -521,6 +535,7 @@ class ChannelSessionViewModelTest {
                     previewBytes = bytes,
                 )
             },
+            ioDispatcher = testDispatcher,
         )
         vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         advanceUntilIdle()
@@ -593,19 +608,19 @@ class ChannelSessionViewModelTest {
 
         viewModel.joinChannel(alpha)
         testScheduler.runCurrent() // Ensure alpha enters createChannelToken and suspends on gateA.
-        assertEquals("alpha", viewModel.uiState.value.switchStatus.targetChannelId)
-        assertEquals("Alpha", viewModel.uiState.value.switchStatus.targetChannelName)
-        assertEquals(ChannelSwitchPhase.REQUESTING_TOKEN, viewModel.uiState.value.switchStatus.phase)
+        assertEquals("alpha", viewModel.channelSwitchState.value.targetChannelId)
+        assertEquals("Alpha", viewModel.channelSwitchState.value.targetChannelName)
+        assertEquals(ChannelSwitchPhase.REQUESTING_TOKEN, viewModel.channelSwitchState.value.phase)
         assertNull(viewModel.uiState.value.activeChannelId)
 
         viewModel.joinChannel(beta)
         testScheduler.runCurrent() // Ensure beta enters createChannelToken and suspends on gateB.
-        assertEquals("beta", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertEquals("beta", viewModel.channelSwitchState.value.targetChannelId)
         assertNull(viewModel.uiState.value.activeChannelId)
 
         viewModel.joinChannel(gamma)
         testScheduler.runCurrent() // Ensure gamma enters createChannelToken and suspends on gateC.
-        assertEquals("gamma", viewModel.uiState.value.switchStatus.targetChannelId)
+        assertEquals("gamma", viewModel.channelSwitchState.value.targetChannelId)
         assertNull(viewModel.uiState.value.activeChannelId)
 
         // Complete out of order: A -> B -> C
@@ -621,10 +636,44 @@ class ChannelSessionViewModelTest {
         assertEquals("gamma", viewModel.uiState.value.activeChannelId)
         assertEquals(1, fakeVoice.connectCallCount)
         assertEquals("mumbo-gamma", fakeVoice.lastJoinToken?.roomName)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
         assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
         assertTrue(viewModel.uiState.value.chatMessagesByChannel["gamma"].orEmpty().any { it.body == "Joined #Gamma" })
         assertTrue(viewModel.uiState.value.chatMessagesByChannel["alpha"].orEmpty().isEmpty())
         assertTrue(viewModel.uiState.value.chatMessagesByChannel["beta"].orEmpty().isEmpty())
+    }
+
+    @Test
+    fun `switch progress glides past the connect step and stops when connect fails`() = runTest {
+        val connectGate = CompletableDeferred<Unit>()
+        val slowVoice = object : VoiceTransport by fakeVoice {
+            override suspend fun connect(joinToken: JoinTokenResponse) = connectGate.await()
+        }
+        val slowViewModel = ChannelSessionViewModel(
+            voiceTransport = slowVoice,
+            apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
+        )
+        slowViewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        val general = slowViewModel.uiState.value.channels.first { it.id == "general" }
+        fun status() = slowViewModel.channelSwitchState.value.status
+
+        slowViewModel.joinChannel(general)
+        assertEquals(0.15f, status().progress, 0f)
+        testScheduler.runCurrent()
+        assertEquals(ChannelSwitchPhase.CONNECTING_MEDIA, status().phase)
+        assertEquals(0.50f, status().progress, 0f)
+
+        testScheduler.advanceTimeBy(111)
+        assertEquals(0.57f, status().progress, 0f)
+        testScheduler.advanceTimeBy(5_000)
+        assertEquals("never claims completion", 0.93f, status().progress, 0f)
+
+        connectGate.completeExceptionally(IllegalStateException("media unreachable"))
+        advanceUntilIdle()
+        assertEquals(ChannelSwitchPhase.FAILED, status().phase)
+        assertEquals(0.93f, status().progress, 0f)
     }
 
     @Test
@@ -658,10 +707,10 @@ class ChannelSessionViewModelTest {
         fakeApi.tokenGates["general"] = gate
 
         viewModel.joinChannel(general)
-        assertTrue(viewModel.uiState.value.switchStatus.isActive)
+        assertTrue(viewModel.channelSwitchState.value.isActive)
 
         viewModel.leaveChannel()
-        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
         assertTrue(fakeVoice.cancelChannelSwitchCallCount >= 1)
 
         gate.complete(Unit)
@@ -669,7 +718,7 @@ class ChannelSessionViewModelTest {
 
         assertNull(viewModel.uiState.value.activeChannelId)
         assertEquals(0, fakeVoice.connectCallCount)
-        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
         assertFalse(viewModel.uiState.value.feedback?.type == FeedbackType.Error)
     }
 
@@ -694,15 +743,17 @@ class ChannelSessionViewModelTest {
         advanceUntilIdle()
 
         val state = viewModel.uiState.value
+        val switchStatus = viewModel.channelSwitchState.value.status
         assertEquals("general", state.activeChannelId)
-        assertEquals(ChannelSwitchPhase.FAILED, state.switchStatus.phase)
-        assertEquals("Studio A", state.switchStatus.targetChannelName)
-        assertFalse(state.switchStatus.errorMessage.orEmpty().contains(secretJwt))
-        assertTrue(state.switchStatus.errorMessage.orEmpty().contains("<redacted>"))
-        assertFalse(state.switchStatus.toString().contains(secretJwt))
+        assertEquals(ChannelSwitchPhase.FAILED, switchStatus.phase)
+        assertEquals("Studio A", switchStatus.targetChannelName)
+        assertFalse(switchStatus.errorMessage.orEmpty().contains(secretJwt))
+        assertTrue(switchStatus.errorMessage.orEmpty().contains("<redacted>"))
+        assertFalse(switchStatus.toString().contains(secretJwt))
+        assertEquals(ChannelSwitchPhase.IDLE, state.switchStatus.phase)
 
         viewModel.dismissChannelSwitch()
-        assertEquals(ChannelSwitchPhase.IDLE, viewModel.uiState.value.switchStatus.phase)
+        assertEquals(ChannelSwitchPhase.IDLE, viewModel.channelSwitchState.value.phase)
     }
 
     @Test
@@ -1083,10 +1134,405 @@ class ChannelSessionViewModelTest {
         )
     }
 
+    @Test
+    fun `in-channel 1s healthz loop isolates uiState pauses in background and clears on disconnect and onCleared`() = runTest {
+        var fakeNano = 1_000_000_000L
+        var probeCalls = 0
+        var activeProbes = 0
+        var maxConcurrentProbes = 0
+        var probeDelayMs = 0L
+        var nextRttMs = 15L
+        var shouldFail = false
+        val scopedApi = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                probeCalls += 1
+                activeProbes += 1
+                if (activeProbes > maxConcurrentProbes) {
+                    maxConcurrentProbes = activeProbes
+                }
+                try {
+                    if (probeDelayMs > 0L) {
+                        delay(probeDelayMs)
+                    }
+                    if (shouldFail) {
+                        throw MumboApiException.NetworkError("timeout")
+                    }
+                    fakeNano += nextRttMs * 1_000_000L
+                    HealthResponse("ok")
+                } finally {
+                    activeProbes -= 1
+                }
+            }
+        }
+        val store = ViewModelStore()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { scopedApi },
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+        store.put("in-channel-rtt", vm)
+
+        vm.setAppForeground(true)
+        vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        runCurrent()
+        assertEquals(15L, vm.inChannelServerRttMs.value)
+        assertEquals(1, probeCalls)
+
+        // Track uiState emissions: 1 Hz RTT updates must never emit into uiState.
+        var uiStateEmissions = 0
+        val observerJob = launch {
+            vm.uiState.collect { uiStateEmissions += 1 }
+        }
+        runCurrent()
+        val baselineEmissions = uiStateEmissions
+
+        nextRttMs = 42L
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(42L, vm.inChannelServerRttMs.value)
+        assertEquals(2, probeCalls)
+        assertEquals(baselineEmissions, uiStateEmissions)
+
+        // Serial wait-after-complete: 1500ms probe must not overlap next tick.
+        probeDelayMs = 1_500L
+        nextRttMs = 28L
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(3, probeCalls)
+        advanceTimeBy(1_500L)
+        runCurrent()
+        assertEquals(28L, vm.inChannelServerRttMs.value)
+        assertEquals(3, probeCalls)
+        assertEquals(1, maxConcurrentProbes)
+        assertEquals(baselineEmissions, uiStateEmissions)
+
+        // Failure clears RTT to null without emitting into uiState.
+        probeDelayMs = 0L
+        shouldFail = true
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+        assertEquals(baselineEmissions, uiStateEmissions)
+
+        // Pause stops polling immediately; resume triggers an immediate recovery probe.
+        shouldFail = false
+        nextRttMs = 19L
+        vm.setAppForeground(false)
+        val callsWhilePaused = probeCalls
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(callsWhilePaused, probeCalls)
+
+        vm.setAppForeground(true)
+        runCurrent()
+        assertEquals(callsWhilePaused + 1, probeCalls)
+        assertEquals(19L, vm.inChannelServerRttMs.value)
+
+        // Disconnect clears RTT to null and stops polling.
+        vm.disconnectFromServer()
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+        val callsAfterDisconnect = probeCalls
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(callsAfterDisconnect, probeCalls)
+
+        // Reconnect and verify onCleared() cancels loop and clears RTT to null.
+        vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        runCurrent()
+        assertEquals(19L, vm.inChannelServerRttMs.value)
+        val callsBeforeClear = probeCalls
+        store.clear()
+        assertNull(vm.inChannelServerRttMs.value)
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(callsBeforeClear, probeCalls)
+        observerJob.cancel()
+    }
+
+    @Test
+    fun `stale in-channel healthz response after disconnect or server switch is discarded`() = runTest {
+        val lateGateA = CompletableDeferred<HealthResponse>()
+        var serverACalls = 0
+        val apiA = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                serverACalls += 1
+                if (serverACalls == 1) {
+                    HealthResponse("ok")
+                } else {
+                    withContext(NonCancellable) { lateGateA.await() }
+                }
+            }
+        }
+        var fakeNano = 1_000_000_000L
+        val apiB = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                fakeNano += 11_000_000L
+                HealthResponse("ok")
+            }
+        }
+        val serverA = ServerBookmark("srv-a", "A", "https://a.example.org", "alice", "Alice")
+        val serverB = ServerBookmark("srv-b", "B", "https://b.example.org", "alice", "Alice")
+
+        val vm = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { target -> if (target.id == "srv-a") apiA else apiB },
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+
+        vm.setAppForeground(true)
+        vm.connectToServer(serverA)
+        runCurrent()
+        assertEquals(0L, vm.inChannelServerRttMs.value)
+
+        // Start in-flight tick #2 on server A.
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, serverACalls)
+
+        // Disconnect clears to null; late server A response must be ignored.
+        vm.disconnectFromServer()
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+        lateGateA.complete(HealthResponse("ok"))
+        runCurrent()
+        assertNull(vm.inChannelServerRttMs.value)
+
+        // Switch from A -> B with an in-flight probe on A; late A response must not overwrite B's RTT.
+        val switchGateA = CompletableDeferred<HealthResponse>()
+        var switchCallsA = 0
+        val switchApiA = FakeMumboApiClient().apply {
+            healthzProbeHandler = {
+                switchCallsA += 1
+                if (switchCallsA == 1) {
+                    fakeNano += 3_000_000L
+                    HealthResponse("ok")
+                } else {
+                    withContext(NonCancellable) { switchGateA.await() }
+                }
+            }
+        }
+        val vmSwitch = ChannelSessionViewModel(
+            voiceTransport = FakeVoiceTransport(),
+            apiClientFactory = { target -> if (target.id == "srv-a") switchApiA else apiB },
+            ioDispatcher = testDispatcher,
+            statusNanoClock = { fakeNano },
+        )
+        vmSwitch.setAppForeground(true)
+        vmSwitch.connectToServer(serverA)
+        runCurrent()
+        advanceTimeBy(ChannelSessionViewModel.SERVER_RTT_REFRESH_INTERVAL_MS)
+        runCurrent()
+        assertEquals(2, switchCallsA)
+
+        vmSwitch.connectToServer(serverB)
+        runCurrent()
+        assertEquals(11L, vmSwitch.inChannelServerRttMs.value)
+
+        fakeNano += 999_000_000L
+        switchGateA.complete(HealthResponse("ok"))
+        runCurrent()
+        assertEquals(11L, vmSwitch.inChannelServerRttMs.value)
+        vmSwitch.disconnectFromServer()
+        vmSwitch.setAppForeground(false)
+        runCurrent()
+    }
+
+    @Test
+    fun `stageCapturedPhoto handles Live Photo upload, partial failure, retry, DM scoping, cap rejection, and cleanup`() = runTest {
+        val testRoot = Files.createTempDirectory("mumbo-vm-cam-").toFile()
+        try {
+            val captureDir = CameraTempFilePolicy.resolveCaptureDirectory(testRoot).apply { mkdirs() }
+            val cache = AttachmentCache(diskBaseDir = testRoot, dispatcher = testDispatcher)
+            val vm = ChannelSessionViewModel(
+                voiceTransport = fakeVoice,
+                apiClientFactory = { fakeApi },
+                attachmentCache = cache,
+                imageCompressor = { bytes, name, _ ->
+                    CompressedImageResult(
+                        bytes = bytes,
+                        mimeType = "image/jpeg",
+                        filename = name,
+                        width = 100,
+                        height = 80,
+                        previewBytes = bytes,
+                    )
+                },
+                ioDispatcher = testDispatcher,
+            )
+            vm.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+            advanceUntilIdle()
+            vm.joinChannel(vm.uiState.value.channels.first { it.id == "general" })
+            advanceUntilIdle()
+
+            // 1. Live Photo upload success in Channel Chat (channelId set, recipientIdentity null)
+            val liveFile1 = File(captureDir, "live_1.mp4").apply { writeBytes(byteArrayOf(10, 20, 30, 40)) }
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_1.jpg",
+                liveVideoFile = liveFile1,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            val stagedLive = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Ready, stagedLive.status)
+            assertTrue(stagedLive.isLivePhoto)
+            assertNull(stagedLive.liveVideoTempPath)
+            assertNull(stagedLive.livePhotoWarning)
+            assertEquals("general", fakeApi.lastUploadChannelId)
+            assertNull(fakeApi.lastUploadRecipientIdentity)
+            assertEquals(1, fakeApi.liveVideoUploadCount)
+            assertEquals("video/mp4", fakeApi.lastLiveVideoMimeType)
+            assertFalse(liveFile1.exists())
+            assertTrue(vm.uiState.value.attachmentMetadataById[stagedLive.attachmentId!!]?.isLivePhoto == true)
+            assertNotNull(
+                cache.cachedLiveVideoFile(
+                    attachmentId = stagedLive.attachmentId!!,
+                    serverUrl = ServerBookmark.LOCAL_DEV_DEFAULT.baseUrl,
+                    identity = ServerBookmark.LOCAL_DEV_DEFAULT.identity,
+                ),
+            )
+            assertFalse(stagedLive.toString().contains("camera-capture"))
+            assertFalse(stagedLive.toString().contains("jwt-test"))
+
+            // Send clears staged Live Photo cleanly
+            vm.sendChatMessage("hi")
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.pendingAttachments.isEmpty())
+
+            // 2. Partial failure: still succeeds, companion MP4 fails -> Ready still + warning + temp deleted
+            val liveFile2 = File(captureDir, "live_2.mp4").apply { writeBytes(byteArrayOf(5, 6, 7, 8)) }
+            fakeApi.failNextLiveVideoUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_2.jpg",
+                liveVideoFile = liveFile2,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            val degraded = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Ready, degraded.status)
+            assertNotNull(degraded.attachmentId)
+            assertFalse(degraded.isLivePhoto)
+            assertNull(degraded.liveVideoTempPath)
+            assertNotNull(degraded.livePhotoWarning)
+            assertFalse(liveFile2.exists())
+            vm.sendChatMessage("")
+            advanceUntilIdle()
+            assertEquals(listOf(degraded.attachmentId!!), fakeApi.lastSentMessage?.attachmentIds)
+
+            // 3. Full failure keeps temp file for retry; retry succeeds and deletes temp file
+            val liveFile3 = File(captureDir, "live_3.mp4").apply { writeBytes(byteArrayOf(9, 10, 11)) }
+            fakeApi.failNextUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_3.jpg",
+                liveVideoFile = liveFile3,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            val failed = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Failed, failed.status)
+            assertTrue(liveFile3.exists())
+            val liveCountBeforeRetry = fakeApi.liveVideoUploadCount
+            vm.retryPendingAttachment(failed.localId)
+            advanceUntilIdle()
+            val retried = vm.uiState.value.pendingAttachments.single()
+            assertEquals(PendingAttachmentStatus.Ready, retried.status)
+            assertTrue(retried.isLivePhoto)
+            assertEquals(liveCountBeforeRetry + 1, fakeApi.liveVideoUploadCount)
+            assertFalse(liveFile3.exists())
+            vm.removePendingAttachment(retried.localId)
+
+            // 4. Direct Message upload scoping (channelId == null, recipientIdentity == peer)
+            vm.openDirectConversation(peerIdentity = "alice", displayName = "Alice")
+            advanceUntilIdle()
+            val liveFileDm = File(captureDir, "live_dm.mp4").apply { writeBytes(byteArrayOf(1, 3, 5)) }
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(2, 4, 6),
+                displayName = "IMG_DM.jpg",
+                liveVideoFile = liveFileDm,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            assertNull(fakeApi.lastUploadChannelId)
+            assertEquals("alice", fakeApi.lastUploadRecipientIdentity)
+            assertFalse(liveFileDm.exists())
+            vm.removePendingAttachment(vm.uiState.value.pendingAttachments.single().localId)
+            vm.closeDirectConversation()
+
+            // 5. removePendingAttachment deletes temp file on failed item
+            val liveFileRemove = File(captureDir, "live_remove.mp4").apply { writeBytes(byteArrayOf(7, 8, 9)) }
+            fakeApi.failNextUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_RM.jpg",
+                liveVideoFile = liveFileRemove,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            assertTrue(liveFileRemove.exists())
+            vm.removePendingAttachment(vm.uiState.value.pendingAttachments.single().localId)
+            assertFalse(liveFileRemove.exists())
+
+            // 6. Rejection at MAX_ATTACHMENTS_PER_MESSAGE cleans up temp file
+            repeat(AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE) { idx ->
+                vm.addPendingImage(byteArrayOf(1, 2, 3), "img_$idx.jpg", "image/jpeg")
+            }
+            advanceUntilIdle()
+            assertEquals(
+                AttachmentUploadLimits.MAX_ATTACHMENTS_PER_MESSAGE,
+                vm.uiState.value.pendingAttachments.size,
+            )
+            val overflowFile = File(captureDir, "live_overflow.mp4").apply { writeBytes(byteArrayOf(4, 4, 4)) }
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_OVER.jpg",
+                liveVideoFile = overflowFile,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            assertFalse(overflowFile.exists())
+
+            // 7. disconnectFromServer deletes remaining pending temp files
+            val firstLocalId = vm.uiState.value.pendingAttachments.first().localId
+            vm.removePendingAttachment(firstLocalId)
+            val liveFileDisconnect = File(captureDir, "live_dc.mp4").apply { writeBytes(byteArrayOf(8, 8, 8)) }
+            fakeApi.failNextUpload = true
+            vm.stageCapturedPhoto(
+                stillBytes = byteArrayOf(1, 2, 3),
+                displayName = "IMG_DC.jpg",
+                liveVideoFile = liveFileDisconnect,
+                isLivePhoto = true,
+                captureDir = captureDir,
+            )
+            advanceUntilIdle()
+            assertTrue(liveFileDisconnect.exists())
+            vm.disconnectFromServer()
+            advanceUntilIdle()
+            assertFalse(liveFileDisconnect.exists())
+            assertTrue(vm.uiState.value.pendingAttachments.isEmpty())
+        } finally {
+            testRoot.deleteRecursively()
+        }
+    }
+
     private class FakeMumboApiClient : MumboControlPlaneClient {
         val sseEvents = MutableSharedFlow<PublicEvent>(extraBufferCapacity = 16)
         var failSseWith: Throwable? = null
         var failNextUpload: Boolean = false
+        var failNextLiveVideoUpload: Boolean = false
+        var lastUploadChannelId: String? = null
+        var lastUploadRecipientIdentity: String? = null
+        var liveVideoUploadCount: Int = 0
+        var lastLiveVideoMimeType: String? = null
         var lastSentMessage: CreateMessageRequest? = null
         var lastIfNoneMatch: String? = null
         var healthzGate: CompletableDeferred<Unit>? = null
@@ -1098,6 +1544,7 @@ class ChannelSessionViewModelTest {
         var tokenCallCount: Int = 0
         var failTokenForChannel: String? = null
         var serverTimingOverride: TokenServerTiming? = null
+        var healthzProbeHandler: (suspend () -> HealthResponse)? = null
         var healthzStarted: CompletableDeferred<Unit>? = null
         var serverInfoStarted: CompletableDeferred<Unit>? = null
         var listChannelsStarted: CompletableDeferred<Unit>? = null
@@ -1139,6 +1586,9 @@ class ChannelSessionViewModelTest {
             healthzGate?.await()
             return HealthResponse("ok")
         }
+
+        override suspend fun healthzProbe(): HealthResponse =
+            healthzProbeHandler?.invoke() ?: healthz()
 
         override suspend fun getServerInfo(): ServerInfo {
             serverInfoStarted?.complete(Unit)
@@ -1256,6 +1706,8 @@ class ChannelSessionViewModelTest {
             channelId: String?,
             recipientIdentity: String?,
         ): AttachmentResponse {
+            lastUploadChannelId = channelId
+            lastUploadRecipientIdentity = recipientIdentity
             if (failNextUpload) {
                 failNextUpload = false
                 throw RuntimeException("simulated upload failure")
@@ -1271,6 +1723,65 @@ class ChannelSessionViewModelTest {
                 createdAt = "2026-12-25T00:00:00Z",
             )
         }
+
+        override suspend fun uploadAttachmentLiveVideo(
+            joinToken: String,
+            attachmentId: String,
+            bytes: ByteArray,
+            filename: String,
+            mimeType: String,
+        ): AttachmentResponse {
+            liveVideoUploadCount += 1
+            lastLiveVideoMimeType = mimeType
+            if (failNextLiveVideoUpload) {
+                failNextLiveVideoUpload = false
+                throw RuntimeException("simulated live video failure")
+            }
+            return AttachmentResponse(
+                id = attachmentId,
+                mimeType = "image/jpeg",
+                width = 100,
+                height = 80,
+                sizeBytes = 3L,
+                url = "/api/v1/attachments/$attachmentId?variant=original",
+                thumbUrl = "/api/v1/attachments/$attachmentId?variant=thumb",
+                createdAt = "2026-12-25T00:00:00Z",
+                mediaKind = "live_photo",
+                liveVideoMimeType = mimeType,
+                liveVideoSizeBytes = bytes.size.toLong(),
+                liveVideoEtag = "\"live-etag-1\"",
+                liveVideoDurationMs = 2_800L,
+                liveVideoUrl = "/api/v1/attachments/$attachmentId?variant=live_video",
+            )
+        }
+
+        override suspend fun listDirectMessages(
+            peerIdentity: String,
+            before: String?,
+            limit: Int,
+            bearerToken: String,
+        ): DirectMessageListResponse = DirectMessageListResponse(messages = emptyList())
+
+        override suspend fun sendDirectMessage(
+            peerIdentity: String,
+            request: CreateMessageRequest,
+            bearerToken: String,
+        ): MessageMutationResponse = MessageMutationResponse(
+            message = MessageDto(
+                id = "dm-1",
+                seq = 1L,
+                clientMsgId = request.clientMsgId,
+                scope = "direct",
+                senderIdentity = request.senderIdentity ?: "mumbo-android",
+                senderDisplayName = request.senderDisplayName ?: "Android User",
+                recipientIdentity = peerIdentity,
+                body = request.body,
+                format = request.format,
+                attachmentIds = request.attachmentIds,
+                createdAt = "2026-12-25T00:00:00Z",
+            ),
+            deduplicated = false,
+        )
 
         override suspend fun downloadAttachment(
             joinToken: String,

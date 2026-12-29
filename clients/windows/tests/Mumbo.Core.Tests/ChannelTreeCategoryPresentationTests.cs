@@ -176,7 +176,7 @@ public sealed class ChannelTreeCategoryPresentationTests
         Assert.False(folderExpanded.ShowsJoinMenuAction);
         Assert.Equal(1.0, folderExpanded.RestingRowOpacity);
         Assert.Equal(2.0, folderExpanded.TopMargin);
-        Assert.Equal(13.5, folderExpanded.TitleFontSize);
+        Assert.Equal(13.0, folderExpanded.TitleFontSize);
         Assert.Equal("Category folder", folderExpanded.LeadingIconAccessibilityLabel);
 
         ChannelRowPresentation restricted = ChannelRowPresentation.Resolve(
@@ -260,6 +260,26 @@ public sealed class ChannelTreeCategoryPresentationTests
                 enterable, "lobby", second.NextLastTapChannelId, second.NextLastTapTimestampMs, 3300, 400);
             Assert.Equal(ChannelRowTapAction.Select, third.Action);
         }
+    }
+
+    [Theory]
+    [InlineData(ChannelPresentationKind.Channel, ChannelRowTapAction.SelectAndJoin)]
+    [InlineData(ChannelPresentationKind.PasswordChannel, ChannelRowTapAction.SelectAndJoin)]
+    [InlineData(ChannelPresentationKind.CategoryFolder, ChannelRowTapAction.ToggleCollapse)]
+    [InlineData(ChannelPresentationKind.RestrictedChannel, ChannelRowTapAction.Select)]
+    public void ResolveTap_SystemDoubleTap_JoinsOnlyEnterableChannels(
+        ChannelPresentationKind kind,
+        ChannelRowTapAction expected)
+    {
+        // The double-click time in Windows can be longer than the 600 ms that the tracker accepts.
+        ChannelRowTapDecision second = ChannelRowPresentation.ResolveTap(
+            kind, "lobby", "lobby", 1000, 1850, 900, isSystemDoubleTap: true);
+        Assert.Equal(expected, second.Action);
+
+        // The pair is consumed, so a third click selects and does not join again.
+        ChannelRowTapDecision third = ChannelRowPresentation.ResolveTap(
+            kind, "lobby", second.NextLastTapChannelId, second.NextLastTapTimestampMs, 1950, 900);
+        Assert.NotEqual(ChannelRowTapAction.SelectAndJoin, third.Action);
     }
 
     [Fact]

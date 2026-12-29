@@ -95,4 +95,35 @@ final class ChannelSwitchTransitionViewTests: XCTestCase {
             }
         }
     }
+
+    func testLeafObserverViewsInstantiateAndRenderAcrossStates() {
+        let switchStore = MumboChannelSwitchStore()
+        let states: [ChannelSwitchTransition] = [
+            .idle,
+            ChannelSwitchTransition.begin(generation: 1, sourceChannelID: "a", targetChannelID: "b", targetChannelName: "Lounge"),
+            ChannelSwitchTransition.begin(generation: 2, sourceChannelID: "a", targetChannelID: "b", targetChannelName: "Lounge").advance(to: .connectingMedia, progress: 0.78, generation: 2),
+            ChannelSwitchTransition.begin(generation: 3, sourceChannelID: "a", targetChannelID: "b", targetChannelName: "Lounge").fail(message: "Unable to connect", generation: 3)
+        ]
+
+        for scheme in [ColorScheme.light, ColorScheme.dark] {
+            for state in states {
+                switchStore.update(state)
+                let container = VStack(spacing: 8) {
+                    LiveChannelSwitchHeaderOverlay(switchStore: switchStore, onRetry: {}, onDismiss: {})
+                    LiveChannelSwitchProgressBar(switchStore: switchStore)
+                    LiveChannelSwitchStatusCapsule(switchStore: switchStore, onRetry: {}, onDismiss: {})
+                    LiveChannelSwitchRowIndicator(switchStore: switchStore, channelID: "b")
+                    LiveChannelSwitchRowIndicator(switchStore: switchStore, channelID: "other")
+                }
+                .environment(\.colorScheme, scheme)
+                .frame(width: 320, height: 100)
+
+                let renderer = ImageRenderer(content: container)
+                XCTAssertNotNil(
+                    renderer.cgImage,
+                    "Expected leaf switch views to render cleanly (scheme=\(scheme), status=\(state.status))"
+                )
+            }
+        }
+    }
 }

@@ -406,6 +406,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public var chatTransportMode: MumboChatTransportMode = .textStream
     public let audioSessionCoordinator: MumboAudioSessionCoordinator
     let audioEngineLifecycle: AudioEngineLifecycleCoordinator
+    #if os(iOS)
+    /// Decides whether CallKit or LiveKit activates the audio session during a call.
+    public let callAudioSession: MumboCallAudioSession
+    #endif
     public var inStreamAudioGatingEnabled: Bool = true
     public var hardwareMutePolicy: MumboHardwareMutePolicy = .default
 
@@ -513,6 +517,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private var localMonitorMeteringTask: Task<Void, Never>?
     private var lastLocalMonitorPollUptimeNs: UInt64 = 0
     private var isObservingAudioDevices: Bool = false
+    private let systemOutputObserver = MumboSystemOutputEngineObserver()
     private let streamConcurrencyGate = MumboStreamConcurrencyGate(maxConcurrent: MumboStreamLimits.maxConcurrentStreams)
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -521,6 +526,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         reconnectBackgroundTask.end()
         localMonitorMeteringTask?.cancel()
         audioSessionCoordinator.setModeChangeHandler(nil)
+        systemOutputObserver.detachIfAttached()
         #if os(macOS) || os(iOS)
         localMonitorDriver?.stopLocalMonitor()
         localLoopbackEngineHolder.stopAndDetach()
@@ -536,9 +542,16 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     ) {
         self.connectionOptions = connectionOptions
         self.prewarmConnectionHandler = prewarmConnectionHandler
+        self.systemOutputObserver.onLayoutChanged = {
+            LiveKitAudioRackBridge.shared.refreshSidetoneOutputRoute()
+        }
         self.audioEngineLifecycle = AudioEngineLifecycleCoordinator(
             driver: audioEngineAlwaysPreparedDriver ?? LiveKitAudioEngineAlwaysPreparedDriver()
         )
+        #if os(iOS)
+        let callAudioSession = MumboCallAudioSession(backend: LiveKitCallAudioBackend())
+        self.callAudioSession = callAudioSession
+        #endif
         #if os(macOS) || os(iOS)
         let ownedMonitorDriver: LocalMonitorAudioEngineDriver? = audioSessionCoordinator == nil
             ? LocalMonitorAudioEngineDriver(
@@ -546,6 +559,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 inputChannelMapping: LiveKitAudioRackBridge.shared.inputChannelMapping
             )
             : nil
+        #if os(iOS)
+        ownedMonitorDriver?.callAudioSession = callAudioSession
+        #endif
         self.localMonitorDriver = ownedMonitorDriver
         if let audioSessionCoordinator {
             self.audioSessionCoordinator = audioSessionCoordinator
@@ -1474,7 +1490,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         #if os(macOS)
         if #available(macOS 13.0, *),
            let controller = screenShareCaptureControllerStorage as? ScreenShareCaptureController {
-            await controller.stopCapture(in: room)
+            await controller.stopCapture(in: existingRoom)
             screenShareCaptureControllerStorage = nil
         }
         #endif
@@ -2317,6 +2333,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 else {
                     break
                 }
+                #if os(iOS)
+                guard self.callAudioSession.isAudioRunning else {
+                    // Waiting for CallKit, on hold or interrupted: silent callbacks are not a stall.
+                    LiveKitAudioRackBridge.shared.healthTracker.beginMonitoring()
+                    continue
+                }
+                #endif
                 let now = mumboMonotonicNowNs()
                 let snapshot = LiveKitAudioRackBridge.shared.healthTracker.snapshot()
                 let monitorInput = self.isInputCaptureExpected
@@ -2987,10 +3010,14 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     public func setInputChannelMapping(_ mapping: MumboInputChannelMapping) {
+        let previous = inputChannelMapping
         let channelCount = selectedInputDeviceChannelCount()
-        inputChannelMapping = mapping.clamped(forDeviceChannelCount: channelCount)
-        syncInputChannelMappingToBridge()
-        onStateChange?()
+        let clamped = mapping.clamped(forDeviceChannelCount: channelCount)
+        inputChannelMapping = clamped
+        LiveKitAudioRackBridge.shared.syncInputChannelMapping(clamped, deviceChannelCount: channelCount)
+        if clamped != previous {
+            onStateChange?()
+        }
     }
 
     private func selectedInputDeviceChannelCount() -> Int {
@@ -3052,6 +3079,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         isSpeakerOutputPreferred = preferred
         #if os(iOS)
         AudioManager.shared.isSpeakerOutputPreferred = preferred
+        callAudioSession.setSpeakerPreferred(preferred)
         #endif
         onStateChange?()
     }
@@ -4359,9 +4387,22 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     // MARK: - Audio Devices & Route-Change Debounce
 
+    private var effectiveSelectedOutputDeviceUID: String? {
+        followsSystemDefaultOutput ? nil : selectedOutputDeviceID
+    }
+
+    private func syncOutputDeviceRouting() {
+        let outputUID = effectiveSelectedOutputDeviceUID
+        LiveKitAudioRackBridge.shared.setPreferredOutputDeviceUID(outputUID)
+        systemOutputObserver.updateSelectedOutputDeviceUID(outputUID)
+    }
+
     private func startObservingAudioDevices() {
         guard !isObservingAudioDevices else { return }
         isObservingAudioDevices = true
+        let outputUID = effectiveSelectedOutputDeviceUID
+        LiveKitAudioRackBridge.shared.setPreferredOutputDeviceUID(outputUID)
+        systemOutputObserver.attach(selectedOutputDeviceUID: outputUID)
         AudioManager.shared.onDeviceUpdate = { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleAudioDeviceUpdate()
@@ -4371,6 +4412,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func stopObservingAudioDevices() {
         isObservingAudioDevices = false
+        systemOutputObserver.detach()
         AudioManager.shared.onDeviceUpdate = nil
         routeDebounceTask?.cancel()
         routeDebounceTask = nil
@@ -4658,6 +4700,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             in: outputDevices
         )?.name
         syncInputChannelMappingToBridge()
+        syncOutputDeviceRouting()
     }
 
     #if os(macOS)
@@ -6730,6 +6773,10 @@ public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unch
     private var isRunning: Bool = false
     private var preferredInputDeviceUID: String?
     private var activeInputDeviceUID: String?
+    #if os(iOS)
+    /// Set once by the owning transport before the first call.
+    var callAudioSession: MumboCallAudioSession?
+    #endif
 
     public init(
         inputGate: MumboInStreamAudioGate = MumboInStreamAudioGate(),
@@ -6885,10 +6932,16 @@ public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unch
         controlLock.lock()
         stopEngineLocked()
         controlLock.unlock()
+        #if os(iOS)
+        callAudioSession?.callWillStart()
+        #endif
     }
 
     public func leaveActiveCallMode() {
         // Hand control back to coordinator reconciliation.
+        #if os(iOS)
+        callAudioSession?.callDidEnd()
+        #endif
     }
 
     public func deactivateToAmbient() {
@@ -6897,6 +6950,8 @@ public final class LocalMonitorAudioEngineDriver: MumboAudioSessionDriver, @unch
         controlLock.unlock()
 
         #if os(iOS)
+        // CallKit deactivates the session when the system call ends.
+        if callAudioSession?.isSystemOwned == true { return }
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.ambient, mode: .default, options: [.mixWithOthers])
         try? session.setActive(false, options: .notifyOthersOnDeactivation)

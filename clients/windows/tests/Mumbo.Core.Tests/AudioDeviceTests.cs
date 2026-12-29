@@ -596,6 +596,7 @@ public sealed class AudioDeviceTests
         Assert.Null(parsed.AudioBitrateBps);
         Assert.Null(parsed.HiResAudioEnabled);
         Assert.Null(parsed.AutoGainControlEnabled);
+        Assert.Null(parsed.AudioRole);
 
         var prefStore = new StubAudioDevicePreferenceStore(parsed);
         var transport = new RecordingVoiceTransport(listHandler: () => AudioDeviceList.Empty);
@@ -609,6 +610,8 @@ public sealed class AudioDeviceTests
         Assert.Equal(AudioQualityDefaults.DefaultBitrateBps, session.AudioBitrateBps);
         Assert.False(session.HiResAudioEnabled);
         Assert.True(session.AutoGainControlEnabled);
+        Assert.Equal(AudioRole.NonDuckingMedia, session.AudioRole);
+        Assert.Equal(ActiveAecMode.None, session.ActiveAecMode);
     }
 
     [Fact]
@@ -836,6 +839,431 @@ public sealed class AudioDeviceTests
         Assert.True(opts.TryGetProperty("allow_video", out _));
         Assert.True(opts.TryGetProperty("auto_reconnect", out _));
         Assert.True(opts.TryGetProperty("force_relay", out _));
+        Assert.True(opts.TryGetProperty("audio_role", out _));
+    }
+
+    [Fact]
+    public void AudioRoleDefaults_LookupOrderEndpointCheckAndReadout_MatchContract()
+    {
+        // NonDuckingMedia queries Default (eConsole) first, falling back to Communications only when empty.
+        var nonDuckingCalls = new List<AudioDeviceRoleLookup>();
+        string? resolved = AudioRoleDefaults.ResolveDefaultDeviceId(
+            AudioRole.NonDuckingMedia,
+            role =>
+            {
+                nonDuckingCalls.Add(role);
+                return role == AudioDeviceRoleLookup.Default
+                    ? @"\\?\SWD#MMDEVAPI#{0.0.1.00000000}.{econsole-mic}#{2eef81be-33fa-4800-9670-1cd474972c3f}"
+                    : "{0.0.1.00000000}.{comms-mic}";
+            },
+            id =>
+            {
+                int idx = id.IndexOf("MMDEVAPI#", StringComparison.OrdinalIgnoreCase);
+                if (idx >= 0)
+                {
+                    int start = idx + "MMDEVAPI#".Length;
+                    int end = id.IndexOf('#', start);
+                    return end >= 0 ? id[start..end] : id[start..];
+                }
+
+                return id;
+            });
+        Assert.Equal("{0.0.1.00000000}.{econsole-mic}", resolved);
+        Assert.Equal([AudioDeviceRoleLookup.Default], nonDuckingCalls);
+
+        // Fallback to Communications when Default is blank.
+        nonDuckingCalls.Clear();
+        string? fallbackResolved = AudioRoleDefaults.ResolveDefaultDeviceId(
+            AudioRole.NonDuckingMedia,
+            role =>
+            {
+                nonDuckingCalls.Add(role);
+                return role == AudioDeviceRoleLookup.Default ? "   " : "{0.0.1.00000000}.{comms-mic}";
+            });
+        Assert.Equal("{0.0.1.00000000}.{comms-mic}", fallbackResolved);
+        Assert.Equal([AudioDeviceRoleLookup.Default, AudioDeviceRoleLookup.Communications], nonDuckingCalls);
+
+        // SystemCallMode queries Communications first.
+        var callModeCalls = new List<AudioDeviceRoleLookup>();
+        string? commsResolved = AudioRoleDefaults.ResolveDefaultDeviceId(
+            AudioRole.SystemCallMode,
+            role =>
+            {
+                callModeCalls.Add(role);
+                return role == AudioDeviceRoleLookup.Communications
+                    ? "{0.0.0.00000000}.{comms-spk}"
+                    : "{0.0.0.00000000}.{econsole-spk}";
+            });
+        Assert.Equal("{0.0.0.00000000}.{comms-spk}", commsResolved);
+        Assert.Equal([AudioDeviceRoleLookup.Communications], callModeCalls);
+
+        // Headless host exception returns null safely.
+        Assert.Null(AudioRoleDefaults.ResolveDefaultDeviceId(
+            AudioRole.NonDuckingMedia,
+            _ => throw new InvalidOperationException("Windows Audio service disabled")));
+
+        // WASAPI endpoint check matches Rust extract_wasapi_endpoint_id.
+        Assert.True(AudioRoleDefaults.IsWasapiEndpointId("{0.0.1.00000000}.{11111111-1111-1111-1111-111111111111}"));
+        Assert.True(AudioRoleDefaults.IsWasapiEndpointId("{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}"));
+        Assert.False(AudioRoleDefaults.IsWasapiEndpointId(@"\\?\SWD#MMDEVAPI#{0.0.1.00000000}.{abc}#iface"));
+        Assert.False(AudioRoleDefaults.IsWasapiEndpointId("mock-input-default"));
+        Assert.False(AudioRoleDefaults.IsWasapiEndpointId(null));
+
+        // ActiveAecMode resolution and truthful readouts.
+        Assert.Equal(ActiveAecMode.None, AudioRoleDefaults.ResolveActiveAecMode(false, false));
+        Assert.Equal(ActiveAecMode.None, AudioRoleDefaults.ResolveActiveAecMode(false, true));
+        Assert.Equal(ActiveAecMode.SoftwareAec3, AudioRoleDefaults.ResolveActiveAecMode(true, false));
+        Assert.Equal(ActiveAecMode.Hardware, AudioRoleDefaults.ResolveActiveAecMode(true, true));
+
+        var softwareActive = new AudioRoleStatus(
+            AudioRole.NonDuckingMedia,
+            "wasapi_endpoint_pinned",
+            LinuxPreAdmEnvApplied: false,
+            WindowsEndpointPinned: true,
+            ActiveAecMode.SoftwareAec3,
+            EffectiveEchoCancellation: true);
+        Assert.Equal("None — bypassed in Hi-Res Audio",
+            AudioRoleDefaults.FormatActiveAecReadout(softwareActive, hiResAudioEnabled: true, isConnected: true));
+        Assert.Equal("Software AEC3 (non-ducking)",
+            AudioRoleDefaults.FormatActiveAecReadout(softwareActive, hiResAudioEnabled: false, isConnected: true));
+        Assert.Equal("eConsole endpoint pinned", AudioRoleDefaults.FormatEndpointPinBadge(softwareActive));
+
+        var disabledEc = softwareActive with { EffectiveEchoCancellation = false };
+        Assert.DoesNotContain("Software AEC3",
+            AudioRoleDefaults.FormatActiveAecReadout(disabledEc, hiResAudioEnabled: false, isConnected: true));
+
+        var hardwareActive = softwareActive with { ActiveAecMode = ActiveAecMode.Hardware };
+        Assert.Equal("Hardware",
+            AudioRoleDefaults.FormatActiveAecReadout(hardwareActive, hiResAudioEnabled: false, isConnected: true));
+
+        var commsUnpinned = new AudioRoleStatus(
+            AudioRole.SystemCallMode,
+            "system_call_mode",
+            LinuxPreAdmEnvApplied: false,
+            WindowsEndpointPinned: false,
+            ActiveAecMode.None,
+            EffectiveEchoCancellation: true);
+        Assert.Equal("OS Communications role", AudioRoleDefaults.FormatEndpointPinBadge(commsUnpinned));
+        Assert.Contains("may duck",
+            AudioRoleDefaults.FormatActiveAecReadout(commsUnpinned, hiResAudioEnabled: false, isConnected: false),
+            StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void AudioRoleStatus_TryParseJson_ParsesRedactedPayloadAndHandlesInvalidInput()
+    {
+        const string json = """
+            {
+              "audio_role": "non_ducking_media",
+              "applied_mechanism": "wasapi_endpoint_pinned",
+              "linux_pre_adm_env_applied": false,
+              "windows_endpoint_pinned": true,
+              "active_aec_mode": "software_aec3",
+              "effective_echo_cancellation": true
+            }
+            """;
+
+        Assert.True(AudioRoleStatus.TryParseJson(json, out AudioRoleStatus? status));
+        Assert.NotNull(status);
+        Assert.Equal(AudioRole.NonDuckingMedia, status!.AudioRole);
+        Assert.Equal("wasapi_endpoint_pinned", status.AppliedMechanism);
+        Assert.False(status.LinuxPreAdmEnvApplied);
+        Assert.True(status.WindowsEndpointPinned);
+        Assert.Equal(ActiveAecMode.SoftwareAec3, status.ActiveAecMode);
+        Assert.True(status.EffectiveEchoCancellation);
+
+        Assert.True(AudioRoleStatus.TryParseJson("""{"audio_role":"system_call_mode","active_aec_mode":"hardware","effective_echo_cancellation":false}""", out AudioRoleStatus? sys));
+        Assert.Equal(AudioRole.SystemCallMode, sys!.AudioRole);
+        Assert.Equal(ActiveAecMode.Hardware, sys.ActiveAecMode);
+        Assert.False(sys.EffectiveEchoCancellation);
+
+        Assert.False(AudioRoleStatus.TryParseJson(null, out _));
+        Assert.False(AudioRoleStatus.TryParseJson("", out _));
+        Assert.False(AudioRoleStatus.TryParseJson("{invalid", out _));
+        Assert.False(AudioRoleStatus.TryParseJson("[]", out _));
+    }
+
+    [Fact]
+    public async Task SessionStore_NonDuckingMedia_PinsEConsoleEndpointAndPersistsRoleAcrossRestart()
+    {
+        const string eConsoleMic = "{0.0.1.00000000}.{11111111-1111-1111-1111-111111111111}";
+        const string commsMic = "{0.0.1.00000000}.{22222222-2222-2222-2222-222222222222}";
+        const string eConsoleSpk = "{0.0.0.00000000}.{33333333-3333-3333-3333-333333333333}";
+        const string commsSpk = "{0.0.0.00000000}.{44444444-4444-4444-4444-444444444444}";
+
+        var roleEvents = new List<AudioRole>();
+        var transport = new MockVoiceTransport();
+        transport.SetAvailableAudioDevices(
+            inputs:
+            [
+                new AudioDeviceInfo(eConsoleMic, "Desk Mic (eConsole)", "input", 0, IsDefault: true),
+                new AudioDeviceInfo(commsMic, "Headset HFP (Comms)", "input", 1, IsDefault: false),
+            ],
+            outputs:
+            [
+                new AudioDeviceInfo(eConsoleSpk, "Speakers (eConsole)", "output", 0, IsDefault: true),
+                new AudioDeviceInfo(commsSpk, "Headset Hands-Free (Comms)", "output", 1, IsDefault: false),
+            ]);
+
+        var enumerator = new RoleAwareStubEnumerator(
+            eConsoleMic,
+            commsMic,
+            eConsoleSpk,
+            commsSpk,
+            onRoleChanged: roleEvents.Add);
+        var prefStore = new StubAudioDevicePreferenceStore();
+
+        using (var session = new MumboSessionStore(
+            transport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore,
+            audioDeviceEnumerator: enumerator))
+        {
+            await session.RestoreAudioDevicePreferencesAsync();
+
+            // Default is NonDuckingMedia and concrete eConsole endpoints are pinned while picker remains System Default.
+            Assert.Equal(AudioRole.NonDuckingMedia, session.AudioRole);
+            Assert.Null(session.SelectedInputDeviceId);
+            Assert.Null(session.SelectedOutputDeviceId);
+            Assert.Equal(eConsoleMic, transport.SelectedInputDeviceId);
+            Assert.Equal(eConsoleSpk, transport.SelectedOutputDeviceId);
+            Assert.True(session.AudioRoleStatus.WindowsEndpointPinned);
+            Assert.Equal("wasapi_endpoint_pinned", session.AudioRoleStatus.AppliedMechanism);
+
+            // Refresh must not overwrite SelectedInputDeviceId from null to the pinned GUID.
+            await session.RefreshAudioDevicesAsync();
+            Assert.Null(session.SelectedInputDeviceId);
+            Assert.Null(session.SelectedOutputDeviceId);
+
+            // Connect + Hi-Res toggles truthful ActiveAecMode to None.
+            await transport.ConnectAsync(new JoinTokenResponse(
+                "wss://livekit.example.com", "tok", "ch-1", "mumbo-ch-1", "alice", "Alice", "2030-01-01T00:00:00Z"));
+            Assert.Equal(ActiveAecMode.SoftwareAec3, session.ActiveAecMode);
+
+            await session.SetHiResAudioEnabledAsync(true);
+            Assert.Equal(ActiveAecMode.None, session.ActiveAecMode);
+            Assert.False(session.AudioRoleStatus.EffectiveEchoCancellation);
+
+            await session.SetHiResAudioEnabledAsync(false);
+            Assert.Equal(ActiveAecMode.SoftwareAec3, session.ActiveAecMode);
+
+            // Switching to SystemCallMode persists role, updates enumerator, and clears default pin.
+            await session.SetAudioRoleAsync(AudioRole.SystemCallMode);
+            Assert.Equal(AudioRole.SystemCallMode, session.AudioRole);
+            Assert.Equal("system_call_mode", prefStore.Saved?.AudioRole);
+            Assert.Null(transport.SelectedInputDeviceId);
+            Assert.Null(transport.SelectedOutputDeviceId);
+            Assert.False(session.AudioRoleStatus.WindowsEndpointPinned);
+            Assert.Contains(AudioRole.SystemCallMode, roleEvents);
+        }
+
+        // Restart restores SystemCallMode without re-pinning eConsole.
+        var restartTransport = new MockVoiceTransport();
+        var restartEnumerator = new RoleAwareStubEnumerator(eConsoleMic, commsMic, eConsoleSpk, commsSpk);
+        using (var restored = new MumboSessionStore(
+            restartTransport,
+            new StubBookmarkStore(),
+            audioDevicePreferenceStore: prefStore,
+            audioDeviceEnumerator: restartEnumerator))
+        {
+            await restored.RestoreAudioDevicePreferencesAsync();
+            Assert.Equal(AudioRole.SystemCallMode, restored.AudioRole);
+            Assert.Equal(AudioRole.SystemCallMode, restartEnumerator.PreferredRole);
+            Assert.Null(restartTransport.SelectedInputDeviceId);
+            Assert.Null(restartTransport.SelectedOutputDeviceId);
+        }
+
+        // Transport failure during SetAudioRoleAsync rolls back enumerator preferred role.
+        var failingTransport = new FailingAudioRoleTransport();
+        var rollbackEnumerator = new RoleAwareStubEnumerator(eConsoleMic, commsMic, eConsoleSpk, commsSpk);
+        using (var rollbackSession = new MumboSessionStore(
+            failingTransport,
+            new StubBookmarkStore(),
+            audioDeviceEnumerator: rollbackEnumerator))
+        {
+            Assert.Equal(AudioRole.NonDuckingMedia, rollbackEnumerator.PreferredRole);
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => rollbackSession.SetAudioRoleAsync(AudioRole.SystemCallMode));
+            Assert.Equal(AudioRole.NonDuckingMedia, rollbackEnumerator.PreferredRole);
+            Assert.Equal(AudioRole.NonDuckingMedia, rollbackSession.AudioRole);
+        }
+    }
+
+    [Fact]
+    public async Task NativeVoiceTransport_AudioRole_OffloadsErrorsRollingUpgradesAndStateJson()
+    {
+        int callerThreadId = -1;
+        int setRoleThreadId = -1;
+        bool failRole = false;
+        bool throwEntryPoint = false;
+        string? lastConnectJson = null;
+        string statusJson = """
+            {
+              "audio_role": "non_ducking_media",
+              "applied_mechanism": "wasapi_endpoint_pinned",
+              "linux_pre_adm_env_applied": false,
+              "windows_endpoint_pinned": true,
+              "active_aec_mode": "software_aec3",
+              "effective_echo_cancellation": true
+            }
+            """;
+        string stateJson = """
+            {
+              "state": "Connected",
+              "channel_id": "ch-1",
+              "room_name": "mumbo-ch-1",
+              "identity": "alice",
+              "audio_role": "non_ducking_media",
+              "active_aec_mode": "software_aec3",
+              "last_error": "unsupported audio_role"
+            }
+            """;
+
+        using var transport = new NativeVoiceTransport(
+            new nint(424242),
+            connectNative: (_, json) =>
+            {
+                lastConnectJson = json;
+                return 0;
+            },
+            disconnectNative: _ => 0,
+            destroyNative: _ => { },
+            stateJsonProvider: () => stateJson,
+            setAudioRoleNative: (_, role) =>
+            {
+                setRoleThreadId = Environment.CurrentManagedThreadId;
+                if (throwEntryPoint)
+                {
+                    throw new EntryPointNotFoundException("mumbo_voice_set_audio_role");
+                }
+
+                if (failRole)
+                {
+                    return -6;
+                }
+
+                statusJson = role == "system_call_mode"
+                    ? """{"audio_role":"system_call_mode","applied_mechanism":"system_call_mode","linux_pre_adm_env_applied":false,"windows_endpoint_pinned":false,"active_aec_mode":"software_aec3","effective_echo_cancellation":true}"""
+                    : """{"audio_role":"non_ducking_media","applied_mechanism":"wasapi_endpoint_pinned","linux_pre_adm_env_applied":false,"windows_endpoint_pinned":true,"active_aec_mode":"software_aec3","effective_echo_cancellation":true}""";
+                return 0;
+            },
+            audioRoleStatusJsonNative: _ => throwEntryPoint
+                ? throw new EntryPointNotFoundException("mumbo_voice_audio_role_status_json")
+                : statusJson);
+
+        Assert.True(transport.SyncFromNativeState());
+        Assert.Equal(AudioRole.NonDuckingMedia, transport.AudioRole);
+        Assert.Equal(ActiveAecMode.SoftwareAec3, transport.AudioRoleStatus.ActiveAecMode);
+        Assert.True(transport.AudioRoleStatus.WindowsEndpointPinned);
+
+        await RunOnDedicatedThreadAsync(() =>
+        {
+            callerThreadId = Environment.CurrentManagedThreadId;
+            transport.SetAudioRoleAsync(AudioRole.SystemCallMode).GetAwaiter().GetResult();
+        });
+        Assert.NotEqual(callerThreadId, setRoleThreadId);
+        Assert.Equal(AudioRole.SystemCallMode, transport.AudioRole);
+        Assert.False(transport.AudioRoleStatus.WindowsEndpointPinned);
+
+        // Stale snapshot claiming non_ducking_media must not revert explicit local override.
+        stateJson = """
+            {
+              "state": "Connected",
+              "channel_id": "ch-1",
+              "room_name": "mumbo-ch-1",
+              "identity": "alice",
+              "audio_role": "non_ducking_media",
+              "active_aec_mode": "software_aec3",
+              "last_error": "unsupported audio_role"
+            }
+            """;
+        transport.SyncFromNativeState();
+        Assert.Equal(AudioRole.SystemCallMode, transport.AudioRole);
+
+        // Connect payload carries audio_role.
+        await transport.ConnectAsync(new JoinTokenResponse(
+            "wss://livekit.example.com", "tok", "ch-1", "mumbo-ch-1", "alice", "Alice", "2030-01-01T00:00:00Z"));
+        using (JsonDocument doc = JsonDocument.Parse(lastConnectJson!))
+        {
+            Assert.Equal("system_call_mode", doc.RootElement.GetProperty("options").GetProperty("audio_role").GetString());
+        }
+
+        // Native error surfaces sanitized last_error.
+        failRole = true;
+        InvalidOperationException err = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => transport.SetAudioRoleAsync(AudioRole.NonDuckingMedia));
+        Assert.Contains("unsupported audio_role", err.Message);
+        failRole = false;
+
+        // Rolling upgrade: EntryPointNotFoundException degrades cleanly without crashing.
+        throwEntryPoint = true;
+        await transport.SetAudioRoleAsync(AudioRole.NonDuckingMedia);
+        Assert.Equal(AudioRole.NonDuckingMedia, transport.AudioRole);
+    }
+
+    private sealed class FailingAudioRoleTransport : IVoiceTransport
+    {
+        public VoiceConnectionState ConnectionState => VoiceConnectionState.Disconnected;
+        public string? ActiveChannelId => null;
+        public string? ActiveRoomName => null;
+        public bool IsMuted => false;
+        public bool IsDeafened => false;
+        public bool IsTransmitting => false;
+        public IReadOnlyList<ParticipantState> Participants => [];
+        public event EventHandler? StateChanged { add { } remove { } }
+        public Task ConnectAsync(JoinTokenResponse token, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task DisconnectAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetMutedAsync(bool muted, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetDeafenedAsync(bool deafened, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetTransmittingAsync(bool transmitting, CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task SetAudioRoleAsync(AudioRole role, CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("role switch failed");
+    }
+
+    private sealed class RoleAwareStubEnumerator(
+        string eConsoleMic,
+        string commsMic,
+        string eConsoleSpk,
+        string commsSpk,
+        Action<AudioRole>? onRoleChanged = null) : IAudioDeviceEnumerator
+    {
+        public AudioRole PreferredRole { get; private set; } = AudioRole.NonDuckingMedia;
+
+        public event EventHandler? DevicesChanged
+        {
+            add { }
+            remove { }
+        }
+
+        public void SetPreferredAudioRole(AudioRole role)
+        {
+            PreferredRole = role;
+            onRoleChanged?.Invoke(role);
+        }
+
+        public string? ResolveDefaultInputDeviceId(AudioRole role) =>
+            role == AudioRole.SystemCallMode ? commsMic : eConsoleMic;
+
+        public string? ResolveDefaultOutputDeviceId(AudioRole role) =>
+            role == AudioRole.SystemCallMode ? commsSpk : eConsoleSpk;
+
+        public Task<AudioDeviceList> EnumerateDevicesAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            string defaultMic = PreferredRole == AudioRole.SystemCallMode ? commsMic : eConsoleMic;
+            string defaultSpk = PreferredRole == AudioRole.SystemCallMode ? commsSpk : eConsoleSpk;
+            return Task.FromResult(new AudioDeviceList(
+                Inputs:
+                [
+                    new AudioDeviceInfo(eConsoleMic, "Desk Mic", "input", 0, IsDefault: defaultMic == eConsoleMic),
+                    new AudioDeviceInfo(commsMic, "Headset HFP", "input", 1, IsDefault: defaultMic == commsMic),
+                ],
+                Outputs:
+                [
+                    new AudioDeviceInfo(eConsoleSpk, "Speakers", "output", 0, IsDefault: defaultSpk == eConsoleSpk),
+                    new AudioDeviceInfo(commsSpk, "Hands-Free", "output", 1, IsDefault: defaultSpk == commsSpk),
+                ]));
+        }
     }
 
     private static Task RunOnDedicatedThreadAsync(Action action)

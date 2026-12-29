@@ -11,6 +11,26 @@ namespace Mumbo.Core.Models;
 public sealed record HealthResponse(
     [property: JsonPropertyName("status")] string Status);
 
+/// <summary>Response payload from GET /api/v1/status.</summary>
+public sealed record PublicStatusResponse(
+    [property: JsonPropertyName("status")] string Status,
+    [property: JsonPropertyName("version")] string Version,
+    [property: JsonPropertyName("channel_count")] int ChannelCount,
+    [property: JsonPropertyName("allow_anonymous")] bool AllowAnonymous,
+    [property: JsonPropertyName("server_time")] string ServerTime,
+    [property: JsonPropertyName("active_users")] int? ActiveUsers = null,
+    [property: JsonPropertyName("max_users")] int? MaxUsers = null,
+    [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null)
+{
+    /// <summary>Whether the server reports a finite capacity and is currently full.</summary>
+    [JsonIgnore]
+    public bool IsFull => WorkspaceFormatting.IsServerFull(ActiveUsers, MaxUsers);
+
+    /// <summary>Formatted online user count label, or null when <see cref="ActiveUsers"/> is omitted.</summary>
+    [JsonIgnore]
+    public string? FormattedUserCountLabel => WorkspaceFormatting.FormatServerUserCountLabel(ActiveUsers, MaxUsers);
+}
+
 /// <summary>Server retention policy metadata from GET /api/v1/server.</summary>
 public sealed record RetentionPolicyInfo(
     [property: JsonPropertyName("message_retention_seconds")] long MessageRetentionSeconds,
@@ -35,7 +55,39 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("root_channel_id")] string RootChannelId,
     [property: JsonPropertyName("channel_count")] int ChannelCount,
     [property: JsonPropertyName("server_loopback_enabled")] bool? ServerLoopbackEnabled = null,
-    [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null);
+    [property: JsonPropertyName("retention_policy")] RetentionPolicyInfo? RetentionPolicy = null,
+    [property: JsonPropertyName("auth_mode")] string? AuthMode = null,
+    [property: JsonPropertyName("allow_local_accounts")] bool? AllowLocalAccounts = null,
+    [property: JsonPropertyName("guest_direct_messages")] bool? GuestDirectMessages = null,
+    [property: JsonPropertyName("admin_api_available")] bool? AdminApiAvailable = null)
+{
+    [JsonIgnore]
+    public string? NormalizedAuthMode
+    {
+        get
+        {
+            string trimmed = (AuthMode ?? string.Empty).Trim().ToLowerInvariant();
+            return trimmed.Length == 0 ? null : trimmed;
+        }
+    }
+
+    [JsonIgnore]
+    public bool RequiresPassphraseForAccountRegistration =>
+        string.Equals(NormalizedAuthMode, "passphrase", StringComparison.Ordinal);
+
+    [JsonIgnore]
+    public bool RequiresInviteForAccountRegistration =>
+        string.Equals(NormalizedAuthMode, "invite_only", StringComparison.Ordinal);
+
+    [JsonIgnore]
+    public bool AreLocalAccountsExplicitlyDisabled => AllowLocalAccounts == false;
+
+    [JsonIgnore]
+    public bool AreGuestDirectMessagesExplicitlyDisabled => GuestDirectMessages == false;
+
+    [JsonIgnore]
+    public bool IsAdminApiExplicitlyUnavailable => AdminApiAvailable == false;
+}
 
 /// <summary>Channel lock classification matching Apple <c>MumboChannelLockState</c>.</summary>
 public enum ChannelLockState
@@ -78,11 +130,19 @@ public sealed record Channel(
     [property: JsonPropertyName("unread_count")] int? UnreadCount = null,
     [property: JsonPropertyName("last_read_message_id")] string? LastReadMessageId = null,
     [property: JsonPropertyName("my_permissions")] EffectivePermissions? MyPermissions = null,
-    [property: JsonPropertyName("has_password")] bool HasPassword = false)
+    [property: JsonPropertyName("has_password")] bool HasPassword = false,
+    [property: JsonPropertyName("voice_node_id")] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null)
 {
     /// <summary>Whether this channel requires a password to join.</summary>
     [JsonIgnore]
     public bool IsPasswordProtected => HasPassword;
+
+    /// <summary>Whether this channel explicitly pins a separate Live-Stream node from its voice node.</summary>
+    [JsonIgnore]
+    public bool HasSplitStreamNode =>
+        !string.IsNullOrWhiteSpace(StreamNodeId)
+        && !string.Equals(StreamNodeId.Trim(), (VoiceNodeId ?? string.Empty).Trim(), StringComparison.Ordinal);
 
     /// <summary>
     /// Evaluated lock classification matching Apple <c>MumboChannel.lockState</c>.
@@ -175,7 +235,34 @@ public sealed record CreateChannelRequest(
     [property: JsonPropertyName("e2ee_enabled")] bool E2eeEnabled = false,
     [property: JsonPropertyName("e2ee_mode")] string E2eeMode = "none",
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
-    [property: JsonPropertyName("allow_video")] bool AllowVideo = false);
+    [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
+    [property: JsonPropertyName("voice_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeId = null);
+
+/// <summary>
+/// Request payload for <c>PATCH /api/v1/channels/{id}</c> and <c>PATCH /api/v1/admin/channels/{id}</c>.
+/// Null properties are omitted; passing <c>""</c> for <see cref="VoiceNodeId"/> or <see cref="StreamNodeId"/>
+/// explicitly clears the binding back to default routing.
+/// </summary>
+public sealed record UpdateChannelRequest(
+    [property: JsonPropertyName("parent_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ParentId = null,
+    [property: JsonPropertyName("name"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null,
+    [property: JsonPropertyName("description"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Description = null,
+    [property: JsonPropertyName("position"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? Position = null,
+    [property: JsonPropertyName("max_users"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? MaxUsers = null,
+    [property: JsonPropertyName("temporary"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Temporary = null,
+    [property: JsonPropertyName("password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Password = null,
+    [property: JsonPropertyName("clear_password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? ClearPassword = null,
+    [property: JsonPropertyName("audio_profile"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AudioProfile = null,
+    [property: JsonPropertyName("e2ee_enabled"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? E2eeEnabled = null,
+    [property: JsonPropertyName("allow_screen_share"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? AllowScreenShare = null,
+    [property: JsonPropertyName("allow_video"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? AllowVideo = null,
+    [property: JsonPropertyName("voice_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeId = null)
+{
+    public override string ToString() =>
+        $"UpdateChannelRequest(Name={Name ?? "(unchanged)"}, VoiceNodeId={VoiceNodeId ?? "(unchanged)"}, StreamNodeId={StreamNodeId ?? "(unchanged)"}, Password={(Password is null ? "(unchanged)" : "[REDACTED]")})";
+}
 
 /// <summary>Request payload for POST /api/v1/channels/{id}/token.</summary>
 public sealed record JoinTokenRequest(
@@ -211,7 +298,18 @@ public sealed record JoinTokenResponse(
     [property: JsonPropertyName("allow_screen_share")] bool AllowScreenShare = false,
     [property: JsonPropertyName("allow_video")] bool AllowVideo = false,
     [property: JsonPropertyName("audio_profile")] string? AudioProfile = null,
-    [property: JsonPropertyName("audio_preset")] AudioProfilePreset? AudioPreset = null);
+    [property: JsonPropertyName("audio_preset")] AudioProfilePreset? AudioPreset = null,
+    [property: JsonPropertyName("voice_node_id")] string? VoiceNodeId = null,
+    [property: JsonPropertyName("voice_node_region")] string? VoiceNodeRegion = null,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null,
+    [property: JsonPropertyName("stream_split")] bool StreamSplit = false,
+    [property: JsonPropertyName("live_room_name")] string? LiveRoomName = null)
+{
+    /// <summary>Redacted summary that never exposes the minted JWT or URL query/userinfo.</summary>
+    public override string ToString() =>
+        $"JoinTokenResponse(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, Identity={Identity}, VoiceNodeId={VoiceNodeId ?? "(default)"}, StreamNodeId={StreamNodeId ?? "(default)"}, StreamSplit={StreamSplit}, LiveRoomName={LiveRoomName ?? "(none)"}, Token=[REDACTED])";
+}
 
 /// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
 public sealed record ApiErrorDetail(
@@ -241,14 +339,55 @@ public sealed record FlatChannelEntry(
     [property: JsonPropertyName("channel")] Channel Channel,
     [property: JsonPropertyName("depth")] int Depth);
 
-/// <summary>Saved Mumbo server bookmark persisted locally on Windows.</summary>
+/// <summary>Canonical bookmark authentication modes persisted in non-secret bookmark JSON.</summary>
+public static class BookmarkAuthModes
+{
+    public const string Guest = "guest";
+    public const string Account = "account";
+
+    public static string Normalize(string? raw) =>
+        string.Equals(raw?.Trim(), Account, StringComparison.OrdinalIgnoreCase)
+            ? Account
+            : Guest;
+}
+
+/// <summary>Saved Mumbo server bookmark persisted locally on Windows (strictly non-secret).</summary>
 public sealed record ServerBookmark(
     string Id,
     string Name,
     string BaseUrl,
     string Identity,
-    string DisplayName)
+    string DisplayName,
+    string AuthMode = BookmarkAuthModes.Guest,
+    string? SavedUsername = null,
+    bool RememberPassword = false)
 {
+    [JsonIgnore]
+    public bool IsAccountMode =>
+        string.Equals(BookmarkAuthModes.Normalize(AuthMode), BookmarkAuthModes.Account, StringComparison.Ordinal);
+
+    [JsonIgnore]
+    public string PreferredDisplayLabel =>
+        ResolvedIdentitySummary.ResolvePreferredDisplayLabel(
+            DisplayName,
+            SavedUsername,
+            Identity,
+            isGuest: !IsAccountMode);
+
+    public ServerBookmark NormalizedForPersistence()
+    {
+        bool isAccount = IsAccountMode;
+        string? normalizedUser = isAccount && !string.IsNullOrWhiteSpace(SavedUsername)
+            ? AccountAuthValidation.NormalizeUsername(SavedUsername)
+            : null;
+        return this with
+        {
+            AuthMode = isAccount ? BookmarkAuthModes.Account : BookmarkAuthModes.Guest,
+            SavedUsername = string.IsNullOrEmpty(normalizedUser) ? null : normalizedUser,
+            RememberPassword = isAccount && RememberPassword,
+        };
+    }
+
     public static ServerBookmark CreateDefault() =>
         new(
             Id: "local-dev",
@@ -256,6 +395,197 @@ public sealed record ServerBookmark(
             BaseUrl: "http://127.0.0.1:8080",
             Identity: Environment.UserName,
             DisplayName: Environment.UserName);
+}
+
+/// <summary>Strictly non-secret bookmark export entry; <see cref="RememberPassword"/> is always <see langword="false"/>.</summary>
+public sealed record BookmarkExportItem(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("baseUrl")] string BaseUrl,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("displayName")] string DisplayName,
+    [property: JsonPropertyName("authMode")] string AuthMode,
+    [property: JsonPropertyName("savedUsername"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? SavedUsername,
+    [property: JsonPropertyName("rememberPassword")] bool RememberPassword);
+
+/// <summary>Versioned, strictly secret-free bookmark export envelope.</summary>
+public sealed record BookmarkExportEnvelope(
+    [property: JsonPropertyName("version")] int Version,
+    [property: JsonPropertyName("bookmarks")] IReadOnlyList<BookmarkExportItem> Bookmarks);
+
+/// <summary>
+/// Helpers guaranteeing exported bookmark payloads never carry passwords, tokens,
+/// passphrases, or invite codes, and always emit <c>rememberPassword: false</c>.
+/// </summary>
+public static class BookmarkExportHelper
+{
+    private static readonly JsonSerializerOptions ExportJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
+
+    private static readonly HashSet<string> ForbiddenSecretKeys = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "password",
+        "accountPassword",
+        "account_password",
+        "accessToken",
+        "access_token",
+        "refreshToken",
+        "refresh_token",
+        "passphrase",
+        "serverPassphrase",
+        "server_passphrase",
+        "token",
+        "secret",
+        "inviteCode",
+        "invite_code",
+    };
+
+    public static ServerBookmark StripSecretsForExport(ServerBookmark bookmark)
+    {
+        ArgumentNullException.ThrowIfNull(bookmark);
+        ServerBookmark normalized = bookmark.NormalizedForPersistence();
+        return normalized with { RememberPassword = false };
+    }
+
+    public static BookmarkExportEnvelope CreateExportEnvelope(IEnumerable<ServerBookmark> bookmarks)
+    {
+        ArgumentNullException.ThrowIfNull(bookmarks);
+        List<BookmarkExportItem> items = [];
+        foreach (ServerBookmark bookmark in bookmarks)
+        {
+            ServerBookmark clean = StripSecretsForExport(bookmark);
+            items.Add(new BookmarkExportItem(
+                Id: clean.Id,
+                Name: clean.Name,
+                BaseUrl: clean.BaseUrl,
+                Identity: clean.Identity,
+                DisplayName: clean.DisplayName,
+                AuthMode: clean.AuthMode,
+                SavedUsername: clean.SavedUsername,
+                RememberPassword: false));
+        }
+
+        return new BookmarkExportEnvelope(Version: 1, Bookmarks: items);
+    }
+
+    public static string SerializeForExport(IEnumerable<ServerBookmark> bookmarks) =>
+        JsonSerializer.Serialize(CreateExportEnvelope(bookmarks), ExportJsonOptions);
+
+    /// <summary>
+    /// Parses arbitrary bookmark JSON (either an envelope <c>{ "bookmarks": [...] }</c> or a JSON array),
+    /// drops all unknown and secret-bearing keys, and re-emits a clean envelope with <c>rememberPassword: false</c>.
+    /// </summary>
+    public static string StripSecretsFromRawJson(string rawJson)
+    {
+        using JsonDocument doc = JsonDocument.Parse(rawJson);
+        JsonElement arrayElement;
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            arrayElement = doc.RootElement;
+        }
+        else if (doc.RootElement.ValueKind == JsonValueKind.Object
+                 && TryGetPropertyIgnoreCase(doc.RootElement, "bookmarks", out JsonElement nested)
+                 && nested.ValueKind == JsonValueKind.Array)
+        {
+            arrayElement = nested;
+        }
+        else
+        {
+            throw new JsonException("Expected a bookmark array or an object with a 'bookmarks' array.");
+        }
+
+        List<ServerBookmark> cleaned = [];
+        foreach (JsonElement item in arrayElement.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            string id = ReadStringIgnoreCase(item, "id") ?? string.Empty;
+            string name = ReadStringIgnoreCase(item, "name") ?? string.Empty;
+            string baseUrl = ReadStringIgnoreCase(item, "baseUrl") ?? ReadStringIgnoreCase(item, "base_url") ?? string.Empty;
+            string identity = ReadStringIgnoreCase(item, "identity") ?? string.Empty;
+            string displayName = ReadStringIgnoreCase(item, "displayName") ?? ReadStringIgnoreCase(item, "display_name") ?? string.Empty;
+            string authMode = BookmarkAuthModes.Normalize(
+                ReadStringIgnoreCase(item, "authMode") ?? ReadStringIgnoreCase(item, "auth_mode"));
+            string? savedUsername = ReadStringIgnoreCase(item, "savedUsername") ?? ReadStringIgnoreCase(item, "saved_username");
+
+            cleaned.Add(new ServerBookmark(
+                Id: id,
+                Name: name,
+                BaseUrl: baseUrl,
+                Identity: identity,
+                DisplayName: displayName,
+                AuthMode: authMode,
+                SavedUsername: savedUsername,
+                RememberPassword: false).NormalizedForPersistence() with { RememberPassword = false });
+        }
+
+        return SerializeForExport(cleaned);
+    }
+
+    public static bool ContainsForbiddenSecretKey(string rawJson, out string? keyName)
+    {
+        keyName = null;
+        using JsonDocument doc = JsonDocument.Parse(rawJson);
+        return FindForbiddenKey(doc.RootElement, out keyName);
+    }
+
+    private static bool FindForbiddenKey(JsonElement element, out string? keyName)
+    {
+        keyName = null;
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            foreach (JsonProperty prop in element.EnumerateObject())
+            {
+                if (ForbiddenSecretKeys.Contains(prop.Name))
+                {
+                    keyName = prop.Name;
+                    return true;
+                }
+
+                if (FindForbiddenKey(prop.Value, out keyName))
+                {
+                    return true;
+                }
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement item in element.EnumerateArray())
+            {
+                if (FindForbiddenKey(item, out keyName))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TryGetPropertyIgnoreCase(JsonElement obj, string name, out JsonElement value)
+    {
+        foreach (JsonProperty prop in obj.EnumerateObject())
+        {
+            if (string.Equals(prop.Name, name, StringComparison.OrdinalIgnoreCase))
+            {
+                value = prop.Value;
+                return true;
+            }
+        }
+
+        value = default;
+        return false;
+    }
+
+    private static string? ReadStringIgnoreCase(JsonElement obj, string name) =>
+        TryGetPropertyIgnoreCase(obj, name, out JsonElement prop) && prop.ValueKind == JsonValueKind.String
+            ? prop.GetString()
+            : null;
 }
 
 /// <summary>Voice participant state surfaced by <see cref="Services.IVoiceTransport"/>.</summary>
@@ -1932,6 +2262,46 @@ public static class WorkspaceFormatting
     public static string FormatLatencyLabel(long? latencyMs) =>
         latencyMs is >= 0 ? $"{latencyMs.Value} ms" : "—";
 
+    /// <summary>Welcome card label: measured ping, "Offline", or an ellipsis while the first probe runs.</summary>
+    public static string FormatPingLabel(long? latencyMs, bool pingFailed) =>
+        pingFailed ? "Offline" : latencyMs is null ? "…" : FormatLatencyLabel(latencyMs);
+
+    /// <summary>
+    /// Formats a pre-connect server online user count pill for the Welcome Hub.
+    /// Returns <see langword="null"/> when <paramref name="activeUsers"/> is omitted so clients never fabricate <c>"0"</c>,
+    /// <c>"0"</c> when <paramref name="activeUsers"/> is <c>0</c> and unlimited, and <c>"{safe}/{max}"</c> when capped.
+    /// </summary>
+    public static string? FormatServerUserCountLabel(int? activeUsers, int? maxUsers)
+    {
+        if (activeUsers is null)
+        {
+            return null;
+        }
+
+        int safeCount = Math.Max(0, activeUsers.Value);
+        return maxUsers is > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{safeCount}/{maxUsers.Value}")
+            : safeCount.ToString(CultureInfo.InvariantCulture);
+    }
+
+    /// <summary>Formats an accessible label for the Welcome Hub online user count pill.</summary>
+    public static string? FormatServerUserCountAccessibilityLabel(int? activeUsers, int? maxUsers)
+    {
+        if (activeUsers is null)
+        {
+            return null;
+        }
+
+        int safeCount = Math.Max(0, activeUsers.Value);
+        return maxUsers is > 0
+            ? string.Create(CultureInfo.InvariantCulture, $"{safeCount} of {maxUsers.Value} online")
+            : string.Create(CultureInfo.InvariantCulture, $"{safeCount} online");
+    }
+
+    /// <summary>Returns <see langword="true"/> only when capacity is finite and reached or exceeded.</summary>
+    public static bool IsServerFull(int? activeUsers, int? maxUsers) =>
+        maxUsers is > 0 && activeUsers is >= 0 && activeUsers.Value >= maxUsers.Value;
+
     public static string FormatUserCountPill(int count, int maxUsers)
     {
         int safeCount = Math.Max(0, count);
@@ -2095,6 +2465,25 @@ public sealed class ChannelSwitchPhaseJsonConverter : JsonConverter<ChannelSwitc
 /// <summary>Apple-benchmark labels, progress fractions, and helpers for <see cref="ChannelSwitchPhase"/>.</summary>
 public static class ChannelSwitchPhaseExtensions
 {
+    /// <summary>Progress shown once the join token has been issued.</summary>
+    public const float TokenReceivedProgress = 0.28f;
+
+    /// <summary>Progress shown once local audio is prepared for the target room.</summary>
+    public const float AudioPreparedProgress = 0.40f;
+
+    /// <summary>Progress shown when the media connection starts.</summary>
+    public const float ConnectingStartedProgress = 0.50f;
+
+    /// <summary>Progress shown while the target room is being finalized.</summary>
+    public const float FinalizingProgress = 0.96f;
+
+    /// <summary>Delay between two coarse <see cref="ConnectingMilestones"/>.</summary>
+    public static readonly TimeSpan ConnectingMilestoneInterval = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>Coarse milestones shown while media connects; smooth visual progression is driven by GPU-composited animation.</summary>
+    public static IReadOnlyList<float> ConnectingMilestones { get; } =
+        [0.64f, 0.80f, 0.90f];
+
     public static bool IsInFlight(this ChannelSwitchPhase phase) =>
         phase is ChannelSwitchPhase.RequestingToken
             or ChannelSwitchPhase.ConnectingMedia
@@ -2684,11 +3073,20 @@ public enum ToastSeverity
     Error = 3,
 }
 
+/// <summary>Optional action attached to a transient <see cref="ToastMessage"/>.</summary>
+public enum ToastAction
+{
+    None = 0,
+    OpenAccountAuth = 1,
+}
+
 /// <summary>Transient user-facing status message.</summary>
 public sealed record ToastMessage(
     string Title,
     string Message,
-    ToastSeverity Severity);
+    ToastSeverity Severity,
+    ToastAction Action = ToastAction.None,
+    string? ActionLabel = null);
 
 /// <summary>Direction of an audio device matching <c>mumbo-voice</c> <c>AudioDeviceKind</c>.</summary>
 public enum AudioDeviceKind
@@ -2942,14 +3340,336 @@ public sealed record AudioDeviceList(
     public static AudioDeviceList Empty { get; } = new([], []);
 }
 
-/// <summary>Persisted user preferences for audio input/output devices and audio quality settings.</summary>
+/// <summary>Desktop audio session role controlling OS ducking and Bluetooth profile behavior.</summary>
+public enum AudioRole
+{
+    /// <summary>Non-ducking media/console role (<c>WASAPI eConsole</c> / <c>WinRtAudioDeviceRole.Default</c>).</summary>
+    NonDuckingMedia = 0,
+
+    /// <summary>OS communications/call role (opt-in on desktop; standard on iOS/Android).</summary>
+    SystemCallMode = 1,
+}
+
+/// <summary>Platform-neutral default audio endpoint role lookup order mirroring WinRT <c>AudioDeviceRole</c>.</summary>
+public enum AudioDeviceRoleLookup
+{
+    /// <summary>Default console/multimedia role (<c>eConsole</c>).</summary>
+    Default = 0,
+
+    /// <summary>Communications/call role (<c>eCommunications</c>).</summary>
+    Communications = 1,
+}
+
+/// <summary>Truthful active acoustic echo cancellation (AEC) mode matching <c>mumbo-voice</c>.</summary>
+public enum ActiveAecMode
+{
+    /// <summary>Echo cancellation is inactive (disconnected, <c>music_hifi</c>, <c>hi_res_audio</c>, or user opt-out).</summary>
+    None = 0,
+
+    /// <summary>WebRTC software AEC3 echo cancellation is active.</summary>
+    SoftwareAec3 = 1,
+
+    /// <summary>Platform/hardware built-in echo cancellation is active.</summary>
+    Hardware = 2,
+}
+
+/// <summary>
+/// Strictly redacted diagnostic snapshot for desktop <see cref="AudioRole"/> and AEC3 state
+/// matching <c>mumbo_voice_audio_role_status_json</c>.
+/// </summary>
+public sealed record AudioRoleStatus(
+    [property: JsonPropertyName("audio_role")] AudioRole AudioRole = AudioRole.NonDuckingMedia,
+    [property: JsonPropertyName("applied_mechanism")] string AppliedMechanism = "uninitialized",
+    [property: JsonPropertyName("linux_pre_adm_env_applied")] bool LinuxPreAdmEnvApplied = false,
+    [property: JsonPropertyName("windows_endpoint_pinned")] bool WindowsEndpointPinned = false,
+    [property: JsonPropertyName("active_aec_mode")] ActiveAecMode ActiveAecMode = ActiveAecMode.None,
+    [property: JsonPropertyName("effective_echo_cancellation")] bool EffectiveEchoCancellation = true)
+{
+    public static AudioRoleStatus CreateDefault(AudioRole role = AudioRole.NonDuckingMedia) =>
+        new(
+            AudioRole: role,
+            AppliedMechanism: role == AudioRole.SystemCallMode ? "system_call_mode" : "uninitialized",
+            LinuxPreAdmEnvApplied: false,
+            WindowsEndpointPinned: false,
+            ActiveAecMode: ActiveAecMode.None,
+            EffectiveEchoCancellation: true);
+
+    /// <summary>
+    /// Parses a strictly redacted <c>mumbo_voice_audio_role_status_json</c> payload without
+    /// throwing on malformed, partial, or unknown enum values.
+    /// </summary>
+    public static bool TryParseJson(string? json, out AudioRoleStatus? status)
+    {
+        status = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+
+        using (document)
+        {
+            JsonElement root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            string? roleRaw = root.TryGetProperty("audio_role", out JsonElement roleEl) && roleEl.ValueKind == JsonValueKind.String
+                ? roleEl.GetString()
+                : null;
+            string? mechanismRaw = root.TryGetProperty("applied_mechanism", out JsonElement mechEl) && mechEl.ValueKind == JsonValueKind.String
+                ? mechEl.GetString()
+                : null;
+            bool linuxPreAdmEnvApplied = root.TryGetProperty("linux_pre_adm_env_applied", out JsonElement linuxEl)
+                && linuxEl.ValueKind == JsonValueKind.True;
+            bool windowsEndpointPinned = root.TryGetProperty("windows_endpoint_pinned", out JsonElement winEl)
+                && winEl.ValueKind == JsonValueKind.True;
+            string? aecRaw = root.TryGetProperty("active_aec_mode", out JsonElement aecEl) && aecEl.ValueKind == JsonValueKind.String
+                ? aecEl.GetString()
+                : null;
+            bool effectiveEchoCancellation = !root.TryGetProperty("effective_echo_cancellation", out JsonElement effEl)
+                || effEl.ValueKind == JsonValueKind.True;
+
+            AudioRole role = AudioRoleDefaults.ParseAudioRole(roleRaw);
+            string mechanism = string.IsNullOrWhiteSpace(mechanismRaw)
+                ? (role == AudioRole.SystemCallMode ? "system_call_mode" : "uninitialized")
+                : mechanismRaw.Trim();
+            ActiveAecMode aecMode = AudioRoleDefaults.ParseActiveAecMode(aecRaw);
+
+            status = new AudioRoleStatus(
+                AudioRole: role,
+                AppliedMechanism: mechanism,
+                LinuxPreAdmEnvApplied: linuxPreAdmEnvApplied,
+                WindowsEndpointPinned: windowsEndpointPinned,
+                ActiveAecMode: aecMode,
+                EffectiveEchoCancellation: effectiveEchoCancellation);
+            return true;
+        }
+    }
+}
+
+/// <summary>
+/// Wire serialization, default-role lookup order, WASAPI endpoint checks, and Apple-benchmark
+/// display copy for desktop <see cref="AudioRole"/> and <see cref="ActiveAecMode"/>.
+/// </summary>
+public static class AudioRoleDefaults
+{
+    public const string NonDuckingMediaWireName = "non_ducking_media";
+    public const string SystemCallModeWireName = "system_call_mode";
+    public const string AecNoneWireName = "none";
+    public const string AecSoftwareAec3WireName = "software_aec3";
+    public const string AecHardwareWireName = "hardware";
+
+    private static readonly AudioDeviceRoleLookup[] NonDuckingLookupOrder =
+    [
+        AudioDeviceRoleLookup.Default,
+        AudioDeviceRoleLookup.Communications,
+    ];
+
+    private static readonly AudioDeviceRoleLookup[] SystemCallLookupOrder =
+    [
+        AudioDeviceRoleLookup.Communications,
+        AudioDeviceRoleLookup.Default,
+    ];
+
+    public static string ToWireName(AudioRole role) => role switch
+    {
+        AudioRole.SystemCallMode => SystemCallModeWireName,
+        _ => NonDuckingMediaWireName,
+    };
+
+    public static AudioRole ParseAudioRole(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            SystemCallModeWireName => AudioRole.SystemCallMode,
+            _ => AudioRole.NonDuckingMedia,
+        };
+
+    public static string ToWireName(ActiveAecMode mode) => mode switch
+    {
+        ActiveAecMode.SoftwareAec3 => AecSoftwareAec3WireName,
+        ActiveAecMode.Hardware => AecHardwareWireName,
+        _ => AecNoneWireName,
+    };
+
+    public static ActiveAecMode ParseActiveAecMode(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            AecSoftwareAec3WireName => ActiveAecMode.SoftwareAec3,
+            AecHardwareWireName => ActiveAecMode.Hardware,
+            _ => ActiveAecMode.None,
+        };
+
+    /// <summary>
+    /// Returns the deterministic OS default endpoint lookup order for <paramref name="role"/>:
+    /// <see cref="AudioRole.NonDuckingMedia"/> queries <c>Default</c> (<c>eConsole</c>) first,
+    /// while <see cref="AudioRole.SystemCallMode"/> queries <c>Communications</c> first.
+    /// </summary>
+    public static IReadOnlyList<AudioDeviceRoleLookup> GetDefaultDeviceLookupOrder(AudioRole role) =>
+        role == AudioRole.SystemCallMode ? SystemCallLookupOrder : NonDuckingLookupOrder;
+
+    /// <summary>
+    /// Resolves the first non-empty default endpoint ID following
+    /// <see cref="GetDefaultDeviceLookupOrder"/>, swallowing headless/service-disabled exceptions.
+    /// </summary>
+    public static string? ResolveDefaultDeviceId(
+        AudioRole role,
+        Func<AudioDeviceRoleLookup, string?> getter,
+        Func<string, string>? normalizer = null)
+    {
+        ArgumentNullException.ThrowIfNull(getter);
+
+        try
+        {
+            foreach (AudioDeviceRoleLookup lookup in GetDefaultDeviceLookupOrder(role))
+            {
+                string? raw = getter(lookup);
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    continue;
+                }
+
+                string normalized = normalizer is not null ? normalizer(raw) : raw.Trim();
+                if (!string.IsNullOrWhiteSpace(normalized))
+                {
+                    return normalized;
+                }
+            }
+        }
+        catch
+        {
+            // Headless hosts or disabled Windows Audio service may have no default endpoint.
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when <paramref name="deviceId"/> is a normalized WASAPI
+    /// MMDevice endpoint ID (<c>{0.0.x.00000000}.{guid}</c>), matching Rust
+    /// <c>extract_wasapi_endpoint_id</c>.
+    /// </summary>
+    public static bool IsWasapiEndpointId(string? deviceId)
+    {
+        if (string.IsNullOrWhiteSpace(deviceId))
+        {
+            return false;
+        }
+
+        string trimmed = deviceId.Trim();
+        return trimmed.Length >= 5
+            && trimmed.StartsWith("{0.0.", StringComparison.OrdinalIgnoreCase)
+            && !trimmed.Contains('#', StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Mirrors Rust <c>resolve_active_aec_mode</c>: unconditionally returns
+    /// <see cref="ActiveAecMode.None"/> when <paramref name="effectiveEchoCancellation"/> is false.
+    /// </summary>
+    public static ActiveAecMode ResolveActiveAecMode(
+        bool effectiveEchoCancellation,
+        bool hardwareAecAvailable)
+    {
+        if (!effectiveEchoCancellation)
+        {
+            return ActiveAecMode.None;
+        }
+
+        return hardwareAecAvailable ? ActiveAecMode.Hardware : ActiveAecMode.SoftwareAec3;
+    }
+
+    public static string FormatAudioRoleLabel(AudioRole role) => role switch
+    {
+        AudioRole.SystemCallMode => "OS System Call Mode",
+        _ => "Non-Ducking Media (Default)",
+    };
+
+    public static string FormatAudioRoleDescription(AudioRole role, bool hiResAudioEnabled)
+    {
+        if (hiResAudioEnabled)
+        {
+            return "Automatically bypassed in Hi-Res Audio mode to preserve full dynamic range.";
+        }
+
+        return role == AudioRole.SystemCallMode
+            ? "Uses OS System Call Mode (Windows Communications role). May duck other apps' audio (games, music, browsers) while in voice chat."
+            : "Uses in-app WebRTC software AEC3 / noise suppression on the Windows eConsole role so other apps keep full volume. Turn off to use OS System Call Mode (ducks other apps).";
+    }
+
+    public static string FormatActiveAecReadout(
+        AudioRoleStatus status,
+        bool hiResAudioEnabled,
+        bool isConnected)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+
+        if (hiResAudioEnabled)
+        {
+            return "None — bypassed in Hi-Res Audio";
+        }
+
+        if (!status.EffectiveEchoCancellation)
+        {
+            return isConnected
+                ? "None — processing bypassed"
+                : (status.AudioRole == AudioRole.SystemCallMode
+                    ? "Configured: OS System Call Mode (may duck other apps when connected)"
+                    : "Configured: WebRTC software AEC3 (non-ducking when connected)");
+        }
+
+        if (!isConnected && status.ActiveAecMode == ActiveAecMode.None)
+        {
+            return status.AudioRole == AudioRole.SystemCallMode
+                ? "Configured: OS System Call Mode (may duck other apps when connected)"
+                : "Configured: WebRTC software AEC3 (non-ducking when connected)";
+        }
+
+        return status.ActiveAecMode switch
+        {
+            ActiveAecMode.SoftwareAec3 => status.AudioRole == AudioRole.SystemCallMode
+                ? "Software AEC3 (OS System Call Mode — may duck other apps)"
+                : "Software AEC3 (non-ducking)",
+            ActiveAecMode.Hardware => "Hardware",
+            _ => "Waiting for active capture",
+        };
+    }
+
+    public static string FormatEndpointPinBadge(AudioRoleStatus status)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+
+        if (status.WindowsEndpointPinned)
+        {
+            return status.AudioRole == AudioRole.NonDuckingMedia
+                ? "eConsole endpoint pinned"
+                : "Endpoint pinned";
+        }
+
+        return status.AudioRole == AudioRole.SystemCallMode
+            ? "OS Communications role"
+            : "System default (unpinned)";
+    }
+}
+
+/// <summary>Persisted user preferences for audio input/output devices, audio quality, and audio role settings.</summary>
 public sealed record AudioDevicePreferences(
     [property: JsonPropertyName("input_device_id")] string? InputDeviceId = null,
     [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null,
     [property: JsonPropertyName("audio_profile")] string? AudioProfile = null,
     [property: JsonPropertyName("audio_bitrate_bps")] uint? AudioBitrateBps = null,
     [property: JsonPropertyName("hi_res_audio")] bool? HiResAudioEnabled = null,
-    [property: JsonPropertyName("auto_gain_control")] bool? AutoGainControlEnabled = null);
+    [property: JsonPropertyName("auto_gain_control")] bool? AutoGainControlEnabled = null,
+    [property: JsonPropertyName("audio_role")] string? AudioRole = null);
 
 /// <summary>Mutually exclusive audio loopback monitoring mode aligned with Apple benchmark.</summary>
 public enum LoopbackMode
@@ -3151,7 +3871,17 @@ public sealed record ChannelLiveResponse(
     [property: JsonPropertyName("whip_available")] bool WhipAvailable,
     [property: JsonPropertyName("max_concurrent_streams")] int MaxConcurrentStreams,
     [property: JsonPropertyName("active_count")] int ActiveCount,
-    [property: JsonPropertyName("streams")] IReadOnlyList<LiveStream> Streams);
+    [property: JsonPropertyName("streams")] IReadOnlyList<LiveStream> Streams,
+    [property: JsonPropertyName("voice_node_id")] string? VoiceNodeId = null,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null,
+    [property: JsonPropertyName("stream_split")] bool StreamSplit = false)
+{
+    /// <summary>Compact read-only badge label matching Apple <c>ChannelLiveStateResponse.splitBadgeLabel</c>.</summary>
+    [JsonIgnore]
+    public string? SplitBadgeLabel =>
+        StreamRoomStatusSnapshot.FormatSplitBadgeLabel(StreamSplit, StreamNodeRegion, StreamNodeId);
+}
 
 /// <summary>Request payload for <c>POST /api/v1/channels/{id}/live/whip</c>.</summary>
 public sealed record CreateWhipIngressRequest(
@@ -3419,7 +4149,10 @@ public sealed record LiveTracksSnapshot(
     [property: JsonPropertyName("default_screen_audio_volume")] float DefaultScreenAudioVolume,
     [property: JsonPropertyName("local_screen_share")] LocalScreenShareSnapshot LocalScreenShare,
     [property: JsonPropertyName("video_tracks")] IReadOnlyList<LiveVideoTrackSnapshot> VideoTracks,
-    [property: JsonPropertyName("screen_audio_tracks")] IReadOnlyList<LiveScreenAudioTrackSnapshot> ScreenAudioTracks)
+    [property: JsonPropertyName("screen_audio_tracks")] IReadOnlyList<LiveScreenAudioTrackSnapshot> ScreenAudioTracks,
+    [property: JsonPropertyName("stream_split")] bool StreamSplit = false,
+    [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_room_state")] string? StreamRoomState = null)
 {
     private static readonly JsonSerializerOptions SnapshotJsonOptions = new()
     {
@@ -3469,7 +4202,376 @@ public sealed record LiveTracksSnapshot(
     }
 }
 
-/// <summary>Pixel format conversion utilities strictly used at the WinUI presentation boundary.</summary>
+// ---------------------------------------------------------------------------
+// Distributed Media Nodes & Split Live-Stream Routing Models (#773)
+// ---------------------------------------------------------------------------
+
+/// <summary>Health status reported by <c>MediaNode.health_status</c> in <c>protocol/openapi.yaml</c>.</summary>
+public enum MediaNodeHealthStatus
+{
+    Unknown = 0,
+    Healthy = 1,
+    Degraded = 2,
+    Unhealthy = 3,
+}
+
+/// <summary>
+/// Redacted media node entry matching <c>MediaNode</c> in <c>protocol/openapi.yaml</c>.
+/// Never contains <c>api_secret</c> or raw <c>api_key</c>.
+/// </summary>
+public sealed record MediaNode(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("name")] string Name,
+    [property: JsonPropertyName("ws_url")] string WsUrl,
+    [property: JsonPropertyName("has_api_key")] bool HasApiKey,
+    [property: JsonPropertyName("has_api_secret")] bool HasApiSecret,
+    [property: JsonPropertyName("capabilities")] IReadOnlyList<string> Capabilities,
+    [property: JsonPropertyName("enabled")] bool Enabled,
+    [property: JsonPropertyName("is_default")] bool IsDefault,
+    [property: JsonPropertyName("priority")] int Priority,
+    [property: JsonPropertyName("max_rooms")] int MaxRooms,
+    [property: JsonPropertyName("health_status")] string HealthStatus,
+    [property: JsonPropertyName("health_latency_ms")] int HealthLatencyMs,
+    [property: JsonPropertyName("created_at")] string CreatedAt,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt,
+    [property: JsonPropertyName("region")] string? Region = null,
+    [property: JsonPropertyName("api_url")] string? ApiUrl = null,
+    [property: JsonPropertyName("public_whip_url")] string? PublicWhipUrl = null,
+    [property: JsonPropertyName("api_key_hint")] string? ApiKeyHint = null,
+    [property: JsonPropertyName("last_probe_at")] string? LastProbeAt = null,
+    [property: JsonPropertyName("voice_channel_count")] int VoiceChannelCount = 0,
+    [property: JsonPropertyName("stream_channel_count")] int StreamChannelCount = 0)
+{
+    [JsonIgnore]
+    public bool SupportsVoice => Capabilities.Any(c => string.Equals(c, "voice", StringComparison.OrdinalIgnoreCase));
+
+    [JsonIgnore]
+    public bool SupportsStream => Capabilities.Any(c => string.Equals(c, "stream", StringComparison.OrdinalIgnoreCase));
+
+    [JsonIgnore]
+    public MediaNodeHealthStatus HealthStatusKind => ParseHealthStatus(HealthStatus);
+
+    [JsonIgnore]
+    public string DisplayLabel =>
+        !string.IsNullOrWhiteSpace(Region)
+            ? $"{Name} · {Region.Trim()}"
+            : Name;
+
+    public static MediaNodeHealthStatus ParseHealthStatus(string? raw) =>
+        raw?.Trim().ToLowerInvariant() switch
+        {
+            "healthy" => MediaNodeHealthStatus.Healthy,
+            "degraded" => MediaNodeHealthStatus.Degraded,
+            "unhealthy" => MediaNodeHealthStatus.Unhealthy,
+            _ => MediaNodeHealthStatus.Unknown,
+        };
+
+    public override string ToString() =>
+        $"MediaNode(Id={Id}, Name={Name}, Region={Region ?? "(none)"}, WsUrl={StreamRoomStatusSnapshot.RedactUrlForLog(WsUrl)}, Enabled={Enabled}, IsDefault={IsDefault}, Health={HealthStatus}, ApiKeyHint={ApiKeyHint ?? "(none)"})";
+}
+
+/// <summary>Response payload from <c>GET /api/v1/admin/nodes</c>.</summary>
+public sealed record MediaNodeListResponse(
+    [property: JsonPropertyName("items")] IReadOnlyList<MediaNode> Items);
+
+/// <summary>Token role accepted by <c>POST /api/v1/channels/{id}/live/token</c>.</summary>
+public enum LiveStreamTokenRole
+{
+    Viewer = 0,
+    Broadcaster = 1,
+}
+
+public static class LiveStreamTokenRoleExtensions
+{
+    public static string ToWireName(this LiveStreamTokenRole role) =>
+        role == LiveStreamTokenRole.Broadcaster ? "broadcaster" : "viewer";
+
+    public static LiveStreamTokenRole ParseWireName(string? raw) =>
+        string.Equals(raw?.Trim(), "broadcaster", StringComparison.OrdinalIgnoreCase)
+            ? LiveStreamTokenRole.Broadcaster
+            : LiveStreamTokenRole.Viewer;
+}
+
+/// <summary>Request payload for <c>POST /api/v1/channels/{id}/live/token</c>.</summary>
+public sealed record LiveTokenRequest(
+    [property: JsonPropertyName("role")] string Role = "viewer");
+
+/// <summary>
+/// Response payload from <c>POST /api/v1/channels/{id}/live/token</c>.
+/// <see cref="ToString"/> strictly redacts the minted JWT and URL query/userinfo.
+/// </summary>
+public sealed record LiveTokenResponse(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("token")] string Token,
+    [property: JsonPropertyName("channel_id")] string ChannelId,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("stream_node_id")] string StreamNodeId,
+    [property: JsonPropertyName("role")] string Role,
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("display_name")] string DisplayName,
+    [property: JsonPropertyName("expires_at")] string ExpiresAt,
+    [property: JsonPropertyName("token_ttl_seconds")] int TokenTtlSeconds,
+    [property: JsonPropertyName("server_time")] string ServerTime,
+    [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null)
+{
+    [JsonIgnore]
+    public LiveStreamTokenRole RoleKind => LiveStreamTokenRoleExtensions.ParseWireName(Role);
+
+    public override string ToString() =>
+        $"LiveTokenResponse(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, StreamNodeId={StreamNodeId}, StreamNodeRegion={StreamNodeRegion ?? "(none)"}, Role={Role}, Identity={Identity}, Token=[REDACTED])";
+}
+
+/// <summary>Connection phase for the secondary Live-Stream room on a split media node.</summary>
+public enum StreamRoomConnectionPhase
+{
+    Disconnected = 0,
+    Connecting = 1,
+    Connected = 2,
+    Reconnecting = 3,
+    Failed = 4,
+}
+
+public static class StreamRoomConnectionPhaseExtensions
+{
+    public static string ToWireName(this StreamRoomConnectionPhase phase) => phase switch
+    {
+        StreamRoomConnectionPhase.Connecting => "connecting",
+        StreamRoomConnectionPhase.Connected => "connected",
+        StreamRoomConnectionPhase.Reconnecting => "reconnecting",
+        StreamRoomConnectionPhase.Failed => "failed",
+        _ => "disconnected",
+    };
+}
+
+/// <summary>
+/// Secondary Live-Stream room join payload matching Rust <c>StreamRoomJoinParams</c>
+/// (<c>mumbo_voice_connect_stream_room</c>). <see cref="ToString"/> strictly redacts <see cref="Token"/>.
+/// </summary>
+public sealed record StreamRoomJoinParams(
+    [property: JsonPropertyName("url")] string Url,
+    [property: JsonPropertyName("token")] string Token,
+    [property: JsonPropertyName("room_name")] string RoomName,
+    [property: JsonPropertyName("channel_id")] string ChannelId = "",
+    [property: JsonPropertyName("stream_node_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeId = null,
+    [property: JsonPropertyName("stream_node_region"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? StreamNodeRegion = null,
+    [property: JsonPropertyName("identity")] string Identity = "",
+    [property: JsonPropertyName("display_name")] string DisplayName = "",
+    [property: JsonPropertyName("role"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Role = null)
+{
+    public static StreamRoomJoinParams FromLiveTokenResponse(LiveTokenResponse token)
+    {
+        ArgumentNullException.ThrowIfNull(token);
+        return new StreamRoomJoinParams(
+            Url: token.Url,
+            Token: token.Token,
+            RoomName: token.RoomName,
+            ChannelId: token.ChannelId,
+            StreamNodeId: token.StreamNodeId,
+            StreamNodeRegion: token.StreamNodeRegion,
+            Identity: token.Identity,
+            DisplayName: token.DisplayName,
+            Role: token.Role);
+    }
+
+    public override string ToString() =>
+        $"StreamRoomJoinParams(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, StreamNodeId={StreamNodeId ?? "(none)"}, StreamNodeRegion={StreamNodeRegion ?? "(none)"}, Identity={Identity}, Role={Role ?? "(none)"}, Token=[REDACTED])";
+}
+
+/// <summary>
+/// Strictly redacted snapshot matching Rust <c>StreamRoomStatusSnapshot</c>
+/// returned by <c>mumbo_voice_stream_room_status_json</c>.
+/// </summary>
+public sealed record StreamRoomStatusSnapshot(
+    StreamRoomConnectionPhase Phase = StreamRoomConnectionPhase.Disconnected,
+    bool StreamSplit = false,
+    string? StreamNodeId = null,
+    string? StreamNodeRegion = null,
+    string? RoomName = null,
+    string? LastError = null)
+{
+    public static readonly StreamRoomStatusSnapshot Disconnected = new();
+
+    [JsonIgnore]
+    public bool IsConnected => Phase == StreamRoomConnectionPhase.Connected;
+
+    [JsonIgnore]
+    public bool IsFailed => Phase == StreamRoomConnectionPhase.Failed;
+
+    [JsonIgnore]
+    public string? SplitBadgeLabel =>
+        FormatSplitBadgeLabel(StreamSplit, StreamNodeRegion, StreamNodeId);
+
+    public override string ToString() =>
+        $"StreamRoomStatusSnapshot(phase={Phase.ToWireName()}, stream_split={StreamSplit}, node={StreamNodeId ?? "(none)"}, region={StreamNodeRegion ?? "(none)"}, room={RoomName ?? "(none)"}, has_error={(LastError is not null)})";
+
+    /// <summary>Formats the read-only split-stream badge matching Apple <c>Stream · &lt;region&gt;</c>.</summary>
+    public static string? FormatSplitBadgeLabel(
+        bool streamSplit,
+        string? streamNodeRegion,
+        string? streamNodeId)
+    {
+        if (!streamSplit)
+        {
+            return null;
+        }
+
+        if (!string.IsNullOrWhiteSpace(streamNodeRegion))
+        {
+            return $"Stream · {streamNodeRegion.Trim()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(streamNodeId))
+        {
+            return $"Stream · {streamNodeId.Trim()}";
+        }
+
+        return "Split Live";
+    }
+
+    /// <summary>Formats the read-only voice node badge (<c>Voice · &lt;region&gt;</c>).</summary>
+    public static string? FormatVoiceBadgeLabel(string? voiceNodeRegion, string? voiceNodeId)
+    {
+        if (!string.IsNullOrWhiteSpace(voiceNodeRegion))
+        {
+            return $"Voice · {voiceNodeRegion.Trim()}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(voiceNodeId))
+        {
+            return $"Voice · {voiceNodeId.Trim()}";
+        }
+
+        return null;
+    }
+
+    /// <summary>Formats concise non-secret routing origin metadata for the LiveStage stats HUD.</summary>
+    public static string FormatOriginMetadata(
+        bool streamSplit,
+        string? voiceNodeRegion,
+        string? voiceNodeId,
+        string? streamNodeRegion,
+        string? streamNodeId,
+        string? liveRoomName)
+    {
+        if (!streamSplit)
+        {
+            string? voiceLabel = FormatVoiceBadgeLabel(voiceNodeRegion, voiceNodeId);
+            return voiceLabel is null ? "Single-node" : $"Single-node ({voiceLabel})";
+        }
+
+        string voicePart = !string.IsNullOrWhiteSpace(voiceNodeRegion)
+            ? voiceNodeRegion.Trim()
+            : (!string.IsNullOrWhiteSpace(voiceNodeId) ? voiceNodeId.Trim() : "default");
+        string streamPart = !string.IsNullOrWhiteSpace(streamNodeRegion)
+            ? streamNodeRegion.Trim()
+            : (!string.IsNullOrWhiteSpace(streamNodeId) ? streamNodeId.Trim() : "split");
+        return !string.IsNullOrWhiteSpace(liveRoomName)
+            ? $"Split · {voicePart} → {streamPart} ({liveRoomName.Trim()})"
+            : $"Split · {voicePart} → {streamPart}";
+    }
+
+    /// <summary>Strips URL userinfo, query strings, fragments, and JWTs before logging or <c>ToString()</c>.</summary>
+    public static string RedactUrlForLog(string? rawUrl)
+    {
+        if (string.IsNullOrWhiteSpace(rawUrl))
+        {
+            return "(none)";
+        }
+
+        string cleaned = ChannelSwitchStatus.SanitizeError(rawUrl);
+        return string.IsNullOrWhiteSpace(cleaned) ? "[redacted]" : cleaned;
+    }
+
+    /// <summary>Parses JSON returned by <c>mumbo_voice_stream_room_status_json</c> with strict error redaction.</summary>
+    public static bool TryParseJson(string? json, out StreamRoomStatusSnapshot? snapshot)
+    {
+        snapshot = null;
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return false;
+        }
+
+        try
+        {
+            using JsonDocument doc = JsonDocument.Parse(json);
+            JsonElement root = doc.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                return false;
+            }
+
+            StreamRoomConnectionPhase phase = StreamRoomConnectionPhase.Disconnected;
+            string? failedReason = null;
+            if (root.TryGetProperty("state", out JsonElement stateEl))
+            {
+                if (stateEl.ValueKind == JsonValueKind.String)
+                {
+                    phase = (stateEl.GetString() ?? string.Empty).Trim().ToLowerInvariant() switch
+                    {
+                        "connecting" => StreamRoomConnectionPhase.Connecting,
+                        "connected" => StreamRoomConnectionPhase.Connected,
+                        "reconnecting" => StreamRoomConnectionPhase.Reconnecting,
+                        "failed" => StreamRoomConnectionPhase.Failed,
+                        _ => StreamRoomConnectionPhase.Disconnected,
+                    };
+                }
+                else if (stateEl.ValueKind == JsonValueKind.Object)
+                {
+                    if (stateEl.TryGetProperty("Reconnecting", out _)
+                        || stateEl.TryGetProperty("reconnecting", out _))
+                    {
+                        phase = StreamRoomConnectionPhase.Reconnecting;
+                    }
+                    else if (stateEl.TryGetProperty("Failed", out JsonElement failedEl)
+                        || stateEl.TryGetProperty("failed", out failedEl))
+                    {
+                        phase = StreamRoomConnectionPhase.Failed;
+                        if (failedEl.ValueKind == JsonValueKind.Object
+                            && failedEl.TryGetProperty("reason", out JsonElement reasonEl)
+                            && reasonEl.ValueKind == JsonValueKind.String)
+                        {
+                            failedReason = reasonEl.GetString();
+                        }
+                    }
+                }
+            }
+
+            bool streamSplit = root.TryGetProperty("stream_split", out JsonElement splitEl)
+                && splitEl.ValueKind == JsonValueKind.True;
+            string? streamNodeId = ReadOptionalNonEmptyString(root, "stream_node_id");
+            string? streamNodeRegion = ReadOptionalNonEmptyString(root, "stream_node_region");
+            string? roomName = ReadOptionalNonEmptyString(root, "room_name");
+            string? rawError = ReadOptionalNonEmptyString(root, "last_error") ?? failedReason;
+            string? safeError = string.IsNullOrWhiteSpace(rawError)
+                ? null
+                : ChannelSwitchStatus.SanitizeError(rawError);
+
+            snapshot = new StreamRoomStatusSnapshot(
+                Phase: phase,
+                StreamSplit: streamSplit,
+                StreamNodeId: streamNodeId,
+                StreamNodeRegion: streamNodeRegion,
+                RoomName: roomName,
+                LastError: safeError);
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
+
+    private static string? ReadOptionalNonEmptyString(JsonElement root, string propertyName)
+    {
+        if (!root.TryGetProperty(propertyName, out JsonElement el) || el.ValueKind != JsonValueKind.String)
+        {
+            return null;
+        }
+
+        string? value = el.GetString();
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+}
 public static class VideoFrameSwizzle
 {
     /// <summary>

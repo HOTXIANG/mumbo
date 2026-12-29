@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import com.mumbo.feature.channels.ui.UpdateUiState
 import com.mumbo.core.mcp.MediaQoSSnapshot
 import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.BookmarkAuthMode
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.ChannelLiveResponse
 import com.mumbo.core.network.ChannelNode
@@ -17,13 +18,19 @@ import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.ReadCursorDto
+import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.buildChannelTree
+import com.mumbo.core.network.canonicalAuthServerUrl
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.network.formatSplitNodeBadgeLabel
+import com.mumbo.core.network.preferredDisplayHandle
+import com.mumbo.core.network.preferredDisplayLabel
+import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.LiveVideoTrackInfo
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.SplitStreamRoomState
@@ -33,6 +40,9 @@ import com.mumbo.core.voice.VideoQoSSnapshot
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
+import java.net.URI
+import java.net.URISyntaxException
+import java.util.Locale
 import kotlin.math.abs
 
 enum class TransmitMode {
@@ -74,6 +84,57 @@ data class SpeakingState(
     val activeSpeakerIds: Set<String> = emptySet(),
     val isLocalSpeaking: Boolean = false,
 )
+
+/**
+ * Isolated channel-switch transition progress state emitted outside monolithic
+ * [ChannelSessionUiState] so `CONNECT_MILESTONES` ticks and transport switch updates
+ * only invalidate leaf transition chrome and target row indicators.
+ */
+@Immutable
+data class ChannelSwitchUiState(
+    val status: ChannelSwitchStatus = ChannelSwitchStatus(),
+) {
+    val generation: Long
+        get() = status.generation
+
+    val targetChannelId: String?
+        get() = status.targetChannelId
+
+    val targetChannelName: String?
+        get() = status.targetChannelName
+
+    val phase: ChannelSwitchPhase
+        get() = status.phase
+
+    val progress: Float
+        get() = status.progress
+
+    val clampedProgress: Float
+        get() = status.clampedProgress
+
+    val errorMessage: String?
+        get() = status.errorMessage
+
+    val timing: JoinTimingDiagnostics?
+        get() = status.timing
+
+    val isActive: Boolean
+        get() = status.isActive
+
+    val isFailed: Boolean
+        get() = status.isFailed
+
+    val isVisible: Boolean
+        get() = status.isVisible
+
+    val displayChannelName: String?
+        get() = status.displayChannelName
+
+    val accessibilitySummary: String?
+        get() = status.accessibilitySummary
+
+    fun isTargeting(channelId: String): Boolean = status.isTargeting(channelId)
+}
 
 /**
  * Per-channel LiveStage capability & concurrency metadata derived from `GET /api/v1/channels/{id}/live`.
@@ -231,11 +292,52 @@ enum class FeedbackType {
     Error,
 }
 
+enum class FeedbackAction {
+    OPEN_ACCOUNT_AUTH,
+}
+
 @Immutable
 data class FeedbackMessage(
     val type: FeedbackType,
     val message: String,
+    val action: FeedbackAction? = null,
+    val actionLabel: String? = null,
 )
+
+/**
+ * Redacted summary of the signed-in server account held in UI state.
+ * Strictly omits raw access/refresh tokens so secrets never enter Compose state, logs, or MCP snapshots.
+ */
+@Immutable
+data class ResolvedAccountSummary(
+    val userId: String,
+    val displayName: String,
+    val username: String = "",
+    val provider: String = "guest",
+    val authMethod: String = "guest",
+    val expiresAt: String = "",
+) {
+    val isGuest: Boolean
+        get() = authMethod.equals("guest", ignoreCase = true) ||
+            provider.equals("guest", ignoreCase = true)
+
+    val isSignedInAccount: Boolean
+        get() = !isGuest && userId.isNotBlank()
+
+    val preferredDisplayLabel: String
+        get() = preferredDisplayLabel(
+            displayName = displayName,
+            username = username,
+            userId = userId,
+            isGuest = isGuest,
+        )
+
+    val preferredHandle: String?
+        get() = preferredDisplayHandle(
+            username = username,
+            userId = userId,
+        )
+}
 
 /**
  * Audio / VAD settings state replicated from `docs/ui-reference/neomumble/design-tokens.md` §3.3
@@ -309,6 +411,9 @@ data class PendingAttachment(
     val attachmentId: String? = null,
     val previewBytes: ByteArray? = null,
     val errorMessage: String? = null,
+    val isLivePhoto: Boolean = false,
+    val liveVideoTempPath: String? = null,
+    val livePhotoWarning: String? = null,
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -318,6 +423,9 @@ data class PendingAttachment(
             status == other.status &&
             attachmentId == other.attachmentId &&
             errorMessage == other.errorMessage &&
+            isLivePhoto == other.isLivePhoto &&
+            liveVideoTempPath == other.liveVideoTempPath &&
+            livePhotoWarning == other.livePhotoWarning &&
             ((previewBytes == null && other.previewBytes == null) ||
                 (previewBytes != null && other.previewBytes != null && previewBytes.contentEquals(other.previewBytes)))
     }
@@ -329,12 +437,18 @@ data class PendingAttachment(
         result = 31 * result + (attachmentId?.hashCode() ?: 0)
         result = 31 * result + (previewBytes?.contentHashCode() ?: 0)
         result = 31 * result + (errorMessage?.hashCode() ?: 0)
+        result = 31 * result + isLivePhoto.hashCode()
+        result = 31 * result + (liveVideoTempPath?.hashCode() ?: 0)
+        result = 31 * result + (livePhotoWarning?.hashCode() ?: 0)
         return result
     }
 
     override fun toString(): String {
         return "PendingAttachment(localId=$localId, displayName=$displayName, status=$status, " +
-            "attachmentId=$attachmentId, previewBytes=${previewBytes?.size ?: 0}, errorMessage=$errorMessage)"
+            "attachmentId=$attachmentId, previewBytes=${previewBytes?.size ?: 0}, " +
+            "errorMessage=$errorMessage, isLivePhoto=$isLivePhoto, " +
+            "hasLiveVideo=${!liveVideoTempPath.isNullOrBlank()}, " +
+            "hasLivePhotoWarning=${!livePhotoWarning.isNullOrBlank()})"
     }
 }
 
@@ -582,9 +696,89 @@ data class SidebarSearchState(
     }
 }
 
+/**
+ * Normalizes an HTTP(S) server base URL for anonymous status probe deduplication and cache keys.
+ * Lowercases scheme/host, strips default ports (`80`/`443`), trims trailing slashes, preserves
+ * non-default ports and path prefixes, strips query/fragment, and rejects non-`http(s)` schemes,
+ * missing hosts, whitespace/control chars, backslashes, invalid ports, and embedded userinfo.
+ */
+fun normalizeServerStatusUrl(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty() || trimmed.contains('\\')) return null
+    if (trimmed.any { it.isWhitespace() || it.isISOControl() }) return null
+    val schemeSep = trimmed.indexOf("://")
+    if (schemeSep <= 0) return null
+    val afterScheme = trimmed.substring(schemeSep + 3)
+    val authorityEnd = afterScheme.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        .takeIf { it >= 0 } ?: afterScheme.length
+    val authority = afterScheme.substring(0, authorityEnd)
+    if (authority.isEmpty() || authority.contains('@')) return null
+    val uri = try {
+        URI(trimmed).parseServerAuthority()
+    } catch (_: IllegalArgumentException) {
+        return null
+    } catch (_: URISyntaxException) {
+        return null
+    }
+    if (uri.rawUserInfo != null) return null
+    val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    val host = uri.host?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return null
+    val port = uri.port
+    val portSuffix = when {
+        port == -1 -> ""
+        scheme == "http" && port == 80 -> ""
+        scheme == "https" && port == 443 -> ""
+        port in 1..65535 -> ":$port"
+        else -> return null
+    }
+    val rawPath = uri.rawPath.orEmpty().trimEnd('/')
+    return "$scheme://$host$portSuffix$rawPath"
+}
+
+/**
+ * Pre-connect public server status snapshot produced by anonymous `GET /api/v1/status`
+ * (with HTTP `404` fallback to `GET /healthz`), matching `docs/ui-reference/welcome-server-status/README.md`.
+ */
+@Immutable
+data class ServerStatusProbeSnapshot(
+    val rttMs: Long? = null,
+    val activeUsers: Int? = null,
+    val maxUsers: Int? = null,
+    val isProbing: Boolean = false,
+    val failed: Boolean = false,
+) {
+    /** True only when the server enforces a positive capacity and `activeUsers >= maxUsers`. */
+    val isFull: Boolean
+        get() = maxUsers != null && maxUsers > 0 && activeUsers != null && activeUsers >= maxUsers
+
+    /**
+     * Returns `null` when [activeUsers] is absent (pill hidden; never fabricate `"0"`),
+     * `"0"` when `activeUsers == 0` (unlimited), `"N"` when `maxUsers <= 0`, and
+     * `"N/Max"` when `maxUsers > 0`.
+     */
+    fun formatUserCountLabel(): String? {
+        val users = activeUsers ?: return null
+        val safe = users.coerceAtLeast(0)
+        val cap = maxUsers
+        return if (cap != null && cap > 0) "$safe/$cap" else safe.toString()
+    }
+
+    /** Accessibility label matching Apple's `"%lld online"` / `"%lld of %lld online"`. */
+    fun formatUserCountAccessibilityLabel(): String? {
+        val users = activeUsers ?: return null
+        val safe = users.coerceAtLeast(0)
+        val cap = maxUsers
+        return if (cap != null && cap > 0) "$safe of $cap online" else "$safe online"
+    }
+}
+
 @Immutable
 data class ChannelSessionUiState(
     val bookmarks: List<ServerBookmark> = listOf(ServerBookmark.LOCAL_DEV_DEFAULT),
+    // In-memory recent connections and pre-connect server status snapshots (never persisted/authenticated).
+    val recentBookmarks: List<ServerBookmark> = emptyList(),
+    val serverStatusByUrl: Map<String, ServerStatusProbeSnapshot> = emptyMap(),
     val activeBookmark: ServerBookmark? = null,
     val serverInfo: ServerInfo? = null,
     val channels: List<Channel> = emptyList(),
@@ -613,6 +807,8 @@ data class ChannelSessionUiState(
     val isPttPressed: Boolean = false,
     val isLoading: Boolean = false,
     val isRefreshingChannels: Boolean = false,
+    // Frozen legacy compatibility field; live switch progress flows exclusively through
+    // `ChannelSessionViewModel.channelSwitchState` so progress ticks never recompose `_uiState`.
     val switchStatus: ChannelSwitchStatus = ChannelSwitchStatus(),
     val feedback: FeedbackMessage? = null,
     // LiveStage & WHIP state (on-demand default: autoWatchLive = false).
@@ -671,7 +867,84 @@ data class ChannelSessionUiState(
     val pendingMovePasswordPrompt: MovePasswordPromptState? = null,
     // In-app APK updater state (`ADR 0007`, `docs/ui-reference/in-app-updates/README.md`).
     val updateState: UpdateUiState = UpdateUiState(),
+    // Account Auth & Guest DM access state (zero raw tokens ever stored in UI state).
+    val activeAuthAccount: ResolvedAccountSummary? = null,
+    val activeJoinTokenIdentity: String? = null,
+    val isAuthSessionLocked: Boolean = false,
+    val isAccountAuthSheetVisible: Boolean = false,
+    val isAuthenticatingAccount: Boolean = false,
+    val accountAuthError: String? = null,
+    val directMessageRequiresAccount: Boolean = false,
+    // Secret-free saved identity badges hydrated on cold start (keyed by canonical server URL).
+    val savedIdentitiesByUrl: Map<String, SavedIdentitySummary> = emptyMap(),
+    val pendingAccountPasswordPrompt: ServerBookmark? = null,
+    val accountPasswordPromptError: String? = null,
 ) {
+    /** True when the user has an authenticated non-guest account on the active server. */
+    val isSignedInAccount: Boolean
+        get() = activeAuthAccount?.isSignedInAccount == true
+
+    /** Looks up a secret-free hydrated identity badge for [rawUrl]. */
+    fun savedIdentityForUrl(rawUrl: String): SavedIdentitySummary? =
+        canonicalAuthServerUrl(rawUrl)?.let { savedIdentitiesByUrl[it] }
+
+    /** Primary secret-free saved identity summary shown in the Welcome Hub sidebar footer. */
+    val primarySavedIdentity: SavedIdentitySummary?
+        get() = savedIdentitiesByUrl.values.firstOrNull { it.isSignedInAccount }
+            ?: savedIdentitiesByUrl.values.firstOrNull { it.isCredentialStoreLocked }
+            ?: savedIdentitiesByUrl.values.firstOrNull { it.hasRememberedPassword }
+
+    /**
+     * True only when the active server has a remembered password bound strictly to the
+     * active signed-in account's normalized username (never leaks across accounts).
+     */
+    val hasMatchingRememberedPassword: Boolean
+        get() {
+            val key = activeBookmark?.baseUrl?.let(::canonicalAuthServerUrl) ?: return false
+            val summary = savedIdentitiesByUrl[key] ?: return false
+            val signedIn = activeAuthAccount?.takeIf { it.isSignedInAccount } ?: return false
+            return summary.hasRememberedPasswordFor(signedIn.username)
+        }
+
+    /** True only when the server explicitly advertises `guest_direct_messages: false`. */
+    val isGuestDirectMessagesExplicitlyDisabled: Boolean
+        get() = serverInfo?.areGuestDirectMessagesExplicitlyDisabled == true
+
+    /**
+     * Shows the static inline banner above the DM composer when viewing a DM thread as a Guest
+     * and the server either disables guest DMs or returned `403 account_required`.
+     */
+    val shouldShowGuestDirectMessageBanner: Boolean
+        get() = isViewingDirectMessage &&
+            !isSignedInAccount &&
+            (isGuestDirectMessagesExplicitlyDisabled || directMessageRequiresAccount)
+
+    /**
+     * Authoritative local sender/self identity matching Apple `MumboSessionStore.effectiveLocalIdentity`:
+     * 1. Server-confirmed `activeJoinTokenIdentity` (bound strictly to the live join token);
+     * 2. Signed-in non-guest account `user.userId` (`usr_...`);
+     * 3. Fallback `activeBookmark?.identity` strictly for Guests.
+     */
+    val effectiveLocalIdentity: String?
+        get() = activeJoinTokenIdentity?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeAuthAccount?.takeIf { it.isSignedInAccount }?.userId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: activeBookmark?.identity?.trim()?.takeIf { it.isNotEmpty() }
+
+    /** Human-readable display name paired with [effectiveLocalIdentity]; never leaks raw `usr_...`. */
+    val effectiveLocalDisplayName: String
+        get() {
+            val signedIn = activeAuthAccount?.takeIf { it.isSignedInAccount }
+            if (signedIn != null) {
+                return signedIn.preferredDisplayLabel
+            }
+            val bookmark = activeBookmark ?: return "You"
+            return preferredDisplayLabel(
+                displayName = bookmark.displayName,
+                username = bookmark.savedUsername,
+                userId = bookmark.identity,
+                isGuest = bookmark.authMode != BookmarkAuthMode.ACCOUNT,
+            )
+        }
     val participantsByChannel: Map<String, List<VoiceParticipant>>
         get() {
             val merged = LinkedHashMap<String, MutableList<VoiceParticipant>>()
@@ -780,6 +1053,11 @@ data class ChannelSessionUiState(
     fun userAudioOverride(userId: String): UserAudioOverride =
         userAudioOverrides[userId] ?: UserAudioOverride()
 
+    fun serverStatusForUrl(rawUrl: String): ServerStatusProbeSnapshot? {
+        val normalized = normalizeServerStatusUrl(rawUrl) ?: return null
+        return serverStatusByUrl[normalized]
+    }
+
     fun unreadCountForChannel(channelId: String): Int =
         unreadCountsByChannel[channelId] ?: 0
 
@@ -825,19 +1103,22 @@ data class ChannelSessionUiState(
             }
         }
 
-    /** Display name for the currently active DM peer. */
+    /** Display name for the currently active DM peer; never leaks raw `usr_...`. */
     fun resolvedDirectPeerDisplayName(peerIdentity: String): String {
         val clean = peerIdentity.trim()
         if (clean.isEmpty()) return ""
-        activeDirectPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() && activeDirectPeer == clean }
-            ?.let { return it }
-        directConversations.firstOrNull { it.peerIdentity == clean }
-            ?.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { return it }
-        presenceParticipants.firstOrNull { it.identity == clean }
-            ?.displayName?.trim()?.takeIf { it.isNotEmpty() }
-            ?.let { return it }
-        return clean
+        val candidateDisplay = activeDirectPeerDisplayName?.trim()
+            ?.takeIf { it.isNotEmpty() && activeDirectPeer == clean && !it.startsWith("usr_") }
+            ?: directConversations.firstOrNull { it.peerIdentity == clean }
+                ?.peerDisplayName?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("usr_") }
+            ?: presenceParticipants.firstOrNull { it.identity == clean }
+                ?.displayName?.trim()?.takeIf { it.isNotEmpty() && !it.startsWith("usr_") }
+        return preferredDisplayLabel(
+            displayName = candidateDisplay,
+            username = null,
+            userId = clean,
+            isGuest = !clean.startsWith("usr_"),
+        )
     }
 
     /** Whether [peerIdentity] currently appears in live server presence. */
@@ -854,7 +1135,7 @@ data class ChannelSessionUiState(
         isDirectMessage: Boolean,
         channelId: String? = currentChatChannelId,
     ): List<MentionCandidate> {
-        val self = activeBookmark?.identity?.trim().orEmpty()
+        val self = effectiveLocalIdentity.orEmpty()
         val byIdentity = LinkedHashMap<String, MentionCandidate>()
 
         // 1. Active channel participants first.
@@ -935,7 +1216,7 @@ data class ChannelSessionUiState(
             participants = presenceParticipants,
             existingConversations = directConversations,
             query = query,
-            selfIdentity = activeBookmark?.identity,
+            selfIdentity = effectiveLocalIdentity,
             ignoredIdentities = ignoredIdentities,
         )
 
@@ -944,7 +1225,7 @@ data class ChannelSessionUiState(
         val cursors = channelReadCursorsByChannel[channelId].orEmpty()
         return ReadReceiptPolicy.countOtherChannelReaders(
             cursors = cursors,
-            localIdentity = activeBookmark?.identity,
+            localIdentity = effectiveLocalIdentity,
             targetMessageId = message.id,
             targetSeq = message.seq,
         )
@@ -969,7 +1250,7 @@ data class ChannelSessionUiState(
         return ReadReceiptPolicy.watermarkReadersByMessage(
             messages = messages,
             cursors = cursors,
-            excludingIdentity = activeBookmark?.identity,
+            excludingIdentity = effectiveLocalIdentity,
             presenceParticipants = presenceParticipants,
             channelParticipants = channelMembers,
             historySenderNames = ReadReceiptPolicy.historySenderNames(messages),
@@ -990,7 +1271,7 @@ data class ChannelSessionUiState(
             cursors = cursors,
             messageId = message.id,
             messageSeq = message.seq,
-            excludingIdentity = activeBookmark?.identity,
+            excludingIdentity = effectiveLocalIdentity,
             presenceParticipants = presenceParticipants,
             channelParticipants = channelMembers,
             historySenderNames = historySenderNamesForChannel(channelId),
@@ -1021,7 +1302,7 @@ data class ChannelSessionUiState(
             directPeerDisplayName = directPeerDisplayName,
             channelParticipants = channelMembers,
             presenceParticipants = presenceParticipants,
-            localIdentity = activeBookmark?.identity,
+            localIdentity = effectiveLocalIdentity,
             historySenderNames = historySenderNamesForChannel(channelId),
             isDirectMessage = isDirectMessage,
         )
@@ -1040,7 +1321,7 @@ data class ChannelSessionUiState(
         targetChannelId: String? = null,
     ): Boolean {
         if (targetChannelId != null && targetChannelId == sourceChannelId) return false
-        val localIdentity = activeBookmark?.identity?.trim()
+        val localIdentity = effectiveLocalIdentity
         val isSelf = !localIdentity.isNullOrEmpty() && participant.id == localIdentity
         if (isSelf || canModerateParticipants) {
             return if (targetChannelId != null) {

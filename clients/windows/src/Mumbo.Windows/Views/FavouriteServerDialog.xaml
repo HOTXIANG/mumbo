@@ -9,7 +9,10 @@
     CloseButtonText="Cancel"
     DefaultButton="Primary"
     Style="{ThemeResource DefaultContentDialogStyle}"
-    PrimaryButtonClick="OnPrimaryButtonClick">
+    PrimaryButtonClick="OnPrimaryButtonClick"
+    CloseButtonClick="OnCloseButtonClick"
+    Closing="OnDialogClosing"
+    Closed="OnDialogClosed">
 
     <Grid>
     <ScrollViewer
@@ -119,6 +122,51 @@
                     <StackPanel Spacing="12">
                         <StackPanel Spacing="4">
                             <TextBlock
+                                x:Name="ConnectionModeLabel"
+                                Text="Connection Mode"
+                                FontSize="12"
+                                FontWeight="SemiBold"
+                                Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                            <Border
+                                CornerRadius="8"
+                                Padding="3"
+                                Background="#1A8E8E93"
+                                BorderBrush="#2E8E8E93"
+                                BorderThickness="1"
+                                AutomationProperties.Name="Connection Mode">
+                                <Grid ColumnSpacing="2">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button
+                                        x:Name="ModeGuestButton"
+                                        Grid.Column="0"
+                                        HorizontalAlignment="Stretch"
+                                        CornerRadius="6"
+                                        Padding="8,4"
+                                        FontSize="12"
+                                        FontWeight="SemiBold"
+                                        BorderThickness="0"
+                                        Content="Guest"
+                                        Click="OnModeGuestClicked" />
+                                    <Button
+                                        x:Name="ModeAccountButton"
+                                        Grid.Column="1"
+                                        HorizontalAlignment="Stretch"
+                                        CornerRadius="6"
+                                        Padding="8,4"
+                                        FontSize="12"
+                                        FontWeight="SemiBold"
+                                        BorderThickness="0"
+                                        Content="Account"
+                                        Click="OnModeAccountClicked" />
+                                </Grid>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel x:Name="GuestFieldsPanel" Spacing="4">
+                            <TextBlock
                                 Text="Username"
                                 FontSize="12"
                                 FontWeight="SemiBold"
@@ -128,6 +176,67 @@
                                 PlaceholderText="Your display name"
                                 CornerRadius="8"
                                 TextChanged="OnInputTextChanged" />
+                        </StackPanel>
+
+                        <StackPanel x:Name="AccountFieldsPanel" Visibility="Collapsed" Spacing="10">
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="AccountUsernameLabel"
+                                    Text="Username"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                <TextBox
+                                    x:Name="AccountUsernameBox"
+                                    PlaceholderText="alice"
+                                    CornerRadius="8"
+                                    AutomationProperties.Name="Username"
+                                    TextChanged="OnInputTextChanged" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="AccountPasswordLabel"
+                                    Text="Password"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                <PasswordBox
+                                    x:Name="AccountPasswordBox"
+                                    PasswordRevealMode="Peek"
+                                    CornerRadius="8"
+                                    AutomationProperties.Name="Password"
+                                    PasswordChanged="OnPasswordChanged" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="4">
+                                <TextBlock
+                                    x:Name="AccountDisplayNameLabel"
+                                    Text="Display Name (Optional)"
+                                    FontSize="12"
+                                    FontWeight="SemiBold"
+                                    Foreground="{ThemeResource TextFillColorPrimaryBrush}" />
+                                <TextBox
+                                    x:Name="AccountDisplayNameBox"
+                                    PlaceholderText="Optional display name"
+                                    CornerRadius="8"
+                                    AutomationProperties.Name="Display Name (Optional)"
+                                    TextChanged="OnInputTextChanged" />
+                            </StackPanel>
+
+                            <CheckBox
+                                x:Name="RememberPasswordCheckBox"
+                                Content="Remember account &amp; password"
+                                FontSize="12"
+                                Checked="OnRememberPasswordChanged"
+                                Unchecked="OnRememberPasswordChanged" />
+
+                            <TextBlock
+                                x:Name="PasswordStorageNoteText"
+                                Text="Passwords are stored only in Windows DPAPI (CurrentUser) when enabled and are never included in bookmarks or exports."
+                                FontSize="11"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                TextWrapping="Wrap" />
                         </StackPanel>
 
                         <StackPanel Spacing="4">

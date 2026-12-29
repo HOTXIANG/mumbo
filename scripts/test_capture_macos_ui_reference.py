@@ -82,6 +82,29 @@ class CaptureMacOSUIReferenceTests(unittest.TestCase):
                 code = int(os.environ.get("MOCK_APP_EXIT_CODE", "{app_exit_code}"))
                 if code == 0 and out_path:
                     pathlib.Path(out_path).write_bytes({VALID_PNG_HEADER!r})
+                provenance_override = os.environ.get("MOCK_PROVENANCE_JSON")
+                if provenance_override is not None:
+                    if provenance_override:
+                        sys.stdout.write(provenance_override + "\\n")
+                        sys.stdout.flush()
+                elif code == 0:
+                    sys.stdout.write(json.dumps({{
+                        "scenario": "welcome",
+                        "scheme": "light",
+                        "windowNumber": 1234,
+                        "appIsActive": True,
+                        "windowIsKey": True,
+                        "bytes": {len(VALID_PNG_HEADER)},
+                    }}) + "\\n")
+                    sys.stdout.flush()
+                hang_seconds = float(os.environ.get("MOCK_HANG_SECONDS", "0"))
+                if hang_seconds > 0:
+                    import subprocess, time
+                    child_pid_file = os.environ.get("MOCK_CHILD_PID_FILE")
+                    child = subprocess.Popen([sys.executable, "-c", f"import time; time.sleep({{hang_seconds}})"])
+                    if child_pid_file:
+                        pathlib.Path(child_pid_file).write_text(str(child.pid), encoding="utf-8")
+                    time.sleep(hang_seconds)
                 sys.exit(code)
                 """
             ),
@@ -499,6 +522,8 @@ class CaptureMacOSUIReferenceTests(unittest.TestCase):
         self.assertEqual(
             app_calls[0]["args"],
             [
+                "-ApplePersistenceIgnoreState",
+                "YES",
                 "--ui-reference-scenario",
                 "welcome",
                 "--ui-reference-scheme",
@@ -510,6 +535,10 @@ class CaptureMacOSUIReferenceTests(unittest.TestCase):
             ],
         )
         self.assertTrue((self.out_dir / "welcome-light.png").is_file())
+        provenance = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertIs(provenance["appIsActive"], True)
+        self.assertIs(provenance["windowIsKey"], True)
+        self.assertGreater(provenance["windowNumber"], 0)
 
     def test_skips_vtool_and_rpath_when_already_current(self) -> None:
         self._install_mock_tools(
@@ -687,6 +716,124 @@ class CaptureMacOSUIReferenceTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("host_macos=15.7", res.stderr)
         self.assertIn("linked_sdk=15.5", res.stderr)
+
+    def test_timeout_watchdog_kills_hung_stub_process_group_and_exits_nonzero(self) -> None:
+        self._install_mock_tools(
+            host_macos="27.3.1",
+            sdk_version="27.3",
+            sdk_build="26C57",
+            initial_minos="14.0",
+            initial_sdk="27.3",
+            has_rpath=True,
+        )
+        child_pid_file = self.root / "hung-child.pid"
+        res = self._run_capture(
+            [
+                "--scenario",
+                "welcome",
+                "--scheme",
+                "dark",
+                "--timeout",
+                "1",
+                "--no-build",
+                "--out-dir",
+                str(self.out_dir),
+            ],
+            extra_env={
+                "MOCK_HANG_SECONDS": "30",
+                "MOCK_CHILD_PID_FILE": str(child_pid_file),
+                "MOCK_PROVENANCE_JSON": "",
+            },
+        )
+        self.assertEqual(res.returncode, 124, msg=res.stderr)
+        self.assertIn("watchdog timed out", res.stderr)
+        self.assertFalse((self.out_dir / "welcome-dark.png").exists())
+        if child_pid_file.exists():
+            child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(child_pid, 0)
+
+    def test_timeout_env_var_and_invalid_timeout_rejected(self) -> None:
+        self._install_mock_tools(
+            host_macos="27.3.1",
+            sdk_version="27.3",
+            sdk_build="26C57",
+            initial_minos="14.0",
+            initial_sdk="27.3",
+            has_rpath=True,
+        )
+        res_env = self._run_capture(
+            [
+                "--scenario",
+                "welcome",
+                "--scheme",
+                "light",
+                "--no-build",
+                "--out-dir",
+                str(self.out_dir),
+            ],
+            extra_env={
+                "MUMBO_CAPTURE_TIMEOUT_SECONDS": "1",
+                "MOCK_HANG_SECONDS": "30",
+                "MOCK_PROVENANCE_JSON": "",
+            },
+        )
+        self.assertEqual(res_env.returncode, 124, msg=res_env.stderr)
+
+        for bad in ("0", "-5", "abc"):
+            res_bad = self._run_capture(
+                [
+                    "--scenario",
+                    "welcome",
+                    "--scheme",
+                    "light",
+                    "--timeout",
+                    bad,
+                    "--no-build",
+                    "--out-dir",
+                    str(self.out_dir),
+                ]
+            )
+            self.assertEqual(res_bad.returncode, 2, msg=f"timeout={bad}: {res_bad.stderr}")
+
+    def test_provenance_validation_rejects_unfocused_or_invalid_and_removes_png(self) -> None:
+        self._install_mock_tools(
+            host_macos="27.3.1",
+            sdk_version="27.3",
+            sdk_build="26C57",
+            initial_minos="14.0",
+            initial_sdk="27.3",
+            has_rpath=True,
+        )
+        cases = [
+            ("app_inactive", json.dumps({"appIsActive": False, "windowIsKey": True, "windowNumber": 100})),
+            ("window_not_key", json.dumps({"appIsActive": True, "windowIsKey": False, "windowNumber": 100})),
+            ("both_false", json.dumps({"appIsActive": False, "windowIsKey": False, "windowNumber": 100})),
+            ("window_zero", json.dumps({"appIsActive": True, "windowIsKey": True, "windowNumber": 0})),
+            ("bool_string", json.dumps({"appIsActive": "true", "windowIsKey": True, "windowNumber": 100})),
+            ("window_bool", json.dumps({"appIsActive": True, "windowIsKey": True, "windowNumber": True})),
+            ("missing_json", ""),
+            ("malformed_json", "{not-json"),
+        ]
+        for label, payload in cases:
+            with self.subTest(label=label):
+                out_file = self.out_dir / "welcome-light.png"
+                if out_file.exists():
+                    out_file.unlink()
+                res = self._run_capture(
+                    [
+                        "--scenario",
+                        "welcome",
+                        "--scheme",
+                        "light",
+                        "--no-build",
+                        "--out-dir",
+                        str(self.out_dir),
+                    ],
+                    extra_env={"MOCK_PROVENANCE_JSON": payload},
+                )
+                self.assertEqual(res.returncode, 1, msg=f"{label}: stdout={res.stdout} stderr={res.stderr}")
+                self.assertFalse(out_file.exists(), msg=f"{label}: invalid PNG must be deleted")
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 default = []
 # Real LiveKit Rust SDK (`livekit`) wired behind an optional feature so default
 # CI builds remain free of WebRTC and native audio dependencies.
-livekit = ["dep:livekit", "dep:tokio", "dep:tokio-stream"]
+livekit = ["dep:livekit", "dep:tokio", "dep:tokio-stream", "dep:webrtc-sys"]
 # Optional feature gate for Silero VAD v5 ONNX integration in `bvc_nearfield`.
 # Kept strictly outside `default = []` so default CI builds need no C++ ONNX Runtime.
 bvc-l1-onnx = []
@@ -38,11 +38,11 @@ bvc-l2a-onnx = []
 #   dual-licensed MIT OR Apache-2.0, compatible with workspace Apache-2.0).
 #   When wiring upstream crates, enforce `default-features = false`
 #   (inference-only; no dataset/HDF5/C bindings).
-# - `neural-ns-rnnoise`: isolates pure-Rust `RNNoise` fallback (`nnnoiseless`,
-#   BSD-3-Clause, compatible with Apache-2.0; retain copyright notice in
-#   third-party attribution when enabled) independently from `DeepFilterNet3`.
+# - `neural-ns-rnnoise`: pure-Rust `RNNoise` (`nnnoiseless`, BSD-3-Clause; its
+#   copyright notice is in `THIRD_PARTY_NOTICES.md`), independent from
+#   `DeepFilterNet3`. With `livekit` it processes live microphone audio.
 neural-ns = []
-neural-ns-rnnoise = []
+neural-ns-rnnoise = ["dep:nnnoiseless"]
 
 [dependencies]
 mumbo-core = { path = "../mumbo-core", default-features = false }
@@ -50,4 +50,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 livekit = { version = "0.15", optional = true, features = ["rustls-tls-webpki-roots"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"], optional = true }
+# Pinned with a patched copy (`core/vendor/webrtc-sys`) that adds
+# `capture_post_processor`; the crates.io release does not have that module.
+webrtc-sys = { version = "=0.4.2", optional = true }
+nnnoiseless = { version = "=0.5.2", default-features = false, optional = true }
 tokio-stream = { version = "0.1", default-features = false, optional = true }

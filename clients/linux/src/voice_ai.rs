@@ -1777,6 +1777,259 @@ pub struct ModelStatus {
     pub last_error: Option<String>,
 }
 
+/// Noise suppressor currently processing microphone audio (`mumbo_voice_noise_suppression_status_json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseSuppressionBackend {
+    Rnnoise,
+    Webrtc,
+    None,
+    #[default]
+    Unavailable,
+}
+
+/// Reason RNNoise is not actively processing microphone audio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseSuppressionBypassReason {
+    None,
+    Disabled,
+    MusicMode,
+    NotCapturing,
+    NotIncluded,
+    UnsupportedFormat,
+    CpuBudgetExceeded,
+    RuntimeError,
+    #[default]
+    Unavailable,
+}
+
+/// Redacted live microphone noise-suppression status reported by `mumbo_voice`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NoiseSuppressionStatus {
+    #[serde(default)]
+    pub active_backend: NoiseSuppressionBackend,
+    #[serde(default)]
+    pub bypass_reason: NoiseSuppressionBypassReason,
+    #[serde(default)]
+    pub rtf_ema: f32,
+    #[serde(default)]
+    pub frames_processed: u64,
+    #[serde(default)]
+    pub sample_rate_hz: u32,
+}
+
+impl NoiseSuppressionStatus {
+    /// Status used when the native symbols or voice handle are unavailable.
+    pub const fn unavailable() -> Self {
+        Self {
+            active_backend: NoiseSuppressionBackend::Unavailable,
+            bypass_reason: NoiseSuppressionBypassReason::Unavailable,
+            rtf_ema: 0.0,
+            frames_processed: 0,
+            sample_rate_hz: 0,
+        }
+    }
+
+    /// Returns `true` strictly when RNNoise is actively processing microphone audio.
+    pub const fn is_rnnoise_active(&self) -> bool {
+        matches!(self.active_backend, NoiseSuppressionBackend::Rnnoise)
+    }
+
+    /// Parses a JSON payload from `mumbo_voice_noise_suppression_status_json`.
+    /// Returns [`Self::unavailable`] on empty, malformed, or unrecognized payloads
+    /// and sanitizes non-finite `rtf_ema` values to `0.0`.
+    pub fn from_json_str(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Self::unavailable();
+        }
+        let Ok(mut status) = serde_json::from_str::<Self>(trimmed) else {
+            return Self::unavailable();
+        };
+        if !status.rtf_ema.is_finite() || status.rtf_ema < 0.0 {
+            status.rtf_ema = 0.0;
+        }
+        status
+    }
+
+    /// Human-readable status label for settings cards and accessibility labels.
+    pub const fn describe_for_ui(&self) -> &'static str {
+        if self.is_rnnoise_active() {
+            return "RNNoise Active";
+        }
+        match (self.active_backend, self.bypass_reason) {
+            (NoiseSuppressionBackend::Webrtc, NoiseSuppressionBypassReason::CpuBudgetExceeded) => {
+                "WebRTC Fallback (CPU Budget)"
+            }
+            (NoiseSuppressionBackend::Webrtc, NoiseSuppressionBypassReason::UnsupportedFormat) => {
+                "WebRTC Fallback (Non-48 kHz)"
+            }
+            (NoiseSuppressionBackend::Webrtc, NoiseSuppressionBypassReason::NotIncluded) => {
+                "WebRTC Fallback (Not Bundled)"
+            }
+            (NoiseSuppressionBackend::Webrtc, NoiseSuppressionBypassReason::RuntimeError) => {
+                "WebRTC Fallback (Error)"
+            }
+            (NoiseSuppressionBackend::Webrtc, _) => "WebRTC Fallback",
+            (_, NoiseSuppressionBypassReason::MusicMode) => "Bypassed (Hi-Res)",
+            (_, NoiseSuppressionBypassReason::Disabled) => "Disabled",
+            (_, NoiseSuppressionBypassReason::NotCapturing) => "Standby",
+            (_, NoiseSuppressionBypassReason::NotIncluded) => "Not Bundled",
+            (_, NoiseSuppressionBypassReason::UnsupportedFormat) => "Unsupported Format",
+            (_, NoiseSuppressionBypassReason::CpuBudgetExceeded) => "CPU Budget Exceeded",
+            (_, NoiseSuppressionBypassReason::RuntimeError) => "Runtime Error",
+            _ => "Unavailable",
+        }
+    }
+}
+
+/// Optional C-ABI symbol signature for `mumbo_voice_set_noise_suppression`.
+pub type SetNoiseSuppressionFn = unsafe extern "C" fn(*mut std::ffi::c_void, bool) -> i32;
+/// Optional C-ABI symbol signature for `mumbo_voice_noise_suppression_status_json`.
+pub type NoiseSuppressionStatusJsonFn =
+    unsafe extern "C" fn(*mut std::ffi::c_void) -> *mut std::os::raw::c_char;
+/// Optional C-ABI symbol signature for `mumbo_voice_free_string`.
+pub type FreeVoiceStringFn = unsafe extern "C" fn(*mut std::os::raw::c_char);
+
+/// Optionally resolved C-ABI bridge for `mumbo_voice_set_noise_suppression` and
+/// `mumbo_voice_noise_suppression_status_json` (Issue #690).
+#[derive(Clone, Copy)]
+pub struct NoiseSuppressionFfiBridge {
+    set_noise_suppression: Option<SetNoiseSuppressionFn>,
+    status_json: Option<NoiseSuppressionStatusJsonFn>,
+    free_string: Option<FreeVoiceStringFn>,
+}
+
+impl fmt::Debug for NoiseSuppressionFfiBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NoiseSuppressionFfiBridge")
+            .field("available", &self.is_available())
+            .finish()
+    }
+}
+
+impl NoiseSuppressionFfiBridge {
+    /// Creates an unavailable bridge that gracefully reports [`NoiseSuppressionStatus::unavailable`].
+    pub const fn unavailable() -> Self {
+        Self {
+            set_noise_suppression: None,
+            status_json: None,
+            free_string: None,
+        }
+    }
+
+    /// Creates a bridge from explicit optional function pointers (useful for tests).
+    pub const fn from_fn_ptrs(
+        set_noise_suppression: Option<SetNoiseSuppressionFn>,
+        status_json: Option<NoiseSuppressionStatusJsonFn>,
+        free_string: Option<FreeVoiceStringFn>,
+    ) -> Self {
+        Self {
+            set_noise_suppression,
+            status_json,
+            free_string,
+        }
+    }
+
+    /// Resolves `mumbo_voice_set_noise_suppression`, `mumbo_voice_noise_suppression_status_json`,
+    /// and `mumbo_voice_free_string` lazily via POSIX `dlsym(RTLD_DEFAULT, ...)`.
+    /// Returns an unavailable bridge when symbols are not exported.
+    #[cfg(unix)]
+    pub fn resolve_default() -> Self {
+        extern "C" {
+            fn dlsym(
+                handle: *mut std::ffi::c_void,
+                symbol: *const std::os::raw::c_char,
+            ) -> *mut std::ffi::c_void;
+        }
+        #[cfg(target_vendor = "apple")]
+        let rtld_default: *mut std::ffi::c_void = (-2isize) as *mut std::ffi::c_void;
+        #[cfg(not(target_vendor = "apple"))]
+        let rtld_default: *mut std::ffi::c_void = std::ptr::null_mut();
+
+        // SAFETY: All symbol names are static NUL-terminated ASCII strings.
+        unsafe {
+            let set_ptr = dlsym(rtld_default, c"mumbo_voice_set_noise_suppression".as_ptr());
+            let status_ptr = dlsym(
+                rtld_default,
+                c"mumbo_voice_noise_suppression_status_json".as_ptr(),
+            );
+            let free_ptr = dlsym(rtld_default, c"mumbo_voice_free_string".as_ptr());
+            if set_ptr.is_null() || status_ptr.is_null() || free_ptr.is_null() {
+                return Self::unavailable();
+            }
+            Self::from_fn_ptrs(
+                Some(std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    SetNoiseSuppressionFn,
+                >(set_ptr)),
+                Some(std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    NoiseSuppressionStatusJsonFn,
+                >(status_ptr)),
+                Some(std::mem::transmute::<
+                    *mut std::ffi::c_void,
+                    FreeVoiceStringFn,
+                >(free_ptr)),
+            )
+        }
+    }
+
+    /// Non-Unix fallback returning an unavailable bridge.
+    #[cfg(not(unix))]
+    pub const fn resolve_default() -> Self {
+        Self::unavailable()
+    }
+
+    /// Returns `true` when all required optional C-ABI symbols are resolved.
+    pub const fn is_available(&self) -> bool {
+        self.set_noise_suppression.is_some()
+            && self.status_json.is_some()
+            && self.free_string.is_some()
+    }
+
+    /// Calls `mumbo_voice_set_noise_suppression` when resolved and `handle` is non-null.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a valid `MumboVoiceHandle*`.
+    pub unsafe fn set_enabled(&self, handle: *mut std::ffi::c_void, enabled: bool) -> bool {
+        if handle.is_null() {
+            return false;
+        }
+        let Some(func) = self.set_noise_suppression else {
+            return false;
+        };
+        func(handle, enabled) == 0
+    }
+
+    /// Queries `mumbo_voice_noise_suppression_status_json` when resolved and `handle` is non-null.
+    /// Always releases any non-null string pointer via `mumbo_voice_free_string`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be null or a valid `MumboVoiceHandle*`.
+    pub unsafe fn query_status(&self, handle: *mut std::ffi::c_void) -> NoiseSuppressionStatus {
+        if handle.is_null() {
+            return NoiseSuppressionStatus::unavailable();
+        }
+        let (Some(status_fn), Some(free_fn)) = (self.status_json, self.free_string) else {
+            return NoiseSuppressionStatus::unavailable();
+        };
+        let ptr = status_fn(handle);
+        if ptr.is_null() {
+            return NoiseSuppressionStatus::unavailable();
+        }
+        let parsed = std::ffi::CStr::from_ptr(ptr)
+            .to_str()
+            .map(NoiseSuppressionStatus::from_json_str)
+            .unwrap_or_else(|_| NoiseSuppressionStatus::unavailable());
+        free_fn(ptr);
+        parsed
+    }
+}
+
 /// Redacted runtime telemetry snapshot safe for UI banners, logs, and MCP.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VoiceAiTelemetry {
@@ -1791,6 +2044,9 @@ pub struct VoiceAiTelemetry {
     pub voiceprint_enrolled: bool,
     /// Always `false` per ADR 0006 OSS self-hosted guarantee.
     pub is_cloud_only: bool,
+    /// Live microphone noise-suppression status when reported by `mumbo_voice`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_suppression: Option<NoiseSuppressionStatus>,
 }
 
 /// Pure backend trait decoupling headless settings/UI logic from model
@@ -2119,6 +2375,7 @@ impl VoiceAiBackend for MockVoiceAiBackend {
             },
             voiceprint_enrolled: self.enrollment.status().enrolled,
             is_cloud_only: false,
+            noise_suppression: None,
         }
     }
 }
@@ -2667,5 +2924,104 @@ mod tests {
         let backend_dbg = format!("{backend:?}");
         assert!(!backend_dbg.contains("/home/"));
         assert!(backend_dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn noise_suppression_status_and_optional_ffi_bridge_work_offline() {
+        use std::ffi::{c_char, c_void, CString};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        static LAST_ENABLED: AtomicBool = AtomicBool::new(false);
+        static FREED_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static STATUS_CASE: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_set(handle: *mut c_void, enabled: bool) -> i32 {
+            if handle.is_null() {
+                return -1;
+            }
+            LAST_ENABLED.store(enabled, Ordering::SeqCst);
+            0
+        }
+
+        unsafe extern "C" fn mock_status(handle: *mut c_void) -> *mut c_char {
+            if handle.is_null() {
+                return std::ptr::null_mut();
+            }
+            let json = match STATUS_CASE.load(Ordering::SeqCst) {
+                0 => {
+                    r#"{"active_backend":"rnnoise","bypass_reason":"none","rtf_ema":0.006,"frames_processed":42,"sample_rate_hz":48000}"#
+                }
+                1 => {
+                    r#"{"active_backend":"webrtc","bypass_reason":"cpu_budget_exceeded","rtf_ema":0.7,"frames_processed":45,"sample_rate_hz":48000}"#
+                }
+                2 => {
+                    r#"{"active_backend":"none","bypass_reason":"music_mode","rtf_ema":0.0,"frames_processed":45,"sample_rate_hz":48000}"#
+                }
+                _ => {
+                    r#"{"active_backend":"webrtc","bypass_reason":"unsupported_format","rtf_ema":-1.0,"frames_processed":0,"sample_rate_hz":16000}"#
+                }
+            };
+            CString::new(json).unwrap().into_raw()
+        }
+
+        unsafe extern "C" fn mock_free(ptr: *mut c_char) {
+            if !ptr.is_null() {
+                FREED_COUNT.fetch_add(1, Ordering::SeqCst);
+                drop(CString::from_raw(ptr));
+            }
+        }
+
+        let unavailable = NoiseSuppressionFfiBridge::unavailable();
+        assert!(!unavailable.is_available());
+        let dummy = std::ptr::dangling_mut::<c_void>();
+        unsafe {
+            assert!(!unavailable.set_enabled(dummy, true));
+            assert_eq!(
+                unavailable.query_status(dummy),
+                NoiseSuppressionStatus::unavailable()
+            );
+        }
+
+        let bridge = NoiseSuppressionFfiBridge::from_fn_ptrs(
+            Some(mock_set),
+            Some(mock_status),
+            Some(mock_free),
+        );
+        assert!(bridge.is_available());
+        unsafe {
+            assert!(!bridge.set_enabled(std::ptr::null_mut(), true));
+            assert!(bridge.set_enabled(dummy, true));
+            assert!(LAST_ENABLED.load(Ordering::SeqCst));
+
+            STATUS_CASE.store(0, Ordering::SeqCst);
+            let active = bridge.query_status(dummy);
+            assert!(active.is_rnnoise_active());
+            assert_eq!(active.describe_for_ui(), "RNNoise Active");
+            assert_eq!(active.frames_processed, 42);
+
+            STATUS_CASE.store(1, Ordering::SeqCst);
+            let cpu = bridge.query_status(dummy);
+            assert!(!cpu.is_rnnoise_active());
+            assert_eq!(cpu.describe_for_ui(), "WebRTC Fallback (CPU Budget)");
+
+            STATUS_CASE.store(2, Ordering::SeqCst);
+            let music = bridge.query_status(dummy);
+            assert!(!music.is_rnnoise_active());
+            assert_eq!(music.describe_for_ui(), "Bypassed (Hi-Res)");
+
+            STATUS_CASE.store(3, Ordering::SeqCst);
+            let fmt_fallback = bridge.query_status(dummy);
+            assert!(!fmt_fallback.is_rnnoise_active());
+            assert_eq!(fmt_fallback.rtf_ema, 0.0);
+            assert_eq!(
+                fmt_fallback.describe_for_ui(),
+                "WebRTC Fallback (Non-48 kHz)"
+            );
+        }
+        assert_eq!(FREED_COUNT.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            NoiseSuppressionStatus::from_json_str("{bad-json"),
+            NoiseSuppressionStatus::unavailable()
+        );
     }
 }

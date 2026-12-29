@@ -67,6 +67,17 @@ paths:
       responses:
         "200":
           description: Service is healthy
+          headers:
+            Cache-Control:
+              description: Always `no-store` so clients and intermediaries measure fresh live RTT
+              schema:
+                type: string
+                enum: [no-store]
+            X-Content-Type-Options:
+              description: Always `nosniff`
+              schema:
+                type: string
+                enum: [nosniff]
           content:
             application/json:
               schema:
@@ -105,9 +116,13 @@ paths:
       summary: Get server metadata
       description: |
         Returns server identity, protocol version, sanitized public LiveKit endpoint,
-        and channel summary. `livekit_url` has any embedded URL userinfo credentials
-        stripped and is safe for clients to use for early DNS/TLS pre-warming while
-        fetching channels or a join token.
+        channel summary, and safe non-sensitive client capabilities (`auth_mode`,
+        `allow_local_accounts`, `guest_direct_messages`, and `admin_api_available`).
+        `livekit_url` has any embedded URL userinfo credentials stripped and is safe
+        for clients to use for early DNS/TLS pre-warming while fetching channels or
+        a join token. `admin_api_available` reflects only whether `/api/v1/admin/*`
+        routes are mounted and initialized on this client-facing listener; it never
+        exposes listener addresses, ports, mount paths, or bootstrap token metadata.
       responses:
         "200":
           description: Server metadata
@@ -124,6 +139,10 @@ paths:
                 channel_count: 1
                 mcp_endpoint: /mcp
                 server_loopback_enabled: true
+                auth_mode: optional
+                allow_local_accounts: true
+                guest_direct_messages: false
+                admin_api_available: false
 
   /api/v1/status:
     get:
@@ -180,6 +199,8 @@ paths:
         Returns all channels in deterministic tree order (by position, then name and id).
         Each channel includes `my_permissions` evaluated for the optional caller identity
         (`?identity=...` or `X-Mumbo-Identity` header), defaulting to the `everyone` rule set.
+        Roles and identity ACL rules grant permissions only to account identities (`usr_...`);
+        on a guest name they can only restrict.
       parameters:
         - name: identity
           in: query
@@ -7847,6 +7868,23 @@ components:
         server_loopback_enabled:
           type: boolean
           description: Whether private server audio loopback sessions (`POST /api/v1/loopback/session`) are enabled.
+        auth_mode:
+          type: string
+          enum:
+            - optional
+            - required
+            - passphrase
+            - invite_only
+          description: Active instance authentication mode (`optional`, `required`, `passphrase`, or `invite_only`).
+        allow_local_accounts:
+          type: boolean
+          description: Whether local username/password account registration and sign-in are enabled.
+        guest_direct_messages:
+          type: boolean
+          description: Whether guest (non-account) identities are permitted to use direct messages (`MUMBO_GUEST_DIRECT_MESSAGES`).
+        admin_api_available:
+          type: boolean
+          description: Whether `/api/v1/admin/*` routes are mounted and initialized on this client-facing listener. Never exposes listener addresses, ports, mount paths, or bootstrap token presence/metadata.
         retention_policy:
           $ref: "#/components/schemas/RetentionPolicyInfo"
 

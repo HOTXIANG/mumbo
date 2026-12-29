@@ -33,6 +33,17 @@ public enum MumboDirectMessageUIStyle {
     public static let backButtonHeight: CGFloat = 28
     public static let backButtonHorizontalPadding: CGFloat = 11
     public static let emptyStateAvatarSize: CGFloat = 56
+    public static let guestBannerCornerRadius: CGFloat = 12
+    public static let guestBannerHorizontalPadding: CGFloat = 12
+    public static let guestBannerVerticalPadding: CGFloat = 8
+
+    public static func guestBannerBackground(for colorScheme: ColorScheme) -> Color {
+        backButtonForeground(for: colorScheme).opacity(colorScheme == .dark ? 0.14 : 0.08)
+    }
+
+    public static func guestBannerBorder(for colorScheme: ColorScheme) -> Color {
+        backButtonForeground(for: colorScheme).opacity(colorScheme == .dark ? 0.34 : 0.24)
+    }
 
     /// Accessible Apple red (`#D70015`, `rgb(215, 0, 21)`) with pure white text = **5.38:1**
     /// WCAG AA contrast in Light & Dark modes, matching channel unread badges.
@@ -100,6 +111,32 @@ public enum MumboDirectMessageUIStyle {
     }
 }
 
+/// Pure display helpers preventing raw `usr_...` account IDs from leaking into DM UI chrome.
+public enum MumboDirectMessageDisplayLogic {
+    /// Returns a display-safe handle without leading `@`, or `nil` when `identity` is empty or starts with `usr_`.
+    public static func formattedHandle(for identity: String, username: String? = nil) -> String? {
+        MumboResolvedIdentitySummary.resolveHandle(username: username, userID: identity)
+    }
+
+    public static func resolvedDisplayTitle(
+        peerIdentity: String,
+        peerDisplayName: String?,
+        knownDisplayName: String? = nil
+    ) -> String {
+        if let override = knownDisplayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty,
+           !override.hasPrefix("usr_") {
+            return override
+        }
+        return MumboResolvedIdentitySummary.resolveDisplayLabel(
+            displayName: peerDisplayName,
+            username: nil,
+            userID: peerIdentity,
+            isGuest: !peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("usr_")
+        )
+    }
+}
+
 /// Candidate entry shown in the `+` New Direct Message picker.
 public struct MumboDirectMessageCandidate: Identifiable, Equatable, Sendable {
     public var id: String { identity }
@@ -142,10 +179,13 @@ public struct MumboDirectMessageCandidate: Identifiable, Equatable, Sendable {
         for p in presenceParticipants {
             let id = p.identity.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, id != trimmedLocal else { continue }
-            let name = p.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+                peerIdentity: id,
+                peerDisplayName: p.displayName
+            )
             map[id] = MumboDirectMessageCandidate(
                 identity: id,
-                displayName: name.isEmpty ? id : name,
+                displayName: resolvedName,
                 isOnline: true,
                 isIgnored: ignoredIDs.contains(id)
             )
@@ -155,10 +195,14 @@ public struct MumboDirectMessageCandidate: Identifiable, Equatable, Sendable {
             let id = p.id.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, !p.isSelf, id != trimmedLocal else { continue }
             let existing = map[id]
-            let name = p.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+                peerIdentity: id,
+                peerDisplayName: p.displayName,
+                knownDisplayName: existing?.displayName
+            )
             map[id] = MumboDirectMessageCandidate(
                 identity: id,
-                displayName: name.isEmpty ? (existing?.displayName ?? id) : name,
+                displayName: resolvedName,
                 isOnline: true,
                 isIgnored: ignoredIDs.contains(id),
                 hasAvatar: existing?.hasAvatar ?? false,
@@ -450,8 +494,10 @@ public struct MumboDirectMessageSectionView: View {
                         let isSelected = (selectedPeerIdentity == conversation.peerIdentity)
                         let isOnline = onlineParticipantIDs.contains(conversation.peerIdentity)
                         let customNote = socialPreferences[conversation.peerIdentity]?.note
+                        let knownName = candidateParticipants.first(where: { $0.identity == conversation.peerIdentity })?.displayName
                         MumboDirectConversationRowView(
                             conversation: conversation,
+                            resolvedDisplayNameOverride: knownName,
                             isOnline: isOnline,
                             isSelected: isSelected,
                             localIdentity: localIdentity,
@@ -476,6 +522,7 @@ public struct MumboDirectConversationRowView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     public let conversation: MumboDirectConversation
+    public let resolvedDisplayNameOverride: String?
     public let isOnline: Bool
     public let isSelected: Bool
     public let localIdentity: String
@@ -488,6 +535,7 @@ public struct MumboDirectConversationRowView: View {
 
     public init(
         conversation: MumboDirectConversation,
+        resolvedDisplayNameOverride: String? = nil,
         isOnline: Bool = false,
         isSelected: Bool = false,
         localIdentity: String = "",
@@ -499,6 +547,7 @@ public struct MumboDirectConversationRowView: View {
         onSelect: @escaping () -> Void
     ) {
         self.conversation = conversation
+        self.resolvedDisplayNameOverride = resolvedDisplayNameOverride
         self.isOnline = isOnline
         self.isSelected = isSelected
         self.localIdentity = localIdentity
@@ -520,7 +569,11 @@ public struct MumboDirectConversationRowView: View {
     }
 
     private var displayTitle: String {
-        conversation.resolvedDisplayName
+        MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+            peerIdentity: conversation.peerIdentity,
+            peerDisplayName: conversation.peerDisplayName,
+            knownDisplayName: resolvedDisplayNameOverride
+        )
     }
 
     private var relativeTime: String {
@@ -705,10 +758,12 @@ public struct MumboNewDirectMessagePickerView: View {
                                             .font(.subheadline.weight(.medium))
                                             .foregroundStyle(.primary)
                                             .lineLimit(1)
-                                        Text("@\(candidate.identity)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
+                                        if let handle = MumboDirectMessageDisplayLogic.formattedHandle(for: candidate.identity) {
+                                            Text("@\(handle)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
                                     }
                                     Spacer(minLength: 4)
                                     if candidate.isIgnored {
@@ -803,14 +858,16 @@ public struct MumboDirectMessageHeaderView: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 HStack(spacing: 5) {
-                    Text("@\(peerIdentity)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text("·")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .accessibilityHidden(true)
+                    if let handle = MumboDirectMessageDisplayLogic.formattedHandle(for: peerIdentity) {
+                        Text("@\(handle)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
                     Text(isOnline ? String(localized: "Online") : String(localized: "Offline"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -906,5 +963,62 @@ public struct MumboDirectMessageEmptyStateView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+/// Static inline banner rendered above the DM composer when a guest cannot send direct messages
+/// (`guest_direct_messages == false` or after HTTP `403 account_required`).
+public struct MumboGuestDirectMessageBannerView: View {
+    public let onSignIn: (() -> Void)?
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(onSignIn: (() -> Void)? = nil) {
+        self.onSignIn = onSignIn
+    }
+
+    public var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(MumboDirectMessageUIStyle.backButtonForeground(for: colorScheme))
+
+            Text(l10n(MumboAccountAuthCopy.directMessagesRequireAccount))
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 8)
+
+            if let onSignIn {
+                Button(l10n("Sign In")) {
+                    onSignIn()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .accessibilityLabel(l10n("Sign In"))
+            }
+        }
+        .padding(.horizontal, MumboDirectMessageUIStyle.guestBannerHorizontalPadding)
+        .padding(.vertical, MumboDirectMessageUIStyle.guestBannerVerticalPadding)
+        .background(
+            RoundedRectangle(cornerRadius: MumboDirectMessageUIStyle.guestBannerCornerRadius, style: .continuous)
+                .fill(MumboDirectMessageUIStyle.guestBannerBackground(for: colorScheme))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MumboDirectMessageUIStyle.guestBannerCornerRadius, style: .continuous)
+                .strokeBorder(MumboDirectMessageUIStyle.guestBannerBorder(for: colorScheme), lineWidth: 1)
+        )
+        .accessibilityElement(children: .contain)
+    }
+
+    private func l10n(_ key: String) -> String {
+        NSLocalizedString(
+            key,
+            tableName: nil,
+            bundle: MumboAssets.localizationBundle,
+            value: key,
+            comment: ""
+        )
     }
 }

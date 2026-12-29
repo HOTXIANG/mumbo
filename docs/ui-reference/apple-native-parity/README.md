@@ -9,25 +9,39 @@
 > - [`docs/ui-reference/mentions-and-direct-messages/README.md`](../mentions-and-direct-messages/README.md) (`@user`/`@all` mentions & dedicated 1:1 DM inbox)
 >
 > - [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md) (Apple `#625` HDR / Live Photo / expired-media Light/Dark screenshots & contrast ratios)
+> - [`docs/ui-reference/liquid-glass-materials/README.md`](../liquid-glass-materials/README.md) (recalibrated active-window Liquid Glass tokens, 8-dimension delta table, & scroll-performance red line)
+> - [`docs/ui-reference/focused-apple-visual-audit/README.md`](../focused-apple-visual-audit/README.md) (canonical 9-screen active-vs-inactive cross-platform PASS/FAIL audit matrix)
 >
 > **Status & screenshot note:**
-> - Verified tokens below were checked directly against `clients/apple/Sources/MumboUI/` and `clients/apple/Sources/MumboCore/` on `origin/main` (`e872654`), which includes `#549` (`3b584a7`, native Liquid Glass soft scroll-edge blur), `#610` / PR `#612` (`e8f9d29`, macOS polish delta), and `#712` (`e93749b`).
-> - Light/Dark macOS screenshots for the **`#612` polish delta** are now archived under [`screenshots/`](screenshots/) (see Section 0 below).
+> - Verified tokens below were checked directly against `clients/apple/Sources/MumboUI/` and `clients/apple/Sources/MumboCore/` on `origin/main` (`af0787d4`, including `#549` / `3b584a7`, `#610` / PR `#612` / `e8f9d29`, `#712` / `e93749b`, and `#746` / `#787` / PR `#942` real-`MumboApp` focused macOS 27.3.1 recaptures).
+> - Light/Dark macOS screenshots for the **`#612` polish delta** are archived under [`screenshots/`](screenshots/) with exact filenames preserved (`macos-612-{welcome,chat,quicklook}-{light,dark}.png`, see Section 0 below).
 > - Issues **`#591`–`#594`** remain **open** non-Apple target parity requirements (Live Photo inline hover/long-press playback & SDR fallback when HDR is unsupported); the Apple benchmark (`#590` / PR `#625`) is archived in [`docs/ui-reference/hdr-and-live-photos/README.md`](../hdr-and-live-photos/README.md).
 
 ---
 
 ## 0. Archived `#612` macOS Polish Screenshots (Light & Dark Synthetic Captures)
 
-Captured directly from real `MumboUI` views (`WelcomeView`, `MumboWorkspaceView`, `ChannelTreeView`, `MessagesView`) on macOS `27.3.1` (`26C91`, Apple Swift 6.4.4, native Liquid Glass active) in verified focused active key-window state (`NSApp.isActive && window.isKeyWindow`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`) with **100% synthetic data** (zero real credentials, zero private hostnames, zero PII). Titled windows show full-color red/yellow/green traffic lights, vibrant accent selections, and real WindowServer Liquid Glass compositing (`macos-612-quicklook` uses a focused `640×428` pt Liquid Glass preview window matching `MacQuickLookPanelController` geometry with synthetic artwork behind a deterministic gradient backdrop). Losslessly optimized 2× PNGs are stored under `docs/ui-reference/apple-native-parity/screenshots/`.
+Captured directly from the real `MumboApp` executable's production scenes via a staged `.app` bundle (`MumboUIReferenceCapture.app`, `host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `macOS Version 27.3.1 (Build 26C91)`, arm64) in verified focused active key-window state (`NSApp.isActive == true && window.isKeyWindow == true`) via macOS WindowServer (`/usr/sbin/screencapture -x -o -l <windowNumber>`, zero `cacheDisplay` / `ImageRenderer` fallback, `--backdrop gradient`) with **100% synthetic data** (`MockVoiceTransport` + in-memory `MumboSessionStore`, RFC 2606 domains only; zero real credentials, private hostnames, tokens, local paths, or PII).
 
-| View / State (`#612` Delta) | Light Mode | Dark Mode | Logical Size (pt) / PNG (px) |
+| View / State (`#612` Delta) | Light Mode | Dark Mode | Real `MumboApp` Scene / PNG (`px`, 2×) |
 | --- | :---: | :---: | :---: |
-| **Welcome / Disconnected split hub** (`WelcomeView`): sidebar-first navigation (`Servers`, `Saved`, `Setup` with `7×7 pt` indigo dot), compact identity & Settings footer, no oversized hero logo, no redundant window title, synthetic RFC 2606 bookmarks (`https://demo.example.org`, `https://lab.example.org`) | ![Welcome Split Hub Light](screenshots/macos-612-welcome-light.png) | ![Welcome Split Hub Dark](screenshots/macos-612-welcome-dark.png) | `880 × 580` pt (`1760 × 1160` px) |
-| **Connected channel chat** (`ChannelTreeView` + `MessagesView` + concentric toolbar pill): `#Studio-Lobby` active with contrast-safe self accent (`#0070B8` Light / cyan Dark), `#Design-Sync` red `12` badge, `#Music-Lounge` `2/8` cap pill, `Maya` DM unread `2` badge, image-above-text stacking (`showsImageTail = false`, `showsTextTail = true`), standalone image with bottom-corner-color-sampled tail, `18 pt` composer capsule with `+` button, unclipped trailing scrollbar, and concentric `Deafen \| Mute \| Leave` Liquid Glass toolbar pill | ![Connected Chat Light](screenshots/macos-612-chat-light.png) | ![Connected Chat Dark](screenshots/macos-612-chat-dark.png) | `920 × 680` pt (`1840 × 1360` px) |
-| **Quick Look 100%-scale preview panel** (matching `MacQuickLookPanelController` / `QLPreviewPanel` geometry): `studio-sunset-synth.png` (`1280×800` px → `640×400` pt logical content inside `640×428` pt Liquid Glass preview chrome, clamped to `360×280` .. `78%` visible viewport) | ![Quick Look Preview Light](screenshots/macos-612-quicklook-light.png) | ![Quick Look Preview Dark](screenshots/macos-612-quicklook-dark.png) | `640 × 428` pt (`1280 × 856` px) |
+| **Welcome / Disconnected split hub** (`welcome`): sidebar-first navigation (`Servers`, `Saved`, `Setup` with `7×7 pt` indigo dot), Favourites cards (`Demo Server`, `Acoustic Lab`, `http://demo.example.org:8080`, `http://lab.example.org:8080`), compact footer (`Not signed in` + Settings gear), active red/yellow/green traffic lights, Liquid Glass sidebar toggle & refresh/`+` toolbar pill | ![Welcome Split Hub Light](screenshots/macos-612-welcome-light.png) | ![Welcome Split Hub Dark](screenshots/macos-612-welcome-dark.png) | `WindowGroup(Mumbo)/WelcomeView` (`2200 × 1640` px) |
+| **Connected channel chat** (`connected-chat`): `#Studio A` active, `Maya` DM unread red `1` badge, `#Lobby (E2EE)` unread red `3` badge, `Bob` 3-image Photo Stack (`1 / 3` + Grid toggle) stacked above caption text, reactions, quoted reply, deleted tombstone, `18 pt` composer capsule with `+` button, unclipped trailing scrollbar, and concentric `Deafen \| Mute \| Leave` Liquid Glass toolbar pill | ![Connected Chat Light](screenshots/macos-612-chat-light.png) | ![Connected Chat Dark](screenshots/macos-612-chat-dark.png) | `WindowGroup(Mumbo)/ConnectedSplitView/MessagesView` (`2200 × 1640` px) |
+| **Quick Look 100%-scale preview panel** (`quicklook`): real `QLPreviewPanel` presented from `WindowGroup("Mumbo")`, rendering synthetic `960×600` RGBA PNG (`orig-att-ref-quicklook-1-b19f756680d83f1b.png`) with `Share` icon and `Open with Preview` pill (readiness gate passed via `#935` / PR `#937` — zero loading spinner) | ![Quick Look Preview Light](screenshots/macos-612-quicklook-light.png) | ![Quick Look Preview Dark](screenshots/macos-612-quicklook-dark.png) | `QLPreviewPanel(MacQuickLookPanelController)` (`1940 × 1286` px) |
 
-> **Synthetic fixture note:** All users (`Alex`, `Maya`, `Sam`, `Pat`, `Lin`), channels (`#Studio-Lobby`, `#Design-Sync`, `#Music-Lounge`, `#AFK`), bookmarks (`Studio Demo`, `Voice Lab`, `https://demo.example.org`, `https://lab.example.org`), messages, and procedural CoreGraphics PNG artwork are 100% synthetic. No personal clipboard contents were read or modified during capture.
+### Capture Provenance & Parity Check (`#787`)
+
+- **Reproducible commands:**
+  - `scripts/capture-macos-ui-reference.sh --scenario welcome --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario connected-chat --scheme both --backdrop gradient --out-dir /tmp/mumbo-real-captures`
+  - `scripts/capture-macos-ui-reference.sh --scenario quicklook --scheme both --backdrop gradient --out-dir /tmp/mumbo-ql-final` (post-`#937` readiness gate)
+- **Window & assertion log (`host_macos=27.3.1`, `linked_sdk=27.3`, `sdk_build=26C57`, `method="screencapture -x -o -l"`):**
+  - `welcome`: light `windowNumber=30997`, `appIsActive=true`, `windowIsKey=true`, `267180` B; dark `windowNumber=31012`, `appIsActive=true`, `windowIsKey=true`, `268974` B.
+  - `connected-chat`: light `windowNumber=31056`, `appIsActive=true`, `windowIsKey=true`, `888900` B; dark `windowNumber=31072`, `appIsActive=true`, `windowIsKey=true`, `854243` B.
+  - `quicklook`: light `windowNumber=31999`, `appIsActive=true`, `windowIsKey=true`, `1282241` B (`readinessAttempts=3`, `readinessElapsedSeconds=1.65`, `flatAchromaticCornerCount=0`, `uniqueQuantizedColors=24`); dark `windowNumber=32016`, `appIsActive=true`, `windowIsKey=true`, `1267524` B (`readinessAttempts=9`, `readinessElapsedSeconds=8.53`, `flatAchromaticCornerCount=0`, `uniqueQuantizedColors=40`).
+- **Layout & control-placement parity check:** Visually inspected Light & Dark PNGs. `welcome` and `connected-chat` render active full-color red/yellow/green traffic lights, unclipped Liquid Glass toolbar pills (`Deafen | Mute | Leave` with icon-only red hangup), consistent sidebar proportions, focused accent selections, and clean `18 pt` composer/bubbles. `quicklook` renders full synthetic artwork with `Share` and `Open with Preview` controls, zero loading spinner, and zero dark border artifacts.
+- **Synthetic fixture attestation:** 100% synthetic entities (`Alex`, `Maya`, `Sam`, `Pat`, `Bob`), channels (`Mumbo HQ`, `Studio A`, `Lobby (E2EE)`), bookmarks (`Demo Server`, `Acoustic Lab`, `http://demo.example.org:8080`, `http://lab.example.org:8080`), messages, and procedural CoreGraphics PNG artwork. Zero real hosts, credentials, tokens, stream keys, local paths, or PII.
+- **Active-window visual-fidelity note (`#746` / `#749`):** Measured directly against the `#942` focused active key-window PNGs (`af0787d4`), active macOS 27.3.1 traffic lights restore full saturation (`max_chroma = 182` Light / `245` Dark vs. `2.0` / `0.0` in unfocused `cb564e26`), active `#Studio A` sidebar selection reads `#aed3f4` (`sat 28.7%`, Light) / `#246ba1` (`sat 77.6%`, Dark) with `#c4f3ff` / `#48a0e5` specular rims, and floating Tier 1 capsules (`Deafen | Mute | Leave` pill, composer, Welcome Favourites cards) render `#ffffff` (Light) / `~+45..+50` RGB-lift (Dark) `0.75 pt` top specular highlights with Light-only neutral drop shadows (`Dark` neutral surfaces stay shadow-free while outgoing blue bubbles keep `blue @ 0.22` subtle lift). On `live-stage-active-stats-{light,dark}.png`, the bottom composer visibly refracts scrolled message text underneath (`p95–p5` span `120.0` Light / `65.0` Dark RGB levels), so non-Apple Tier 1 composers must maintain a legible tint floor (`--glass-bg >= 0.76` L / `>= 0.72` D) with strong blur. Full 8-dimension delta table: [`../liquid-glass-materials/README.md`](../liquid-glass-materials/README.md#12-unfocused-legacy-vs-focused-746--942-recalibration-delta-measured-pixels).
 
 ---
 
@@ -57,7 +71,7 @@ Source: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboMacToolbarLay
 | `buttonSlotWidth` | **`36 pt`** | `pillRadius * 2` |
 | `buttonCenterSpacing` | **`36 pt`** | `pillRadius * 2` |
 | Primary item order | **`Deafen \| Mute \| Leave`** | `Leave` visible only when `isVoiceActive == true` |
-| Hangup glyph | **`phone.down.fill`** (`.red`, icon-only) | `17 pt` `.semibold` on macOS (`15 pt` `.semibold` on compact iOS/iPadOS); zero filled red capsule background |
+| Hangup glyph | **`phone.down.fill`** (`.red`, icon-only) | `17 pt` `.semibold` on macOS, iOS and iPadOS; zero filled red capsule background |
 
 ### 1.3 Sidebar Pull-to-Reveal Search & Scrollbar Suppression (`MumboRootView.swift`, `ChannelTreeView.swift`)
 
@@ -116,7 +130,7 @@ Concentric sender pill invariant: `H = max(contentHeight, 2 * p + 12)`, `R = H /
 - Unread badge overlay (`.topTrailing`, `.offset(x: 5, y: -5)`): `10 pt` bold monospaced/tabular white digits, `minWidth/minHeight = 18 pt`, horizontal padding `0 pt` (`< 10`) / `5 pt` (`>= 10`), capped at `99+`. Apple uses SwiftUI semantic `Color.red`; cross-platform hex tokens use **`#D70015`** Light (`5.38:1` vs `#FFFFFF`) and contrast-verified red Dark (`#C62828` Android / `#D70015` Windows & Web; `>= 4.5:1` vs `#FFFFFF`).
 
 **Timeline Height Stability & Delayed Auto-Fold (`#612` Contract #6, `AttachmentPrefetchCache.swift:1824-1878`, `IMessagePhotoStackView.swift:1250-1272`, `MessagesView.swift:475-499, 775-815`):**
-- `MumboAttachmentDimensionCache` (bounded LRU, `defaultMaxEntries = 512`, cleared on iOS memory warning) preserves known/measured attachment pixel dimensions across off-screen scrolling so upward scrolling never teleports or jitters the scrollbar thumb. Precedence order: `attachmentsByID` metadata → `prefetchCache.cachedOriginalPixelSize` → `MumboAttachmentDimensionCache.shared.size` → decoded image `pixelSize`.
+- `MumboAttachmentDimensionCache` (bounded LRU, `defaultMaxEntries = 512`, kept on iOS memory warnings, cleared on session change) preserves known/measured attachment pixel dimensions across off-screen scrolling so upward scrolling never teleports or jitters the scrollbar thumb. Precedence order: `attachmentsByID` metadata → `prefetchCache.cachedOriginalPixelSize` → `MumboAttachmentDimensionCache.shared.size` → decoded image `pixelSize`.
 - On macOS, `MessagesView` preserves a bounded non-lazy `VStack` (`MessagesView.swift:796`) for a fixed-length, unclipped trailing scrollbar (iOS/iPadOS uses `LazyVStack` for ProMotion 120 Hz recycling).
 - After settling at the bottom (`isLockedToBottom == true && !isQuickLookOpen`) with expanded history (`visibleWindowLimit > 50 && filteredMessages.count > 50`), waits `15.0 s` (`autoFoldIdleDelaySeconds`) before folding `visibleWindowLimit` back to `50` (`autoFoldMessageWindow`). Canceled immediately when scrolling up or switching channels/DMs.
 
@@ -237,11 +251,26 @@ Source: `clients/apple/Sources/MumboUI/ToastView.swift`
 | Max banner width | **`620 pt`** (macOS / iPad), `.infinity` (compact iPhone) | Outer padding `16 h / 8 top`; inner padding `16 h / 10 v`, icon `16 pt` `.semibold`, spacing `10 pt` |
 | Shadow | Light: `black@0.14 r=14 y=4`; Dark: `black@0.30 r=14 y=4` | Fallback uses `black@0.14 r=12 y=4` |
 
+### 1.14 iOS / iPadOS Adaptation (`#702`)
+
+Sources: `clients/apple/Sources/MumboUI/MumboRootView.swift` (`MumboAdaptiveWorkspaceLayout`, `adaptiveSplitView`), `WelcomeView.swift`, `MessagesView.swift` (`MessageHoverTimestampPolicy`), `AttachmentPrefetchCache.swift` (`MumboPhotoStackPresentationCache`), `NativeQuickLookPresenter.swift`
+
+| Surface | Regular width (iPad) | Compact width (iPhone, narrow iPad window) |
+| --- | --- | --- |
+| Workspace | One `NavigationSplitView` stays mounted across login and logout; sidebar `min: 240, ideal: 280, max: 400` | Single-column Welcome screen until connected, then the collapsed split view |
+| `Deafen \| Mute \| Leave` pill (section 1.2 geometry) | On the detail column, next to the More menu | On the channel list, next to the More menu |
+| Pill material | `.glassEffect(.regular.interactive(), in: Capsule())` on iOS 26+; `.regularMaterial` + `1 pt` `primary@0.08` border on iOS 17–25 | Same |
+| Hover timestamp | Trackpad / mouse: `80 ms` dwell, `90%` bubble width | Swipe-to-reveal only (touch never hovers) |
+| Row heights | Dimension cache plus the last Stack / Grid mode and active photo of each stack (LRU `128`) survive `LazyVStack` recycling | Same |
+| Quick Look | `QLPreviewController` is presented directly, so its zoom starts from and returns to the thumbnail | Same |
+
 ---
 
 ## 2. Cross-Platform Apple-Native Capability Parity Matrix
 
-Every row below is **mandatory** across all end-user clients under [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md). `"OS-only"` excuses are **disallowed**.
+Every row below is **mandatory** across all end-user clients under [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md). `"OS-only"` excuses are **disallowed**. Active-vs-inactive visual PASS/FAIL criteria for every screen are consolidated in [`docs/ui-reference/focused-apple-visual-audit/README.md`](../focused-apple-visual-audit/README.md).
+
+> **Post-`#746` / `#942` reconciliation notes:** Prior unfocused captures masked (1) saturated active selection contrast vs. dimmed behind-sheet rows (`#aed3f4` L / `#246ba1` D vs. `#a7b6c3` L / `#1e3a4f` D behind `.sheet`), (2) live chromatic refraction inside the concentric `36 pt` toolbar pill (`#f2f7ff` L / `#4a4e54` D with `#677185` refracted blue edge), (3) `0.75 pt` Dark-mode top specular rims (`+45..+50` RGB lift on `#3a3a3a`/`#3c3d3c`) and composer scrolled-text refraction (`120.0` L / `65.0` D RGB span), (4) outgoing blue-bubble Dark-mode glow (`blue @ 0.22`) vs. zero neutral card shadows in Dark, and (5) macOS 27 `Color.red` unread badge contrast (`#ef2b2e` L `4.15:1` / `#ff7171` D `2.67:1` vs. `#fff`), confirming non-Apple clients MUST keep hardened `#D70015` (L) / `#C62828` or `#D70015` (D, `>= 4.5:1`).
 
 | Capability | Canonical Token / Spec | Apple (Benchmark) | Windows (WinUI 3) | Linux (GTK4/libadwaita) | Web (TypeScript) | Android (Jetpack Compose) | Allowed OS Exception? |
 | --- | --- | --- | --- | --- | --- | --- | :---: |

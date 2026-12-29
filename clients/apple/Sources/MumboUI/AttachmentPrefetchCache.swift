@@ -1820,13 +1820,15 @@ public final class AttachmentPrefetchCache: @unchecked Sendable {
 /// Preserves resolved pixel dimensions across SwiftUI `LazyVStack` cell despawns so
 /// re-entering image cards reserve their exact aspect-ratio height on frame 0 without
 /// vertical scroll jumping or scrollbar length oscillation.
+///
+/// Entries are kept on memory warnings: 512 sizes take only a few tens of kilobytes, while
+/// dropping them would collapse off-screen image rows and make the timeline jump.
 @MainActor
 public final class MumboAttachmentDimensionCache {
     public static let defaultMaxEntries = 512
     public static let shared = MumboAttachmentDimensionCache()
 
     private var cache: MumboBoundedLRUCache<String, CGSize>
-    private var memoryWarningObserver: NSObjectProtocol?
 
     public var capacity: Int { cache.capacity }
     public var count: Int { cache.count }
@@ -1836,23 +1838,6 @@ public final class MumboAttachmentDimensionCache {
 
     public init(maxEntries: Int = MumboAttachmentDimensionCache.defaultMaxEntries) {
         self.cache = MumboBoundedLRUCache(capacity: maxEntries)
-        #if os(iOS)
-        self.memoryWarningObserver = NotificationCenter.default.addObserver(
-            forName: UIApplication.didReceiveMemoryWarningNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleMemoryWarning()
-            }
-        }
-        #endif
-    }
-
-    deinit {
-        if let memoryWarningObserver {
-            NotificationCenter.default.removeObserver(memoryWarningObserver)
-        }
     }
 
     public func record(_ size: CGSize, for attachmentID: String) {
@@ -1868,11 +1853,33 @@ public final class MumboAttachmentDimensionCache {
         cache.value(for: attachmentID)
     }
 
-    public func handleMemoryWarning() {
+    public func clearAll() {
         cache.removeAll()
     }
+}
 
-    public func clearAll() {
+/// Remembers how each photo stack was last shown (Stack / Grid and the active photo), so a
+/// `LazyVStack` row that is recycled off-screen comes back at the same height.
+@MainActor
+final class MumboPhotoStackPresentationCache {
+    static let shared = MumboPhotoStackPresentationCache()
+
+    private var cache: MumboBoundedLRUCache<[String], IMessagePhotoStackState>
+
+    init(maxEntries: Int = 128) {
+        self.cache = MumboBoundedLRUCache(capacity: maxEntries)
+    }
+
+    func record(_ state: IMessagePhotoStackState, for attachmentIDs: [String]) {
+        guard state.isStackable else { return }
+        cache.setValue(state, for: attachmentIDs)
+    }
+
+    func state(for attachmentIDs: [String]) -> IMessagePhotoStackState? {
+        cache.value(for: attachmentIDs)
+    }
+
+    func clearAll() {
         cache.removeAll()
     }
 }

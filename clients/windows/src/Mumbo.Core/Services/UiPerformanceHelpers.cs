@@ -823,6 +823,12 @@ public enum SessionPropertyRoute
 
     /// <summary>Structural state change requiring <c>MainWindow.UpdateUi()</c>.</summary>
     FullUi = 8,
+
+    /// <summary>Channel switch progress routed solely to the hairline progress bar and status capsule leaf updater.</summary>
+    SwitchTransitionLeafOnly = 9,
+
+    /// <summary>In-channel server RTT / tier updates routed solely to header latency leaf controls.</summary>
+    LatencyLeafOnly = 10,
 }
 
 /// <summary>
@@ -865,12 +871,20 @@ public static class SessionPropertyRouter
             or nameof(MumboSessionStore.HiResAudioEnabled)
             or nameof(MumboSessionStore.AutoGainControlEnabled) => SessionPropertyRoute.AudioDeviceSync,
 
+        nameof(MumboSessionStore.ChannelSwitchStatus) => SessionPropertyRoute.SwitchTransitionLeafOnly,
+
+        nameof(MumboSessionStore.LatencyMs)
+            or nameof(MumboSessionStore.ActiveLatencyTier) => SessionPropertyRoute.LatencyLeafOnly,
+
         _ => SessionPropertyRoute.FullUi,
     };
 
-    /// <summary>Returns <see langword="true"/> for properties that must only ever update leaf meter/speaking controls.</summary>
+    /// <summary>Returns <see langword="true"/> for properties that must only ever update leaf meter, speaking, latency, or switch-progress controls.</summary>
     public static bool IsLeafOnlyProperty(string? propertyName) =>
-        Classify(propertyName) is SessionPropertyRoute.MeterLeafOnly or SessionPropertyRoute.SpeakingLeafOnly;
+        Classify(propertyName) is SessionPropertyRoute.MeterLeafOnly
+            or SessionPropertyRoute.SpeakingLeafOnly
+            or SessionPropertyRoute.LatencyLeafOnly
+            or SessionPropertyRoute.SwitchTransitionLeafOnly;
 
     /// <summary>
     /// Compares two participant snapshots ignoring <see cref="ParticipantState.IsSpeaking"/> and <see cref="ParticipantState.AudioLevel"/>

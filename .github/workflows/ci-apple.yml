@@ -8,9 +8,13 @@ permissions:
   contents: read
 
 jobs:
-  swift-test:
-    name: Swift Package Tests (macOS)
+  # One job on purpose: macOS runners are scarce, and as two jobs the second one
+  # often waited 10+ minutes for a runner after the first had already finished.
+  apple:
+    name: Swift Package Tests & iOS 17+ Simulator Build
     runs-on: macos-latest
+    env:
+      IOS_PACKAGES: ${{ github.workspace }}/.ios-packages
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -18,30 +22,74 @@ jobs:
       - name: Swift version
         run: swift --version
 
+      - name: Identify Xcode version
+        id: xcode
+        run: echo "version=$(xcodebuild -version | tr -s ' \n' '-')" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Swift build cache
+        id: swift-build
+        uses: actions/cache/restore@v6
+        with:
+          path: clients/apple/.build
+          key: swift-build-${{ steps.xcode.outputs.version }}-${{ hashFiles('clients/apple/Package.resolved') }}
+
       - name: Run swift test
         working-directory: clients/apple
         run: swift test
 
-  ios-simulator-build:
-    name: iOS 17+ Simulator Build
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      # Saved from main only: pull requests can read main's caches, and their own
+      # copies would push those out of the repository's cache quota.
+      - name: Save Swift build cache
+        if: github.ref == 'refs/heads/main' && steps.swift-build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: clients/apple/.build
+          key: ${{ steps.swift-build.outputs.cache-primary-key }}
 
+      # The iOS steps also run after a swift test failure, so one run reports both.
       - name: Xcode and iOS Simulator SDK info
+        id: sdk
+        if: ${{ !cancelled() && steps.xcode.outcome == 'success' }}
         run: |
           xcodebuild -version
           xcodebuild -showsdks
 
+      - name: Restore iOS package sources
+        id: ios-packages
+        if: ${{ !cancelled() && steps.sdk.outcome == 'success' }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.IOS_PACKAGES }}
+          key: ios-packages-${{ steps.xcode.outputs.version }}-${{ hashFiles('clients/apple/Package.resolved') }}
+
       - name: Build MumboCore (iOS Simulator)
+        id: ios-core
+        if: ${{ !cancelled() && steps.ios-packages.outcome == 'success' }}
         working-directory: clients/apple
-        run: xcodebuild build -scheme MumboCore -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+        run: xcodebuild build -scheme MumboCore -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath "$IOS_PACKAGES" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
 
       - name: Build MumboUI (iOS Simulator)
+        id: ios-ui
+        if: ${{ !cancelled() && steps.ios-core.outcome == 'success' }}
         working-directory: clients/apple
-        run: xcodebuild build -scheme MumboUI -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+        run: xcodebuild build -scheme MumboUI -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath "$IOS_PACKAGES" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
 
       - name: Build MumboLiveKit (iOS Simulator)
+        id: ios-livekit
+        if: ${{ !cancelled() && steps.ios-ui.outcome == 'success' }}
         working-directory: clients/apple
-        run: xcodebuild build -scheme MumboLiveKit -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO
+        run: xcodebuild build -scheme MumboLiveKit -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath "$IOS_PACKAGES" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
+
+      - name: Build Mumbo iOS app (iOS Simulator)
+        if: ${{ !cancelled() && steps.ios-livekit.outcome == 'success' }}
+        working-directory: clients/apple/iOSApp
+        run: xcodebuild build -project Mumbo.xcodeproj -scheme Mumbo -destination 'generic/platform=iOS Simulator' -clonedSourcePackagesDirPath "$IOS_PACKAGES" ARCHS=arm64 CODE_SIGNING_ALLOWED=NO
+
+      # Saved from main only: pull requests can read main's caches, and their own
+      # copies would push those out of the repository's cache quota.
+      - name: Save iOS package sources
+        if: github.ref == 'refs/heads/main' && steps.ios-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.IOS_PACKAGES }}
+          key: ${{ steps.ios-packages.outputs.cache-primary-key }}

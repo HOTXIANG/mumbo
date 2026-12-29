@@ -255,6 +255,7 @@ public struct ChannelTreeView: View {
     public let activeChannelID: String?
     public let selectedChannelID: String?
     public let switchTransition: ChannelSwitchTransition
+    public let channelSwitchStore: MumboChannelSwitchStore?
     public let rootChannelID: String
     public let participantsByChannel: [String: [MumboParticipant]]
     public let onSelectChannel: (MumboChannel) -> Void
@@ -338,6 +339,7 @@ public struct ChannelTreeView: View {
         activeChannelID: String? = nil,
         selectedChannelID: String? = nil,
         switchTransition: ChannelSwitchTransition = .idle,
+        channelSwitchStore: MumboChannelSwitchStore? = nil,
         rootChannelID: String = "root",
         participantsByChannel: [String: [MumboParticipant]] = [:],
         onSelectChannel: @escaping (MumboChannel) -> Void,
@@ -411,6 +413,7 @@ public struct ChannelTreeView: View {
         self.activeChannelID = activeChannelID
         self.selectedChannelID = selectedChannelID
         self.switchTransition = switchTransition
+        self.channelSwitchStore = channelSwitchStore
         self.rootChannelID = rootChannelID
         self.participantsByChannel = participantsByChannel
         self.onSelectChannel = onSelectChannel
@@ -528,6 +531,7 @@ public struct ChannelTreeView: View {
                     .background(alignment: .top) {
                         scrollOffsetProbe
                     }
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
             }
             .scrollIndicators(.hidden)
             .coordinateSpace(name: Self.scrollCoordinateSpaceName)
@@ -540,6 +544,13 @@ public struct ChannelTreeView: View {
                     }
                 )
             )
+            .background {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        handleBlankAreaTap()
+                    }
+            }
             .mumboScrollEdgeEffect(
                 edges: [.top, .bottom],
                 style: .soft,
@@ -654,8 +665,9 @@ public struct ChannelTreeView: View {
                                 isActive: channel.id == activeChannelID,
                                 isSelected: channel.id == selectedChannelID,
                                 isMoveTarget: isMoveTarget,
-                                isSwitchingTarget: switchTransition.isTargeting(channelID: channel.id),
-                                switchProgress: switchTransition.isTargeting(channelID: channel.id) ? switchTransition.progress : 0.0,
+                                isSwitchingTarget: channelSwitchStore == nil ? switchTransition.isTargeting(channelID: channel.id) : false,
+                                switchProgress: channelSwitchStore == nil ? (switchTransition.isTargeting(channelID: channel.id) ? switchTransition.progress : 0.0) : 0.0,
+                                channelSwitchStore: channelSwitchStore,
                                 isCollapsed: false,
                                 isPinned: true,
                                 isHidden: hiddenChannelIDs.contains(channel.id),
@@ -747,8 +759,9 @@ public struct ChannelTreeView: View {
                             isActive: entry.node.id == activeChannelID,
                             isSelected: entry.node.id == selectedChannelID,
                             isMoveTarget: isMoveTarget,
-                            isSwitchingTarget: switchTransition.isTargeting(channelID: entry.node.id),
-                            switchProgress: switchTransition.isTargeting(channelID: entry.node.id) ? switchTransition.progress : 0.0,
+                            isSwitchingTarget: channelSwitchStore == nil ? switchTransition.isTargeting(channelID: entry.node.id) : false,
+                            switchProgress: channelSwitchStore == nil ? (switchTransition.isTargeting(channelID: entry.node.id) ? switchTransition.progress : 0.0) : 0.0,
+                            channelSwitchStore: channelSwitchStore,
                             isCollapsed: collapsedChannelIDs.contains(entry.node.id),
                             isPinned: pinnedChannelIDs.contains(entry.node.id),
                             isHidden: hiddenChannelIDs.contains(entry.node.id),
@@ -938,6 +951,7 @@ private struct ChannelRowView: View {
     let isMoveTarget: Bool
     let isSwitchingTarget: Bool
     let switchProgress: Double
+    let channelSwitchStore: MumboChannelSwitchStore?
     let isCollapsed: Bool
     let isPinned: Bool
     let isHidden: Bool
@@ -1080,7 +1094,12 @@ private struct ChannelRowView: View {
 
                 Spacer(minLength: 4)
 
-                if isSwitchingTarget {
+                if let channelSwitchStore {
+                    LiveChannelSwitchRowIndicator(
+                        switchStore: channelSwitchStore,
+                        channelID: node.channel.id
+                    )
+                } else if isSwitchingTarget {
                     ChannelRowSwitchingIndicator(progress: switchProgress)
                 }
 
@@ -1191,6 +1210,15 @@ private struct ChannelRowView: View {
                     highlightColor: (isHighlightedForDrop || isSwitchingTarget) ? .accentColor : (isActive ? .blue : .gray)
                 )
             )
+            .background {
+                if let channelSwitchStore {
+                    LiveChannelSwitchRowTint(
+                        switchStore: channelSwitchStore,
+                        channelID: node.channel.id,
+                        suppressTint: isActive || isSelected || isHighlightedForDrop
+                    )
+                }
+            }
             .padding(.top, presentation.topPadding)
             .animation(
                 reduceMotion ? nil : .easeInOut(duration: ChannelSwitchVisualTokens.transitionFadeDuration),
@@ -2604,6 +2632,31 @@ private struct MacChannelScrollBarSuppressor: NSViewRepresentable {
 }
 #endif
 
+private struct LiveChannelSwitchRowTint: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @ObservedObject var switchStore: MumboChannelSwitchStore
+    let channelID: String
+    let suppressTint: Bool
+
+    var body: some View {
+        let isTargeting = !suppressTint && switchStore.transition.isTargeting(channelID: channelID)
+        RoundedRectangle(
+            cornerRadius: ChannelSwitchVisualTokens.rowHighlightCornerRadius,
+            style: .continuous
+        )
+        .fill(
+            isTargeting
+                ? Color.accentColor.opacity(colorScheme == .light ? 0.14 : 0.22)
+                : .clear
+        )
+        .animation(
+            reduceMotion ? nil : .easeInOut(duration: ChannelSwitchVisualTokens.transitionFadeDuration),
+            value: isTargeting
+        )
+    }
+}
+
 extension ChannelRowView: Equatable {
     static func == (lhs: ChannelRowView, rhs: ChannelRowView) -> Bool {
         lhs.node == rhs.node
@@ -2613,6 +2666,7 @@ extension ChannelRowView: Equatable {
             && lhs.isMoveTarget == rhs.isMoveTarget
             && lhs.isSwitchingTarget == rhs.isSwitchingTarget
             && lhs.switchProgress == rhs.switchProgress
+            && lhs.channelSwitchStore === rhs.channelSwitchStore
             && lhs.isCollapsed == rhs.isCollapsed
             && lhs.isPinned == rhs.isPinned
             && lhs.isHidden == rhs.isHidden

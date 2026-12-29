@@ -5,22 +5,33 @@
 //! [`VoiceTransport`].
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+#[cfg(test)]
+use mumbo_core::credentials::InMemoryCredentialStore;
+use mumbo_core::credentials::{
+    preferred_display_label_parts, preferred_handle_parts, CredentialStoreError,
+    IdentityResolutionOutcome, ResolvedIdentityCache, ResolvedIdentitySummary,
+    SecureCredentialStore, StoredAuthSession,
+};
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::vad::VadConfig;
 use mumbo_core::{
-    build_channel_tree, flatten_channel_tree, watermark_readers_by_message, Channel, ChannelNode,
-    ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest, JoinTokenResponse,
-    MessageFormat, MessageScope, PresenceParticipant, ServerInfo, TypingTracker,
-    TypingUpdatedEvent, TypingUpdatedPayload,
+    build_channel_tree, flatten_channel_tree, normalize_server_url, watermark_readers_by_message,
+    AuthMeResponse, AuthRefreshRequest, AuthSessionRequest, AuthSessionResponse, Channel,
+    ChannelNode, ChatMessage, CreateChannelRequest, FlatChannelEntry, JoinTokenRequest,
+    JoinTokenResponse, MessageFormat, MessageScope, PresenceParticipant, PublicStatusResponse,
+    ServerInfo, TypingTracker, TypingUpdatedEvent, TypingUpdatedPayload,
 };
 use mumbo_voice::{
     clamp_bitrate_bps, formatted_dbfs, AudioDeviceInfo, AudioDeviceList,
     DEFAULT_VAD_LOWER_THRESHOLD_DBFS, DEFAULT_VAD_UPPER_THRESHOLD_DBFS, DEFAULT_VOICE_BITRATE_BPS,
     SUPPORTED_BITRATE_TIERS_BPS,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::api::{
     channel_password_error, is_move_permission_denied, spawn_livekit_prewarm, ApiError,
@@ -29,13 +40,22 @@ use crate::api::{
     DirectConversation, DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse,
     HttpTransport, LiveStream, LiveStreamPreset, MoveChannelParticipantRequest,
     MoveChannelParticipantResponse, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
+    ServerProbeError, DEFAULT_PROBE_TIMEOUT,
 };
 pub use crate::api::{
-    ChannelCapabilities, EffectivePermissions, ServerCapabilities, TokenServerTiming,
+    is_e2ee_live_split_forbidden_error, is_stream_not_split_error, ChannelCapabilities,
+    ChannelNodeRouting, CreateChannelWithNodesRequest, EffectivePermissions, JoinTokenNodeRouting,
+    LiveStreamTokenResponse, LiveStreamTokenRole, MediaNode, MediaNodeCapability,
+    MediaNodeHealthStatus, ServerCapabilities, TokenServerTiming, UpdateChannelRequest,
 };
 use crate::attachments::{
     is_valid_attachment_id, AttachmentResponse, CompressedImage, MessageDto, MessageListResponse,
     PendingAttachmentItem, PendingAttachmentStatus, MAX_ATTACHMENTS_PER_MESSAGE,
+};
+use crate::auth::{
+    access_token_needs_refresh, credential_save_failure_notice, is_refresh_auth_rejection,
+    map_auth_error, normalized_username, resolve_peer_display_label, BookmarkAuthMode,
+    SESSION_EXPIRED_REAUTH_NOTICE,
 };
 pub use crate::chat_presentation::{
     default_sender_pill_metrics, sender_pill_metrics, SenderPillMetrics,
@@ -57,8 +77,9 @@ use crate::voice::{
     ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
 };
 pub use crate::voice::{
-    LiveScreenAudioTrackSnapshot, LiveTracksSnapshot, LiveVideoTrackOrigin, LiveVideoTrackSnapshot,
-    LiveVideoTrackSource, LocalScreenShareSnapshot, ScreenAudioTrackSource, ScreenSharePreset,
+    ActiveAecMode, AudioRole, AudioRoleStatus, LiveScreenAudioTrackSnapshot, LiveTracksSnapshot,
+    LiveVideoTrackOrigin, LiveVideoTrackSnapshot, LiveVideoTrackSource, LocalScreenShareSnapshot,
+    ScreenAudioTrackSource, ScreenSharePreset, StreamRoomJoinParams, StreamRoomStatusSnapshot,
     VideoFrameMeta, MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
 
@@ -75,8 +96,291 @@ pub enum WorkspacePage {
 pub enum PreferencesTab {
     #[default]
     General,
+    Account,
     Audio,
     About,
+}
+
+/// Channel switch progress milestones matching Apple's `joinChannel` flow.
+pub const SWITCH_PROGRESS_REQUESTED: f32 = 0.15;
+pub const SWITCH_PROGRESS_TOKEN_RECEIVED: f32 = 0.28;
+pub const SWITCH_PROGRESS_TRANSPORT_READY: f32 = 0.40;
+pub const SWITCH_PROGRESS_CONNECTING: f32 = 0.50;
+pub const SWITCH_PROGRESS_FINALIZING: f32 = 0.96;
+/// Interval between timed milestones while the media handshake is opaque.
+pub const SWITCH_PROGRESS_STEP_MS: u64 = 110;
+/// Timed milestones; they stop at `0.93` and never claim completion.
+pub const SWITCH_PROGRESS_CONNECT_STEPS: [f32; 10] =
+    [0.57, 0.64, 0.70, 0.76, 0.81, 0.85, 0.88, 0.90, 0.92, 0.93];
+
+/// Stage of an active channel switch, ordered by how far it has progressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SwitchStage {
+    Requested,
+    TokenReceived,
+    TransportReady,
+    ConnectingMedia,
+}
+
+impl SwitchStage {
+    /// Progress to display `elapsed_ms` after entering this stage.
+    pub fn progress(self, elapsed_ms: u64) -> f32 {
+        match self {
+            Self::Requested => SWITCH_PROGRESS_REQUESTED,
+            Self::TokenReceived => SWITCH_PROGRESS_TOKEN_RECEIVED,
+            Self::TransportReady => SWITCH_PROGRESS_TRANSPORT_READY,
+            Self::ConnectingMedia => {
+                let steps = (elapsed_ms / SWITCH_PROGRESS_STEP_MS) as usize;
+                match steps.min(SWITCH_PROGRESS_CONNECT_STEPS.len()) {
+                    0 => SWITCH_PROGRESS_CONNECTING,
+                    n => SWITCH_PROGRESS_CONNECT_STEPS[n - 1],
+                }
+            }
+        }
+    }
+}
+
+/// Lock-free stage signal from the join worker to the UI thread.
+///
+/// The worker holds the session lock for the whole media handshake, so the UI
+/// can't read progress from the session. Generation and stage share one atomic,
+/// which keeps updates monotonic and drops those of superseded switches.
+#[derive(Debug, Default)]
+pub struct SwitchStageSignal(AtomicU64);
+
+impl SwitchStageSignal {
+    pub fn advance(&self, generation: u64, stage: SwitchStage) {
+        self.0
+            .fetch_max((generation << 2) | stage as u64, Ordering::Relaxed);
+    }
+
+    /// Stage reached by `generation`, or `Requested` when nothing was signalled.
+    pub fn stage(&self, generation: u64) -> SwitchStage {
+        let raw = self.0.load(Ordering::Relaxed);
+        if raw >> 2 != generation {
+            return SwitchStage::Requested;
+        }
+        match raw & 0b11 {
+            0 => SwitchStage::Requested,
+            1 => SwitchStage::TokenReceived,
+            2 => SwitchStage::TransportReady,
+            _ => SwitchStage::ConnectingMedia,
+        }
+    }
+}
+
+/// Rounds a clamped `[0.0, 1.0]` channel-switch progress fraction to an integer percent.
+#[inline]
+pub fn quantized_switch_progress_pct(progress: f32) -> u8 {
+    (progress.clamp(0.0, 1.0) * 100.0).round() as u8
+}
+
+/// Returns `true` when two [`ChannelSwitchStatus`] values match on every UI-visible
+/// field (ignoring sub-percent float noise and `updated_at_ms`).
+pub fn switch_status_materially_equal(a: &ChannelSwitchStatus, b: &ChannelSwitchStatus) -> bool {
+    a.phase == b.phase
+        && a.switch_generation == b.switch_generation
+        && a.target_channel_id == b.target_channel_id
+        && a.target_room_name == b.target_room_name
+        && a.warm_audio_retained == b.warm_audio_retained
+        && a.same_server == b.same_server
+        && a.error == b.error
+        && quantized_switch_progress_pct(a.progress) == quantized_switch_progress_pct(b.progress)
+}
+
+/// Returns `true` when a switch-status delta only advances progress or phase
+/// within the same active in-flight switch generation, target, and error state.
+pub fn is_switch_progress_only_change(
+    prev: &ChannelSwitchStatus,
+    next: &ChannelSwitchStatus,
+) -> bool {
+    prev.phase.is_in_flight()
+        && next.phase.is_in_flight()
+        && prev.switch_generation == next.switch_generation
+        && prev.target_channel_id == next.target_channel_id
+        && prev.target_room_name == next.target_room_name
+        && prev.warm_audio_retained == next.warm_audio_retained
+        && prev.same_server == next.same_server
+        && prev.error == next.error
+        && (prev.phase != next.phase
+            || quantized_switch_progress_pct(prev.progress)
+                != quantized_switch_progress_pct(next.progress))
+}
+
+/// Deferral window for non-critical HTTP refreshes after channel join/switch.
+/// Keeps the join frame free of competing network/snapshot churn while staying
+/// responsive for unread badges, live counts, DM inbox, and secondary presence.
+pub const POST_JOIN_DEFERRED_REFRESH_DELAY_MS: u64 = 280;
+
+/// Generation-scoped guard captured when scheduling deferred post-join refreshes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredPostJoinScope {
+    pub switch_generation: u64,
+    pub connection_epoch: u64,
+    pub session_scope_generation: u64,
+}
+
+impl DeferredPostJoinScope {
+    /// Returns `true` when all three generations still match the active session.
+    pub fn matches(
+        self,
+        switch_generation: u64,
+        connection_epoch: u64,
+        session_scope_generation: u64,
+    ) -> bool {
+        self.switch_generation == switch_generation
+            && self.connection_epoch == connection_epoch
+            && self.session_scope_generation == session_scope_generation
+    }
+}
+
+/// Kind of non-critical HTTP refresh deferred past the join/switch frame.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DeferredPostJoinTask {
+    LiveStreams { channel_id: String },
+    ReadCursors { channel_id: String },
+    DirectConversations,
+    PresenceRefresh,
+}
+
+/// Pending generation-guarded post-join refresh batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledPostJoinBatch {
+    pub scope: DeferredPostJoinScope,
+    pub deadline_ms: u64,
+    pub tasks: Vec<DeferredPostJoinTask>,
+}
+
+/// Pure headless scheduler/guard model for deferred post-join refreshes.
+///
+/// Enforces a single pending batch per active `(switch_generation,
+/// connection_epoch, session_scope_generation)` so superseded switches and
+/// disconnects cancel stale work deterministically.
+#[derive(Debug, Clone, Default)]
+pub struct DeferredPostJoinQueue {
+    pending: Option<ScheduledPostJoinBatch>,
+    next_cancel_epoch: u64,
+}
+
+impl DeferredPostJoinQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn pending_deadline_ms(&self) -> Option<u64> {
+        self.pending.as_ref().map(|b| b.deadline_ms)
+    }
+
+    pub fn pending_scope(&self) -> Option<DeferredPostJoinScope> {
+        self.pending.as_ref().map(|b| b.scope)
+    }
+
+    pub fn has_pending_task(
+        &self,
+        scope: DeferredPostJoinScope,
+        task: &DeferredPostJoinTask,
+    ) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|b| b.scope == scope && b.tasks.contains(task))
+    }
+
+    /// Schedules (or replaces) the pending post-join refresh batch.
+    ///
+    /// Deduplicates identical tasks within the same batch and cancels any
+    /// earlier batch if the scope changed. Returns `true` when the caller
+    /// should arm/re-arm its timer handle.
+    pub fn schedule(
+        &mut self,
+        scope: DeferredPostJoinScope,
+        now_ms: u64,
+        delay_ms: u64,
+        tasks: Vec<DeferredPostJoinTask>,
+    ) -> bool {
+        if tasks.is_empty() {
+            return false;
+        }
+        let mut deduped = Vec::with_capacity(tasks.len());
+        for task in tasks {
+            if !deduped.contains(&task) {
+                deduped.push(task);
+            }
+        }
+        if let Some(existing) = self.pending.as_mut() {
+            if existing.scope == scope {
+                for task in deduped {
+                    if !existing.tasks.contains(&task) {
+                        existing.tasks.push(task);
+                    }
+                }
+                return false;
+            }
+        }
+        self.next_cancel_epoch = self.next_cancel_epoch.wrapping_add(1).max(1);
+        self.pending = Some(ScheduledPostJoinBatch {
+            scope,
+            deadline_ms: now_ms.saturating_add(delay_ms),
+            tasks: deduped,
+        });
+        true
+    }
+
+    /// Cancels any pending batch unconditionally (e.g., on disconnect or supersede).
+    /// Returns `true` if a pending batch was dropped.
+    pub fn cancel_all(&mut self) -> bool {
+        let had = self.pending.take().is_some();
+        if had {
+            self.next_cancel_epoch = self.next_cancel_epoch.wrapping_add(1).max(1);
+        }
+        had
+    }
+
+    /// Cancels the pending batch if its scope no longer matches `current_scope`.
+    pub fn cancel_if_stale(&mut self, current_scope: DeferredPostJoinScope) -> bool {
+        let stale = self
+            .pending
+            .as_ref()
+            .is_some_and(|b| b.scope != current_scope);
+        if stale {
+            self.cancel_all()
+        } else {
+            false
+        }
+    }
+
+    /// Releases ready tasks iff `now_ms >= deadline_ms` and `current_scope`
+    /// still matches the scheduled batch. Stale batches are dropped and
+    /// return an empty `Vec`.
+    pub fn take_ready(
+        &mut self,
+        now_ms: u64,
+        current_scope: DeferredPostJoinScope,
+    ) -> Vec<DeferredPostJoinTask> {
+        let Some(batch) = self.pending.as_ref() else {
+            return Vec::new();
+        };
+        if batch.scope != current_scope {
+            let _ = self.cancel_all();
+            return Vec::new();
+        }
+        if now_ms < batch.deadline_ms {
+            return Vec::new();
+        }
+        self.pending.take().map(|b| b.tasks).unwrap_or_default()
+    }
+
+    /// Returns `true` when an async response captured with `captured` may commit
+    /// into `current_scope`.
+    pub fn can_commit_response(
+        captured: DeferredPostJoinScope,
+        current_scope: DeferredPostJoinScope,
+    ) -> bool {
+        captured == current_scope
+    }
 }
 
 /// Track strip descriptor for the standalone Audio Mixer workspace page
@@ -311,6 +615,7 @@ pub struct AudioSettings {
     pub audio_bitrate_bps: u64,
     pub hi_res_audio: bool,
     pub auto_gain_control: bool,
+    pub audio_role: AudioRole,
     pub ptt_shortcut: String,
     pub appearance: AppearanceMode,
     pub close_to_tray: bool,
@@ -337,6 +642,7 @@ impl Default for AudioSettings {
             audio_bitrate_bps: DEFAULT_VOICE_BITRATE_BPS,
             hi_res_audio: false,
             auto_gain_control: true,
+            audio_role: AudioRole::NonDuckingMedia,
             ptt_shortcut: DEFAULT_PTT_SHORTCUT.to_string(),
             appearance: AppearanceMode::System,
             close_to_tray: true,
@@ -409,6 +715,19 @@ impl AudioSettings {
     /// Returns whether speech-only post-VAD AGC should actively run.
     pub fn effective_post_vad_agc(&self) -> bool {
         self.auto_gain_control && !self.hi_res_audio
+    }
+
+    /// Returns `true` when echo cancellation is bypassed by Hi-Res Audio.
+    pub fn is_echo_cancellation_bypassed(&self) -> bool {
+        self.hi_res_audio
+    }
+
+    /// Returns whether echo cancellation should actively run.
+    ///
+    /// Always returns `false` when `hi_res_audio` is enabled so the UI never
+    /// misreports [`ActiveAecMode::SoftwareAec3`] during Hi-Res bypass.
+    pub fn effective_echo_cancellation(&self) -> bool {
+        !self.hi_res_audio
     }
 
     /// Clamps hold duration to `[0.0, MAX_VAD_HOLD_MS]`.
@@ -1090,14 +1409,253 @@ pub fn format_channel_badges_summary(caps: &ChannelCapabilities) -> String {
         .join(" · ")
 }
 
-/// Saved Mumbo server connection profile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Pre-connect auto-refresh cadence matching the Apple Welcome Hub benchmark.
+pub const SERVER_PROBE_REFRESH_INTERVAL_SECS: u64 = 30;
+
+/// Fast RTT keep-alive `GET /healthz` cadence for Welcome Hub and in-channel loops.
+pub const SERVER_HEALTH_POLL_INTERVAL_SECS: u64 = 1;
+
+/// Minimum per-canonical-URL cooldown (ms) before firing a recovery-triggered
+/// `GET /api/v1/status` refresh after an offline -> online transition.
+pub const SERVER_PROBE_RECOVERY_COOLDOWN_MS: u64 = 5_000;
+
+/// Bounded per-tick probe timeout matching [`DEFAULT_PROBE_TIMEOUT`].
+pub const SERVER_PROBE_TIMEOUT: Duration = DEFAULT_PROBE_TIMEOUT;
+
+/// Default client-side cooldown (seconds) when `GET /api/v1/status` returns
+/// HTTP `429` without a valid numeric `Retry-After` header.
+pub const DEFAULT_SERVER_PROBE_BACKOFF_SECS: u64 = 60;
+
+/// Outcome of applying a fast `1 s` `GET /healthz` probe result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthProbeApplyOutcome {
+    /// `true` when the result passed generation validation and updated state.
+    pub applied: bool,
+    /// `true` when the target transitioned from `failed == true` to online.
+    pub recovered: bool,
+    /// `true` when the caller should trigger a targeted `GET /api/v1/status`
+    /// refresh (either on recovery past cooldown, or when a previously deferred
+    /// recovery clears its `>= 5 s` cooldown and no `429` backoff is active).
+    pub should_refresh_status: bool,
+}
+
+/// Pre-connect status probe snapshot for a normalized server base URL.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ServerProbeSnapshot {
+    pub rtt_ms: Option<u64>,
+    pub active_users: Option<u32>,
+    pub max_users: Option<u32>,
+    pub failed: bool,
+    pub rate_limited_until_ms: Option<u64>,
+}
+
+impl ServerProbeSnapshot {
+    /// Returns `true` only when `active_users` and `max_users` are both known,
+    /// `max_users > 0`, and `active_users >= max_users`.
+    pub fn is_full(&self) -> bool {
+        matches!(
+            (self.active_users, self.max_users),
+            (Some(active), Some(max)) if max > 0 && active >= max
+        )
+    }
+
+    /// Formats the online user count badge and full-capacity flag.
+    ///
+    /// Returns `None` when `active_users` is omitted (`None`), never
+    /// fabricating `"0"`. When `active_users` is `Some(0)` and `max_users` is
+    /// absent or `0`, returns `Some(("0".to_string(), false))`.
+    pub fn user_count_label(&self) -> Option<(String, bool)> {
+        let active = self.active_users?;
+        let text = match self.max_users {
+            Some(max) if max > 0 => {
+                if let Ok(max_i32) = i32::try_from(max) {
+                    format_user_count(active as usize, max_i32).0
+                } else {
+                    format!("{active}/{max}")
+                }
+            }
+            _ => format_user_count(active as usize, 0).0,
+        };
+        Some((text, self.is_full()))
+    }
+
+    /// Returns an accessible summary label matching the Apple benchmark
+    /// (`"0 online"`, `"8 of 64 online"`), or `None` when `active_users` is absent.
+    pub fn user_count_accessibility_label(&self) -> Option<String> {
+        let active = self.active_users?;
+        match self.max_users {
+            Some(max) if max > 0 => Some(format!("{active} of {max} online")),
+            _ => Some(format!("{active} online")),
+        }
+    }
+
+    /// Returns `true` when an HTTP `429` backoff window is still active at `now_ms`.
+    pub fn is_rate_limited_at(&self, now_ms: u64) -> bool {
+        self.rate_limited_until_ms
+            .is_some_and(|until| until > now_ms)
+    }
+}
+
+/// Normalizes a server URL for pre-connect status probing and deduplication.
+///
+/// Lowercases scheme and host, strips default ports (`80`/`443`), trims trailing
+/// slashes, strips query strings and fragments, preserves non-default ports and
+/// reverse-proxy path prefixes, and rejects non-`http(s)` schemes, missing hosts,
+/// whitespace/control chars, and embedded userinfo credentials.
+pub fn normalize_probe_url(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::InvalidBaseUrl(
+            "URL must not be empty".to_string(),
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err(ApiError::InvalidBaseUrl(
+            "URL must not contain whitespace or control characters".to_string(),
+        ));
+    }
+    let without_qf = trimmed
+        .split_once(['?', '#'])
+        .map(|(head, _)| head)
+        .unwrap_or(trimmed);
+    let (scheme_raw, rest) = without_qf.split_once("://").ok_or_else(|| {
+        ApiError::InvalidBaseUrl("missing http:// or https:// scheme".to_string())
+    })?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => {
+            return Err(ApiError::InvalidBaseUrl(format!(
+                "unsupported scheme '{scheme}'"
+            )));
+        }
+    };
+    let (authority, path_raw) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() || authority.contains(['\\', '@']) {
+        return Err(ApiError::InvalidBaseUrl(
+            "invalid server authority".to_string(),
+        ));
+    }
+    let (host_lower, explicit_port, is_ipv6) = if let Some(after_open) = authority.strip_prefix('[')
+    {
+        let (addr, tail) = after_open
+            .split_once(']')
+            .ok_or_else(|| ApiError::InvalidBaseUrl("unclosed IPv6 host".to_string()))?;
+        if addr.is_empty() || addr.contains(['[', ']']) {
+            return Err(ApiError::InvalidBaseUrl("invalid IPv6 host".to_string()));
+        }
+        let port = if tail.is_empty() {
+            None
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let parsed = port_str
+                .parse::<u16>()
+                .map_err(|_| ApiError::InvalidBaseUrl("invalid port".to_string()))?;
+            if parsed == 0 {
+                return Err(ApiError::InvalidBaseUrl(
+                    "port must be non-zero".to_string(),
+                ));
+            }
+            Some(parsed)
+        } else {
+            return Err(ApiError::InvalidBaseUrl(
+                "unexpected authority suffix".to_string(),
+            ));
+        };
+        (addr.to_ascii_lowercase(), port, true)
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        let parsed = port_str
+            .parse::<u16>()
+            .map_err(|_| ApiError::InvalidBaseUrl("invalid port".to_string()))?;
+        if parsed == 0 {
+            return Err(ApiError::InvalidBaseUrl(
+                "port must be non-zero".to_string(),
+            ));
+        }
+        (h.to_ascii_lowercase(), Some(parsed), false)
+    } else {
+        (authority.to_ascii_lowercase(), None, false)
+    };
+    if host_lower.is_empty() || host_lower.contains(['[', ']']) {
+        return Err(ApiError::InvalidBaseUrl(
+            "empty or invalid host".to_string(),
+        ));
+    }
+    let host_part = if is_ipv6 {
+        format!("[{host_lower}]")
+    } else {
+        host_lower
+    };
+    let port_part = match explicit_port {
+        Some(port) if port != default_port => format!(":{port}"),
+        _ => String::new(),
+    };
+    let trimmed_path = path_raw.trim_end_matches('/');
+    Ok(format!("{scheme}://{host_part}{port_part}{trimmed_path}"))
+}
+
+/// Probes an unauthenticated server URL via `GET /api/v1/status` (with HTTP
+/// `404` fallback to `GET /healthz`) using the supplied [`HttpTransport`].
+///
+/// Validates and normalizes `base_url` first, measures round-trip time in
+/// milliseconds, and never sends auth headers, tokens, or touches audio state.
+pub fn probe_server_url_with_transport(
+    base_url: &str,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<(PublicStatusResponse, u64), ServerProbeError> {
+    let normalized = normalize_probe_url(base_url).map_err(|error| ServerProbeError {
+        error,
+        retry_after_secs: None,
+    })?;
+    let client = MumboApiClient::with_transport(&normalized, transport).map_err(|error| {
+        ServerProbeError {
+            error,
+            retry_after_secs: None,
+        }
+    })?;
+    let started = Instant::now();
+    let status = client.get_public_status_with_retry_info()?;
+    let rtt_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    Ok((status, rtt_ms))
+}
+
+/// Probes an unauthenticated server URL via `GET /healthz` with
+/// `Cache-Control: no-cache`, measuring round-trip time in milliseconds.
+///
+/// Validates and normalizes `base_url` first and never sends auth headers,
+/// cookies, tokens, or touches audio state.
+pub fn probe_health_url_with_transport(
+    base_url: &str,
+    transport: Arc<dyn HttpTransport>,
+) -> Result<u64, ApiError> {
+    let normalized = normalize_probe_url(base_url)?;
+    let client = MumboApiClient::with_transport(&normalized, transport)?;
+    let started = Instant::now();
+    let _ = client.health_no_cache()?;
+    Ok(started.elapsed().as_millis().min(u64::MAX as u128) as u64)
+}
+
+/// Saved Mumbo server connection profile (strictly non-secret metadata only;
+/// passwords and tokens live solely inside [`SecureCredentialStore`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerBookmark {
     pub id: String,
     pub name: String,
     pub base_url: String,
     pub identity: String,
     pub display_name: String,
+    #[serde(default)]
+    pub auth_mode: BookmarkAuthMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_username: Option<String>,
+    #[serde(default)]
+    pub remember_password: bool,
 }
 
 impl ServerBookmark {
@@ -1113,6 +1671,672 @@ impl ServerBookmark {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: user.clone(),
             display_name: user,
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        }
+    }
+
+    /// Returns the normalized account username when `auth_mode == Account`.
+    pub fn effective_username(&self) -> Option<String> {
+        if self.auth_mode != BookmarkAuthMode::Account {
+            return None;
+        }
+        let raw = self
+            .saved_username
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.identity.as_str());
+        let norm = normalized_username(raw);
+        (!norm.is_empty()).then_some(norm)
+    }
+
+    /// Returns a human-readable subtitle label without leaking raw `usr_...` IDs.
+    pub fn display_subtitle_identity(&self) -> String {
+        match self.auth_mode {
+            BookmarkAuthMode::Account => {
+                if let Some(username) =
+                    preferred_handle_parts(self.saved_username.as_deref(), Some(&self.identity))
+                {
+                    format!("Account · @{username}")
+                } else {
+                    "Account".to_string()
+                }
+            }
+            BookmarkAuthMode::Guest => {
+                let label = preferred_display_label_parts(
+                    Some(&self.display_name),
+                    None,
+                    Some(&self.identity),
+                    true,
+                );
+                format!("Guest · {label}")
+            }
+        }
+    }
+}
+
+/// Errors returned when validating/importing bookmark JSON.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookmarkImportError {
+    InvalidJson,
+    ForbiddenSecretField(String),
+}
+
+impl std::fmt::Display for BookmarkImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidJson => f.write_str("invalid bookmark JSON"),
+            Self::ForbiddenSecretField(name) => {
+                write!(
+                    f,
+                    "bookmark JSON contains forbidden secret field \"{name}\""
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for BookmarkImportError {}
+
+const FORBIDDEN_BOOKMARK_SECRET_KEYS: &[&str] = &[
+    "password",
+    "account_password",
+    "accountpassword",
+    "refresh_token",
+    "refreshtoken",
+    "access_token",
+    "accesstoken",
+    "passphrase",
+    "server_passphrase",
+    "serverpassphrase",
+    "invite_code",
+    "invitecode",
+    "token",
+    "secret",
+];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct BookmarksFileEnvelope {
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    bookmarks: Vec<ServerBookmark>,
+    #[serde(default)]
+    account_password_owners: HashMap<String, String>,
+}
+
+/// Returns `$XDG_CONFIG_HOME/mumbo/bookmarks.json` (or `~/.config/mumbo/bookmarks.json`).
+pub fn bookmarks_storage_path() -> PathBuf {
+    crate::updater::mumbo_config_dir().join("bookmarks.json")
+}
+
+fn find_forbidden_secret_key(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                let lower = k.trim().to_ascii_lowercase();
+                if FORBIDDEN_BOOKMARK_SECRET_KEYS.contains(&lower.as_str()) {
+                    return Some(k.clone());
+                }
+                if let Some(found) = find_forbidden_secret_key(v) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(find_forbidden_secret_key),
+        _ => None,
+    }
+}
+
+/// Exports strictly non-secret bookmarks JSON, forcing `remember_password: false`
+/// on every entry so exported files never claim or carry saved credentials.
+pub fn export_bookmarks_json(bookmarks: &[ServerBookmark]) -> Result<String, serde_json::Error> {
+    let sanitized: Vec<ServerBookmark> = bookmarks
+        .iter()
+        .map(|bm| {
+            let mut copy = bm.clone();
+            copy.remember_password = false;
+            copy
+        })
+        .collect();
+    serde_json::to_string_pretty(&sanitized)
+}
+
+/// Parses and validates imported bookmark JSON (legacy bare array or envelope),
+/// rejecting any forbidden secret key and resetting `remember_password: false`.
+pub fn import_bookmarks_json(raw: &str) -> Result<Vec<ServerBookmark>, BookmarkImportError> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| BookmarkImportError::InvalidJson)?;
+    if let Some(forbidden) = find_forbidden_secret_key(&value) {
+        return Err(BookmarkImportError::ForbiddenSecretField(forbidden));
+    }
+    let mut bookmarks: Vec<ServerBookmark> = if value.is_array() {
+        serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?
+    } else if value.is_object() {
+        let env: BookmarksFileEnvelope =
+            serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+        env.bookmarks
+    } else {
+        return Err(BookmarkImportError::InvalidJson);
+    };
+    for bm in &mut bookmarks {
+        bm.remember_password = false;
+    }
+    Ok(bookmarks)
+}
+
+/// Loads persisted bookmarks and non-secret `account_password_owners` metadata.
+/// Accepts both the versioned envelope object and legacy bare JSON arrays.
+pub fn load_bookmarks_from_path(
+    path: &Path,
+) -> Result<(Vec<ServerBookmark>, HashMap<String, String>), BookmarkImportError> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((vec![ServerBookmark::default_local()], HashMap::new()));
+        }
+        Err(_) => return Err(BookmarkImportError::InvalidJson),
+    };
+    let value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| BookmarkImportError::InvalidJson)?;
+    if let Some(forbidden) = find_forbidden_secret_key(&value) {
+        return Err(BookmarkImportError::ForbiddenSecretField(forbidden));
+    }
+    if value.is_array() {
+        let list: Vec<ServerBookmark> =
+            serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+        return Ok((
+            if list.is_empty() {
+                vec![ServerBookmark::default_local()]
+            } else {
+                list
+            },
+            HashMap::new(),
+        ));
+    }
+    if value.is_object() {
+        let env: BookmarksFileEnvelope =
+            serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+        let list = if env.bookmarks.is_empty() {
+            vec![ServerBookmark::default_local()]
+        } else {
+            env.bookmarks
+        };
+        let owners = env
+            .account_password_owners
+            .into_iter()
+            .filter_map(|(url, user)| {
+                let canonical = normalize_server_url(&url).ok()?;
+                let norm_user = normalized_username(&user);
+                (!norm_user.is_empty()).then_some((canonical, norm_user))
+            })
+            .collect();
+        return Ok((list, owners));
+    }
+    Err(BookmarkImportError::InvalidJson)
+}
+
+/// Atomically writes strictly non-secret bookmarks and owner metadata with
+/// mode `0700` directory and `0600` file permissions on Unix.
+pub fn save_bookmarks_to_path(
+    path: &Path,
+    bookmarks: &[ServerBookmark],
+    account_password_owners: &HashMap<String, String>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let env = BookmarksFileEnvelope {
+        version: 1,
+        bookmarks: bookmarks.to_vec(),
+        account_password_owners: account_password_owners.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&env)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bookmarks.json"),
+        std::process::id(),
+        current_unix_ms()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Password storage instruction emitted by [`prepare_pre_connect_auth`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreConnectPasswordAction {
+    None,
+    Save { username: String, password: String },
+    DeleteIfUnreferenced { username: String },
+}
+
+/// Redacted error returned when pre-connect authentication cannot proceed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreConnectAuthError {
+    PasswordRequired,
+    SessionExpired,
+    AuthFailed(String),
+}
+
+impl std::fmt::Display for PreConnectAuthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PasswordRequired => f.write_str("Please enter your account password to sign in."),
+            Self::SessionExpired => f.write_str(SESSION_EXPIRED_REAUTH_NOTICE),
+            Self::AuthFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for PreConnectAuthError {}
+
+/// Outcome of [`prepare_pre_connect_auth`] applied atomically inside
+/// [`MumboSessionState::apply_connected_with_pre_auth`] only if `connect_generation` is current.
+#[derive(Clone)]
+pub struct PreConnectAuthResult {
+    pub canonical_server_url: String,
+    pub session_to_save: Option<StoredAuthSession>,
+    pub summary: Option<ResolvedIdentitySummary>,
+    pub access_token: Option<String>,
+    pub password_action: PreConnectPasswordAction,
+    pub is_credential_store_locked: bool,
+    pub persistence_warning: Option<String>,
+}
+
+impl std::fmt::Debug for PreConnectAuthResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreConnectAuthResult")
+            .field("canonical_server_url", &self.canonical_server_url)
+            .field("has_session_to_save", &self.session_to_save.is_some())
+            .field("summary", &self.summary)
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "password_action",
+                &match &self.password_action {
+                    PreConnectPasswordAction::None => "none",
+                    PreConnectPasswordAction::Save { .. } => "save(<redacted>)",
+                    PreConnectPasswordAction::DeleteIfUnreferenced { .. } => {
+                        "delete_if_unreferenced"
+                    }
+                },
+            )
+            .field(
+                "is_credential_store_locked",
+                &self.is_credential_store_locked,
+            )
+            .finish()
+    }
+}
+
+fn build_stored_session_from_response(
+    canonical_url: &str,
+    resp: &AuthSessionResponse,
+    existing_roles: Vec<String>,
+) -> StoredAuthSession {
+    StoredAuthSession {
+        canonical_server_url: canonical_url.to_string(),
+        user: resp.user.clone(),
+        refresh_token: resp.refresh_token.clone(),
+        refresh_expires_at: resp.refresh_expires_at.clone(),
+        access_token: Some(resp.access_token.clone()),
+        access_expires_at: Some(resp.access_expires_at.clone()),
+        family_id: resp.family_id.clone(),
+        auth_method: resp.auth_method.clone(),
+        roles: existing_roles,
+        updated_at: resp.user.last_seen_at.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_or_refresh_session(
+    client: &MumboApiClient,
+    canonical_url: &str,
+    stored: StoredAuthSession,
+    store: &dyn SecureCredentialStore,
+    existing_owner_username: Option<&str>,
+    is_remember_opted_in: bool,
+    now_ms: i64,
+) -> Result<PreConnectAuthResult, PreConnectAuthError> {
+    if !access_token_needs_refresh(
+        stored.access_token.as_deref(),
+        stored.access_expires_at.as_deref(),
+        now_ms,
+    ) {
+        let access_token = stored.access_token.clone().filter(|t| !t.trim().is_empty());
+        let summary = stored.redacted_summary(true, false);
+        return Ok(PreConnectAuthResult {
+            canonical_server_url: canonical_url.to_string(),
+            session_to_save: None,
+            summary: Some(summary),
+            access_token,
+            password_action: PreConnectPasswordAction::None,
+            is_credential_store_locked: false,
+            persistence_warning: None,
+        });
+    }
+
+    match client.refresh_auth_session(&AuthRefreshRequest {
+        refresh_token: stored.refresh_token.clone(),
+    }) {
+        Ok(refreshed) => {
+            let rotated =
+                build_stored_session_from_response(canonical_url, &refreshed, stored.roles);
+            let summary = rotated.redacted_summary(true, false);
+            Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url.to_string(),
+                session_to_save: Some(rotated),
+                summary: Some(summary),
+                access_token: Some(refreshed.access_token),
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            })
+        }
+        Err(err) if is_refresh_auth_rejection(&err) => {
+            // Strictly fail closed: only re-auth with remembered password when
+            // opted in AND the stored owner matches this session's username.
+            let session_user = stored
+                .user
+                .username
+                .as_deref()
+                .map(normalized_username)
+                .filter(|u| !u.is_empty());
+            let owner = existing_owner_username
+                .map(normalized_username)
+                .filter(|u| !u.is_empty());
+            if is_remember_opted_in && session_user.is_some() && owner == session_user {
+                let username = session_user.unwrap_or_default();
+                match store.load_account_password(canonical_url) {
+                    Ok(Some(pw)) if !pw.is_empty() => {
+                        let req = AuthSessionRequest {
+                            mode: Some("local_login".to_string()),
+                            display_name: None,
+                            passphrase: None,
+                            invite_code: None,
+                            username: Some(username),
+                            password: Some(pw),
+                        };
+                        match client.create_auth_session(&req) {
+                            Ok(reauthed) => {
+                                let new_stored = build_stored_session_from_response(
+                                    canonical_url,
+                                    &reauthed,
+                                    stored.roles,
+                                );
+                                let summary = new_stored.redacted_summary(true, false);
+                                Ok(PreConnectAuthResult {
+                                    canonical_server_url: canonical_url.to_string(),
+                                    session_to_save: Some(new_stored),
+                                    summary: Some(summary),
+                                    access_token: Some(reauthed.access_token),
+                                    password_action: PreConnectPasswordAction::None,
+                                    is_credential_store_locked: false,
+                                    persistence_warning: None,
+                                })
+                            }
+                            Err(reauth_err) => {
+                                Err(PreConnectAuthError::AuthFailed(map_auth_error(&reauth_err)))
+                            }
+                        }
+                    }
+                    Err(store_err) if store_err.is_transient_lock() => Ok(PreConnectAuthResult {
+                        canonical_server_url: canonical_url.to_string(),
+                        session_to_save: None,
+                        summary: Some(stored.redacted_summary(true, true)),
+                        access_token: None,
+                        password_action: PreConnectPasswordAction::None,
+                        is_credential_store_locked: true,
+                        persistence_warning: None,
+                    }),
+                    _ => Err(PreConnectAuthError::SessionExpired),
+                }
+            } else {
+                Err(PreConnectAuthError::SessionExpired)
+            }
+        }
+        Err(_) => {
+            // Preserve cached identity on transient network/5xx failures (no Guest downgrade).
+            Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url.to_string(),
+                session_to_save: None,
+                summary: Some(stored.redacted_summary(true, false)),
+                access_token: stored.access_token.clone().filter(|t| !t.trim().is_empty()),
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            })
+        }
+    }
+}
+
+/// Runs pre-connect authentication, session restoration, proactive `<= 60 s`
+/// access-token refresh, and owner-bound remembered-password `local_login`
+/// fallback BEFORE any join token is minted (zero Guest flash, zero double-join).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_pre_connect_auth(
+    client: &MumboApiClient,
+    bookmark: &ServerBookmark,
+    explicit_password: Option<&str>,
+    remember_password_override: Option<bool>,
+    store: &dyn SecureCredentialStore,
+    existing_owner_username: Option<&str>,
+    is_remember_opted_in: bool,
+    now_ms: i64,
+) -> Result<PreConnectAuthResult, PreConnectAuthError> {
+    let canonical_url = normalize_server_url(&bookmark.base_url)
+        .unwrap_or_else(|_| normalize_server_key(&bookmark.base_url));
+    let owner = existing_owner_username
+        .map(normalized_username)
+        .filter(|u| !u.is_empty());
+
+    if bookmark.auth_mode == BookmarkAuthMode::Account {
+        let target_username = bookmark.effective_username();
+        if let Some(pw) = explicit_password.filter(|s| !s.is_empty()) {
+            let Some(username) = target_username else {
+                return Err(PreConnectAuthError::AuthFailed(
+                    "Please enter your username.".to_string(),
+                ));
+            };
+            let display_name = {
+                let d = bookmark.display_name.trim();
+                (!d.is_empty() && !d.starts_with("usr_") && d != username).then_some(d.to_string())
+            };
+            let req = AuthSessionRequest {
+                mode: Some("local_login".to_string()),
+                display_name,
+                passphrase: None,
+                invite_code: None,
+                username: Some(username.clone()),
+                password: Some(pw.to_string()),
+            };
+            let resp = client
+                .create_auth_session(&req)
+                .map_err(|err| PreConnectAuthError::AuthFailed(map_auth_error(&err)))?;
+            let stored = build_stored_session_from_response(&canonical_url, &resp, Vec::new());
+            let summary = stored.redacted_summary(true, false);
+            let password_action = match remember_password_override {
+                Some(true) => PreConnectPasswordAction::Save {
+                    username,
+                    password: pw.to_string(),
+                },
+                Some(false) => PreConnectPasswordAction::DeleteIfUnreferenced { username },
+                None if bookmark.remember_password => PreConnectPasswordAction::Save {
+                    username,
+                    password: pw.to_string(),
+                },
+                None => PreConnectPasswordAction::None,
+            };
+            return Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: Some(stored),
+                summary: Some(summary),
+                access_token: Some(resp.access_token),
+                password_action,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            });
+        }
+
+        // Saved Account bookmark without explicit password: check stored session matching username.
+        let stored_res = store.load_auth_session(&canonical_url);
+        match stored_res {
+            Err(err) if err.is_transient_lock() => {
+                return Ok(PreConnectAuthResult {
+                    canonical_server_url: canonical_url,
+                    session_to_save: None,
+                    summary: None,
+                    access_token: None,
+                    password_action: PreConnectPasswordAction::None,
+                    is_credential_store_locked: true,
+                    persistence_warning: None,
+                });
+            }
+            Ok(Some(stored))
+                if !stored
+                    .user
+                    .provider
+                    .eq(&mumbo_core::AuthIdentityProvider::Guest) =>
+            {
+                let stored_user = stored
+                    .user
+                    .username
+                    .as_deref()
+                    .map(normalized_username)
+                    .filter(|u| !u.is_empty());
+                if target_username.is_some() && stored_user == target_username {
+                    return restore_or_refresh_session(
+                        client,
+                        &canonical_url,
+                        stored,
+                        store,
+                        owner.as_deref(),
+                        is_remember_opted_in,
+                        now_ms,
+                    );
+                }
+            }
+            _ => {}
+        }
+
+        // No matching stored session: only reuse remembered password when strictly bound to target_username.
+        let Some(username) = target_username else {
+            return Err(PreConnectAuthError::PasswordRequired);
+        };
+        if !is_remember_opted_in || owner.as_deref() != Some(username.as_str()) {
+            return Err(PreConnectAuthError::PasswordRequired);
+        }
+        match store.load_account_password(&canonical_url) {
+            Err(err) if err.is_transient_lock() => Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: None,
+                summary: None,
+                access_token: None,
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: true,
+                persistence_warning: None,
+            }),
+            Ok(Some(pw)) if !pw.is_empty() => {
+                let req = AuthSessionRequest {
+                    mode: Some("local_login".to_string()),
+                    display_name: None,
+                    passphrase: None,
+                    invite_code: None,
+                    username: Some(username),
+                    password: Some(pw),
+                };
+                let resp = client
+                    .create_auth_session(&req)
+                    .map_err(|err| PreConnectAuthError::AuthFailed(map_auth_error(&err)))?;
+                let stored = build_stored_session_from_response(&canonical_url, &resp, Vec::new());
+                let summary = stored.redacted_summary(true, false);
+                Ok(PreConnectAuthResult {
+                    canonical_server_url: canonical_url,
+                    session_to_save: Some(stored),
+                    summary: Some(summary),
+                    access_token: Some(resp.access_token),
+                    password_action: PreConnectPasswordAction::None,
+                    is_credential_store_locked: false,
+                    persistence_warning: None,
+                })
+            }
+            _ => Err(PreConnectAuthError::PasswordRequired),
+        }
+    } else {
+        // Guest mode: NEVER delete saved account passwords. Restore any existing
+        // stored session for this canonical server URL before joining.
+        match store.load_auth_session(&canonical_url) {
+            Ok(Some(stored)) => restore_or_refresh_session(
+                client,
+                &canonical_url,
+                stored,
+                store,
+                owner.as_deref(),
+                is_remember_opted_in,
+                now_ms,
+            ),
+            Err(err) if err.is_transient_lock() => Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: None,
+                summary: None,
+                access_token: None,
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: true,
+                persistence_warning: None,
+            }),
+            _ => Ok(PreConnectAuthResult {
+                canonical_server_url: canonical_url,
+                session_to_save: None,
+                summary: None,
+                access_token: None,
+                password_action: PreConnectPasswordAction::None,
+                is_credential_store_locked: false,
+                persistence_warning: None,
+            }),
         }
     }
 }
@@ -1126,12 +2350,43 @@ pub enum ToastSeverity {
     Error,
 }
 
+/// Optional quick CTA action attached to a transient toast banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastAction {
+    OpenAccountAuth,
+}
+
 /// Transient user-facing notification message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
     pub title: String,
     pub message: String,
     pub severity: ToastSeverity,
+    pub action: Option<ToastAction>,
+}
+
+impl ToastMessage {
+    pub fn plain(
+        title: impl Into<String>,
+        message: impl Into<String>,
+        severity: ToastSeverity,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            message: message.into(),
+            severity,
+            action: None,
+        }
+    }
+}
+
+/// Stale-response guard captured before starting an async auth request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthScopeGuard {
+    pub epoch: u64,
+    pub scope_gen: u64,
+    pub auth_gen: u64,
+    pub server_key: String,
 }
 
 /// Combined error type surfaced by [`MumboSessionState`].
@@ -1173,6 +2428,23 @@ pub struct ChannelLiveConfig {
     pub whip_available: bool,
     pub max_concurrent_streams: usize,
     pub active_count: usize,
+    pub voice_node_id: Option<String>,
+    pub stream_node_id: Option<String>,
+    pub stream_node_region: Option<String>,
+    pub stream_split: bool,
+}
+
+impl ChannelLiveConfig {
+    /// Formats the Apple-aligned split-routing badge label, if split is active.
+    pub fn split_badge_label(&self) -> Option<String> {
+        if !self.stream_split {
+            return None;
+        }
+        Some(match self.stream_node_region.as_deref().map(str::trim) {
+            Some(region) if !region.is_empty() => format!("Stream · {region}"),
+            _ => "Stream · Split".to_string(),
+        })
+    }
 }
 
 impl Default for ChannelLiveConfig {
@@ -1182,7 +2454,47 @@ impl Default for ChannelLiveConfig {
             whip_available: false,
             max_concurrent_streams: MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS,
             active_count: 0,
+            voice_node_id: None,
+            stream_node_id: None,
+            stream_node_region: None,
+            stream_split: false,
         }
+    }
+}
+
+/// Strictly redacted snapshot of the active voice/stream media node routing.
+/// Never contains JWTs, raw tokens, WHIP stream keys, or server URLs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActiveSplitRoutingSnapshot {
+    pub voice_node_id: Option<String>,
+    pub voice_node_region: Option<String>,
+    pub stream_node_id: Option<String>,
+    pub stream_node_region: Option<String>,
+    pub stream_split: bool,
+    pub live_room_name: Option<String>,
+    pub stream_room_connected: bool,
+    pub stream_room_error: Option<String>,
+}
+
+impl ActiveSplitRoutingSnapshot {
+    /// Formats the Apple-aligned Voice region pill label when region is known.
+    pub fn voice_badge_label(&self) -> Option<String> {
+        self.voice_node_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!("Voice · {r}"))
+    }
+
+    /// Formats the Apple-aligned Stream split badge label when split routing is active.
+    pub fn split_badge_label(&self) -> Option<String> {
+        if !self.stream_split {
+            return None;
+        }
+        Some(match self.stream_node_region.as_deref().map(str::trim) {
+            Some(region) if !region.is_empty() => format!("Stream · {region}"),
+            _ => "Stream · Split".to_string(),
+        })
     }
 }
 
@@ -1261,6 +2573,13 @@ pub fn map_live_api_error(err: &ApiError) -> String {
         ApiError::Http { status, code, .. } => match (*status, code.as_str()) {
             (409, "e2ee_ingress_forbidden") => {
                 "WHIP streaming is disabled in end-to-end encrypted channels. Use Quick Share instead."
+                    .to_string()
+            }
+            (409, "stream_not_split") => {
+                "This channel uses a single media node for voice and live streams.".to_string()
+            }
+            (409, "e2ee_live_split_forbidden") => {
+                "Split live-stream routing is unavailable in end-to-end encrypted channels."
                     .to_string()
             }
             (409, "live_stream_limit_reached") => {
@@ -1351,7 +2670,15 @@ impl std::fmt::Display for JoinTimingDiagnostics {
 /// Speculative join token result returned alongside [`ConnectBundle`].
 pub struct SpeculativeTokenFetch {
     pub channel_id: String,
-    pub result: Result<(JoinTokenResponse, TokenServerTiming, u64), ApiError>,
+    pub result: Result<
+        (
+            JoinTokenResponse,
+            JoinTokenNodeRouting,
+            TokenServerTiming,
+            u64,
+        ),
+        ApiError,
+    >,
 }
 
 /// Result of concurrently fetching control-plane connect state and launching
@@ -1376,16 +2703,42 @@ pub fn fetch_connect_bundle(
     bookmark: &ServerBookmark,
     auto_join_channel_id: Option<&str>,
 ) -> Result<ConnectBundle, SessionError> {
+    fetch_connect_bundle_with_auth(client, bookmark, auto_join_channel_id, None, None, None)
+}
+
+/// Concurrent control-plane connect bundle optionally carrying a pre-authenticated
+/// Bearer access token and human-readable display identity so speculative join
+/// never flashes Guest or leaks raw `usr_...` IDs.
+pub fn fetch_connect_bundle_with_auth(
+    client: &MumboApiClient,
+    bookmark: &ServerBookmark,
+    auto_join_channel_id: Option<&str>,
+    auth_bearer: Option<&str>,
+    auth_identity: Option<&str>,
+    auth_display_name: Option<&str>,
+) -> Result<ConnectBundle, SessionError> {
     let connect_start = Instant::now();
     let auto_join_target = auto_join_channel_id
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let display_name = if bookmark.display_name.trim().is_empty() {
-        bookmark.identity.clone()
-    } else {
-        bookmark.display_name.clone()
-    };
+    let display_name = auth_display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("usr_"))
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            preferred_display_label_parts(
+                Some(&bookmark.display_name),
+                bookmark.saved_username.as_deref(),
+                Some(&bookmark.identity),
+                bookmark.auth_mode == BookmarkAuthMode::Guest,
+            )
+            .to_string()
+        });
+    let join_identity = auth_identity
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(bookmark.identity.as_str());
 
     let (health_res, info_res, channels_res, presence, speculative_token) =
         std::thread::scope(|scope| {
@@ -1405,12 +2758,12 @@ pub fn fetch_connect_bundle(
             let channels_handle = scope.spawn(|| client.list_channels_with_metadata(None));
             let presence_handle = scope.spawn(|| client.list_presence().unwrap_or_default());
             let token_handle = auto_join_target.as_deref().map(|target_id| {
-                let identity = bookmark.identity.clone();
+                let identity = join_identity.to_string();
                 let display = display_name.clone();
                 scope.spawn(move || {
                     let start = Instant::now();
                     let res = client
-                        .request_join_token_with_timing(
+                        .request_join_token_with_timing_and_routing(
                             target_id,
                             &JoinTokenRequest {
                                 identity,
@@ -1419,8 +2772,11 @@ pub fn fetch_connect_bundle(
                                 password: None,
                                 passphrase: None,
                             },
+                            auth_bearer,
                         )
-                        .map(|(tok, timing)| (tok, timing, start.elapsed().as_millis() as u64));
+                        .map(|(tok, routing, timing)| {
+                            (tok, routing, timing, start.elapsed().as_millis() as u64)
+                        });
                     SpeculativeTokenFetch {
                         channel_id: target_id.to_string(),
                         result: res,
@@ -1459,6 +2815,150 @@ pub fn fetch_connect_bundle(
     })
 }
 
+/// Pure view-model readout for the Linux Audio Role & Software AEC3 settings
+/// panel, replicating `docs/ui-reference/desktop-non-ducking-audio/README.md`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioRoleStatusReadout {
+    pub role_description: String,
+    pub backend_label: String,
+    pub env_status: String,
+    pub is_warning: bool,
+    pub restart_required: bool,
+    pub restart_hint: Option<String>,
+    pub controls_enabled: bool,
+}
+
+/// Computes truthful, strictly redacted UI copy for the desktop audio role and
+/// active AEC3 backend state (never exposes raw env values, paths, or tokens).
+pub fn describe_audio_role_status(
+    settings: &AudioSettings,
+    status: &AudioRoleStatus,
+    voice_connected: bool,
+) -> AudioRoleStatusReadout {
+    let hi_res = settings.hi_res_audio;
+    let role_description = if hi_res {
+        "Disabled while Hi-Res Audio is active (AEC, NS, and post-VAD AGC are bypassed)."
+            .to_string()
+    } else if settings.audio_role == AudioRole::NonDuckingMedia {
+        "Uses in-app WebRTC software AEC3 / noise suppression so other apps keep full volume. Switch to OS System Call Mode to let PipeWire / PulseAudio handle call routing (may duck other apps)."
+            .to_string()
+    } else {
+        "Uses PipeWire / PulseAudio system call mode. May duck other apps' audio (games, music, browsers) or switch Bluetooth headsets to HFP while in voice chat."
+            .to_string()
+    };
+
+    let backend_label = if hi_res {
+        "Bypassed (Hi-Res / Music Hi-Fi)".to_string()
+    } else if !voice_connected && status.active_aec_mode == ActiveAecMode::None {
+        if settings.audio_role == AudioRole::NonDuckingMedia {
+            "Configured: WebRTC software AEC3 (non-ducking when connected)".to_string()
+        } else {
+            "Configured: OS system call mode (may duck other apps when connected)".to_string()
+        }
+    } else {
+        match status.active_aec_mode {
+            ActiveAecMode::SoftwareAec3 if status.effective_echo_cancellation => {
+                if settings.audio_role == AudioRole::NonDuckingMedia {
+                    "Active backend: WebRTC software AEC3 (non-ducking)".to_string()
+                } else {
+                    "Active backend: WebRTC software AEC3".to_string()
+                }
+            }
+            ActiveAecMode::Hardware if status.effective_echo_cancellation => {
+                "Active backend: Hardware AEC".to_string()
+            }
+            _ => "Active backend: Processing bypassed".to_string(),
+        }
+    };
+
+    let (env_status, restart_required, restart_hint, env_warning) =
+        match status.applied_mechanism.as_str() {
+            "linux_pre_adm_env" => (
+                "PipeWire/PulseAudio role: non-ducking pre-ADM env applied".to_string(),
+                false,
+                None,
+                false,
+            ),
+            "linux_pre_adm_env_user_override" => (
+                "PipeWire/PulseAudio role: user env override preserved (may duck other apps)"
+                    .to_string(),
+                false,
+                None,
+                true,
+            ),
+            "linux_pre_adm_env_missing" => (
+                "PipeWire/PulseAudio role: pre-ADM env missing".to_string(),
+                true,
+                Some(
+                    "Audio subsystem initialized without non-ducking env vars. Restart Mumbo to apply Non-Ducking Media."
+                        .to_string(),
+                ),
+                true,
+            ),
+            "linux_pre_adm_env_pending" => (
+                "PipeWire/PulseAudio role: pending first audio init".to_string(),
+                false,
+                None,
+                false,
+            ),
+            "system_call_mode" if status.linux_pre_adm_env_applied => (
+                "OS system call mode selected after pre-ADM init".to_string(),
+                true,
+                Some(
+                    "Non-ducking env vars were already locked in at startup. Restart Mumbo to switch PipeWire/PulseAudio to OS System Call Mode."
+                        .to_string(),
+                ),
+                true,
+            ),
+            "system_call_mode" => (
+                "OS system call mode active (may duck other apps)".to_string(),
+                false,
+                None,
+                true,
+            ),
+            "wasapi_endpoint_pinned" => (
+                "Non-ducking endpoint pinned".to_string(),
+                false,
+                None,
+                false,
+            ),
+            "wasapi_default_unpinned" => (
+                "Non-ducking default requested (endpoint not yet pinned)".to_string(),
+                false,
+                None,
+                true,
+            ),
+            _ if settings.audio_role == AudioRole::NonDuckingMedia => (
+                "PipeWire/PulseAudio role: non-ducking default (pending audio init)".to_string(),
+                false,
+                None,
+                false,
+            ),
+            _ => (
+                "OS system call mode (may duck other apps)".to_string(),
+                false,
+                None,
+                true,
+            ),
+        };
+
+    let role_mismatch = settings.audio_role == AudioRole::NonDuckingMedia
+        && (status.audio_role == AudioRole::SystemCallMode
+            || (voice_connected
+                && status.effective_echo_cancellation
+                && status.active_aec_mode == ActiveAecMode::Hardware));
+
+    AudioRoleStatusReadout {
+        role_description,
+        backend_label,
+        env_status,
+        is_warning: !hi_res && (env_warning || role_mismatch),
+        restart_required,
+        restart_hint,
+        controls_enabled: !hi_res,
+    }
+}
+
 /// Snapshot of state consumed by GTK4 views and tests.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionSnapshot {
@@ -1469,8 +2969,13 @@ pub struct SessionSnapshot {
     pub bookmarks: Vec<ServerBookmark>,
     pub recent_bookmarks: Vec<ServerBookmark>,
     pub last_ping_ms: HashMap<String, u64>,
+    pub server_probes: HashMap<String, ServerProbeSnapshot>,
     pub flat_channels: Vec<FlatChannelEntry>,
     pub channel_capabilities: HashMap<String, ChannelCapabilities>,
+    pub channel_node_routing: HashMap<String, ChannelNodeRouting>,
+    pub active_routing: ActiveSplitRoutingSnapshot,
+    pub admin_media_nodes: Vec<MediaNode>,
+    pub can_edit_media_nodes: bool,
     pub channel_move_permissions: HashMap<String, bool>,
     pub participant_avatar_urls: HashMap<String, Option<String>>,
     pub can_moderate_participants: bool,
@@ -1500,6 +3005,8 @@ pub struct SessionSnapshot {
     pub mixer_tracks: Vec<MixerTrackState>,
     pub selected_mixer_track: usize,
     pub audio_settings: AudioSettings,
+    pub audio_role: AudioRole,
+    pub audio_role_status: AudioRoleStatus,
     pub user_audio_settings: HashMap<String, UserAudioSetting>,
     pub messages: Vec<ChannelMessage>,
     pub ptt_backend: PttBackend,
@@ -1536,9 +3043,30 @@ pub struct SessionSnapshot {
     pub event_sequence_applied: u64,
     pub server_key: String,
     pub local_identity: Option<String>,
+    pub auth_summary: Option<ResolvedIdentitySummary>,
+    pub active_join_token_identity: Option<String>,
+    pub direct_message_requires_account: bool,
+    pub credential_store_fallback_notice: Option<String>,
+    pub hydrated_identities: HashMap<String, ResolvedIdentitySummary>,
+    pub hydrated_locked_urls: HashSet<String>,
+    pub remembered_password_urls: HashSet<String>,
+    pub account_password_owners: HashMap<String, String>,
+    pub active_has_remembered_password: bool,
 }
 
 impl SessionSnapshot {
+    /// Returns `true` when authenticated as a non-guest server account.
+    pub fn is_signed_in_account(&self) -> bool {
+        self.auth_summary.as_ref().is_some_and(|s| !s.is_guest)
+    }
+
+    /// Returns `true` when the credential store is transiently locked for a cached identity.
+    pub fn is_credential_store_locked(&self) -> bool {
+        self.auth_summary
+            .as_ref()
+            .is_some_and(|s| s.is_credential_store_locked)
+    }
+
     /// Returns the unread message count for `channel_id`.
     pub fn channel_unread_count(&self, channel_id: &str) -> u64 {
         self.channel_unread_counts
@@ -2135,21 +3663,52 @@ impl SessionSnapshot {
             .map(|c| c.whip_available)
             .unwrap_or(true)
     }
+
+    /// Returns parsed per-channel media node bindings (defaulting to empty/default node).
+    pub fn channel_node_routing(&self, channel_id: &str) -> ChannelNodeRouting {
+        self.channel_node_routing
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns the split-node badge label for `channel_id` when split routing applies.
+    pub fn split_node_badge_label(&self, channel_id: &str) -> Option<String> {
+        if self.active_channel_id.as_deref() == Some(channel_id) {
+            if let Some(label) = self.active_routing.split_badge_label() {
+                return Some(label);
+            }
+        }
+        self.live_config_by_channel
+            .get(channel_id)
+            .and_then(ChannelLiveConfig::split_badge_label)
+    }
 }
 
 /// Session state manager shared by headless tests and the GTK4 UI.
 pub struct MumboSessionState {
     voice: Box<dyn VoiceTransport>,
     http_transport: Option<Arc<dyn HttpTransport>>,
+    probe_http_transport: Arc<dyn HttpTransport>,
     api_client: Option<MumboApiClient>,
     bookmarks: Vec<ServerBookmark>,
     recent_bookmarks: Vec<ServerBookmark>,
     last_ping_ms: HashMap<String, u64>,
+    server_probes: HashMap<String, ServerProbeSnapshot>,
+    server_probe_generations: HashMap<String, u64>,
+    server_health_generations: HashMap<String, u64>,
+    server_probe_recovery_last_ms: HashMap<String, u64>,
+    server_probe_pending_recovery: HashSet<String>,
     active_bookmark: Option<ServerBookmark>,
     server_info: Option<ServerInfo>,
     server_capabilities: ServerCapabilities,
     channels: Vec<Channel>,
     channel_capabilities: HashMap<String, ChannelCapabilities>,
+    channel_node_routing: HashMap<String, ChannelNodeRouting>,
+    active_node_routing: JoinTokenNodeRouting,
+    active_stream_role: Option<LiveStreamTokenRole>,
+    split_stream_error: Option<String>,
+    admin_media_nodes: Vec<MediaNode>,
     channel_move_permissions: HashMap<String, bool>,
     participant_avatar_urls: HashMap<String, Option<String>>,
     can_moderate_participants: bool,
@@ -2172,6 +3731,37 @@ pub struct MumboSessionState {
     /// attachment/message API calls. Never logged, persisted, or included in
     /// snapshots or cache keys.
     active_join_token: Option<String>,
+    /// Server-confirmed identity returned alongside `active_join_token`.
+    active_join_token_identity: Option<String>,
+    /// Credential storage abstraction (Secret Service via `secret-tool`, falling
+    /// back cleanly to in-memory with a non-blocking UI notice).
+    credential_store: Arc<dyn SecureCredentialStore>,
+    /// Non-blocking notice surfaced when persistent keyring storage is unavailable.
+    credential_store_fallback_notice: Option<String>,
+    /// Non-secret owner binding (`canonical_url -> normalized_username`) ensuring
+    /// a single-slot remembered password is never used for a different account.
+    account_password_owners: HashMap<String, String>,
+    /// Non-secret set of canonical URLs confirmed to have a saved `account_password`.
+    remembered_password_urls: HashSet<String>,
+    /// Secret-free hydrated identity summaries displayed on Welcome Hub.
+    hydrated_identities: HashMap<String, ResolvedIdentitySummary>,
+    /// Canonical URLs whose startup hydration hit `InteractionNotAllowed`.
+    hydrated_locked_urls: HashSet<String>,
+    /// Optional path to `$XDG_CONFIG_HOME/mumbo/bookmarks.json` (set at GUI startup).
+    bookmarks_path: Option<PathBuf>,
+    /// Monotonic generation bumped on every connect attempt, disconnect, and sign-out
+    /// so stale in-flight connect workers never write back tokens/passwords.
+    connect_generation: u64,
+    /// Injectable unix-ms clock for deterministic token expiry/refresh tests.
+    now_provider: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// Session-scoped cache preventing silent Guest downgrade on transient lock.
+    resolved_identity_cache: ResolvedIdentityCache,
+    /// Strictly secret-free summary of the active server account (or lock-preserved cache).
+    active_auth_summary: Option<ResolvedIdentitySummary>,
+    /// Set when DM send returns HTTP `403 account_required`.
+    direct_message_requires_account: bool,
+    /// Monotonic generation bumped on connect/disconnect/auth/logout mutations.
+    auth_generation: u64,
     active_voice_url: Option<String>,
     switch_generation: u64,
     active_switch_transport_gen: u64,
@@ -2246,18 +3836,33 @@ impl MumboSessionState {
         voice: Box<dyn VoiceTransport>,
         http_transport: Option<Arc<dyn HttpTransport>>,
     ) -> Self {
+        let probe_http_transport = http_transport
+            .clone()
+            .unwrap_or_else(|| Arc::new(crate::api::StdHttpTransport::new(SERVER_PROBE_TIMEOUT)));
+        let cred_init = crate::credentials_linux::default_credential_store_init();
         Self {
             voice,
             http_transport,
+            probe_http_transport,
             api_client: None,
             bookmarks: vec![ServerBookmark::default_local()],
             recent_bookmarks: Vec::new(),
             last_ping_ms: HashMap::new(),
+            server_probes: HashMap::new(),
+            server_probe_generations: HashMap::new(),
+            server_health_generations: HashMap::new(),
+            server_probe_recovery_last_ms: HashMap::new(),
+            server_probe_pending_recovery: HashSet::new(),
             active_bookmark: None,
             server_info: None,
             server_capabilities: ServerCapabilities::default(),
             channels: Vec::new(),
             channel_capabilities: HashMap::new(),
+            channel_node_routing: HashMap::new(),
+            active_node_routing: JoinTokenNodeRouting::default(),
+            active_stream_role: None,
+            split_stream_error: None,
+            admin_media_nodes: Vec::new(),
             channel_move_permissions: HashMap::new(),
             participant_avatar_urls: HashMap::new(),
             can_moderate_participants: false,
@@ -2275,6 +3880,20 @@ impl MumboSessionState {
             messages_by_channel: HashMap::new(),
             next_message_id: 1,
             active_join_token: None,
+            active_join_token_identity: None,
+            credential_store: cred_init.store,
+            credential_store_fallback_notice: cred_init.fallback_notice,
+            account_password_owners: HashMap::new(),
+            remembered_password_urls: HashSet::new(),
+            hydrated_identities: HashMap::new(),
+            hydrated_locked_urls: HashSet::new(),
+            bookmarks_path: None,
+            connect_generation: 0,
+            now_provider: Arc::new(|| current_unix_ms() as i64),
+            resolved_identity_cache: ResolvedIdentityCache::new(),
+            active_auth_summary: None,
+            direct_message_requires_account: false,
+            auth_generation: 0,
             active_voice_url: None,
             switch_generation: 0,
             active_switch_transport_gen: 0,
@@ -2385,6 +4004,83 @@ impl MumboSessionState {
     /// Updates the optional per-channel E2EE/media-ACL capability map.
     pub fn set_channel_capabilities(&mut self, capabilities: HashMap<String, ChannelCapabilities>) {
         self.channel_capabilities = capabilities;
+    }
+
+    /// Returns parsed Voice/Stream media node bindings for `channel_id`.
+    pub fn channel_node_routing(&self, channel_id: &str) -> ChannelNodeRouting {
+        self.channel_node_routing
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Updates per-channel Voice/Stream media node bindings.
+    pub fn set_channel_node_routing(&mut self, routing: HashMap<String, ChannelNodeRouting>) {
+        self.channel_node_routing = routing;
+    }
+
+    /// Caches redacted admin media nodes fetched from `GET /api/v1/admin/nodes`.
+    pub fn set_admin_media_nodes(&mut self, nodes: Vec<MediaNode>) {
+        self.admin_media_nodes = nodes;
+    }
+
+    /// Returns cached redacted admin media nodes for channel node pickers.
+    pub fn admin_media_nodes(&self) -> &[MediaNode] {
+        &self.admin_media_nodes
+    }
+
+    /// Returns active join-token split-node routing metadata (strictly redacted; zero JWTs).
+    pub fn active_node_routing(&self) -> &JoinTokenNodeRouting {
+        &self.active_node_routing
+    }
+
+    /// Returns the last secondary stream-room role attempted or connected.
+    pub fn active_stream_role(&self) -> Option<LiveStreamTokenRole> {
+        self.active_stream_role
+    }
+
+    /// Returns the redacted non-destructive Node B stream-room error message, if any.
+    pub fn split_stream_error(&self) -> Option<&str> {
+        self.split_stream_error.as_deref()
+    }
+
+    /// Clears the transient Node B stream-room error banner.
+    pub fn clear_split_stream_error(&mut self) {
+        self.split_stream_error = None;
+    }
+
+    /// Returns whether an admin/moderator bearer token is available in memory for
+    /// listing media nodes and updating channel node bindings.
+    pub fn can_edit_media_nodes(&self) -> bool {
+        self.admin_bearer_token.is_some()
+    }
+
+    fn active_routing_snapshot(&self) -> ActiveSplitRoutingSnapshot {
+        let status = self.voice.stream_room_status();
+        let stream_connected = matches!(status.state, mumbo_voice::VoiceConnectionState::Connected);
+        let stream_split = self.active_node_routing.stream_split || status.stream_split;
+        ActiveSplitRoutingSnapshot {
+            voice_node_id: self.active_node_routing.voice_node_id.clone(),
+            voice_node_region: self.active_node_routing.voice_node_region.clone(),
+            stream_node_id: self
+                .active_node_routing
+                .stream_node_id
+                .clone()
+                .or(status.stream_node_id),
+            stream_node_region: self
+                .active_node_routing
+                .stream_node_region
+                .clone()
+                .or(status.stream_node_region),
+            stream_split,
+            live_room_name: self
+                .active_node_routing
+                .live_room_name
+                .clone()
+                .or(status.room_name),
+            stream_room_connected: stream_connected,
+            stream_room_error: self.split_stream_error.clone().or(status.last_error),
+        }
     }
 
     /// Updates per-channel `move` ACL flags decoded from `GET /api/v1/channels`.
@@ -2576,23 +4272,23 @@ impl MumboSessionState {
         }
         let resolved_name = display_name
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.starts_with("usr_"))
             .map(str::to_string)
             .or_else(|| {
                 self.direct_conversations
                     .iter()
                     .find(|c| c.peer_identity == peer)
                     .and_then(|c| c.peer_display_name.clone())
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("usr_"))
             })
             .or_else(|| {
                 self.presence
                     .iter()
                     .find(|p| p.identity == peer)
                     .map(|p| p.display_name.clone())
-                    .filter(|s| !s.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty() && !s.trim().starts_with("usr_"))
             })
-            .unwrap_or_else(|| peer.to_string());
+            .unwrap_or_else(|| resolve_peer_display_label(None, peer).to_string());
         self.active_direct_target = Some(ActiveDirectTarget {
             identity: peer.to_string(),
             display_name: resolved_name,
@@ -2982,16 +4678,21 @@ impl MumboSessionState {
             .active_direct_target
             .as_ref()
             .map(|t| t.identity.as_str());
-        self.direct_unread_counts.clear();
+        let mut next_unread_counts = HashMap::new();
         for conv in &mut conversations {
             if active_peer == Some(conv.peer_identity.as_str()) {
                 conv.unread_count = 0;
             } else if conv.unread_count > 0 {
-                self.direct_unread_counts
-                    .insert(conv.peer_identity.clone(), conv.unread_count as u64);
+                next_unread_counts.insert(conv.peer_identity.clone(), conv.unread_count as u64);
             }
         }
         sort_direct_conversations(&mut conversations);
+        if self.direct_unread_counts == next_unread_counts
+            && self.direct_conversations == conversations
+        {
+            return false;
+        }
+        self.direct_unread_counts = next_unread_counts;
         self.direct_conversations = conversations;
         self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
         true
@@ -3258,17 +4959,7 @@ impl MumboSessionState {
         if peer.is_empty() || (trimmed.is_empty() && valid_attachments.is_empty()) {
             return None;
         }
-        let (identity, display_name) = match &self.active_bookmark {
-            Some(b) => (
-                b.identity.clone(),
-                if b.display_name.trim().is_empty() {
-                    b.identity.clone()
-                } else {
-                    b.display_name.clone()
-                },
-            ),
-            None => ("local".to_string(), "You".to_string()),
-        };
+        let (identity, display_name) = self.local_sender_identity_and_display_name();
         let id = self.next_message_id;
         self.next_message_id = self.next_message_id.wrapping_add(1);
         let msg = ChannelMessage {
@@ -3360,12 +5051,902 @@ impl MumboSessionState {
             .unwrap_or_default()
     }
 
-    /// Returns the current local identity (trimmed), if connected.
-    pub fn local_identity(&self) -> Option<&str> {
+    /// Replaces the credential storage backend (e.g. for fault-injection tests)
+    /// and clears any prior fallback notice.
+    pub fn set_credential_store(&mut self, store: Arc<dyn SecureCredentialStore>) {
+        self.credential_store = store;
+        self.credential_store_fallback_notice = None;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+    }
+
+    /// Sets an explicit fallback notice (e.g. in tests simulating missing keyring).
+    pub fn set_credential_store_fallback_notice(&mut self, notice: Option<String>) {
+        self.credential_store_fallback_notice = notice;
+    }
+
+    /// Returns the non-blocking fallback notice when persistent keyring is unavailable.
+    pub fn credential_store_fallback_notice(&self) -> Option<&str> {
+        self.credential_store_fallback_notice.as_deref()
+    }
+
+    /// Configures the on-disk `bookmarks.json` path (non-secret metadata only).
+    pub fn set_bookmarks_path(&mut self, path: Option<PathBuf>) {
+        self.bookmarks_path = path;
+    }
+
+    /// Loads bookmarks and non-secret `account_password_owners` from `bookmarks_path`.
+    pub fn load_bookmarks_from_disk(&mut self) -> Result<(), BookmarkImportError> {
+        let Some(path) = self.bookmarks_path.clone() else {
+            return Ok(());
+        };
+        let (bookmarks, owners) = load_bookmarks_from_path(&path)?;
+        self.bookmarks = bookmarks;
+        self.account_password_owners = owners;
+        Ok(())
+    }
+
+    fn persist_bookmarks_if_configured(&self) {
+        let Some(ref path) = self.bookmarks_path else {
+            return;
+        };
+        if let Err(err) =
+            save_bookmarks_to_path(path, &self.bookmarks, &self.account_password_owners)
+        {
+            eprintln!("mumbo-linux: failed to persist bookmarks metadata: {err}");
+        }
+    }
+
+    /// Overrides the unix-ms clock used for token refresh window checks (tests).
+    pub fn set_now_provider(&mut self, provider: Arc<dyn Fn() -> i64 + Send + Sync>) {
+        self.now_provider = provider;
+    }
+
+    /// Current unix timestamp in milliseconds from the configured clock.
+    pub fn now_unix_ms(&self) -> i64 {
+        (self.now_provider)()
+    }
+
+    /// Advances and returns the monotonic connect attempt generation.
+    pub fn begin_connect_attempt(&mut self) -> u64 {
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        if self.connect_generation == 0 {
+            self.connect_generation = 1;
+        }
+        self.connect_generation
+    }
+
+    /// Returns `true` only when `generation` matches the latest connect attempt
+    /// and has not been invalidated by Disconnect, Sign Out, or a newer Connect.
+    pub fn is_connect_attempt_current(&self, generation: u64) -> bool {
+        generation != 0 && self.connect_generation == generation
+    }
+
+    /// Returns the non-secret owner username bound to `server_url`'s remembered password.
+    pub fn remembered_password_owner(&self, server_url: &str) -> Option<&str> {
+        let canonical = normalize_server_url(server_url).ok()?;
+        self.account_password_owners
+            .get(&canonical)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when `server_url` has a remembered password (and when
+    /// `expected_username` is provided, fails closed unless the stored owner matches).
+    pub fn has_remembered_password_for(
+        &self,
+        server_url: &str,
+        expected_username: Option<&str>,
+    ) -> bool {
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return false;
+        };
+        if !self.remembered_password_urls.contains(&canonical) {
+            return false;
+        }
+        let Some(expected) = expected_username else {
+            return true;
+        };
+        let norm_expected = normalized_username(expected);
+        if norm_expected.is_empty() {
+            return false;
+        }
+        self.account_password_owners
+            .get(&canonical)
+            .is_some_and(|owner| normalized_username(owner) == norm_expected)
+    }
+
+    /// Returns `true` when any bookmark (other than `exclude_bookmark_id`) opts into
+    /// remembering the password for `(canonical_url, normalized_username)`.
+    fn has_other_opted_in_bookmark(
+        &self,
+        canonical_url: &str,
+        owner_username: Option<&str>,
+        exclude_bookmark_id: Option<&str>,
+    ) -> bool {
+        let norm_owner = owner_username
+            .map(normalized_username)
+            .filter(|s| !s.is_empty());
+        self.bookmarks.iter().any(|bm| {
+            if exclude_bookmark_id == Some(bm.id.as_str()) {
+                return false;
+            }
+            if bm.auth_mode != BookmarkAuthMode::Account || !bm.remember_password {
+                return false;
+            }
+            let Ok(bm_canonical) = normalize_server_url(&bm.base_url) else {
+                return false;
+            };
+            if bm_canonical != canonical_url {
+                return false;
+            }
+            match norm_owner.as_deref() {
+                Some(owner) => bm.effective_username().as_deref() == Some(owner),
+                None => true,
+            }
+        })
+    }
+
+    /// Returns `true` when `server_url` has either a matching opted-in bookmark
+    /// or a remembered-password owner binding matching `username` (when provided).
+    /// Fails closed when `username` is missing or differs from the stored owner.
+    pub fn is_remember_password_opted_in(&self, server_url: &str, username: Option<&str>) -> bool {
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return false;
+        };
+        if self.has_other_opted_in_bookmark(&canonical, username, None) {
+            return true;
+        }
+        match username.map(normalized_username).filter(|s| !s.is_empty()) {
+            Some(norm_user) => self
+                .account_password_owners
+                .get(&canonical)
+                .is_some_and(|owner| normalized_username(owner) == norm_user),
+            None => self.account_password_owners.contains_key(&canonical),
+        }
+    }
+
+    /// Persists or clears the remembered password choice emitted by `AccountAuthSheet`.
+    /// When `remember` is `true`, binds the password to `(canonical_url, normalized_username)`.
+    /// When `remember` is `false` and `explicitly_unchecked` is `true`, clears the saved slot
+    /// and matching bookmark flags for that owner; otherwise performs ref-counted cleanup.
+    pub fn apply_account_auth_password_preference(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+        explicitly_unchecked: bool,
+    ) -> Option<String> {
+        let norm_user = normalized_username(username);
+        if norm_user.is_empty() {
+            return None;
+        }
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return None;
+        };
+        if remember {
+            if password.is_empty() {
+                return None;
+            }
+            if let Err(err) =
+                self.save_remembered_account_password(&canonical, &norm_user, password)
+            {
+                return Some(credential_save_failure_notice(&err));
+            }
+            return None;
+        }
+        if explicitly_unchecked {
+            if self.remembered_password_owner(&canonical) == Some(norm_user.as_str()) {
+                let _ = self.credential_store.delete_account_password(&canonical);
+                self.account_password_owners.remove(&canonical);
+                self.remembered_password_urls.remove(&canonical);
+                for bm in self
+                    .bookmarks
+                    .iter_mut()
+                    .chain(self.recent_bookmarks.iter_mut())
+                {
+                    if normalize_server_url(&bm.base_url).ok().as_deref()
+                        == Some(canonical.as_str())
+                        && bm.effective_username().as_deref() == Some(norm_user.as_str())
+                    {
+                        bm.remember_password = false;
+                    }
+                }
+                self.persist_bookmarks_if_configured();
+            }
+            return None;
+        }
+        let _ = self.delete_account_password_if_unreferenced(&canonical, Some(&norm_user), None);
+        None
+    }
+
+    /// Returns `true` when `server_url` has a cached non-guest session or a bound
+    /// remembered password matching `expected_username` (fails closed on mismatch).
+    pub fn has_stored_auth_or_password_for(
+        &self,
+        server_url: &str,
+        expected_username: Option<&str>,
+    ) -> bool {
+        let Ok(canonical) = normalize_server_url(server_url) else {
+            return false;
+        };
+        if self.has_remembered_password_for(&canonical, expected_username) {
+            return true;
+        }
+        let Some(summary) = self.hydrated_identities.get(&canonical) else {
+            return false;
+        };
+        if summary.is_guest {
+            return false;
+        }
+        match expected_username {
+            Some(expected) => {
+                let norm = normalized_username(expected);
+                !norm.is_empty()
+                    && summary
+                        .username
+                        .as_deref()
+                        .map(normalized_username)
+                        .is_some_and(|u| u == norm)
+            }
+            None => true,
+        }
+    }
+
+    /// Saves a remembered account password strictly inside `credential_store` and
+    /// records its non-secret `(canonical_url -> normalized_username)` owner binding.
+    pub fn save_remembered_account_password(
+        &mut self,
+        server_url: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        let norm_user = normalized_username(username);
+        if norm_user.is_empty() || password.is_empty() {
+            return Ok(());
+        }
+        self.credential_store
+            .save_account_password(&canonical, password)?;
+        self.account_password_owners
+            .insert(canonical.clone(), norm_user);
+        self.remembered_password_urls.insert(canonical);
+        self.persist_bookmarks_if_configured();
+        Ok(())
+    }
+
+    /// Loads a remembered password ONLY if `expected_username` matches the stored owner
+    /// (fails closed when owner metadata is missing or differs).
+    pub fn load_bound_account_password(
+        &self,
+        server_url: &str,
+        expected_username: &str,
+    ) -> Result<Option<String>, CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        let norm_expected = normalized_username(expected_username);
+        if norm_expected.is_empty() {
+            return Ok(None);
+        }
+        let owner = self
+            .account_password_owners
+            .get(&canonical)
+            .map(|s| normalized_username(s));
+        if owner.as_deref() != Some(norm_expected.as_str()) {
+            return Ok(None);
+        }
+        self.credential_store.load_account_password(&canonical)
+    }
+
+    /// Deletes the saved `account_password` for `server_url` only if no other
+    /// opted-in bookmark references the same `(canonical_url, owner_username)`.
+    /// When `username` is provided and does not match the stored owner, does NOT
+    /// delete another user's saved password.
+    pub fn delete_account_password_if_unreferenced(
+        &mut self,
+        server_url: &str,
+        username: Option<&str>,
+        exclude_bookmark_id: Option<&str>,
+    ) -> Result<bool, CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        let owner = self
+            .account_password_owners
+            .get(&canonical)
+            .map(|s| normalized_username(s))
+            .filter(|s| !s.is_empty());
+        if let Some(req_user) = username.map(normalized_username).filter(|s| !s.is_empty()) {
+            if owner.as_deref() != Some(req_user.as_str()) {
+                return Ok(false);
+            }
+        }
+        if self.has_other_opted_in_bookmark(&canonical, owner.as_deref(), exclude_bookmark_id) {
+            return Ok(false);
+        }
+        self.credential_store.delete_account_password(&canonical)?;
+        self.account_password_owners.remove(&canonical);
+        self.remembered_password_urls.remove(&canonical);
+        self.persist_bookmarks_if_configured();
+        Ok(true)
+    }
+
+    /// Unconditionally clears saved password, owner metadata, and bookmark
+    /// `remember_password` flags for `server_url` (used strictly on explicit Sign Out).
+    fn delete_account_password_unconditional(
+        &mut self,
+        server_url: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        self.credential_store.delete_account_password(&canonical)?;
+        self.account_password_owners.remove(&canonical);
+        self.remembered_password_urls.remove(&canonical);
+        for bm in self
+            .bookmarks
+            .iter_mut()
+            .chain(self.recent_bookmarks.iter_mut())
+        {
+            if normalize_server_url(&bm.base_url).ok().as_deref() == Some(canonical.as_str()) {
+                bm.remember_password = false;
+            }
+        }
+        self.persist_bookmarks_if_configured();
+        Ok(())
+    }
+
+    /// Returns secret-free hydrated identity summaries keyed by canonical server URL.
+    pub fn hydrated_identities(&self) -> &HashMap<String, ResolvedIdentitySummary> {
+        &self.hydrated_identities
+    }
+
+    /// Returns canonical URLs whose startup hydration encountered a locked keyring.
+    pub fn hydrated_locked_urls(&self) -> &HashSet<String> {
+        &self.hydrated_locked_urls
+    }
+
+    /// Passively hydrates secret-free saved identity badges and remembered-password
+    /// presence flags for known bookmark/recent/owner URLs (zero network calls,
+    /// zero mic/audio init, zero auth prompts).
+    pub fn hydrate_saved_identities(&mut self) {
+        let mut urls: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_url = |raw: &str| {
+            if let Ok(canonical) = normalize_server_url(raw) {
+                if seen.insert(canonical.clone()) {
+                    urls.push(canonical);
+                }
+            }
+        };
+        for bm in &self.bookmarks {
+            push_url(&bm.base_url);
+        }
+        for bm in &self.recent_bookmarks {
+            push_url(&bm.base_url);
+        }
+        for url in self.account_password_owners.keys() {
+            push_url(url);
+        }
+
+        for canonical in urls {
+            match self.credential_store.load_auth_session(&canonical) {
+                Ok(Some(session)) => {
+                    let summary = session.redacted_summary(true, false);
+                    self.hydrated_identities.insert(canonical.clone(), summary);
+                    self.hydrated_locked_urls.remove(&canonical);
+                }
+                Ok(None) => {
+                    self.hydrated_identities.remove(&canonical);
+                    self.hydrated_locked_urls.remove(&canonical);
+                }
+                Err(err) if err.is_transient_lock() => {
+                    self.hydrated_locked_urls.insert(canonical.clone());
+                }
+                Err(_) => {}
+            }
+            match self.credential_store.has_account_password(&canonical) {
+                Ok(true) => {
+                    self.remembered_password_urls.insert(canonical);
+                }
+                Ok(false) => {
+                    self.remembered_password_urls.remove(&canonical);
+                }
+                Err(err) if err.is_transient_lock() => {
+                    self.hydrated_locked_urls.insert(canonical);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Returns a cloned handle to the configured credential store.
+    pub fn credential_store(&self) -> Arc<dyn SecureCredentialStore> {
+        Arc::clone(&self.credential_store)
+    }
+
+    /// Returns the strictly secret-free active account summary, if any.
+    pub fn auth_summary(&self) -> Option<&ResolvedIdentitySummary> {
+        self.active_auth_summary.as_ref()
+    }
+
+    /// Returns the server-confirmed join token identity, if a join token is active.
+    pub fn active_join_token_identity(&self) -> Option<&str> {
+        self.active_join_token_identity
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when authenticated as a non-guest server account.
+    pub fn is_signed_in_account(&self) -> bool {
+        self.active_auth_summary
+            .as_ref()
+            .is_some_and(|s| !s.is_guest)
+    }
+
+    /// Returns `true` when the credential store is transiently locked for a cached identity.
+    pub fn is_credential_store_locked(&self) -> bool {
+        self.active_auth_summary
+            .as_ref()
+            .is_some_and(|s| s.is_credential_store_locked)
+    }
+
+    /// Returns whether DM send recently hit HTTP `403 account_required`.
+    pub fn direct_message_requires_account(&self) -> bool {
+        self.direct_message_requires_account
+    }
+
+    /// Updates the `direct_message_requires_account` flag.
+    pub fn set_direct_message_requires_account(&mut self, required: bool) {
+        self.direct_message_requires_account = required;
+    }
+
+    /// Captures the full stale-response guard for an outgoing async auth request.
+    pub fn capture_auth_scope(&self) -> AuthScopeGuard {
+        AuthScopeGuard {
+            epoch: self.connection_epoch,
+            scope_gen: self.session_scope_generation,
+            auth_gen: self.auth_generation,
+            server_key: self.server_key(),
+        }
+    }
+
+    /// Returns `true` only when connection epoch, session scope, auth generation,
+    /// and canonical server URL all still match `scope`.
+    pub fn is_auth_scope_current(&self, scope: &AuthScopeGuard) -> bool {
+        self.is_connected
+            && self.connection_epoch == scope.epoch
+            && self.session_scope_generation == scope.scope_gen
+            && self.auth_generation == scope.auth_gen
+            && !scope.server_key.is_empty()
+            && self.server_key() == scope.server_key
+    }
+
+    /// Returns the authoritative local identity:
+    /// 1. Server-confirmed `active_join_token_identity` (bound to `active_join_token`)
+    /// 2. Signed-in (or lock-preserved) account `user_id`
+    /// 3. Guest `active_bookmark.identity`
+    pub fn effective_local_identity(&self) -> Option<&str> {
+        if let Some(id) = self.active_join_token_identity() {
+            return Some(id);
+        }
+        if let Some(ref summary) = self.active_auth_summary {
+            let id = summary.user_id.trim();
+            if !summary.is_guest && !id.is_empty() {
+                return Some(id);
+            }
+        }
         self.active_bookmark
             .as_ref()
             .map(|b| b.identity.trim())
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns the authoritative local display name matching [`effective_local_identity`].
+    /// Never leaks raw `usr_...` account IDs when a display name or username is available,
+    /// falling back to `"Member"` for non-guest accounts.
+    pub fn effective_local_display_name(&self) -> Option<&str> {
+        if let Some(ref summary) = self.active_auth_summary {
+            if !summary.is_guest {
+                return Some(summary.preferred_display_label());
+            }
+        }
+        if let Some(bookmark) = self.active_bookmark.as_ref() {
+            if bookmark.auth_mode == BookmarkAuthMode::Account {
+                return Some(preferred_display_label_parts(
+                    Some(&bookmark.display_name),
+                    bookmark.saved_username.as_deref(),
+                    Some(&bookmark.identity),
+                    false,
+                ));
+            }
+            let name = bookmark.display_name.trim();
+            if !name.is_empty() && !name.starts_with("usr_") {
+                return Some(name);
+            }
+            let id = bookmark.identity.trim();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+        if let Some(ref summary) = self.active_auth_summary {
+            return Some(summary.preferred_display_label());
+        }
+        self.effective_local_identity()
+    }
+
+    fn local_sender_identity_and_display_name(&self) -> (String, String) {
+        match self.effective_local_identity() {
+            Some(id) => {
+                let fallback = if self.is_signed_in_account() || id.starts_with("usr_") {
+                    "Member"
+                } else {
+                    id
+                };
+                let display = self
+                    .effective_local_display_name()
+                    .filter(|s| {
+                        !s.is_empty() && (!self.is_signed_in_account() || !s.starts_with("usr_"))
+                    })
+                    .unwrap_or(fallback);
+                (id.to_string(), display.to_string())
+            }
+            None => ("local".to_string(), "You".to_string()),
+        }
+    }
+
+    /// Returns the current local identity (trimmed), delegating to [`effective_local_identity`].
+    pub fn local_identity(&self) -> Option<&str> {
+        self.effective_local_identity()
+    }
+
+    /// Loads the stored auth session for the active server without downgrading on lock.
+    pub fn load_stored_auth_session(
+        &self,
+    ) -> Result<Option<StoredAuthSession>, CredentialStoreError> {
+        let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.as_str()) else {
+            return Ok(None);
+        };
+        self.credential_store.load_auth_session(base_url)
+    }
+
+    /// Loads the active server's access token from the credential store, propagating
+    /// [`CredentialStoreError::InteractionNotAllowed`] so callers never downgrade to Guest.
+    pub fn current_auth_access_token(&self) -> Result<Option<String>, CredentialStoreError> {
+        let Some(session) = self.load_stored_auth_session()? else {
+            return Ok(None);
+        };
+        Ok(session
+            .access_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty()))
+    }
+
+    /// Resolves any stored credentials for the active server without downgrading on lock.
+    pub fn resolve_stored_auth_for_active_server(&mut self) {
+        let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
+            self.active_auth_summary = None;
+            return;
+        };
+        match self
+            .resolved_identity_cache
+            .resolve_for_reconnect(&base_url, self.credential_store.as_ref())
+        {
+            IdentityResolutionOutcome::Resolved { summary, .. } => {
+                self.active_auth_summary = Some(summary);
+            }
+            IdentityResolutionOutcome::DeferredLocked { cached_identity } => {
+                self.active_auth_summary = cached_identity;
+            }
+            IdentityResolutionOutcome::PreservedCached { summary } => {
+                self.active_auth_summary = Some(summary);
+            }
+            IdentityResolutionOutcome::None => {
+                self.active_auth_summary = None;
+            }
+            IdentityResolutionOutcome::Failed {
+                cached_identity, ..
+            } => {
+                self.active_auth_summary = cached_identity;
+            }
+        }
+    }
+
+    /// Marks the active server's cached identity as transiently locked without downgrading.
+    pub fn mark_credential_store_locked(&mut self, scope: &AuthScopeGuard) -> bool {
+        if !self.is_auth_scope_current(scope) {
+            return false;
+        }
+        let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
+            return false;
+        };
+        self.resolved_identity_cache.set_locked(&base_url, true);
+        if let Some(ref mut summary) = self.active_auth_summary {
+            summary.is_credential_store_locked = true;
+        }
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        true
+    }
+
+    /// Commits a newly authenticated session if `scope` is still current.
+    ///
+    /// Clears any stale Guest join token binding immediately (bumping
+    /// `session_scope_generation`) so callers never reuse an old Guest token for
+    /// DMs, and returns `Some(channel_id)` when the user is currently in a voice
+    /// channel that must be immediately re-minted with `Authorization: Bearer`.
+    pub fn apply_auth_session(
+        &mut self,
+        scope: &AuthScopeGuard,
+        resp: &AuthSessionResponse,
+    ) -> Result<Option<String>, CredentialStoreError> {
+        if !self.is_auth_scope_current(scope) {
+            return Ok(None);
+        }
+        let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
+            return Ok(None);
+        };
+        let canonical_url =
+            normalize_server_url(&base_url).unwrap_or_else(|_| normalize_server_key(&base_url));
+        let stored = StoredAuthSession {
+            canonical_server_url: canonical_url.clone(),
+            user: resp.user.clone(),
+            refresh_token: resp.refresh_token.clone(),
+            refresh_expires_at: resp.refresh_expires_at.clone(),
+            access_token: Some(resp.access_token.clone()),
+            access_expires_at: Some(resp.access_expires_at.clone()),
+            family_id: resp.family_id.clone(),
+            auth_method: resp.auth_method.clone(),
+            roles: Vec::new(),
+            updated_at: resp.user.last_seen_at.clone(),
+        };
+        let (has_stored_creds, is_locked) = match self.credential_store.save_auth_session(&stored) {
+            Ok(()) => (true, false),
+            Err(err) => {
+                self.push_toast(
+                    "Session saved in memory only",
+                    credential_save_failure_notice(&err),
+                    ToastSeverity::Warning,
+                );
+                (false, err.is_transient_lock())
+            }
+        };
+        let summary = stored.redacted_summary(has_stored_creds, is_locked);
+        self.resolved_identity_cache.store(summary.clone());
+        if has_stored_creds {
+            self.hydrated_identities
+                .insert(canonical_url, summary.clone());
+        }
+        self.active_auth_summary = Some(summary);
+        self.direct_message_requires_account = false;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        let remint_channel = self.voice.active_channel_id().map(str::to_string);
+        let had_token = self.active_join_token.is_some();
+        self.clear_active_join_token();
+        if !had_token {
+            self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
+        }
+        Ok(remint_channel)
+    }
+
+    /// Commits validated `GET /api/v1/auth/me` metadata when `scope` is still current.
+    pub fn apply_auth_me(
+        &mut self,
+        scope: &AuthScopeGuard,
+        me: &AuthMeResponse,
+    ) -> Result<bool, CredentialStoreError> {
+        if !self.is_auth_scope_current(scope) {
+            return Ok(false);
+        }
+        let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
+            return Ok(false);
+        };
+        let canonical_url =
+            normalize_server_url(&base_url).unwrap_or_else(|_| normalize_server_key(&base_url));
+        let summary = ResolvedIdentitySummary {
+            canonical_server_url: canonical_url.clone(),
+            user_id: me.user.user_id.clone(),
+            display_name: me.user.display_name.clone(),
+            username: me.user.username.clone(),
+            provider: me.user.provider,
+            auth_method: me.auth_method.clone(),
+            roles: self
+                .active_auth_summary
+                .as_ref()
+                .map(|s| s.roles.clone())
+                .unwrap_or_default(),
+            is_guest: me.user.provider == mumbo_core::AuthIdentityProvider::Guest,
+            has_stored_credentials: self
+                .active_auth_summary
+                .as_ref()
+                .is_none_or(|s| s.has_stored_credentials),
+            is_credential_store_locked: false,
+        };
+        self.resolved_identity_cache.store(summary.clone());
+        if summary.has_stored_credentials {
+            self.hydrated_identities
+                .insert(canonical_url, summary.clone());
+        }
+        self.active_auth_summary = Some(summary);
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// Persists rotated tokens returned by `POST /api/v1/auth/refresh` when `scope` is current.
+    /// On `InteractionNotAllowed`, preserves the cached identity marked locked without downgrading.
+    pub fn apply_refreshed_auth_session(
+        &mut self,
+        scope: &AuthScopeGuard,
+        resp: &AuthSessionResponse,
+    ) -> Result<bool, CredentialStoreError> {
+        if !self.is_auth_scope_current(scope) {
+            return Ok(false);
+        }
+        let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) else {
+            return Ok(false);
+        };
+        let canonical_url =
+            normalize_server_url(&base_url).unwrap_or_else(|_| normalize_server_key(&base_url));
+        let stored = StoredAuthSession {
+            canonical_server_url: canonical_url.clone(),
+            user: resp.user.clone(),
+            refresh_token: resp.refresh_token.clone(),
+            refresh_expires_at: resp.refresh_expires_at.clone(),
+            access_token: Some(resp.access_token.clone()),
+            access_expires_at: Some(resp.access_expires_at.clone()),
+            family_id: resp.family_id.clone(),
+            auth_method: resp.auth_method.clone(),
+            roles: self
+                .active_auth_summary
+                .as_ref()
+                .map(|s| s.roles.clone())
+                .unwrap_or_default(),
+            updated_at: resp.user.last_seen_at.clone(),
+        };
+        if let Err(err) = self.credential_store.save_auth_session(&stored) {
+            if err.is_transient_lock() {
+                self.mark_credential_store_locked(scope);
+            }
+            return Err(err);
+        }
+        let summary = stored.redacted_summary(true, false);
+        self.resolved_identity_cache.store(summary.clone());
+        self.hydrated_identities
+            .insert(canonical_url, summary.clone());
+        self.active_auth_summary = Some(summary);
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        Ok(true)
+    }
+
+    /// Applies a Bearer-authenticated join token minted right after sign-in,
+    /// forcing a clean voice transport reconnect (never warm-switching a Guest room).
+    pub fn apply_post_auth_join_token(
+        &mut self,
+        scope: &AuthScopeGuard,
+        channel_id: &str,
+        token: &JoinTokenResponse,
+        routing: &JoinTokenNodeRouting,
+        server_timing: TokenServerTiming,
+        token_mint_ms: u64,
+    ) -> Result<bool, SessionError> {
+        if !self.is_auth_scope_current(scope) {
+            return Ok(false);
+        }
+        self.invalidate_switch_for_teardown();
+        let _ = self.voice.disconnect();
+        let gen = self.begin_channel_switch(channel_id);
+        self.record_server_timing(server_timing, token_mint_ms);
+        self.apply_join_token_with_routing_for_generation(gen, channel_id, token, routing)
+    }
+
+    /// Clears stale Guest join token and voice bindings when post-sign-in re-mint fails,
+    /// keeping the newly signed-in account summary intact so callers never reuse the old Guest token.
+    pub fn clear_stale_session_after_remint_failure(&mut self, scope: &AuthScopeGuard) -> bool {
+        if !self.is_auth_scope_current(scope) {
+            return false;
+        }
+        self.stop_live_media_and_wipe_whip();
+        self.active_node_routing = JoinTokenNodeRouting::default();
+        let _ = self.stop_loopback();
+        self.force_stop_local_mic_preview();
+        let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+        self.invalidate_switch_for_teardown();
+        let _ = self.voice.disconnect();
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        true
+    }
+
+    /// Clears a permanently revoked/expired stored session when `scope` is still current.
+    pub fn apply_revoked_auth_session(&mut self, scope: &AuthScopeGuard) -> bool {
+        if !self.is_auth_scope_current(scope) {
+            return false;
+        }
+        if let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) {
+            let _ = self.credential_store.delete_auth_session(&base_url);
+            self.resolved_identity_cache.remove(&base_url);
+            if let Ok(canonical) = normalize_server_url(&base_url) {
+                self.hydrated_identities.remove(&canonical);
+                self.hydrated_locked_urls.remove(&canonical);
+            }
+        }
+        self.active_auth_summary = None;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
+        self.push_toast(
+            "Session expired",
+            "Your session has expired. Please sign in again.",
+            ToastSeverity::Warning,
+        );
+        true
+    }
+
+    /// Completes explicit user Sign Out when `scope` is still current, wiping stored
+    /// auth session AND saved account password, clearing join tokens/DMs, and disconnecting voice.
+    pub fn apply_logout(&mut self, scope: &AuthScopeGuard) -> Result<bool, CredentialStoreError> {
+        if !self.is_auth_scope_current(scope) {
+            return Ok(false);
+        }
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        if let Some(base_url) = self.active_bookmark.as_ref().map(|b| b.base_url.clone()) {
+            self.credential_store.delete_auth_session(&base_url)?;
+            self.delete_account_password_unconditional(&base_url)?;
+            self.resolved_identity_cache.remove(&base_url);
+            if let Ok(canonical) = normalize_server_url(&base_url) {
+                self.hydrated_identities.remove(&canonical);
+                self.hydrated_locked_urls.remove(&canonical);
+            }
+        }
+        self.stop_live_media_and_wipe_whip();
+        self.active_node_routing = JoinTokenNodeRouting::default();
+        let _ = self.stop_loopback();
+        self.force_stop_local_mic_preview();
+        let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
+        self.invalidate_switch_for_teardown();
+        let _ = self.voice.disconnect();
+        self.clear_read_receipt_state();
+        self.clear_direct_and_mention_state();
+        self.typing_tracker.clear_all();
+        self.active_auth_summary = None;
+        self.direct_message_requires_account = false;
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
+        self.push_toast(
+            "Signed out",
+            "Signed out and cleared saved credentials.",
+            ToastSeverity::Info,
+        );
+        Ok(true)
+    }
+
+    /// Explicit Sign Out for a saved Welcome Hub server (when not currently connected).
+    /// Wipes stored auth session, remembered password, owner metadata, and bookmark flags.
+    pub fn apply_logout_for_server(
+        &mut self,
+        server_url: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let canonical =
+            normalize_server_url(server_url).map_err(CredentialStoreError::InvalidServerUrl)?;
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        self.credential_store.delete_auth_session(&canonical)?;
+        self.delete_account_password_unconditional(&canonical)?;
+        self.resolved_identity_cache.remove(&canonical);
+        self.hydrated_identities.remove(&canonical);
+        self.hydrated_locked_urls.remove(&canonical);
+        if self
+            .active_bookmark
+            .as_ref()
+            .and_then(|b| normalize_server_url(&b.base_url).ok())
+            .as_deref()
+            == Some(canonical.as_str())
+        {
+            self.active_auth_summary = None;
+            self.auth_generation = self.auth_generation.wrapping_add(1);
+        }
+        self.push_toast(
+            "Signed out",
+            "Signed out and cleared saved credentials.",
+            ToastSeverity::Info,
+        );
+        Ok(())
     }
 
     /// Clears all channel and DM read-receipt caches and cursor state.
@@ -4314,11 +6895,20 @@ impl MumboSessionState {
     }
 
     fn sync_audio_quality_to_transport(&mut self) -> Result<(), SessionError> {
+        self.voice.set_audio_role(self.audio_settings.audio_role)?;
         self.voice.set_audio_quality(
             Some(self.audio_settings.audio_bitrate_bps),
             self.audio_settings.hi_res_audio,
             self.audio_settings.auto_gain_control,
         )?;
+        Ok(())
+    }
+
+    /// Selects the desktop audio session role (`NonDuckingMedia` or
+    /// `SystemCallMode`) and forwards it to the active voice transport.
+    pub fn set_audio_role(&mut self, role: AudioRole) -> Result<(), SessionError> {
+        self.voice.set_audio_role(role)?;
+        self.audio_settings.audio_role = role;
         Ok(())
     }
 
@@ -4496,17 +7086,7 @@ impl MumboSessionState {
         if (trimmed.is_empty() && valid_attachments.is_empty()) || channel_id.is_empty() {
             return None;
         }
-        let (identity, display_name) = match &self.active_bookmark {
-            Some(b) => (
-                b.identity.clone(),
-                if b.display_name.trim().is_empty() {
-                    b.identity.clone()
-                } else {
-                    b.display_name.clone()
-                },
-            ),
-            None => ("local".to_string(), "You".to_string()),
-        };
+        let (identity, display_name) = self.local_sender_identity_and_display_name();
         let id = self.next_message_id;
         self.next_message_id = self.next_message_id.wrapping_add(1);
         let msg = ChannelMessage {
@@ -4785,17 +7365,57 @@ impl MumboSessionState {
     }
 
     pub fn add_or_update_bookmark(&mut self, bookmark: ServerBookmark) {
+        let previous = self.bookmarks.iter().find(|b| b.id == bookmark.id).cloned();
+        let updated_url = normalize_server_url(&bookmark.base_url).ok();
+        let updated_user = bookmark.effective_username();
+        let updated_keeps_remember =
+            bookmark.auth_mode == BookmarkAuthMode::Account && bookmark.remember_password;
+
         if let Some(existing) = self.bookmarks.iter_mut().find(|b| b.id == bookmark.id) {
             *existing = bookmark;
         } else {
             self.bookmarks.push(bookmark);
         }
+
+        // Ref-counted password cleanup if an opted-in Account bookmark stopped opting in,
+        // changed server URL, changed username, or switched to Guest.
+        if let Some(prev) = previous {
+            if prev.auth_mode == BookmarkAuthMode::Account && prev.remember_password {
+                let prev_url = normalize_server_url(&prev.base_url).ok();
+                let prev_user = prev.effective_username();
+                let still_same_slot =
+                    updated_keeps_remember && prev_url == updated_url && prev_user == updated_user;
+                if !still_same_slot {
+                    let _ = self.delete_account_password_if_unreferenced(
+                        &prev.base_url,
+                        prev_user.as_deref(),
+                        None,
+                    );
+                }
+            }
+        }
+        self.persist_bookmarks_if_configured();
     }
 
     pub fn remove_bookmark(&mut self, bookmark_id: &str) -> bool {
+        let removed = self.bookmarks.iter().find(|b| b.id == bookmark_id).cloned();
         let before = self.bookmarks.len();
         self.bookmarks.retain(|b| b.id != bookmark_id);
-        before != self.bookmarks.len()
+        let did_remove = before != self.bookmarks.len();
+        if did_remove {
+            if let Some(prev) = removed {
+                if prev.auth_mode == BookmarkAuthMode::Account && prev.remember_password {
+                    let prev_user = prev.effective_username();
+                    let _ = self.delete_account_password_if_unreferenced(
+                        &prev.base_url,
+                        prev_user.as_deref(),
+                        None,
+                    );
+                }
+            }
+            self.persist_bookmarks_if_configured();
+        }
+        did_remove
     }
 
     /// Connects to a Mumbo control-plane server and loads its channel tree.
@@ -4817,24 +7437,61 @@ impl MumboSessionState {
         bookmark: ServerBookmark,
         auto_join_channel_id: Option<&str>,
     ) -> Result<bool, SessionError> {
+        let connect_gen = self.begin_connect_attempt();
         let client = self.build_client(&bookmark.base_url)?;
-        let bundle = fetch_connect_bundle(&client, &bookmark, auto_join_channel_id)?;
+        let owner = self
+            .remembered_password_owner(&bookmark.base_url)
+            .map(str::to_string);
+        let is_remembered = self.is_remember_password_opted_in(
+            &bookmark.base_url,
+            bookmark.effective_username().as_deref(),
+        );
+        let pre_auth = prepare_pre_connect_auth(
+            &client,
+            &bookmark,
+            None,
+            None,
+            self.credential_store.as_ref(),
+            owner.as_deref(),
+            is_remembered,
+            self.now_unix_ms(),
+        )
+        .map_err(|err| SessionError::Api(ApiError::Transport(err.to_string())))?;
+        let auth_bearer = pre_auth.access_token.as_deref();
+        let auth_identity = pre_auth.summary.as_ref().map(|s| s.user_id.as_str());
+        let auth_display = pre_auth
+            .summary
+            .as_ref()
+            .map(|s| s.preferred_display_label());
+        let bundle = fetch_connect_bundle_with_auth(
+            &client,
+            &bookmark,
+            auto_join_channel_id,
+            auth_bearer,
+            auth_identity,
+            auth_display,
+        )?;
         let channel_exists = auto_join_channel_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .is_some_and(|target| bundle.channels_meta.channels.iter().any(|c| c.id == target));
 
-        self.apply_connected(
+        if !self.apply_connected_with_pre_auth(
+            connect_gen,
             client,
             bookmark,
             bundle.info,
             bundle.channels_meta.channels,
             bundle.presence,
             bundle.health_rtt_ms,
-        )?;
+            Some(pre_auth),
+        )? {
+            return Ok(false);
+        }
         self.record_connect_timing_ms(bundle.total_connect_ms);
         self.set_server_capabilities(bundle.server_caps);
         self.set_channel_capabilities(bundle.channels_meta.capabilities);
+        self.set_channel_node_routing(bundle.channels_meta.node_routing);
         self.set_channel_move_permissions(bundle.channels_meta.move_permissions);
         self.apply_channel_read_summaries(&bundle.channels_meta.read_summaries);
 
@@ -4848,7 +7505,7 @@ impl MumboSessionState {
         if !channel_exists {
             return Ok(false);
         }
-        let Ok((token, server_timing, token_mint_ms)) = token_res else {
+        let Ok((token, routing, server_timing, token_mint_ms)) = token_res else {
             // Graceful fallback to connected browsing state when the target is
             // deleted, password-gated, or unauthorized.
             return Ok(false);
@@ -4856,7 +7513,7 @@ impl MumboSessionState {
         let gen = self.begin_channel_switch(&target_id);
         let _ = self.prepare_audio_for_join();
         self.record_server_timing(server_timing, token_mint_ms);
-        match self.apply_join_token_for_generation(gen, &target_id, &token) {
+        match self.apply_join_token_with_routing_for_generation(gen, &target_id, &token, &routing) {
             Ok(true) => {
                 let ch_name = self.display_name_for_channel(&target_id);
                 self.append_system_message(&target_id, format!("Joined voice ({ch_name})"));
@@ -4892,6 +7549,7 @@ impl MumboSessionState {
     /// Prepares non-capturing audio preferences/quality state ahead of or
     /// overlapping token minting. Never starts microphone capture or preview.
     pub fn prepare_audio_for_join(&mut self) -> Result<u64, SessionError> {
+        self.voice.set_audio_role(self.audio_settings.audio_role)?;
         let elapsed_ms = self.voice.prepare_audio_for_join(
             Some(self.audio_settings.audio_bitrate_bps),
             self.audio_settings.hi_res_audio,
@@ -4999,19 +7657,15 @@ impl MumboSessionState {
             return Err(SessionError::Voice(VoiceError::Transport(reason)));
         }
         let client = self.require_client()?.clone();
-        let bookmark = self
+        let _ = self
             .active_bookmark
-            .clone()
+            .as_ref()
             .ok_or(SessionError::NotConnected)?;
         self.stop_loopback()?;
         let gen = self.loopback_generation;
-        let display_name = if bookmark.display_name.trim().is_empty() {
-            bookmark.identity.clone()
-        } else {
-            bookmark.display_name.clone()
-        };
+        let (identity, display_name) = self.local_sender_identity_and_display_name();
         let req = CreateLoopbackSessionRequest {
-            identity: bookmark.identity,
+            identity,
             display_name: Some(display_name),
             channel_id: self
                 .active_channel_id()
@@ -5087,6 +7741,316 @@ impl MumboSessionState {
         (cleanup, stop_res)
     }
 
+    /// Returns pre-connect server probe snapshots keyed by normalized base URL.
+    pub fn server_probes(&self) -> &HashMap<String, ServerProbeSnapshot> {
+        &self.server_probes
+    }
+
+    /// Returns the pre-connect probe snapshot for `base_url` after normalization.
+    pub fn server_probe(&self, base_url: &str) -> Option<&ServerProbeSnapshot> {
+        let key = normalize_probe_url(base_url).ok()?;
+        self.server_probes.get(&key)
+    }
+
+    /// Returns the last recorded ping RTT for `base_url` (checking raw and normalized keys).
+    pub fn last_ping_ms(&self, base_url: &str) -> Option<u64> {
+        self.last_ping_ms.get(base_url).copied().or_else(|| {
+            normalize_probe_url(base_url)
+                .ok()
+                .and_then(|norm| self.last_ping_ms.get(&norm).copied())
+        })
+    }
+
+    /// Advances and returns the monotonic probe generation for `base_url`.
+    pub fn next_probe_generation(&mut self, base_url: &str) -> u64 {
+        let key = normalize_probe_url(base_url)
+            .unwrap_or_else(|_| base_url.trim().trim_end_matches('/').to_string());
+        let entry = self.server_probe_generations.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    /// Advances and returns the monotonic fast `GET /healthz` generation for `base_url`.
+    pub fn next_health_probe_generation(&mut self, base_url: &str) -> u64 {
+        let key = normalize_probe_url(base_url)
+            .unwrap_or_else(|_| base_url.trim().trim_end_matches('/').to_string());
+        let entry = self.server_health_generations.entry(key).or_insert(0);
+        *entry = entry.wrapping_add(1).max(1);
+        *entry
+    }
+
+    /// Invalidates all in-flight pre-connect status and health probes so late
+    /// completions arriving after connect, unmap, focus loss, or leave are discarded.
+    pub fn invalidate_all_server_probes(&mut self) {
+        for gen in self.server_probe_generations.values_mut() {
+            *gen = gen.wrapping_add(1).max(1);
+        }
+        for gen in self.server_health_generations.values_mut() {
+            *gen = gen.wrapping_add(1).max(1);
+        }
+        self.server_probe_pending_recovery.clear();
+    }
+
+    /// Normalizes, deduplicates, filters active HTTP `429` backoffs, and allocates
+    /// fresh probe generations for a batch of candidate server URLs.
+    pub fn prepare_server_probe_targets(
+        &mut self,
+        urls: impl IntoIterator<Item = String>,
+        now_ms: u64,
+    ) -> Vec<(String, u64)> {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for raw in urls {
+            let Ok(canonical) = normalize_probe_url(&raw) else {
+                continue;
+            };
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            if self
+                .server_probes
+                .get(&canonical)
+                .is_some_and(|probe| probe.is_rate_limited_at(now_ms))
+            {
+                continue;
+            }
+            let gen = self.next_probe_generation(&canonical);
+            targets.push((canonical, gen));
+        }
+        targets
+    }
+
+    /// Normalizes, deduplicates, and allocates fresh `GET /healthz` generations
+    /// for a batch of candidate server URLs (never skipping HTTP `429` status backoffs).
+    pub fn prepare_health_probe_targets(
+        &mut self,
+        urls: impl IntoIterator<Item = String>,
+    ) -> Vec<(String, u64)> {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for raw in urls {
+            let Ok(canonical) = normalize_probe_url(&raw) else {
+                continue;
+            };
+            if !seen.insert(canonical.clone()) {
+                continue;
+            }
+            let gen = self.next_health_probe_generation(&canonical);
+            targets.push((canonical, gen));
+        }
+        targets
+    }
+
+    /// Returns the shared pooled keep-alive [`HttpTransport`] for background
+    /// Welcome Hub and in-channel `/healthz` probes.
+    pub fn probe_transport(&self) -> Arc<dyn HttpTransport> {
+        Arc::clone(&self.probe_http_transport)
+    }
+
+    /// Applies a fast `1 s` `GET /healthz` probe result when `generation` matches.
+    ///
+    /// - On `Ok(rtt_ms)`: updates `rtt_ms = Some(rtt_ms)`, `failed = false`, and
+    ///   `last_ping_ms`, preserving cached `active_users`/`max_users` and any
+    ///   still-active HTTP `429` backoff window. Reports offline -> online recovery
+    ///   and whether the `>= 5 s` per-URL recovery cooldown (and `429` backoff)
+    ///   allows triggering a `GET /api/v1/status` refresh.
+    /// - On `Err(_)`: sets `rtt_ms = None`, clears cached counts, sets `failed = true`,
+    ///   and keeps any still-active HTTP `429` backoff window.
+    pub fn apply_health_probe_result(
+        &mut self,
+        base_url: &str,
+        generation: u64,
+        result: Result<u64, ApiError>,
+        now_ms: u64,
+    ) -> HealthProbeApplyOutcome {
+        let ignored = HealthProbeApplyOutcome {
+            applied: false,
+            recovered: false,
+            should_refresh_status: false,
+        };
+        if generation == 0 {
+            return ignored;
+        }
+        let Ok(key) = normalize_probe_url(base_url) else {
+            return ignored;
+        };
+        if self.server_health_generations.get(&key).copied() != Some(generation) {
+            return ignored;
+        }
+
+        let prev = self.server_probes.get(&key).cloned();
+        let active_rate_limit = prev
+            .as_ref()
+            .and_then(|p| p.rate_limited_until_ms)
+            .filter(|&until| until > now_ms);
+
+        match result {
+            Ok(rtt_ms) => {
+                let was_failed = prev.as_ref().is_some_and(|p| p.failed);
+                let (cached_active, cached_max) = prev
+                    .as_ref()
+                    .map(|p| (p.active_users, p.max_users))
+                    .unwrap_or((None, None));
+                self.server_probes.insert(
+                    key.clone(),
+                    ServerProbeSnapshot {
+                        rtt_ms: Some(rtt_ms),
+                        active_users: cached_active,
+                        max_users: cached_max,
+                        failed: false,
+                        rate_limited_until_ms: active_rate_limit,
+                    },
+                );
+                self.last_ping_ms.insert(key.clone(), rtt_ms);
+
+                let pending = self.server_probe_pending_recovery.contains(&key);
+                let should_attempt_recovery = was_failed || pending;
+                let should_refresh_status = if should_attempt_recovery {
+                    if active_rate_limit.is_some() {
+                        self.server_probe_pending_recovery.remove(&key);
+                        false
+                    } else {
+                        let cooldown_elapsed = self
+                            .server_probe_recovery_last_ms
+                            .get(&key)
+                            .is_none_or(|&last| {
+                                now_ms.saturating_sub(last) >= SERVER_PROBE_RECOVERY_COOLDOWN_MS
+                            });
+                        if cooldown_elapsed {
+                            self.server_probe_pending_recovery.remove(&key);
+                            self.server_probe_recovery_last_ms.insert(key, now_ms);
+                            true
+                        } else {
+                            self.server_probe_pending_recovery.insert(key);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+
+                HealthProbeApplyOutcome {
+                    applied: true,
+                    recovered: was_failed,
+                    should_refresh_status,
+                }
+            }
+            Err(_) => {
+                self.server_probe_pending_recovery.remove(&key);
+                self.server_probes.insert(
+                    key,
+                    ServerProbeSnapshot {
+                        rtt_ms: None,
+                        active_users: None,
+                        max_users: None,
+                        failed: true,
+                        rate_limited_until_ms: active_rate_limit,
+                    },
+                );
+                HealthProbeApplyOutcome {
+                    applied: true,
+                    recovered: false,
+                    should_refresh_status: false,
+                }
+            }
+        }
+    }
+
+    /// Updates only `self.latency_ms` from a background in-channel `GET /healthz`
+    /// probe when connected and both `connection_epoch` and
+    /// `session_scope_generation` match. Never modifies channels, messages,
+    /// `last_ping_ms`, voice state, or auth state.
+    pub fn apply_in_channel_latency(&mut self, epoch: u64, scope_gen: u64, rtt_ms: u64) -> bool {
+        if !self.is_connected
+            || self.connection_epoch != epoch
+            || self.session_scope_generation != scope_gen
+        {
+            return false;
+        }
+        self.latency_ms = Some(rtt_ms);
+        true
+    }
+
+    /// Applies a pre-connect server probe result if `generation` still matches
+    /// the latest generation for `base_url`. Never touches voice, auth, tokens,
+    /// or bookmarks.
+    pub fn apply_server_probe_result(
+        &mut self,
+        base_url: &str,
+        generation: u64,
+        result: Result<(PublicStatusResponse, u64), ApiError>,
+    ) -> bool {
+        let now_ms = now_epoch_ms().max(0) as u64;
+        self.apply_server_probe_result_with_retry_info(
+            base_url,
+            generation,
+            result.map_err(|error| ServerProbeError {
+                error,
+                retry_after_secs: None,
+            }),
+            now_ms,
+        )
+    }
+
+    /// Same as [`Self::apply_server_probe_result`], honoring optional HTTP `429`
+    /// `Retry-After` backoff relative to `now_ms`.
+    pub fn apply_server_probe_result_with_retry_info(
+        &mut self,
+        base_url: &str,
+        generation: u64,
+        result: Result<(PublicStatusResponse, u64), ServerProbeError>,
+        now_ms: u64,
+    ) -> bool {
+        if generation == 0 {
+            return false;
+        }
+        let Ok(key) = normalize_probe_url(base_url) else {
+            return false;
+        };
+        if self.server_probe_generations.get(&key).copied() != Some(generation) {
+            return false;
+        }
+        self.server_probe_pending_recovery.remove(&key);
+        match result {
+            Ok((status, rtt_ms)) => {
+                self.server_probes.insert(
+                    key.clone(),
+                    ServerProbeSnapshot {
+                        rtt_ms: Some(rtt_ms),
+                        active_users: status.active_users,
+                        max_users: status.max_users,
+                        failed: false,
+                        rate_limited_until_ms: None,
+                    },
+                );
+                self.last_ping_ms.insert(key, rtt_ms);
+            }
+            Err(probe_err) => {
+                let rate_limited_until_ms = match probe_err.error {
+                    ApiError::Http { status: 429, .. } => {
+                        let secs = probe_err
+                            .retry_after_secs
+                            .unwrap_or(DEFAULT_SERVER_PROBE_BACKOFF_SECS)
+                            .max(1);
+                        Some(now_ms.saturating_add(secs.saturating_mul(1000)))
+                    }
+                    _ => None,
+                };
+                self.server_probes.insert(
+                    key,
+                    ServerProbeSnapshot {
+                        rtt_ms: None,
+                        active_users: None,
+                        max_users: None,
+                        failed: true,
+                        rate_limited_until_ms,
+                    },
+                );
+            }
+        }
+        true
+    }
+
     /// Commits a completed control-plane connection fetched outside the session lock.
     pub fn apply_connected(
         &mut self,
@@ -5097,6 +8061,38 @@ impl MumboSessionState {
         presence: Vec<PresenceParticipant>,
         elapsed_ms: u64,
     ) -> Result<(), SessionError> {
+        let connect_gen = self.begin_connect_attempt();
+        let _ = self.apply_connected_with_pre_auth(
+            connect_gen,
+            client,
+            bookmark,
+            info,
+            channels,
+            presence,
+            elapsed_ms,
+            None,
+        )?;
+        Ok(())
+    }
+
+    /// Commits a completed control-plane connection and optional [`PreConnectAuthResult`]
+    /// atomically only when `connect_gen` is still current. Stale results return `Ok(false)`
+    /// without mutating credentials, active server context, or identity summaries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_connected_with_pre_auth(
+        &mut self,
+        connect_gen: u64,
+        client: MumboApiClient,
+        bookmark: ServerBookmark,
+        info: ServerInfo,
+        channels: Vec<Channel>,
+        presence: Vec<PresenceParticipant>,
+        elapsed_ms: u64,
+        pre_auth: Option<PreConnectAuthResult>,
+    ) -> Result<bool, SessionError> {
+        if !self.is_connect_attempt_current(connect_gen) {
+            return Ok(false);
+        }
         let root_id = info.root_channel_id.clone();
         let server_name = info.name.clone();
 
@@ -5104,6 +8100,8 @@ impl MumboSessionState {
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.direct_message_requires_account = false;
         self.event_sequence_applied = 0;
         self.clear_read_receipt_state();
         self.clear_direct_and_mention_state();
@@ -5112,6 +8110,73 @@ impl MumboSessionState {
             .insert(bookmark.base_url.clone(), elapsed_ms);
         self.api_client = Some(client);
         self.active_bookmark = Some(bookmark);
+
+        let mut warning_toast: Option<String> = None;
+        if let Some(auth) = pre_auth {
+            let canonical = auth.canonical_server_url.clone();
+            match auth.password_action {
+                PreConnectPasswordAction::Save { username, password } => {
+                    if let Err(err) =
+                        self.save_remembered_account_password(&canonical, &username, &password)
+                    {
+                        warning_toast = Some(credential_save_failure_notice(&err));
+                    }
+                }
+                PreConnectPasswordAction::DeleteIfUnreferenced { username } => {
+                    let _ = self.delete_account_password_if_unreferenced(
+                        &canonical,
+                        Some(&username),
+                        None,
+                    );
+                }
+                PreConnectPasswordAction::None => {}
+            }
+
+            if let Some(ref stored) = auth.session_to_save {
+                let (has_stored, is_locked) = match self.credential_store.save_auth_session(stored)
+                {
+                    Ok(()) => (true, false),
+                    Err(err) => {
+                        warning_toast = Some(credential_save_failure_notice(&err));
+                        (false, err.is_transient_lock())
+                    }
+                };
+                let summary = stored.redacted_summary(has_stored, is_locked);
+                self.resolved_identity_cache.store(summary.clone());
+                if has_stored {
+                    self.hydrated_identities
+                        .insert(canonical.clone(), summary.clone());
+                    self.hydrated_locked_urls.remove(&canonical);
+                }
+                self.active_auth_summary = Some(summary);
+            } else if auth.is_credential_store_locked {
+                if let Some(summary) = auth.summary.or_else(|| {
+                    self.resolved_identity_cache
+                        .get(&canonical)
+                        .map(|s| s.with_locked(true))
+                }) {
+                    self.resolved_identity_cache.store(summary.clone());
+                    self.hydrated_locked_urls.insert(canonical);
+                    self.active_auth_summary = Some(summary);
+                } else {
+                    self.resolve_stored_auth_for_active_server();
+                }
+            } else if let Some(summary) = auth.summary {
+                self.resolved_identity_cache.store(summary.clone());
+                self.hydrated_identities
+                    .insert(canonical.clone(), summary.clone());
+                self.hydrated_locked_urls.remove(&canonical);
+                self.active_auth_summary = Some(summary);
+            } else {
+                self.active_auth_summary = None;
+            }
+            if warning_toast.is_none() {
+                warning_toast = auth.persistence_warning;
+            }
+        } else {
+            self.resolve_stored_auth_for_active_server();
+        }
+
         self.server_info = Some(info);
         self.presence = presence;
         self.latency_ms = Some(elapsed_ms);
@@ -5129,12 +8194,16 @@ impl MumboSessionState {
         self.apply_channels(channels);
         self.selected_channel_id = Some(root_id.clone());
         self.append_system_message(&root_id, format!("Connected to {server_name}"));
-        self.push_toast(
-            "Connected",
-            format!("Connected to {server_name} ({elapsed_ms} ms)."),
-            ToastSeverity::Success,
-        );
-        Ok(())
+        if let Some(warn) = warning_toast {
+            self.push_toast("Session saved in memory only", warn, ToastSeverity::Warning);
+        } else {
+            self.push_toast(
+                "Connected",
+                format!("Connected to {server_name} ({elapsed_ms} ms)."),
+                ToastSeverity::Success,
+            );
+        }
+        Ok(true)
     }
 
     /// Commits refreshed channels fetched outside the session lock without
@@ -5147,6 +8216,19 @@ impl MumboSessionState {
     /// cancelling or blocking any active channel switch.
     pub fn apply_refreshed_presence(&mut self, presence: Vec<PresenceParticipant>) {
         self.presence = presence;
+    }
+
+    /// Commits refreshed presence only when it differs from the current list.
+    /// Returns `true` when state changed.
+    pub fn apply_refreshed_presence_if_changed(
+        &mut self,
+        presence: Vec<PresenceParticipant>,
+    ) -> bool {
+        if self.presence == presence {
+            return false;
+        }
+        self.presence = presence;
+        true
     }
 
     /// Updates the non-blocking background refresh indicator.
@@ -5167,6 +8249,15 @@ impl MumboSessionState {
     /// Returns the current strictly redacted channel switch status.
     pub fn switch_status(&self) -> &ChannelSwitchStatus {
         &self.switch_status
+    }
+
+    /// Captures the current generation-scoped guard for deferred post-join refreshes.
+    pub fn deferred_post_join_scope(&self) -> DeferredPostJoinScope {
+        DeferredPostJoinScope {
+            switch_generation: self.switch_generation,
+            connection_epoch: self.connection_epoch,
+            session_scope_generation: self.session_scope_generation,
+        }
     }
 
     /// Returns whether `generation` matches the currently active in-flight switch.
@@ -5201,6 +8292,19 @@ impl MumboSessionState {
                 .active_voice_url
                 .as_deref()
                 .is_some_and(|cur| is_same_server_origin(cur, server_url));
+        let target_room_opt =
+            (!target_room_name.trim().is_empty()).then_some(target_room_name.clone());
+        if self.switch_status.phase == ChannelSwitchPhase::RequestingToken
+            && self.switch_status.target_channel_id.as_deref() == Some(channel_id)
+            && self.switch_status.target_room_name == target_room_opt
+            && self.switch_status.warm_audio_retained == same_server
+            && self.switch_status.same_server == same_server
+            && self.switch_status.error.is_none()
+            && quantized_switch_progress_pct(self.switch_status.progress)
+                == quantized_switch_progress_pct(SWITCH_PROGRESS_REQUESTED)
+        {
+            return self.switch_generation;
+        }
         let transport_gen =
             self.voice
                 .begin_channel_switch(channel_id, &target_room_name, server_url);
@@ -5216,9 +8320,9 @@ impl MumboSessionState {
         self.switch_status = ChannelSwitchStatus {
             phase: ChannelSwitchPhase::RequestingToken,
             switch_generation: gen,
-            progress: 0.15,
+            progress: SWITCH_PROGRESS_REQUESTED,
             target_channel_id: Some(channel_id.to_string()),
-            target_room_name: (!target_room_name.trim().is_empty()).then_some(target_room_name),
+            target_room_name: target_room_opt,
             warm_audio_retained: same_server,
             same_server,
             error: None,
@@ -5274,8 +8378,11 @@ impl MumboSessionState {
     }
 
     fn clear_active_join_token(&mut self) {
+        let had_identity = self.active_join_token_identity.take().is_some();
         if let Some(mut tok) = self.active_join_token.take() {
             mumbo_voice::zeroize_string(&mut tok);
+            self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
+        } else if had_identity {
             self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
         }
     }
@@ -5321,10 +8428,12 @@ impl MumboSessionState {
             DecodedSseEvent::ChannelCreated {
                 channel,
                 capabilities,
+                node_routing,
             }
             | DecodedSseEvent::ChannelUpdated {
                 channel,
                 capabilities,
+                node_routing,
             } => {
                 if let Some(existing) = self.channels.iter_mut().find(|c| c.id == channel.id) {
                     *existing = channel.clone();
@@ -5333,12 +8442,15 @@ impl MumboSessionState {
                 }
                 self.channel_capabilities
                     .insert(channel.id.clone(), capabilities.clone());
+                self.channel_node_routing
+                    .insert(channel.id.clone(), node_routing.clone());
                 self.rebuild_filtered_tree();
                 true
             }
             DecodedSseEvent::ChannelDeleted { channel_id } => {
                 if self.voice.active_channel_id() == Some(channel_id.as_str()) {
                     self.stop_live_media_and_wipe_whip();
+                    self.active_node_routing = JoinTokenNodeRouting::default();
                     let _ = self.stop_loopback();
                     self.force_stop_local_mic_preview();
                     let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -5355,6 +8467,7 @@ impl MumboSessionState {
                 }
                 self.channels.retain(|c| c.id != *channel_id);
                 self.channel_capabilities.remove(channel_id);
+                self.channel_node_routing.remove(channel_id);
                 self.live_streams_by_channel.remove(channel_id);
                 self.live_config_by_channel.remove(channel_id);
                 self.typing_tracker.clear_channel(channel_id);
@@ -5772,27 +8885,48 @@ impl MumboSessionState {
             if transport_status.switch_generation == self.active_switch_transport_gen
                 && transport_status.phase.is_in_flight()
             {
-                self.switch_status.phase = transport_status.phase;
-                self.switch_status.progress = transport_status.progress;
-                self.switch_status.warm_audio_retained = transport_status.warm_audio_retained;
-                self.switch_status.same_server = transport_status.same_server;
-                self.switch_status.updated_at_ms = transport_status.updated_at_ms;
+                let next_pct = quantized_switch_progress_pct(transport_status.progress);
+                let prev_pct = quantized_switch_progress_pct(self.switch_status.progress);
+                if self.switch_status.phase != transport_status.phase
+                    || prev_pct != next_pct
+                    || self.switch_status.warm_audio_retained
+                        != transport_status.warm_audio_retained
+                    || self.switch_status.same_server != transport_status.same_server
+                {
+                    self.switch_status.phase = transport_status.phase;
+                    self.switch_status.progress = transport_status.progress;
+                    self.switch_status.warm_audio_retained = transport_status.warm_audio_retained;
+                    self.switch_status.same_server = transport_status.same_server;
+                    self.switch_status.updated_at_ms = transport_status.updated_at_ms;
+                }
             }
         }
     }
 
     /// Applies a sanitized `GET /api/v1/channels/{id}/live` response.
-    pub fn apply_channel_live_response(&mut self, resp: ChannelLiveResponse) {
+    /// Returns `true` when the channel's live config or stream list changed.
+    pub fn apply_channel_live_response(&mut self, resp: ChannelLiveResponse) -> bool {
         let cfg = ChannelLiveConfig {
             e2ee_enabled: resp.e2ee_enabled,
             whip_available: resp.whip_available && !resp.e2ee_enabled,
             max_concurrent_streams: resp.max_concurrent_streams.max(1),
             active_count: resp.active_count,
+            voice_node_id: resp.voice_node_id,
+            stream_node_id: resp.stream_node_id,
+            stream_node_region: resp.stream_node_region,
+            stream_split: resp.stream_split,
         };
+        let cfg_same = self.live_config_by_channel.get(&resp.channel_id) == Some(&cfg);
+        let streams_same =
+            self.live_streams_by_channel.get(&resp.channel_id) == Some(&resp.streams);
+        if cfg_same && streams_same {
+            return false;
+        }
         self.live_config_by_channel
             .insert(resp.channel_id.clone(), cfg);
         self.live_streams_by_channel
             .insert(resp.channel_id, resp.streams);
+        true
     }
 
     /// Stores a newly minted one-time WHIP session strictly in memory.
@@ -5844,8 +8978,9 @@ impl MumboSessionState {
         cleanup
     }
 
-    /// Stops local screen share, unsubscribes watched video tracks, and
-    /// immediately volatile-zeroizes any in-memory WHIP session.
+    /// Stops local screen share, unsubscribes watched video tracks, disconnects
+    /// any secondary split Live-Stream room, and immediately volatile-zeroizes
+    /// any in-memory WHIP session.
     pub fn stop_live_media_and_wipe_whip(&mut self) {
         let _ = self.wipe_ephemeral_whip_session();
         let _ = self.voice.set_screen_share_enabled(false, None);
@@ -5853,8 +8988,155 @@ impl MumboSessionState {
         for track_sid in subs {
             let _ = self.voice.set_video_track_subscribed(&track_sid, false);
         }
+        let _ = self.voice.disconnect_stream_room();
+        self.active_stream_role = None;
+        self.split_stream_error = None;
         self.watched_stream_id = None;
         self.live_error = None;
+    }
+
+    /// Returns `true` when the active split channel requires minting a
+    /// secondary stream-room token for `role` (initial connect or viewer →
+    /// broadcaster upgrade).
+    pub fn needs_split_stream_token(&self, role: LiveStreamTokenRole) -> bool {
+        if !self.active_node_routing.stream_split {
+            return false;
+        }
+        if !self.voice.is_stream_room_split() {
+            return true;
+        }
+        role == LiveStreamTokenRole::Broadcaster
+            && self.active_stream_role != Some(LiveStreamTokenRole::Broadcaster)
+    }
+
+    /// Handles `409 stream_not_split` cleanly by clearing split state without
+    /// surfacing an error banner so single-node playback/sharing proceeds.
+    pub fn handle_live_token_fallback_not_split(&mut self) {
+        let _ = self.voice.disconnect_stream_room();
+        self.active_node_routing.stream_split = false;
+        self.active_node_routing.live_room_name = None;
+        self.active_stream_role = None;
+        self.split_stream_error = None;
+    }
+
+    /// Records a redacted non-destructive Node B stream-room error while
+    /// keeping the primary Voice connection alive.
+    pub fn set_split_stream_error(&mut self, error: Option<String>) {
+        self.split_stream_error = error.map(|s| sanitize_switch_error(&s));
+    }
+
+    /// Connects the secondary Live-Stream room using a token minted from
+    /// `POST /api/v1/channels/{id}/live/token`. Preserves primary Voice on failure.
+    pub fn apply_live_stream_token(
+        &mut self,
+        mut token: LiveStreamTokenResponse,
+    ) -> Result<(), SessionError> {
+        let active_ch = self.voice.active_channel_id().map(str::to_string);
+        if active_ch.as_deref() != Some(token.channel_id.as_str()) {
+            mumbo_voice::zeroize_string(&mut token.token);
+            return Ok(());
+        }
+        let role = token.role;
+        let params = StreamRoomJoinParams {
+            url: token.url,
+            token: std::mem::take(&mut token.token),
+            channel_id: token.channel_id,
+            room_name: token.room_name.clone(),
+            stream_node_id: Some(token.stream_node_id.clone()),
+            stream_node_region: token.stream_node_region.clone(),
+            identity: token.identity,
+            display_name: token.display_name,
+            role: Some(role.as_str().to_string()),
+        };
+        match self.voice.connect_stream_room(params) {
+            Ok(()) => {
+                self.active_stream_role = Some(role);
+                self.split_stream_error = None;
+                self.active_node_routing.stream_split = true;
+                self.active_node_routing.stream_node_id = Some(token.stream_node_id);
+                self.active_node_routing.stream_node_region = token.stream_node_region;
+                self.active_node_routing.live_room_name = Some(token.room_name);
+                Ok(())
+            }
+            Err(err) => {
+                let redacted = sanitize_switch_error(&err.to_string());
+                self.active_stream_role = Some(role);
+                self.split_stream_error = Some(redacted.clone());
+                Err(SessionError::Voice(match err {
+                    VoiceError::InvalidToken(_) => VoiceError::InvalidToken(redacted),
+                    VoiceError::NotConnected => VoiceError::NotConnected,
+                    VoiceError::LimitExceeded(_) => VoiceError::LimitExceeded(redacted),
+                    VoiceError::Transport(_) => VoiceError::Transport(redacted),
+                }))
+            }
+        }
+    }
+
+    /// Synchronously fetches and connects the secondary split Live-Stream room
+    /// when required. Intended for headless callers/tests; GTK4 UI spawns the
+    /// HTTP call off the main thread before invoking [`Self::apply_live_stream_token`].
+    pub fn connect_split_stream_if_needed(
+        &mut self,
+        channel_id: &str,
+        role: LiveStreamTokenRole,
+    ) -> Result<bool, SessionError> {
+        if !self.needs_split_stream_token(role) {
+            return Ok(false);
+        }
+        let client = self.require_client()?.clone();
+        let join_token = self
+            .active_join_token
+            .clone()
+            .ok_or(SessionError::NotConnected)?;
+        match client.request_live_stream_token(channel_id, &join_token, role) {
+            Ok(live_tok) => {
+                self.apply_live_stream_token(live_tok)?;
+                Ok(true)
+            }
+            Err(err) if is_stream_not_split_error(&err) => {
+                self.handle_live_token_fallback_not_split();
+                Ok(false)
+            }
+            Err(err) => {
+                let redacted = map_live_api_error(&err);
+                self.active_stream_role = Some(role);
+                self.split_stream_error = Some(redacted);
+                Err(SessionError::Api(err))
+            }
+        }
+    }
+
+    /// Retries connecting the secondary split Live-Stream room for the active channel.
+    pub fn retry_split_stream_connection(&mut self) -> Result<bool, SessionError> {
+        let Some(ch_id) = self.voice.active_channel_id().map(str::to_string) else {
+            return Ok(false);
+        };
+        let role = self
+            .active_stream_role
+            .unwrap_or(LiveStreamTokenRole::Viewer);
+        if !self.active_node_routing.stream_split {
+            return Ok(false);
+        }
+        let client = self.require_client()?.clone();
+        let join_token = self
+            .active_join_token
+            .clone()
+            .ok_or(SessionError::NotConnected)?;
+        match client.request_live_stream_token(&ch_id, &join_token, role) {
+            Ok(live_tok) => {
+                self.apply_live_stream_token(live_tok)?;
+                Ok(true)
+            }
+            Err(err) if is_stream_not_split_error(&err) => {
+                self.handle_live_token_fallback_not_split();
+                Ok(false)
+            }
+            Err(err) => {
+                let redacted = map_live_api_error(&err);
+                self.split_stream_error = Some(redacted);
+                Err(SessionError::Api(err))
+            }
+        }
     }
 
     /// Subscribes on-demand to a remote video track (`max = 2` concurrent).
@@ -5872,8 +9154,9 @@ impl MumboSessionState {
         Ok(())
     }
 
-    /// Unsubscribes from a remote video track and promotes the remaining
-    /// subscribed track (if any) as focused.
+    /// Unsubscribes from a remote video track, promotes any remaining watched
+    /// stream, and tears down the secondary split stream room once no streams
+    /// are watched and local screen sharing is inactive.
     pub fn unwatch_live_stream(&mut self, track_sid: &str) -> Result<(), SessionError> {
         let trimmed = track_sid.trim();
         if trimmed.is_empty() {
@@ -5883,6 +9166,13 @@ impl MumboSessionState {
         self.subscribed_stream_ids.retain(|s| s != trimmed);
         if self.watched_stream_id.as_deref() == Some(trimmed) {
             self.watched_stream_id = self.subscribed_stream_ids.first().cloned();
+        }
+        if self.subscribed_stream_ids.is_empty()
+            && !self.voice.live_tracks_snapshot().local_screen_share.enabled
+        {
+            let _ = self.voice.disconnect_stream_room();
+            self.active_stream_role = None;
+            self.split_stream_error = None;
         }
         Ok(())
     }
@@ -5964,6 +9254,23 @@ impl MumboSessionState {
         );
     }
 
+    /// Commits an updated channel and its media node routing fetched outside the session lock.
+    pub fn apply_updated_channel(
+        &mut self,
+        updated: Channel,
+        node_routing: ChannelNodeRouting,
+        channels: Vec<Channel>,
+    ) {
+        self.channel_node_routing
+            .insert(updated.id.clone(), node_routing);
+        self.apply_channels(channels);
+        self.push_toast(
+            "Channel updated",
+            format!("Updated \"{}\".", updated.name),
+            ToastSeverity::Success,
+        );
+    }
+
     /// Commits a deleted channel and refreshed tree fetched outside the session lock.
     pub fn apply_deleted_channel(
         &mut self,
@@ -5971,6 +9278,8 @@ impl MumboSessionState {
         channels: Vec<Channel>,
     ) -> Result<(), SessionError> {
         if self.voice.active_channel_id() == Some(channel_id) {
+            self.stop_live_media_and_wipe_whip();
+            self.active_node_routing = JoinTokenNodeRouting::default();
             let _ = self.stop_loopback();
             self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -5984,6 +9293,9 @@ impl MumboSessionState {
         if self.selected_channel_id.as_deref() == Some(channel_id) {
             self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
         }
+        self.channel_node_routing.remove(channel_id);
+        self.live_streams_by_channel.remove(channel_id);
+        self.live_config_by_channel.remove(channel_id);
         self.apply_channels(channels);
         self.push_toast(
             "Channel deleted",
@@ -6003,6 +9315,23 @@ impl MumboSessionState {
         channel_id: &str,
         token: &mumbo_core::JoinTokenResponse,
     ) -> Result<bool, SessionError> {
+        self.apply_join_token_with_routing_for_generation(
+            generation,
+            channel_id,
+            token,
+            &JoinTokenNodeRouting::default(),
+        )
+    }
+
+    /// Commits a minted LiveKit join token along with optional split-node routing
+    /// metadata for a specific switch `generation`.
+    pub fn apply_join_token_with_routing_for_generation(
+        &mut self,
+        generation: u64,
+        channel_id: &str,
+        token: &mumbo_core::JoinTokenResponse,
+        routing: &JoinTokenNodeRouting,
+    ) -> Result<bool, SessionError> {
         if !self.is_switch_generation_current(generation) {
             return Ok(false);
         }
@@ -6012,6 +9341,7 @@ impl MumboSessionState {
             let _ = self.prepare_audio_for_join()?;
         }
 
+        let normalized_routing = routing.clone().normalized();
         let same_server = self.voice.active_channel_id().is_some()
             && matches!(
                 self.voice.connection_state(),
@@ -6021,13 +9351,21 @@ impl MumboSessionState {
                 .active_voice_url
                 .as_deref()
                 .is_some_and(|cur| is_same_server_origin(cur, &token.url));
-        self.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
-        self.switch_status.progress = 0.55;
-        self.switch_status.same_server = same_server;
-        self.switch_status.warm_audio_retained = same_server;
-        self.switch_status.updated_at_ms = current_unix_ms();
+        if self.switch_status.phase != ChannelSwitchPhase::ConnectingMedia
+            || quantized_switch_progress_pct(self.switch_status.progress)
+                != quantized_switch_progress_pct(SWITCH_PROGRESS_CONNECTING)
+            || self.switch_status.same_server != same_server
+            || self.switch_status.warm_audio_retained != same_server
+        {
+            self.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
+            self.switch_status.progress = SWITCH_PROGRESS_CONNECTING;
+            self.switch_status.same_server = same_server;
+            self.switch_status.warm_audio_retained = same_server;
+            self.switch_status.updated_at_ms = current_unix_ms();
+        }
 
         let prev_channel = self.voice.active_channel_id().map(str::to_string);
+        self.voice.set_join_node_routing(&normalized_routing);
         let media_start = Instant::now();
         let switch_res = self
             .voice
@@ -6037,11 +9375,17 @@ impl MumboSessionState {
             Ok(false) => Ok(false),
             Ok(true) => {
                 self.stop_live_media_and_wipe_whip();
+                self.active_node_routing = normalized_routing;
+                let next_identity = Some(token.identity.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let token_changed = self.active_join_token.as_deref() != Some(token.token.as_str());
+                let identity_changed = self.active_join_token_identity != next_identity;
                 let had_token = self.active_join_token.is_some();
                 self.clear_active_join_token();
                 self.active_join_token = Some(token.token.clone());
-                if token_changed && !had_token {
+                self.active_join_token_identity = next_identity;
+                if (token_changed && !had_token) || identity_changed {
                     self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
                 }
                 self.active_voice_url = Some(token.url.clone());
@@ -6087,6 +9431,7 @@ impl MumboSessionState {
                     == prev_channel;
                 if !still_connected {
                     self.stop_live_media_and_wipe_whip();
+                    self.active_node_routing = JoinTokenNodeRouting::default();
                     self.clear_active_join_token();
                     self.active_voice_url = None;
                 }
@@ -6126,6 +9471,17 @@ impl MumboSessionState {
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
+        self.auth_generation = self.auth_generation.wrapping_add(1);
+        self.connect_generation = self.connect_generation.wrapping_add(1);
+        // Preserve hydrated saved identity metadata & stored credentials across Leave Server.
+        if let Some(summary) = self.active_auth_summary.take() {
+            if !summary.is_guest && summary.has_stored_credentials {
+                if let Ok(canonical) = normalize_server_url(&summary.canonical_server_url) {
+                    self.hydrated_identities.insert(canonical, summary);
+                }
+            }
+        }
+        self.direct_message_requires_account = false;
         self.event_sequence_applied = 0;
         self.clear_read_receipt_state();
         self.clear_direct_and_mention_state();
@@ -6142,6 +9498,11 @@ impl MumboSessionState {
         self.is_connected = false;
         self.selected_channel_id = None;
         self.channel_capabilities.clear();
+        self.channel_node_routing.clear();
+        self.active_node_routing = JoinTokenNodeRouting::default();
+        self.active_stream_role = None;
+        self.split_stream_error = None;
+        self.admin_media_nodes.clear();
         self.channel_move_permissions.clear();
         self.participant_avatar_urls.clear();
         self.can_moderate_participants = false;
@@ -6199,6 +9560,8 @@ impl MumboSessionState {
         let client = self.require_client()?.clone();
         client.delete_channel(channel_id)?;
         if self.voice.active_channel_id() == Some(channel_id) {
+            self.stop_live_media_and_wipe_whip();
+            self.active_node_routing = JoinTokenNodeRouting::default();
             let _ = self.stop_loopback();
             self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -6212,6 +9575,9 @@ impl MumboSessionState {
         if self.selected_channel_id.as_deref() == Some(channel_id) {
             self.selected_channel_id = self.server_info.as_ref().map(|s| s.root_channel_id.clone());
         }
+        self.channel_node_routing.remove(channel_id);
+        self.live_streams_by_channel.remove(channel_id);
+        self.live_config_by_channel.remove(channel_id);
         self.refresh_channels()?;
         self.push_toast(
             "Channel deleted",
@@ -6224,28 +9590,36 @@ impl MumboSessionState {
     /// Mints a LiveKit join token for `channel_id` and connects the voice transport.
     pub fn join_channel(&mut self, channel_id: &str) -> Result<(), SessionError> {
         let client = self.require_client()?.clone();
-        let bookmark = self
+        let _ = self
             .active_bookmark
-            .clone()
+            .as_ref()
             .ok_or(SessionError::NotConnected)?;
-        let display_name = if bookmark.display_name.trim().is_empty() {
-            bookmark.identity.clone()
-        } else {
-            bookmark.display_name.clone()
+        let (identity, display_name) = self.local_sender_identity_and_display_name();
+        let auth_bearer = match self.current_auth_access_token() {
+            Ok(tok) => tok,
+            Err(err) => {
+                if err.is_transient_lock() {
+                    let scope = self.capture_auth_scope();
+                    self.mark_credential_store_locked(&scope);
+                }
+                return Err(SessionError::Voice(VoiceError::Transport(err.to_string())));
+            }
         };
         let gen = self.begin_channel_switch(channel_id);
         let _ = self.prepare_audio_for_join();
         let token_start = Instant::now();
-        let (token, server_timing) = match client.request_join_token_with_timing(
-            channel_id,
-            &JoinTokenRequest {
-                identity: bookmark.identity,
-                display_name,
-                metadata: String::new(),
-                password: None,
-                passphrase: None,
-            },
-        ) {
+        let (token, routing, server_timing) = match client
+            .request_join_token_with_timing_and_routing(
+                channel_id,
+                &JoinTokenRequest {
+                    identity,
+                    display_name,
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                },
+                auth_bearer.as_deref(),
+            ) {
             Ok(res) => res,
             Err(err) => {
                 let redacted = sanitize_switch_error(&err.to_string());
@@ -6255,7 +9629,8 @@ impl MumboSessionState {
         };
         let token_mint_ms = token_start.elapsed().as_millis() as u64;
         self.record_server_timing(server_timing, token_mint_ms);
-        let committed = self.apply_join_token_for_generation(gen, channel_id, &token)?;
+        let committed =
+            self.apply_join_token_with_routing_for_generation(gen, channel_id, &token, &routing)?;
         if committed {
             let ch_name = self.display_name_for_channel(channel_id);
             self.append_system_message(channel_id, format!("Joined voice ({ch_name})"));
@@ -6265,6 +9640,7 @@ impl MumboSessionState {
 
     pub fn leave_channel(&mut self) -> Result<(), SessionError> {
         self.stop_live_media_and_wipe_whip();
+        self.active_node_routing = JoinTokenNodeRouting::default();
         let _ = self.stop_loopback();
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
@@ -6379,8 +9755,13 @@ impl MumboSessionState {
             bookmarks: self.bookmarks.clone(),
             recent_bookmarks: self.recent_bookmarks.clone(),
             last_ping_ms: self.last_ping_ms.clone(),
+            server_probes: self.server_probes.clone(),
             flat_channels: self.flat_channels.clone(),
             channel_capabilities: self.channel_capabilities.clone(),
+            channel_node_routing: self.channel_node_routing.clone(),
+            active_routing: self.active_routing_snapshot(),
+            admin_media_nodes: self.admin_media_nodes.clone(),
+            can_edit_media_nodes: self.admin_bearer_token.is_some(),
             channel_move_permissions: self.channel_move_permissions.clone(),
             participant_avatar_urls: self.participant_avatar_urls.clone(),
             can_moderate_participants: self.can_moderate_participants,
@@ -6410,6 +9791,15 @@ impl MumboSessionState {
             mixer_tracks: self.mixer_tracks.clone(),
             selected_mixer_track: self.selected_mixer_track,
             audio_settings: self.audio_settings.clone(),
+            audio_role: self.audio_settings.audio_role,
+            audio_role_status: {
+                let mut status = self.voice.audio_role_status();
+                if self.audio_settings.hi_res_audio {
+                    status.effective_echo_cancellation = false;
+                    status.active_aec_mode = ActiveAecMode::None;
+                }
+                status
+            },
             user_audio_settings: self.user_audio_settings.clone(),
             messages,
             ptt_backend: self.ptt_controller.backend(),
@@ -6453,7 +9843,25 @@ impl MumboSessionState {
             session_scope_generation: self.session_scope_generation,
             event_sequence_applied: self.event_sequence_applied,
             server_key: self.server_key(),
-            local_identity: self.local_identity().map(str::to_string),
+            local_identity: self.effective_local_identity().map(str::to_string),
+            auth_summary: self.active_auth_summary.clone(),
+            active_join_token_identity: self.active_join_token_identity.clone(),
+            direct_message_requires_account: self.direct_message_requires_account,
+            credential_store_fallback_notice: self.credential_store_fallback_notice.clone(),
+            hydrated_identities: self.hydrated_identities.clone(),
+            hydrated_locked_urls: self.hydrated_locked_urls.clone(),
+            remembered_password_urls: self.remembered_password_urls.clone(),
+            account_password_owners: self.account_password_owners.clone(),
+            active_has_remembered_password: self
+                .active_bookmark
+                .as_ref()
+                .zip(self.active_auth_summary.as_ref())
+                .is_some_and(|(bm, summary)| {
+                    !summary.is_guest
+                        && summary.username.as_deref().is_some_and(|u| {
+                            self.has_remembered_password_for(&bm.base_url, Some(u))
+                        })
+                }),
         }
     }
 
@@ -6497,11 +9905,7 @@ impl MumboSessionState {
         message: impl Into<String>,
         severity: ToastSeverity,
     ) {
-        self.latest_toast = Some(ToastMessage {
-            title: title.into(),
-            message: message.into(),
-            severity,
-        });
+        self.latest_toast = Some(ToastMessage::plain(title, message, severity));
     }
 }
 
@@ -6636,6 +10040,7 @@ pub struct VoicePollTelemetry {
     pub has_ephemeral_whip_session: bool,
     pub live_tracks: LiveTracksSnapshot,
     pub live_error: Option<String>,
+    pub active_routing: ActiveSplitRoutingSnapshot,
 }
 
 /// Classification of what changed between two 50 ms voice poll ticks.
@@ -6649,6 +10054,7 @@ pub enum VoicePollDelta {
         local_speaking: bool,
         participants: Vec<ParticipantSpeakingState>,
     },
+    SwitchProgressOnly(ChannelSwitchStatus),
     SnapshotRequired,
 }
 
@@ -6699,10 +10105,16 @@ impl VoicePollTelemetry {
             has_ephemeral_whip_session: s.has_ephemeral_whip_session,
             live_tracks: s.live_tracks.clone(),
             live_error: s.live_error.clone(),
+            active_routing: s.active_routing.clone(),
         }
     }
 
     pub fn diff(&self, next: &Self) -> VoicePollDelta {
+        let switch_changed =
+            !switch_status_materially_equal(&self.switch_status, &next.switch_status);
+        let switch_progress_only = switch_changed
+            && is_switch_progress_only_change(&self.switch_status, &next.switch_status);
+        let switch_structural_changed = switch_changed && !switch_progress_only;
         let structural_changed = self.voice_state != next.voice_state
             || self.active_channel_id != next.active_channel_id
             || self.is_transmitting != next.is_transmitting
@@ -6712,7 +10124,7 @@ impl VoicePollTelemetry {
             || self.meter.mic_preview_error != next.meter.mic_preview_error
             || self.meter.loopback_mode != next.meter.loopback_mode
             || self.loopback_uplink_paused != next.loopback_uplink_paused
-            || self.switch_status != next.switch_status
+            || switch_structural_changed
             || self.is_refreshing != next.is_refreshing
             || self.live_streams_by_channel != next.live_streams_by_channel
             || self.live_config_by_channel != next.live_config_by_channel
@@ -6721,6 +10133,7 @@ impl VoicePollTelemetry {
             || self.has_ephemeral_whip_session != next.has_ephemeral_whip_session
             || self.live_tracks != next.live_tracks
             || self.live_error != next.live_error
+            || self.active_routing != next.active_routing
             || self.meter.is_muted != next.meter.is_muted
             || self.meter.is_deafened != next.meter.is_deafened;
         if structural_changed {
@@ -6728,6 +10141,9 @@ impl VoicePollTelemetry {
         }
         let speaking_changed =
             self.local_speaking != next.local_speaking || self.participants != next.participants;
+        if speaking_changed && switch_progress_only {
+            return VoicePollDelta::SnapshotRequired;
+        }
         if speaking_changed {
             return VoicePollDelta::SpeakingOnly {
                 meter: next.meter.clone(),
@@ -6735,6 +10151,9 @@ impl VoicePollTelemetry {
                 local_speaking: next.local_speaking,
                 participants: next.participants.clone(),
             };
+        }
+        if switch_progress_only {
+            return VoicePollDelta::SwitchProgressOnly(next.switch_status.clone());
         }
         if self.meter.level_changed(&next.meter) {
             return VoicePollDelta::MeterOnly(next.meter.clone());
@@ -6836,6 +10255,7 @@ impl MumboSessionState {
             has_ephemeral_whip_session: self.ephemeral_whip_session.is_some(),
             live_tracks: self.voice.live_tracks_snapshot(),
             live_error: self.live_error.clone(),
+            active_routing: self.active_routing_snapshot(),
         }
     }
 
@@ -6854,6 +10274,38 @@ impl MumboSessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switch_stage_progress_is_monotonic_and_never_claims_completion() {
+        let mut previous = 0.0;
+        for (stage, elapsed_ms) in [
+            (SwitchStage::Requested, 9_000),
+            (SwitchStage::TokenReceived, 0),
+            (SwitchStage::TransportReady, 0),
+            (SwitchStage::ConnectingMedia, 0),
+            (SwitchStage::ConnectingMedia, 110),
+            (SwitchStage::ConnectingMedia, 550),
+            (SwitchStage::ConnectingMedia, 60_000),
+        ] {
+            let progress = stage.progress(elapsed_ms);
+            assert!(progress > previous);
+            previous = progress;
+        }
+        assert_eq!(previous, 0.93);
+    }
+
+    #[test]
+    fn switch_stage_signal_ignores_regressions_and_superseded_generations() {
+        let signal = SwitchStageSignal::default();
+        assert_eq!(signal.stage(7), SwitchStage::Requested);
+        signal.advance(7, SwitchStage::ConnectingMedia);
+        signal.advance(7, SwitchStage::TokenReceived);
+        assert_eq!(signal.stage(7), SwitchStage::ConnectingMedia);
+        signal.advance(8, SwitchStage::TokenReceived);
+        signal.advance(7, SwitchStage::ConnectingMedia);
+        assert_eq!(signal.stage(8), SwitchStage::TokenReceived);
+        assert_eq!(signal.stage(7), SwitchStage::Requested);
+    }
     use crate::api::{HttpRequest, HttpResponse};
     use crate::voice::MockVoiceTransport;
     use std::sync::Mutex;
@@ -6973,6 +10425,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         session.connect(bookmark).expect("connect");
         assert!(session.is_connected());
@@ -7048,6 +10503,9 @@ mod tests {
             base_url: "http://127.0.0.1:8081".to_string(),
             identity: "bob".to_string(),
             display_name: "Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         });
         assert_eq!(session.bookmarks().len(), 2);
         assert!(session.remove_bookmark("prod"));
@@ -7098,6 +10556,9 @@ mod tests {
                 base_url: "http://127.0.0.1:8081".to_string(),
                 identity: "alice".to_string(),
                 display_name: "Alice".to_string(),
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
             })
             .expect("connect B");
         assert_eq!(session.selected_channel_id(), Some("root-b"));
@@ -7221,6 +10682,7 @@ mod tests {
         assert!(session.apply_sse_event(&DecodedSseEvent::ChannelCreated {
             channel: lounge.clone(),
             capabilities: caps.clone(),
+            node_routing: ChannelNodeRouting::default(),
         }));
         assert_eq!(session.flat_channels().len(), 2);
         assert!(session.channel_capabilities("lounge").e2ee_enabled);
@@ -7231,8 +10693,13 @@ mod tests {
         assert!(session.apply_sse_event(&DecodedSseEvent::ChannelUpdated {
             channel: updated,
             capabilities: caps,
+            node_routing: ChannelNodeRouting {
+                voice_node_id: Some("node-a".to_string()),
+                stream_node_id: Some("node-b".to_string()),
+            },
         }));
         assert_eq!(session.flat_channels()[1].channel.name, "Chill Lounge");
+        assert!(session.channel_node_routing("lounge").is_explicitly_split());
 
         // Presence update replaces snapshot.
         assert!(session.apply_sse_event(&DecodedSseEvent::PresenceUpdated {
@@ -7568,6 +11035,131 @@ mod tests {
         assert!(!session.audio_settings().effective_post_vad_agc());
         session.set_auto_gain_control(true).expect("agc on");
         assert!(session.audio_settings().effective_post_vad_agc());
+    }
+
+    #[test]
+    fn audio_role_defaults_hires_bypass_join_sync_and_redacted_readout() {
+        let defaults = AudioSettings::default();
+        assert_eq!(defaults.audio_role, AudioRole::NonDuckingMedia);
+        assert!(defaults.effective_echo_cancellation());
+        assert!(!defaults.is_echo_cancellation_bypassed());
+
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let init_snap = session.snapshot();
+        assert_eq!(init_snap.audio_role, AudioRole::NonDuckingMedia);
+        assert_eq!(
+            init_snap.audio_role_status.active_aec_mode,
+            ActiveAecMode::None
+        );
+        let init_readout = describe_audio_role_status(
+            &init_snap.audio_settings,
+            &init_snap.audio_role_status,
+            false,
+        );
+        assert!(init_readout.controls_enabled);
+        assert!(!init_readout.is_warning);
+        assert!(init_readout
+            .backend_label
+            .contains("WebRTC software AEC3 (non-ducking when connected)"));
+
+        // Prepare ahead of join syncs audio role without connecting hardware.
+        session.prepare_audio_for_join().expect("prep");
+        assert_eq!(
+            session.audio_settings().audio_role,
+            AudioRole::NonDuckingMedia
+        );
+
+        // Hi-Res bypasses echo cancellation truthfully even if backend status were stale.
+        session.set_hi_res_audio(true).expect("hi-res on");
+        assert!(session.audio_settings().is_echo_cancellation_bypassed());
+        assert!(!session.audio_settings().effective_echo_cancellation());
+        let hi_res_snap = session.snapshot();
+        assert_eq!(
+            hi_res_snap.audio_role_status.active_aec_mode,
+            ActiveAecMode::None
+        );
+        assert!(!hi_res_snap.audio_role_status.effective_echo_cancellation);
+        let stale_status = AudioRoleStatus {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "linux_pre_adm_env".to_string(),
+            linux_pre_adm_env_applied: true,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        let hi_res_readout =
+            describe_audio_role_status(&hi_res_snap.audio_settings, &stale_status, true);
+        assert!(!hi_res_readout.controls_enabled);
+        assert_eq!(
+            hi_res_readout.backend_label,
+            "Bypassed (Hi-Res / Music Hi-Fi)"
+        );
+        assert!(!hi_res_readout.backend_label.contains("Software AEC3"));
+
+        // Leaving Hi-Res restores truthful software AEC3 readout.
+        session.set_hi_res_audio(false).expect("hi-res off");
+        let active_readout =
+            describe_audio_role_status(session.audio_settings(), &stale_status, true);
+        assert!(active_readout.controls_enabled);
+        assert!(!active_readout.is_warning);
+        assert!(!active_readout.restart_required);
+        assert_eq!(
+            active_readout.backend_label,
+            "Active backend: WebRTC software AEC3 (non-ducking)"
+        );
+
+        // User env override preserves warning styling without claiming non-ducking env applied.
+        let override_status = AudioRoleStatus {
+            applied_mechanism: "linux_pre_adm_env_user_override".to_string(),
+            linux_pre_adm_env_applied: false,
+            ..stale_status.clone()
+        };
+        let override_readout =
+            describe_audio_role_status(session.audio_settings(), &override_status, true);
+        assert!(override_readout.is_warning);
+        assert!(!override_readout.restart_required);
+        assert!(override_readout.env_status.contains("override preserved"));
+
+        // Switching to OS System Call Mode after pre-ADM init flags restart_required.
+        session
+            .set_audio_role(AudioRole::SystemCallMode)
+            .expect("switch to system call mode");
+        let sys_snap = session.snapshot();
+        assert_eq!(sys_snap.audio_role, AudioRole::SystemCallMode);
+        assert_eq!(
+            sys_snap.audio_role_status.audio_role,
+            AudioRole::SystemCallMode
+        );
+        let post_adm_sys = AudioRoleStatus {
+            audio_role: AudioRole::SystemCallMode,
+            applied_mechanism: "system_call_mode".to_string(),
+            linux_pre_adm_env_applied: true,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        let sys_readout = describe_audio_role_status(&sys_snap.audio_settings, &post_adm_sys, true);
+        assert!(sys_readout.is_warning);
+        assert!(sys_readout.restart_required);
+        assert!(sys_readout.restart_hint.is_some());
+
+        // Missing pre-ADM env when preferring NonDuckingMedia also flags restart_required.
+        session
+            .set_audio_role(AudioRole::NonDuckingMedia)
+            .expect("back to non-ducking");
+        let missing_env = AudioRoleStatus {
+            audio_role: AudioRole::NonDuckingMedia,
+            applied_mechanism: "linux_pre_adm_env_missing".to_string(),
+            linux_pre_adm_env_applied: false,
+            windows_endpoint_pinned: false,
+            active_aec_mode: ActiveAecMode::SoftwareAec3,
+            effective_echo_cancellation: true,
+        };
+        let missing_readout =
+            describe_audio_role_status(session.audio_settings(), &missing_env, true);
+        assert!(missing_readout.is_warning);
+        assert!(missing_readout.restart_required);
+        assert!(missing_readout.restart_hint.is_some());
     }
 
     #[test]
@@ -8152,6 +11744,206 @@ mod tests {
     }
 
     #[test]
+    fn voice_poll_delta_returns_switch_progress_only_and_skips_noop_writes() {
+        let http = QueueTransport::new(vec![
+            json_resp(200, r#"{"status":"ok"}"#),
+            json_resp(
+                200,
+                r#"{"name":"Mumbo Switch","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"ch-a","channel_count":2}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"channels":[
+                    {"id":"ch-a","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"mumbo-lobby","created_at":"2026-12-24T00:00:00Z"},
+                    {"id":"ch-b","parent_id":"ch-a","name":"Studio A","description":"","position":1,"max_users":0,"room_name":"mumbo-studio-a","created_at":"2026-12-24T00:00:00Z"}
+                ]}"#,
+            ),
+            json_resp(200, r#"{"participants":[]}"#),
+        ]);
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        session
+            .connect(ServerBookmark::default_local())
+            .expect("connect");
+
+        // Duplicate begin_channel_switch on the same RequestingToken target is a no-op.
+        let gen1 = session.begin_channel_switch("ch-b");
+        let ts1 = session.switch_status().updated_at_ms;
+        let gen1_dup = session.begin_channel_switch("ch-b");
+        assert_eq!(gen1_dup, gen1);
+        assert_eq!(session.switch_status().updated_at_ms, ts1);
+
+        let base = session.voice_poll_telemetry();
+
+        // Sub-percent noise or updated_at_ms-only changes emit Unchanged.
+        let mut noop_next = base.clone();
+        noop_next.switch_status.progress += 0.001;
+        noop_next.switch_status.updated_at_ms = ts1.saturating_add(50);
+        assert_eq!(base.diff(&noop_next), VoicePollDelta::Unchanged);
+
+        // Quantized progress milestone change stays strictly SwitchProgressOnly.
+        let mut pct_next = base.clone();
+        pct_next.switch_status.progress = SWITCH_PROGRESS_TOKEN_RECEIVED;
+        assert!(matches!(
+            base.diff(&pct_next),
+            VoicePollDelta::SwitchProgressOnly(ref st)
+                if st.phase == ChannelSwitchPhase::RequestingToken
+                    && quantized_switch_progress_pct(st.progress) == 28
+        ));
+
+        // In-flight phase transition on the same generation/target is SwitchProgressOnly.
+        let mut phase_next = base.clone();
+        phase_next.switch_status.phase = ChannelSwitchPhase::ConnectingMedia;
+        phase_next.switch_status.progress = SWITCH_PROGRESS_CONNECTING;
+        assert!(matches!(
+            base.diff(&phase_next),
+            VoicePollDelta::SwitchProgressOnly(ref st)
+                if st.phase == ChannelSwitchPhase::ConnectingMedia
+        ));
+
+        // Simultaneous speaking + progress falls back to SnapshotRequired so neither drops.
+        let mut both_next = pct_next.clone();
+        both_next.local_speaking = true;
+        assert_eq!(base.diff(&both_next), VoicePollDelta::SnapshotRequired);
+
+        // Structural switch transitions still require a snapshot.
+        let mut ready_next = phase_next.clone();
+        ready_next.switch_status.phase = ChannelSwitchPhase::Ready;
+        ready_next.switch_status.progress = 1.0;
+        assert_eq!(base.diff(&ready_next), VoicePollDelta::SnapshotRequired);
+
+        let mut failed_next = phase_next.clone();
+        failed_next.switch_status.phase = ChannelSwitchPhase::Failed;
+        failed_next.switch_status.error = Some("network timeout".to_string());
+        assert_eq!(base.diff(&failed_next), VoicePollDelta::SnapshotRequired);
+
+        let mut superseded_next = pct_next.clone();
+        superseded_next.switch_status.switch_generation = gen1 + 1;
+        assert_eq!(
+            base.diff(&superseded_next),
+            VoicePollDelta::SnapshotRequired
+        );
+
+        // Silent no-op live, presence, and DM conversation refreshes return false
+        // without bumping event_sequence_applied.
+        let live_resp = ChannelLiveResponse {
+            channel_id: "ch-a".to_string(),
+            room_name: "mumbo-lobby".to_string(),
+            e2ee_enabled: false,
+            whip_available: true,
+            max_concurrent_streams: 2,
+            active_count: 0,
+            streams: Vec::new(),
+            voice_node_id: None,
+            stream_node_id: None,
+            stream_node_region: None,
+            stream_split: false,
+        };
+        assert!(session.apply_channel_live_response(live_resp.clone()));
+        assert!(!session.apply_channel_live_response(live_resp));
+
+        assert!(!session.apply_refreshed_presence_if_changed(Vec::new()));
+        let seq_before = session.event_sequence_applied();
+        let dm_gen = session.direct_conversations_mutation_generation();
+        assert!(!session.apply_direct_conversations_snapshot(Vec::new(), dm_gen));
+        assert_eq!(session.event_sequence_applied(), seq_before);
+    }
+
+    #[test]
+    fn deferred_post_join_queue_waits_for_deadline_and_cancels_on_supersede_or_disconnect() {
+        assert!((250..=300).contains(&POST_JOIN_DEFERRED_REFRESH_DELAY_MS));
+        let mut queue = DeferredPostJoinQueue::new();
+        let scope_a = DeferredPostJoinScope {
+            switch_generation: 1,
+            connection_epoch: 10,
+            session_scope_generation: 20,
+        };
+
+        assert!(queue.schedule(
+            scope_a,
+            1_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![
+                DeferredPostJoinTask::LiveStreams {
+                    channel_id: "ch-a".to_string(),
+                },
+                DeferredPostJoinTask::ReadCursors {
+                    channel_id: "ch-a".to_string(),
+                },
+            ],
+        ));
+        // Merging additional unique tasks under the same scope reuses the armed timer.
+        assert!(!queue.schedule(
+            scope_a,
+            1_020,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![
+                DeferredPostJoinTask::ReadCursors {
+                    channel_id: "ch-a".to_string(),
+                },
+                DeferredPostJoinTask::DirectConversations,
+                DeferredPostJoinTask::PresenceRefresh,
+            ],
+        ));
+        assert!(queue.take_ready(1_100, scope_a).is_empty());
+        assert!(queue
+            .take_ready(1_000 + POST_JOIN_DEFERRED_REFRESH_DELAY_MS - 1, scope_a)
+            .is_empty());
+        assert!(queue.has_pending());
+
+        let ready = queue.take_ready(1_000 + POST_JOIN_DEFERRED_REFRESH_DELAY_MS, scope_a);
+        assert_eq!(ready.len(), 4);
+        assert!(!queue.has_pending());
+
+        // Superseding switch_generation drops pending work and rejects response commit.
+        assert!(queue.schedule(
+            scope_a,
+            2_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![DeferredPostJoinTask::PresenceRefresh],
+        ));
+        let scope_b = DeferredPostJoinScope {
+            switch_generation: 2,
+            ..scope_a
+        };
+        assert!(!DeferredPostJoinQueue::can_commit_response(
+            scope_a, scope_b
+        ));
+        assert!(queue.take_ready(3_000, scope_b).is_empty());
+        assert!(!queue.has_pending());
+
+        // Disconnect (epoch/scope bump) rejects stale work and cancel_all clears queue.
+        assert!(queue.schedule(
+            scope_b,
+            3_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![DeferredPostJoinTask::DirectConversations],
+        ));
+        let scope_disconnected = DeferredPostJoinScope {
+            connection_epoch: 11,
+            session_scope_generation: 21,
+            ..scope_b
+        };
+        assert!(!DeferredPostJoinQueue::can_commit_response(
+            scope_b,
+            scope_disconnected
+        ));
+        assert!(queue.cancel_if_stale(scope_disconnected));
+        assert!(!queue.has_pending());
+
+        assert!(queue.schedule(
+            scope_disconnected,
+            4_000,
+            POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+            vec![DeferredPostJoinTask::LiveStreams {
+                channel_id: "ch-b".to_string(),
+            }],
+        ));
+        assert!(queue.cancel_all());
+        assert!(!queue.has_pending());
+    }
+
+    #[test]
     fn teardown_paths_cancel_switch_clear_token_and_disconnect() {
         let http = QueueTransport::new(vec![
             json_resp(200, r#"{"status":"ok"}"#),
@@ -8239,6 +12031,9 @@ mod tests {
                 base_url: "http://127.0.0.1:8081".to_string(),
                 identity: "alice".to_string(),
                 display_name: "Alice".to_string(),
+                auth_mode: BookmarkAuthMode::Guest,
+                saved_username: None,
+                remember_password: false,
             })
             .expect("switch server");
         assert!(!session.is_switch_generation_current(gen3));
@@ -8422,6 +12217,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Test".to_string(),
@@ -8676,6 +12474,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Test".to_string(),
@@ -8752,6 +12553,9 @@ mod tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Test".to_string(),
@@ -10080,6 +13884,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "jordan".to_string(),
             display_name: "Jordan".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Mumbo".to_string(),
@@ -10249,6 +14056,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "jordan".to_string(),
             display_name: "Jordan".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Mumbo".to_string(),
@@ -10449,6 +14259,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "jordan".to_string(),
             display_name: "Jordan".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Studio".to_string(),
@@ -10487,6 +14300,7 @@ mod join_latency_tests {
                 attachment_retention_seconds: 604_800,
                 max_retention_seconds: 7_776_000,
             }),
+            ..ServerCapabilities::default()
         });
 
         assert_eq!(session.attachment_retention_seconds(), Some(604_800));
@@ -10538,6 +14352,9 @@ mod join_latency_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: "alice".to_string(),
             display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         };
         let info = ServerInfo {
             name: "Mumbo".to_string(),
@@ -11220,6 +15037,9 @@ mod message_edit_tests {
             base_url: "http://127.0.0.1:8080".to_string(),
             identity: identity.to_string(),
             display_name: identity.to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
         });
         state.is_connected = true;
         state.selected_channel_id = Some("ch-1".to_string());
@@ -11646,5 +15466,2014 @@ mod message_edit_tests {
         );
         assert!(!state.direct_messages_by_peer.contains_key("eve"));
         assert!(!state.direct_messages_by_peer.contains_key("mallory"));
+    }
+
+    #[test]
+    fn split_node_live_stream_lifecycle_fallback_and_non_destructive_error() {
+        use std::sync::Mutex;
+
+        struct SplitNodeHttp {
+            live_tokens: Mutex<Vec<(u16, String)>>,
+            voice_jwt: String,
+        }
+
+        fn resp(status: u16, body: String) -> crate::api::HttpResponse {
+            crate::api::HttpResponse {
+                status,
+                headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+                body: body.into_bytes(),
+            }
+        }
+
+        impl HttpTransport for SplitNodeHttp {
+            fn send(
+                &self,
+                request: &crate::api::HttpRequest,
+            ) -> Result<crate::api::HttpResponse, ApiError> {
+                if request.url.ends_with("/healthz") || request.url.ends_with("/api/v1/health") {
+                    Ok(resp(200, r#"{"status":"ok"}"#.to_string()))
+                } else if request.url.ends_with("/api/v1/server") {
+                    Ok(resp(
+                        200,
+                        r#"{"name":"Mumbo","version":"0.1.0","protocol_version":"1","root_channel_id":"root","channel_count":2,"livekit_url":"wss://node-a.example.invalid"}"#.to_string(),
+                    ))
+                } else if request.url.ends_with("/api/v1/channels") {
+                    Ok(resp(
+                        200,
+                        r#"{"channels":[
+                            {"id":"root","parent_id":null,"name":"Root","description":"","position":0,"max_users":0,"room_name":"mumbo-root","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z"},
+                            {"id":"stage","parent_id":"root","name":"Stage","description":"","position":1,"max_users":0,"room_name":"mumbo-stage","e2ee_enabled":false,"e2ee_mode":"none","created_at":"2026-12-28T00:00:00Z","voice_node_id":"node-a","stream_node_id":"node-b"}
+                        ]}"#.to_string(),
+                    ))
+                } else if request.url.ends_with("/api/v1/presence") {
+                    Ok(resp(200, r#"{"participants":[]}"#.to_string()))
+                } else if request.url.ends_with("/api/v1/channels/stage/token") {
+                    Ok(resp(
+                        200,
+                        format!(
+                            r#"{{"url":"wss://node-a.example.invalid","token":"{}","channel_id":"stage","room_name":"mumbo-stage","identity":"alice","display_name":"Alice","allow_screen_share":true,"e2ee_enabled":false,"e2ee_mode":"none","voice_node_id":"node-a","voice_node_region":"us-west","stream_node_id":"node-b","stream_node_region":"eu-central","stream_split":true,"live_room_name":"mumbo-live-stage","expires_at":"2026-12-28T01:00:00Z"}}"#,
+                            self.voice_jwt
+                        ),
+                    ))
+                } else if request.url.ends_with("/api/v1/channels/stage/live/token") {
+                    let mut list = self.live_tokens.lock().unwrap();
+                    let (status, body) = list.remove(0);
+                    Ok(resp(status, body))
+                } else {
+                    Err(ApiError::Transport(format!(
+                        "unexpected URL: {}",
+                        request.url
+                    )))
+                }
+            }
+        }
+
+        let secret_live_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdHJlYW0iOiJub2RlLWIifQ.bGl2ZXNpZw";
+        let voice_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ2b2ljZSI6Im5vZGUtYSJ9.dm9pY2VzaWc";
+        let http = Arc::new(SplitNodeHttp {
+            voice_jwt: voice_jwt.to_string(),
+            live_tokens: Mutex::new(vec![
+                (
+                    503,
+                    format!(
+                        r#"{{"error":{{"code":"node_unavailable","message":"node-b down for Bearer {secret_live_jwt}"}}}}"#
+                    ),
+                ),
+                (
+                    200,
+                    format!(
+                        r#"{{"url":"wss://node-b.example.invalid","token":"{secret_live_jwt}","channel_id":"stage","room_name":"mumbo-live-stage","stream_node_id":"node-b","stream_node_region":"eu-central","role":"viewer","identity":"alice","display_name":"Alice","expires_at":"2026-12-28T01:00:00Z","token_ttl_seconds":3600,"server_time":"2026-12-28T00:00:00Z"}}"#
+                    ),
+                ),
+                (
+                    409,
+                    r#"{"error":{"code":"stream_not_split","message":"single node"}}"#.to_string(),
+                ),
+            ]),
+        });
+
+        let voice = Box::new(crate::voice::MockVoiceTransport::new());
+        let mut state = MumboSessionState::with_http_transport(voice, Some(http));
+        state
+            .connect_with_auto_join(ServerBookmark::default_local(), None)
+            .expect("connect");
+        assert_eq!(
+            state
+                .channel_node_routing("stage")
+                .stream_node_id
+                .as_deref(),
+            Some("node-b")
+        );
+
+        state.join_channel("stage").expect("join stage");
+        assert!(state.active_node_routing().stream_split);
+        let snap = state.snapshot();
+        assert_eq!(
+            snap.active_routing.voice_badge_label().as_deref(),
+            Some("Voice · us-west")
+        );
+        assert_eq!(
+            snap.split_node_badge_label("stage").as_deref(),
+            Some("Stream · eu-central")
+        );
+        assert!(!format!("{snap:?}").contains(voice_jwt));
+
+        // 1. Node B error surfaces non-destructively while primary Voice stays connected.
+        let err = state
+            .connect_split_stream_if_needed("stage", LiveStreamTokenRole::Viewer)
+            .expect_err("expected Node B 503");
+        assert!(!err.to_string().contains(secret_live_jwt));
+        assert!(state.split_stream_error().is_some());
+        assert!(!state
+            .split_stream_error()
+            .unwrap()
+            .contains(secret_live_jwt));
+        assert!(matches!(
+            state.voice.connection_state(),
+            VoiceConnectionState::Connected { .. }
+        ));
+        assert_eq!(state.voice.active_channel_id(), Some("stage"));
+
+        // 2. Retry succeeds and clears error banner.
+        assert!(state.retry_split_stream_connection().expect("retry"));
+        assert!(state.split_stream_error().is_none());
+        assert!(state.voice.is_stream_room_split());
+        let snap_after = state.snapshot();
+        assert!(snap_after.active_routing.stream_room_connected);
+        assert!(!format!("{snap_after:?}").contains(secret_live_jwt));
+        assert!(!format!("{snap_after:?}").contains(voice_jwt));
+
+        // 3. Broadcaster upgrade hitting 409 stream_not_split degrades cleanly (zero banner).
+        assert!(!state
+            .connect_split_stream_if_needed("stage", LiveStreamTokenRole::Broadcaster)
+            .expect("409 stream_not_split fallback"));
+        assert!(!state.active_node_routing().stream_split);
+        assert!(!state.voice.is_stream_room_split());
+        assert!(state.split_stream_error().is_none());
+
+        // 4. disconnect clears routing metadata and error state.
+        state.disconnect().expect("disconnect");
+        assert!(!state.active_node_routing().stream_split);
+        assert!(state.channel_node_routing("stage").voice_node_id.is_none());
+
+        // 5. unwatch_live_stream tears down secondary room once empty.
+        let mut watch_transport = crate::voice::MockVoiceTransport::new();
+        watch_transport
+            .connect(&JoinTokenResponse {
+                url: "wss://node-a.example.invalid".to_string(),
+                token: "jwt-a-watch".to_string(),
+                channel_id: "stage".to_string(),
+                room_name: "mumbo-stage".to_string(),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                audio_profile: None,
+                audio_preset: None,
+                allow_screen_share: true,
+                allow_video: false,
+                e2ee_enabled: false,
+                e2ee_mode: "none".to_string(),
+                expires_at: "2026-12-28T01:00:00Z".to_string(),
+            })
+            .expect("connect watch voice");
+        watch_transport.seed_remote_video_track(
+            "TR_1",
+            "presenter",
+            "Presenter",
+            LiveVideoTrackSource::ScreenShare,
+            1280,
+            720,
+        );
+        let mut watch_state =
+            MumboSessionState::with_http_transport(Box::new(watch_transport), None);
+        watch_state.active_node_routing.stream_split = true;
+        watch_state
+            .voice
+            .connect_stream_room(StreamRoomJoinParams {
+                url: "wss://node-b.example.invalid".to_string(),
+                token: "jwt-b-teardown".to_string(),
+                channel_id: "stage".to_string(),
+                room_name: "mumbo-live-stage".to_string(),
+                stream_node_id: Some("node-b".to_string()),
+                stream_node_region: Some("eu-central".to_string()),
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                role: Some("viewer".to_string()),
+            })
+            .expect("connect stream for unwatch");
+        assert!(watch_state.voice.is_stream_room_split());
+        watch_state.watch_live_stream("TR_1").expect("watch");
+        assert!(watch_state.voice.is_stream_room_split());
+        watch_state.unwatch_live_stream("TR_1").expect("unwatch");
+        assert!(!watch_state.voice.is_stream_room_split());
+    }
+}
+
+#[cfg(test)]
+mod server_status_probe_tests {
+    use super::*;
+    use crate::api::{HttpRequest, HttpResponse};
+    use crate::voice::MockVoiceTransport;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct ProbeQueueTransport {
+        responses: Mutex<VecDeque<HttpResponse>>,
+    }
+
+    impl ProbeQueueTransport {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into()),
+            })
+        }
+    }
+
+    impl HttpTransport for ProbeQueueTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ApiError::Transport("no queued probe response".to_string()))
+        }
+    }
+
+    fn json_resp(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn normalize_probe_url_canonicalizes_and_rejects_unsafe_inputs() {
+        assert_eq!(
+            normalize_probe_url("HTTP://Demo.Example.ORG:80/").unwrap(),
+            "http://demo.example.org"
+        );
+        assert_eq!(
+            normalize_probe_url("https://LAB.example.org:443/mumbo/?a=1#frag").unwrap(),
+            "https://lab.example.org/mumbo"
+        );
+        assert_eq!(
+            normalize_probe_url("http://[::1]:8080/api/").unwrap(),
+            "http://[::1]:8080/api"
+        );
+        assert_eq!(
+            normalize_probe_url("https://[::1]:443/").unwrap(),
+            "https://[::1]"
+        );
+        assert!(normalize_probe_url("").is_err());
+        assert!(normalize_probe_url("ftp://demo.example.org").is_err());
+        assert!(normalize_probe_url("http://user:pass@demo.example.org").is_err());
+        assert!(normalize_probe_url("http://demo.example.org:0").is_err());
+        assert!(normalize_probe_url("demo.example.org").is_err());
+    }
+
+    #[test]
+    fn server_probe_snapshot_formatting_and_full_detection() {
+        let populated = ServerProbeSnapshot {
+            rtt_ms: Some(12),
+            active_users: Some(8),
+            max_users: Some(64),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(!populated.is_full());
+        assert_eq!(
+            populated.user_count_label(),
+            Some(("8/64".to_string(), false))
+        );
+        assert_eq!(
+            populated.user_count_accessibility_label().as_deref(),
+            Some("8 of 64 online")
+        );
+
+        let zero_unlimited = ServerProbeSnapshot {
+            rtt_ms: Some(18),
+            active_users: Some(0),
+            max_users: Some(0),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(!zero_unlimited.is_full());
+        assert_eq!(
+            zero_unlimited.user_count_label(),
+            Some(("0".to_string(), false))
+        );
+        assert_eq!(
+            zero_unlimited.user_count_accessibility_label().as_deref(),
+            Some("0 online")
+        );
+
+        let hidden = ServerProbeSnapshot {
+            rtt_ms: Some(15),
+            active_users: None,
+            max_users: Some(16),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(!hidden.is_full());
+        assert_eq!(hidden.user_count_label(), None);
+        assert_eq!(hidden.user_count_accessibility_label(), None);
+
+        let full = ServerProbeSnapshot {
+            rtt_ms: Some(22),
+            active_users: Some(16),
+            max_users: Some(16),
+            failed: false,
+            rate_limited_until_ms: None,
+        };
+        assert!(full.is_full());
+        assert_eq!(full.user_count_label(), Some(("16/16".to_string(), true)));
+        assert_eq!(
+            full.user_count_accessibility_label().as_deref(),
+            Some("16 of 16 online")
+        );
+    }
+
+    #[test]
+    fn server_probe_state_generation_dedup_fallback_429_and_zero_voice_touch() {
+        let http = ProbeQueueTransport::new(vec![
+            json_resp(
+                200,
+                r#"{"status":"ok","version":"0.1.0","channel_count":3,"active_users":4,"max_users":10,"allow_anonymous":true,"server_time":"2026-12-28T00:00:00Z"}"#,
+            ),
+            json_resp(404, r#"{"error":{"code":"not_found","message":"missing"}}"#),
+            json_resp(200, r#"{"status":"ok"}"#),
+            HttpResponse {
+                status: 429,
+                headers: vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("Retry-After".to_string(), "30".to_string()),
+                ],
+                body: br#"{"error":{"code":"rate_limited","message":"wait"}}"#.to_vec(),
+            },
+        ]);
+        let transport: Arc<dyn HttpTransport> = http.clone();
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+        let bookmarks_before = session.bookmarks().to_vec();
+
+        // Deduplicates canonical URLs and rejects invalid URLs.
+        let targets = session.prepare_server_probe_targets(
+            vec![
+                "HTTP://Demo.Example.ORG:80/".to_string(),
+                "http://demo.example.org".to_string(),
+                "http://user:pw@secret.example.invalid".to_string(),
+                "http://legacy.example.invalid/".to_string(),
+            ],
+            1_000,
+        );
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0].0, "http://demo.example.org");
+        assert_eq!(targets[1].0, "http://legacy.example.invalid");
+
+        // Stale generation is ignored.
+        let stale_gen = targets[0].1;
+        let newer_gen = session.next_probe_generation(&targets[0].0);
+        let first_res = probe_server_url_with_transport(&targets[0].0, Arc::clone(&transport));
+        assert!(!session.apply_server_probe_result_with_retry_info(
+            &targets[0].0,
+            stale_gen,
+            first_res.clone(),
+            1_000,
+        ));
+        assert!(session.server_probe(&targets[0].0).is_none());
+
+        // Matching generation updates snapshot and last_ping_ms.
+        assert!(session.apply_server_probe_result_with_retry_info(
+            &targets[0].0,
+            newer_gen,
+            first_res,
+            1_000,
+        ));
+        let snap = session.snapshot();
+        let demo_probe = snap
+            .server_probes
+            .get("http://demo.example.org")
+            .expect("demo probe");
+        assert_eq!(demo_probe.active_users, Some(4));
+        assert_eq!(demo_probe.max_users, Some(10));
+        assert!(!demo_probe.failed);
+        assert!(snap.last_ping_ms.contains_key("http://demo.example.org"));
+
+        // 404 fallback preserves active_users = None and max_users = None.
+        let legacy_res = probe_server_url_with_transport(&targets[1].0, Arc::clone(&transport));
+        assert!(session.apply_server_probe_result_with_retry_info(
+            &targets[1].0,
+            targets[1].1,
+            legacy_res,
+            1_000,
+        ));
+        let legacy_probe = session
+            .server_probe("http://legacy.example.invalid")
+            .expect("legacy probe");
+        assert!(!legacy_probe.failed);
+        assert_eq!(legacy_probe.active_users, None);
+        assert_eq!(legacy_probe.max_users, None);
+        assert_eq!(legacy_probe.user_count_label(), None);
+
+        // 429 records backoff and suppresses tight retries until expiry.
+        let limited_gen = session.next_probe_generation("http://demo.example.org");
+        let limited_res =
+            probe_server_url_with_transport("http://demo.example.org", Arc::clone(&transport));
+        assert!(session.apply_server_probe_result_with_retry_info(
+            "http://demo.example.org",
+            limited_gen,
+            limited_res,
+            1_000,
+        ));
+        let limited_probe = session
+            .server_probe("http://demo.example.org")
+            .expect("limited probe");
+        assert!(limited_probe.failed);
+        assert_eq!(limited_probe.rate_limited_until_ms, Some(31_000));
+        assert!(limited_probe.is_rate_limited_at(10_000));
+        assert!(!limited_probe.is_rate_limited_at(31_000));
+
+        assert!(session
+            .prepare_server_probe_targets(vec!["http://demo.example.org".to_string()], 10_000)
+            .is_empty());
+        assert_eq!(
+            session
+                .prepare_server_probe_targets(vec!["http://demo.example.org".to_string()], 31_000)
+                .len(),
+            1
+        );
+
+        // Invalidate drops any in-flight completions.
+        let inflight_gen = session.next_probe_generation("http://legacy.example.invalid");
+        session.invalidate_all_server_probes();
+        assert!(!session.apply_server_probe_result(
+            "http://legacy.example.invalid",
+            inflight_gen,
+            Err(ApiError::Transport("late".to_string())),
+        ));
+        assert!(
+            !session
+                .server_probe("http://legacy.example.invalid")
+                .unwrap()
+                .failed
+        );
+
+        // Zero voice/auth/bookmark side effects.
+        assert!(!session.is_connected());
+        assert!(session.api_client().is_none());
+        assert!(session.active_join_token().is_none());
+        assert_eq!(session.bookmarks(), bookmarks_before.as_slice());
+        assert!(matches!(
+            session.snapshot().voice_state,
+            VoiceConnectionState::Disconnected
+        ));
+    }
+
+    #[test]
+    fn health_probe_preserves_cached_counts_clears_on_error_and_records_headers() {
+        struct RecordingTransport {
+            requests: Mutex<Vec<HttpRequest>>,
+            responses: Mutex<VecDeque<Result<HttpResponse, ApiError>>>,
+        }
+
+        impl HttpTransport for RecordingTransport {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                self.requests.lock().unwrap().push(request.clone());
+                self.responses
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| Err(ApiError::Transport("empty".to_string())))
+            }
+        }
+
+        let http = Arc::new(RecordingTransport {
+            requests: Mutex::new(Vec::new()),
+            responses: Mutex::new(
+                vec![
+                    Ok(json_resp(
+                        200,
+                        r#"{"status":"ok","version":"0.1.0","channel_count":3,"active_users":8,"max_users":64,"allow_anonymous":true,"server_time":"2026-12-29T00:00:00Z"}"#,
+                    )),
+                    Ok(json_resp(200, r#"{"status":"ok"}"#)),
+                ]
+                .into(),
+            ),
+        });
+        let http_ref = Arc::clone(&http);
+        let transport: Arc<dyn HttpTransport> = http.clone();
+        let mut session =
+            MumboSessionState::with_http_transport(Box::new(MockVoiceTransport::new()), Some(http));
+
+        // Seed cached active_users/max_users via /api/v1/status.
+        let status_targets = session
+            .prepare_server_probe_targets(vec!["http://demo.example.org".to_string()], 1_000);
+        let status_res =
+            probe_server_url_with_transport(&status_targets[0].0, Arc::clone(&transport));
+        assert!(session.apply_server_probe_result_with_retry_info(
+            &status_targets[0].0,
+            status_targets[0].1,
+            status_res,
+            1_000,
+        ));
+
+        // Deduplicates canonical URLs and rejects invalid ones.
+        let health_targets = session.prepare_health_probe_targets(vec![
+            "HTTP://Demo.Example.ORG:80/".to_string(),
+            "http://demo.example.org/".to_string(),
+            "http://user:pw@secret.example.invalid".to_string(),
+        ]);
+        assert_eq!(health_targets.len(), 1);
+        assert_eq!(health_targets[0].0, "http://demo.example.org");
+
+        // Stale health generation is ignored without clobbering state.
+        let stale_gen = health_targets[0].1;
+        let active_gen = session.next_health_probe_generation(&health_targets[0].0);
+        let _measured =
+            probe_health_url_with_transport(&health_targets[0].0, Arc::clone(&transport))
+                .expect("healthz probe ok");
+        let stale_out =
+            session.apply_health_probe_result(&health_targets[0].0, stale_gen, Ok(42), 2_000);
+        assert!(!stale_out.applied);
+        assert!(!stale_out.recovered);
+        assert!(!stale_out.should_refresh_status);
+
+        // Verify /healthz request headers and shared probe_transport Arc.
+        assert!(Arc::ptr_eq(&session.probe_transport(), &transport));
+        let recorded = http_ref.requests.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[1].method, "GET");
+        assert_eq!(recorded[1].url, "http://demo.example.org/healthz");
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-cache"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v == "application/json"));
+        assert!(recorded[1]
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")));
+        drop(recorded);
+
+        // Matching generation preserves active_users/max_users and updates RTT + last_ping_ms.
+        let ok_out =
+            session.apply_health_probe_result(&health_targets[0].0, active_gen, Ok(9), 2_000);
+        assert_eq!(
+            ok_out,
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+        let probe = session.server_probe("http://demo.example.org").unwrap();
+        assert_eq!(probe.rtt_ms, Some(9));
+        assert_eq!(probe.active_users, Some(8));
+        assert_eq!(probe.max_users, Some(64));
+        assert!(!probe.failed);
+        assert_eq!(session.last_ping_ms("http://demo.example.org"), Some(9));
+
+        // Confirmed /healthz failure clears RTT and cached user counts.
+        let err_gen = session.next_health_probe_generation(&health_targets[0].0);
+        let err_out = session.apply_health_probe_result(
+            &health_targets[0].0,
+            err_gen,
+            Err(ApiError::Transport("refused".to_string())),
+            3_000,
+        );
+        assert_eq!(
+            err_out,
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+        let failed_probe = session.server_probe("http://demo.example.org").unwrap();
+        assert!(failed_probe.failed);
+        assert_eq!(failed_probe.rtt_ms, None);
+        assert_eq!(failed_probe.active_users, None);
+        assert_eq!(failed_probe.max_users, None);
+    }
+
+    #[test]
+    fn health_probe_verifies_no_cache_and_zero_auth_headers() {
+        struct CaptureTransport(Mutex<Vec<HttpRequest>>);
+        impl HttpTransport for CaptureTransport {
+            fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+                self.0.lock().unwrap().push(request.clone());
+                Ok(json_resp(200, r#"{"status":"ok"}"#))
+            }
+        }
+        let capture = Arc::new(CaptureTransport(Mutex::new(Vec::new())));
+        let rtt = probe_health_url_with_transport("HTTP://Demo.Example.ORG:80/", capture.clone())
+            .expect("health ok");
+        assert!(rtt < 5_000);
+        let recorded = capture.0.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(recorded[0].url, "http://demo.example.org/healthz");
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-cache"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("accept") && v == "application/json"));
+        assert!(recorded[0]
+            .headers
+            .iter()
+            .all(|(k, _)| !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")));
+    }
+
+    #[test]
+    fn health_probe_recovery_cooldown_pending_and_429_backoff() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let url = "http://demo.example.org";
+
+        // Start failed (non-429).
+        let g = session.next_health_probe_generation(url);
+        let _ = session.apply_health_probe_result(
+            url,
+            g,
+            Err(ApiError::Transport("down".to_string())),
+            10_000,
+        );
+
+        // First offline -> online recovery fires /api/v1/status refresh immediately.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(12), 11_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: true,
+            }
+        );
+
+        // Flap offline then online inside 5 s cooldown: recovery reported, refresh deferred.
+        let g = session.next_health_probe_generation(url);
+        let _ = session.apply_health_probe_result(
+            url,
+            g,
+            Err(ApiError::Transport("down".to_string())),
+            12_000,
+        );
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(11), 13_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: false,
+            }
+        );
+
+        // Still inside cooldown at +4.999 s.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(10), 15_999),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+
+        // Once 5 s cooldown elapses, deferred recovery fires once.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(8), 16_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: true,
+            }
+        );
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(8), 17_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: false,
+                should_refresh_status: false,
+            }
+        );
+
+        // Separate generation maps: health tick must not invalidate in-flight status probe.
+        let status_gen = session.next_probe_generation(url);
+        let health_gen = session.next_health_probe_generation(url);
+        assert!(
+            session
+                .apply_health_probe_result(url, health_gen, Ok(7), 18_000)
+                .applied
+        );
+        assert!(session.apply_server_probe_result_with_retry_info(
+            url,
+            status_gen,
+            Ok((
+                PublicStatusResponse {
+                    status: "ok".to_string(),
+                    version: "0.1.0".to_string(),
+                    channel_count: 1,
+                    active_users: Some(5),
+                    max_users: Some(32),
+                    allow_anonymous: true,
+                    server_loopback_enabled: None,
+                    server_time: String::new(),
+                },
+                14,
+            )),
+            18_000,
+        ));
+
+        // 429 backoff suppresses status recovery refresh while keeping /healthz alive.
+        let limited_gen = session.next_probe_generation(url);
+        assert!(session.apply_server_probe_result_with_retry_info(
+            url,
+            limited_gen,
+            Err(ServerProbeError {
+                error: ApiError::Http {
+                    status: 429,
+                    code: "rate_limited".to_string(),
+                    message: "slow down".to_string(),
+                },
+                retry_after_secs: Some(30),
+            }),
+            20_000,
+        ));
+        // /healthz target prep still includes 429-backed-off URL; /api/v1/status skips it.
+        assert!(session
+            .prepare_server_probe_targets(vec![url.to_string()], 26_000)
+            .is_empty());
+        let h_targets = session.prepare_health_probe_targets(vec![url.to_string()]);
+        assert_eq!(h_targets.len(), 1);
+        let out_during_429 = session.apply_health_probe_result(url, h_targets[0].1, Ok(7), 26_000);
+        assert_eq!(
+            out_during_429,
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: false,
+            }
+        );
+        let during = session.server_probe(url).unwrap();
+        assert!(!during.failed);
+        assert_eq!(during.rtt_ms, Some(7));
+        assert_eq!(during.rate_limited_until_ms, Some(50_000));
+
+        // Failure during 429 preserves active backoff window.
+        let g = session.next_health_probe_generation(url);
+        let _ = session.apply_health_probe_result(
+            url,
+            g,
+            Err(ApiError::Transport("flap".to_string())),
+            27_000,
+        );
+        assert_eq!(
+            session.server_probe(url).unwrap().rate_limited_until_ms,
+            Some(50_000)
+        );
+
+        // Once 429 window expires, offline -> online clears backoff and allows status refresh.
+        let g = session.next_health_probe_generation(url);
+        assert_eq!(
+            session.apply_health_probe_result(url, g, Ok(6), 50_000),
+            HealthProbeApplyOutcome {
+                applied: true,
+                recovered: true,
+                should_refresh_status: true,
+            }
+        );
+        assert_eq!(
+            session.server_probe(url).unwrap().rate_limited_until_ms,
+            None
+        );
+
+        // invalidate_all_server_probes invalidates health probes too.
+        let inflight = session.next_health_probe_generation(url);
+        session.invalidate_all_server_probes();
+        assert!(
+            !session
+                .apply_health_probe_result(url, inflight, Ok(1), 51_000)
+                .applied
+        );
+    }
+
+    #[test]
+    fn in_channel_latency_updates_only_latency_ms_and_guards_epoch_and_scope() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert!(!session.apply_in_channel_latency(0, 0, 15));
+        assert_eq!(session.latency_ms(), None);
+
+        let bookmark1 = ServerBookmark {
+            id: "s1".to_string(),
+            name: "Demo One".to_string(),
+            base_url: "http://one.example.org".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let client1 = MumboApiClient::new(&bookmark1.base_url).unwrap();
+        let info1 = ServerInfo {
+            name: "Demo One".to_string(),
+            version: "0.1.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://one.example.org:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let root = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "Root".to_string(),
+            description: String::new(),
+            room_name: "mumbo-root".to_string(),
+            position: 0,
+            max_users: 0,
+            allow_screen_share: false,
+            allow_video: false,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            temporary: false,
+            has_password: false,
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        session
+            .apply_connected(
+                client1,
+                bookmark1.clone(),
+                info1.clone(),
+                vec![root.clone()],
+                Vec::new(),
+                20,
+            )
+            .unwrap();
+        let epoch1 = session.connection_epoch();
+        let scope1 = session.session_scope_generation();
+        let last_ping_before = session.last_ping_ms(&bookmark1.base_url);
+        let msg_count_before = session.snapshot().messages.len();
+
+        // Wrong epoch or wrong scope_gen is rejected.
+        assert!(!session.apply_in_channel_latency(epoch1 + 1, scope1, 5));
+        assert!(!session.apply_in_channel_latency(epoch1, scope1 + 1, 5));
+        assert_eq!(session.latency_ms(), Some(20));
+
+        // Matching epoch + scope_gen updates ONLY latency_ms.
+        assert!(session.apply_in_channel_latency(epoch1, scope1, 7));
+        assert_eq!(session.latency_ms(), Some(7));
+        assert_eq!(session.last_ping_ms(&bookmark1.base_url), last_ping_before);
+        assert_eq!(session.snapshot().messages.len(), msg_count_before);
+
+        // Server switch bumps epoch and rejects stale in-flight latency.
+        let bookmark2 = ServerBookmark {
+            id: "s2".to_string(),
+            name: "Demo Two".to_string(),
+            base_url: "http://two.example.org".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let client2 = MumboApiClient::new(&bookmark2.base_url).unwrap();
+        let info2 = ServerInfo {
+            name: "Demo Two".to_string(),
+            ..info1
+        };
+        session
+            .apply_connected(client2, bookmark2, info2, vec![root], Vec::new(), 33)
+            .unwrap();
+        let epoch2 = session.connection_epoch();
+        let scope2 = session.session_scope_generation();
+        assert_ne!(epoch1, epoch2);
+        assert!(!session.apply_in_channel_latency(epoch1, scope1, 9));
+        assert_eq!(session.latency_ms(), Some(33));
+        assert!(session.apply_in_channel_latency(epoch2, scope2, 11));
+        assert_eq!(session.latency_ms(), Some(11));
+
+        // Disconnect clears latency_ms and rejects stale completions.
+        session.disconnect().unwrap();
+        assert_eq!(session.latency_ms(), None);
+        assert!(!session.apply_in_channel_latency(epoch2, scope2, 4));
+    }
+
+    #[test]
+    fn probe_transport_reuses_shared_instance() {
+        let session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        assert!(Arc::ptr_eq(
+            &session.probe_transport(),
+            &session.probe_transport()
+        ));
+    }
+
+    #[test]
+    fn effective_local_identity_prefers_token_then_auth_account_then_guest() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let bookmark = ServerBookmark {
+            id: "b1".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "guest-alice".to_string(),
+            display_name: "Guest Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let info = ServerInfo {
+            name: "Local".to_string(),
+            version: "0.2.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let root = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(client, bookmark, info, vec![root], Vec::new(), 10)
+            .unwrap();
+        assert_eq!(session.effective_local_identity(), Some("guest-alice"));
+        assert_eq!(session.local_identity(), Some("guest-alice"));
+
+        let guest_msg = session
+            .send_local_direct_message("bob", "hi", Vec::new(), Vec::new(), None)
+            .unwrap();
+        assert_eq!(guest_msg.sender_identity, "guest-alice");
+
+        let scope = session.capture_auth_scope();
+        let auth_resp = AuthSessionResponse {
+            user: mumbo_core::AuthUser {
+                user_id: "usr_alice".to_string(),
+                display_name: "Alice Account".to_string(),
+                username: Some("alice".to_string()),
+                provider: mumbo_core::AuthIdentityProvider::Local,
+                external_identities: Vec::new(),
+                created_at: "2026-12-29T00:00:00Z".to_string(),
+                updated_at: "2026-12-29T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-29T00:00:00Z".to_string(),
+            },
+            access_token: "mbs_tok_1".to_string(),
+            access_expires_at: "2026-12-29T01:00:00Z".to_string(),
+            refresh_token: "mbr_tok_1".to_string(),
+            refresh_expires_at: "2027-01-28T00:00:00Z".to_string(),
+            family_id: "fam_1".to_string(),
+            auth_method: "local_login".to_string(),
+        };
+        assert_eq!(
+            session.apply_auth_session(&scope, &auth_resp).unwrap(),
+            None
+        );
+        assert_eq!(session.effective_local_identity(), Some("usr_alice"));
+        assert_eq!(
+            session.effective_local_display_name(),
+            Some("Alice Account")
+        );
+        assert!(session.is_signed_in_account());
+
+        let authed_msg = session
+            .send_local_direct_message("bob", "hi again", Vec::new(), Vec::new(), None)
+            .unwrap();
+        assert_eq!(authed_msg.sender_identity, "usr_alice");
+        assert_eq!(authed_msg.sender_display_name, "Alice Account");
+
+        // Snapshot exposes secret-free auth summary only.
+        let snap_dbg = format!("{:?}", session.snapshot());
+        assert!(!snap_dbg.contains("mbs_tok_1"));
+        assert!(!snap_dbg.contains("mbr_tok_1"));
+
+        // Server-confirmed join token identity takes precedence over account summary.
+        let post_scope = session.capture_auth_scope();
+        let join_tok = JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "lk-jwt-alice".to_string(),
+            channel_id: "root".to_string(),
+            room_name: "mumbo-root".to_string(),
+            identity: "usr_server_confirmed".to_string(),
+            display_name: "Alice".to_string(),
+            audio_profile: None,
+            audio_preset: None,
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-29T01:00:00Z".to_string(),
+        };
+        assert!(session
+            .apply_post_auth_join_token(
+                &post_scope,
+                "root",
+                &join_tok,
+                &JoinTokenNodeRouting::default(),
+                TokenServerTiming::default(),
+                5,
+            )
+            .unwrap());
+        assert_eq!(
+            session.effective_local_identity(),
+            Some("usr_server_confirmed")
+        );
+        assert!(!session.open_direct_message("usr_server_confirmed", None));
+    }
+
+    #[test]
+    fn auth_session_clears_stale_guest_token_and_guards_stale_responses() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        let store_trait: Arc<dyn SecureCredentialStore> =
+            Arc::clone(&store) as Arc<dyn SecureCredentialStore>;
+        session.set_credential_store(store_trait);
+
+        let bookmark = ServerBookmark {
+            id: "b1".to_string(),
+            name: "Local".to_string(),
+            base_url: "http://127.0.0.1:8080".to_string(),
+            identity: "guest-bob".to_string(),
+            display_name: "Guest Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let info = ServerInfo {
+            name: "Local".to_string(),
+            version: "0.2.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        };
+        let root = Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            my_permissions: None,
+        };
+        let client = MumboApiClient::new("http://127.0.0.1:8080").unwrap();
+        session
+            .apply_connected(
+                client.clone(),
+                bookmark.clone(),
+                info.clone(),
+                vec![root.clone()],
+                Vec::new(),
+                10,
+            )
+            .unwrap();
+        let guest_join = JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: "guest-jwt".to_string(),
+            channel_id: "root".to_string(),
+            room_name: "mumbo-root".to_string(),
+            identity: "guest-bob".to_string(),
+            display_name: "Guest Bob".to_string(),
+            audio_profile: None,
+            audio_preset: None,
+            allow_screen_share: true,
+            allow_video: true,
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            expires_at: "2026-12-29T01:00:00Z".to_string(),
+        };
+        session.apply_join_token("root", &guest_join).unwrap();
+        assert_eq!(session.active_join_token(), Some("guest-jwt"));
+        assert_eq!(session.active_join_token_identity(), Some("guest-bob"));
+
+        let scope_before_auth = session.capture_auth_scope();
+        let scope_gen_before = session.session_scope_generation();
+        let auth_resp = AuthSessionResponse {
+            user: mumbo_core::AuthUser {
+                user_id: "usr_bob".to_string(),
+                display_name: "Bob".to_string(),
+                username: Some("bob".to_string()),
+                provider: mumbo_core::AuthIdentityProvider::Local,
+                external_identities: Vec::new(),
+                created_at: "2026-12-29T00:00:00Z".to_string(),
+                updated_at: "2026-12-29T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-29T00:00:00Z".to_string(),
+            },
+            access_token: "mbs_bob".to_string(),
+            access_expires_at: "2026-12-29T01:00:00Z".to_string(),
+            refresh_token: "mbr_bob".to_string(),
+            refresh_expires_at: "2027-01-28T00:00:00Z".to_string(),
+            family_id: "fam_bob".to_string(),
+            auth_method: "local_login".to_string(),
+        };
+        let remint_ch = session
+            .apply_auth_session(&scope_before_auth, &auth_resp)
+            .unwrap();
+        assert_eq!(remint_ch.as_deref(), Some("root"));
+        assert!(session.active_join_token().is_none());
+        assert!(session.active_join_token_identity().is_none());
+        assert_ne!(session.session_scope_generation(), scope_gen_before);
+
+        // Stale scope must be rejected without modifying credentials or identity.
+        assert_eq!(
+            session
+                .apply_auth_session(&scope_before_auth, &auth_resp)
+                .unwrap(),
+            None
+        );
+
+        // If re-mint fails, stale Guest token stays cleared and voice disconnects.
+        let post_scope = session.capture_auth_scope();
+        assert!(session.clear_stale_session_after_remint_failure(&post_scope));
+        assert!(session.active_join_token().is_none());
+        assert!(!session.is_voice_connected());
+        assert!(session.is_signed_in_account());
+
+        // Transient credential-store lock preserves cached account identity (no Guest downgrade).
+        store.set_simulated_read_error(Some(CredentialStoreError::InteractionNotAllowed));
+        session.disconnect().unwrap();
+        session
+            .apply_connected(client, bookmark, info, vec![root], Vec::new(), 10)
+            .unwrap();
+        assert_eq!(session.effective_local_identity(), Some("usr_bob"));
+        assert!(session.is_signed_in_account());
+        assert!(session.is_credential_store_locked());
+
+        // Stale logout scope after reconnect must be ignored.
+        assert!(!session.apply_logout(&post_scope).unwrap());
+        assert_eq!(session.effective_local_identity(), Some("usr_bob"));
+
+        // Explicit logout with current scope wipes stored creds & reverts to Guest.
+        store.set_simulated_read_error(None);
+        let cur_scope = session.capture_auth_scope();
+        assert!(session.apply_logout(&cur_scope).unwrap());
+        assert!(!session.is_signed_in_account());
+        assert_eq!(session.effective_local_identity(), Some("guest-bob"));
+        assert!(store
+            .load_auth_session("http://127.0.0.1:8080")
+            .unwrap()
+            .is_none());
+    }
+
+    fn test_server_info(name: &str) -> ServerInfo {
+        ServerInfo {
+            name: name.to_string(),
+            version: "0.2.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 1,
+            mcp_endpoint: None,
+        }
+    }
+
+    fn test_root_channel() -> Channel {
+        Channel {
+            id: "root".to_string(),
+            parent_id: None,
+            name: "General".to_string(),
+            description: String::new(),
+            position: 0,
+            max_users: 0,
+            temporary: false,
+            has_password: false,
+            allow_screen_share: true,
+            allow_video: true,
+            room_name: "mumbo-root".to_string(),
+            e2ee_enabled: false,
+            e2ee_mode: "none".to_string(),
+            created_at: "2026-12-29T00:00:00Z".to_string(),
+            my_permissions: None,
+        }
+    }
+
+    fn test_auth_response(
+        user_id: &str,
+        username: &str,
+        display_name: &str,
+        access_token: &str,
+        access_expires_at: &str,
+        refresh_token: &str,
+    ) -> AuthSessionResponse {
+        AuthSessionResponse {
+            user: mumbo_core::AuthUser {
+                user_id: user_id.to_string(),
+                display_name: display_name.to_string(),
+                username: Some(username.to_string()),
+                provider: mumbo_core::AuthIdentityProvider::Local,
+                external_identities: Vec::new(),
+                created_at: "2026-12-29T00:00:00Z".to_string(),
+                updated_at: "2026-12-29T00:00:00Z".to_string(),
+                last_seen_at: "2026-12-29T00:00:00Z".to_string(),
+            },
+            access_token: access_token.to_string(),
+            access_expires_at: access_expires_at.to_string(),
+            refresh_token: refresh_token.to_string(),
+            refresh_expires_at: "2027-01-28T00:00:00Z".to_string(),
+            family_id: "fam_test".to_string(),
+            auth_method: "local_login".to_string(),
+        }
+    }
+
+    type RecordedHttpCall = (String, String, Option<String>, Option<String>);
+    type MockHttpHandler = dyn Fn(&crate::api::HttpRequest) -> Result<crate::api::HttpResponse, ApiError>
+        + Send
+        + Sync;
+
+    struct ScriptedAuthTransport {
+        calls: std::sync::Mutex<Vec<RecordedHttpCall>>,
+        handler: Box<MockHttpHandler>,
+    }
+
+    impl crate::api::HttpTransport for ScriptedAuthTransport {
+        fn send(
+            &self,
+            request: &crate::api::HttpRequest,
+        ) -> Result<crate::api::HttpResponse, ApiError> {
+            let auth_hdr = request
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.clone());
+            let body_str = request
+                .body
+                .as_ref()
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            self.calls.lock().unwrap().push((
+                request.method.clone(),
+                request.url.clone(),
+                auth_hdr,
+                body_str,
+            ));
+            (self.handler)(request)
+        }
+    }
+
+    #[test]
+    fn disconnect_preserves_creds_while_logout_clears_session_and_password() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        session.set_credential_store(Arc::clone(&store) as Arc<dyn SecureCredentialStore>);
+
+        let bm = ServerBookmark {
+            id: "acc-1".to_string(),
+            name: "Main".to_string(),
+            base_url: "HTTPS://Voice.Example.COM:443/team/".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        session.add_or_update_bookmark(bm.clone());
+        let client = MumboApiClient::new(&bm.base_url).unwrap();
+        session
+            .apply_connected(
+                client,
+                bm,
+                test_server_info("Main"),
+                vec![test_root_channel()],
+                Vec::new(),
+                8,
+            )
+            .unwrap();
+
+        let scope = session.capture_auth_scope();
+        let resp = test_auth_response(
+            "usr_alice",
+            "alice",
+            "usr_alice",
+            "mbs_1",
+            "2026-12-29T13:00:00Z",
+            "mbr_1",
+        );
+        session.apply_auth_session(&scope, &resp).unwrap();
+        // Display name must prefer username over raw usr_ ID.
+        assert_eq!(session.effective_local_display_name(), Some("alice"));
+        // Canonicalized URL stored in credential store.
+        let stored = store
+            .load_auth_session("https://voice.example.com/team")
+            .unwrap()
+            .expect("canonical stored session");
+        assert_eq!(
+            stored.canonical_server_url,
+            "https://voice.example.com/team"
+        );
+
+        session
+            .save_remembered_account_password(
+                "https://voice.example.com/team",
+                "alice",
+                "pw-secret",
+            )
+            .unwrap();
+
+        // Leave Server / disconnect MUST keep both session and remembered password.
+        session.disconnect().unwrap();
+        assert!(store
+            .load_auth_session("https://voice.example.com/team")
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap()
+                .as_deref(),
+            Some("pw-secret")
+        );
+        assert!(session
+            .hydrated_identities()
+            .contains_key("https://voice.example.com/team"));
+
+        // Explicit Sign Out clears BOTH session AND saved password + bookmark remember flag.
+        session
+            .apply_logout_for_server("https://voice.example.com/team")
+            .unwrap();
+        assert!(store
+            .load_auth_session("https://voice.example.com/team")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap(),
+            None
+        );
+        assert!(!session.bookmarks()[0].remember_password);
+    }
+
+    #[test]
+    fn multi_bookmark_ref_counted_cleanup_and_owner_binding_fail_closed() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        session.set_credential_store(Arc::clone(&store) as Arc<dyn SecureCredentialStore>);
+
+        let bm1 = ServerBookmark {
+            id: "bm-1".to_string(),
+            name: "One".to_string(),
+            base_url: "https://voice.example.com/team".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let bm2 = ServerBookmark {
+            id: "bm-2".to_string(),
+            name: "Two".to_string(),
+            base_url: "HTTPS://VOICE.EXAMPLE.COM:443/team/".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice Alt".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let bm_bob = ServerBookmark {
+            id: "bm-bob".to_string(),
+            name: "Bob".to_string(),
+            base_url: "https://voice.example.com/team".to_string(),
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("bob".to_string()),
+            remember_password: true,
+        };
+        session.add_or_update_bookmark(bm1.clone());
+        session.add_or_update_bookmark(bm2.clone());
+        session.add_or_update_bookmark(bm_bob);
+        session
+            .save_remembered_account_password("https://voice.example.com/team", "alice", "alice-pw")
+            .unwrap();
+
+        // Owner binding: alice gets password; bob and empty username fail closed!
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "alice")
+                .unwrap()
+                .as_deref(),
+            Some("alice-pw")
+        );
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "bob")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "")
+                .unwrap(),
+            None
+        );
+
+        // Removing bob's bookmark MUST NOT delete alice's password.
+        assert!(session.remove_bookmark("bm-bob"));
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap()
+                .as_deref(),
+            Some("alice-pw")
+        );
+
+        // Removing bm-1 while bm-2 still opts in MUST keep alice's password.
+        assert!(session.remove_bookmark("bm-1"));
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap()
+                .as_deref(),
+            Some("alice-pw")
+        );
+
+        // Unchecking remember_password on the LAST opted-in bookmark (bm-2) deletes immediately.
+        let mut bm2_off = bm2;
+        bm2_off.remember_password = false;
+        session.add_or_update_bookmark(bm2_off);
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/team")
+                .unwrap(),
+            None
+        );
+        assert!(session
+            .remembered_password_owner("https://voice.example.com/team")
+            .is_none());
+
+        // Raw password stored without owner metadata MUST fail closed (no cross-account reuse).
+        store
+            .save_account_password("https://voice.example.com/team", "orphan-pw")
+            .unwrap();
+        assert_eq!(
+            session
+                .load_bound_account_password("https://voice.example.com/team", "alice")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn guest_quick_connect_preserves_password_and_connect_gen_blocks_stale_writeback() {
+        let mut session = MumboSessionState::new(Box::new(MockVoiceTransport::new()));
+        let store = Arc::new(InMemoryCredentialStore::new());
+        session.set_credential_store(Arc::clone(&store) as Arc<dyn SecureCredentialStore>);
+
+        let url = "https://a.example.com";
+        session
+            .save_remembered_account_password(url, "alice", "alice-pw")
+            .unwrap();
+
+        // Guest mode prepare_pre_connect_auth MUST NOT delete saved account password.
+        let guest_bm = ServerBookmark {
+            id: "guest-a".to_string(),
+            name: "A".to_string(),
+            base_url: url.to_string(),
+            identity: "visitor".to_string(),
+            display_name: "Visitor".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let client_a = MumboApiClient::new(url).unwrap();
+        let pre = prepare_pre_connect_auth(
+            &client_a,
+            &guest_bm,
+            None,
+            None,
+            store.as_ref(),
+            Some("alice"),
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pre.password_action, PreConnectPasswordAction::None);
+        assert_eq!(
+            store.load_account_password(url).unwrap().as_deref(),
+            Some("alice-pw")
+        );
+
+        // Connect to Server A first.
+        session
+            .apply_connected(
+                client_a.clone(),
+                guest_bm.clone(),
+                test_server_info("Server A"),
+                vec![test_root_channel()],
+                Vec::new(),
+                12,
+            )
+            .unwrap();
+        let gen_b = session.begin_connect_attempt();
+        // Disconnect invalidates gen_b!
+        session.disconnect().unwrap();
+        assert!(!session.is_connect_attempt_current(gen_b));
+
+        let stale_resp = test_auth_response(
+            "usr_b",
+            "bob",
+            "Bob",
+            "mbs_b",
+            "2026-12-29T13:00:00Z",
+            "mbr_b",
+        );
+        let stale_pre = PreConnectAuthResult {
+            canonical_server_url: "https://b.example.com".to_string(),
+            session_to_save: Some(build_stored_session_from_response(
+                "https://b.example.com",
+                &stale_resp,
+                Vec::new(),
+            )),
+            summary: None,
+            access_token: Some("mbs_b".to_string()),
+            password_action: PreConnectPasswordAction::Save {
+                username: "bob".to_string(),
+                password: "bob-pw".to_string(),
+            },
+            is_credential_store_locked: false,
+            persistence_warning: None,
+        };
+        let client_b = MumboApiClient::new("https://b.example.com").unwrap();
+        let committed = session
+            .apply_connected_with_pre_auth(
+                gen_b,
+                client_b,
+                ServerBookmark {
+                    id: "b".to_string(),
+                    name: "B".to_string(),
+                    base_url: "https://b.example.com".to_string(),
+                    identity: "bob".to_string(),
+                    display_name: "Bob".to_string(),
+                    auth_mode: BookmarkAuthMode::Account,
+                    saved_username: Some("bob".to_string()),
+                    remember_password: true,
+                },
+                test_server_info("Server B"),
+                vec![test_root_channel()],
+                Vec::new(),
+                10,
+                Some(stale_pre),
+            )
+            .unwrap();
+        assert!(!committed);
+        assert!(!session.is_connected());
+        assert!(store
+            .load_auth_session("https://b.example.com")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .load_account_password("https://b.example.com")
+            .unwrap()
+            .is_none());
+
+        // Rollback check: failing pre-connect auth to B keeps A active and intact.
+        session
+            .apply_connected(
+                client_a,
+                guest_bm,
+                test_server_info("Server A"),
+                vec![test_root_channel()],
+                Vec::new(),
+                12,
+            )
+            .unwrap();
+        let failing_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|_| {
+                Ok(crate::api::HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: br#"{"error":"invalid_credentials","message":"bad"}"#.to_vec(),
+                })
+            }),
+        });
+        let failing_client =
+            MumboApiClient::with_transport("https://b.example.com", failing_transport).unwrap();
+        let bm_b = ServerBookmark {
+            id: "b".to_string(),
+            name: "B".to_string(),
+            base_url: "https://b.example.com".to_string(),
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("bob".to_string()),
+            remember_password: false,
+        };
+        let err = prepare_pre_connect_auth(
+            &failing_client,
+            &bm_b,
+            Some("wrong-pw"),
+            Some(false),
+            store.as_ref(),
+            None,
+            false,
+            0,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PreConnectAuthError::AuthFailed(_)));
+        assert!(session.is_connected());
+        assert_eq!(
+            session.server_info().map(|s| s.name.as_str()),
+            Some("Server A")
+        );
+    }
+
+    #[test]
+    fn auto_refresh_and_remembered_password_reauth_fallback() {
+        let now_ms =
+            mumbo_core::channel_switch::parse_rfc3339_millis("2026-12-29T12:00:00Z").unwrap();
+        let store = InMemoryCredentialStore::new();
+        let url = "https://voice.example.com";
+        let near_expiry = test_auth_response(
+            "usr_alice",
+            "alice",
+            "Alice",
+            "mbs_old",
+            "2026-12-29T12:00:45Z", // 45s <= 60s triggers refresh!
+            "mbr_old",
+        );
+        store
+            .save_auth_session(&build_stored_session_from_response(
+                url,
+                &near_expiry,
+                vec!["member".to_string()],
+            ))
+            .unwrap();
+        let bm = ServerBookmark {
+            id: "bm".to_string(),
+            name: "Main".to_string(),
+            base_url: url.to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+
+        // Case 1: Refresh succeeds and rotates tokens.
+        let refresh_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                assert!(req.url.ends_with("/api/v1/auth/refresh"));
+                let resp = test_auth_response(
+                    "usr_alice",
+                    "alice",
+                    "Alice",
+                    "mbs_rotated",
+                    "2026-12-29T13:00:00Z",
+                    "mbr_rotated",
+                );
+                Ok(crate::api::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&resp).unwrap(),
+                })
+            }),
+        });
+        let client_ok = MumboApiClient::with_transport(url, refresh_transport).unwrap();
+        let res = prepare_pre_connect_auth(
+            &client_ok,
+            &bm,
+            None,
+            None,
+            &store,
+            Some("alice"),
+            true,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(res.access_token.as_deref(), Some("mbs_rotated"));
+        assert_eq!(
+            res.session_to_save
+                .as_ref()
+                .map(|s| s.refresh_token.as_str()),
+            Some("mbr_rotated")
+        );
+
+        // Case 2: Refresh rejected (401) + mismatched owner MUST fail closed (no cross-account reauth!).
+        store.save_account_password(url, "bob-pw").unwrap();
+        let fail_refresh_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                if req.url.ends_with("/api/v1/auth/refresh") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: br#"{"error":"session_revoked","message":"revoked"}"#.to_vec(),
+                    });
+                }
+                panic!("must not call login with mismatched owner!");
+            }),
+        });
+        let client_mismatch = MumboApiClient::with_transport(url, fail_refresh_transport).unwrap();
+        let err_mismatch = prepare_pre_connect_auth(
+            &client_mismatch,
+            &bm,
+            None,
+            None,
+            &store,
+            Some("bob"),
+            true,
+            now_ms,
+        )
+        .unwrap_err();
+        assert_eq!(err_mismatch, PreConnectAuthError::SessionExpired);
+
+        // Case 3: Refresh rejected (401) + matching owner ("alice") transparently calls local_login.
+        store.save_account_password(url, "alice-pw").unwrap();
+        let reauth_transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                if req.url.ends_with("/api/v1/auth/refresh") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 401,
+                        headers: Vec::new(),
+                        body: br#"{"error":"session_revoked","message":"revoked"}"#.to_vec(),
+                    });
+                }
+                assert!(req.url.ends_with("/api/v1/auth/session"));
+                let body = String::from_utf8_lossy(req.body.as_deref().unwrap());
+                assert!(body.contains(r#""mode":"local_login""#));
+                assert!(body.contains(r#""username":"alice""#));
+                assert!(body.contains(r#""password":"alice-pw""#));
+                let resp = test_auth_response(
+                    "usr_alice",
+                    "alice",
+                    "Alice",
+                    "mbs_reauthed",
+                    "2026-12-29T13:00:00Z",
+                    "mbr_reauthed",
+                );
+                Ok(crate::api::HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: serde_json::to_vec(&resp).unwrap(),
+                })
+            }),
+        });
+        let client_reauth = MumboApiClient::with_transport(url, reauth_transport).unwrap();
+        let reauth_res = prepare_pre_connect_auth(
+            &client_reauth,
+            &bm,
+            None,
+            None,
+            &store,
+            Some("alice"),
+            true,
+            now_ms,
+        )
+        .unwrap();
+        assert_eq!(reauth_res.access_token.as_deref(), Some("mbs_reauthed"));
+    }
+
+    #[test]
+    fn pre_connect_account_login_runs_before_join_token_and_passes_bearer() {
+        let url = "https://voice.example.com";
+        let store = InMemoryCredentialStore::new();
+        let transport = Arc::new(ScriptedAuthTransport {
+            calls: std::sync::Mutex::new(Vec::new()),
+            handler: Box::new(|req| {
+                if req.url.ends_with("/api/v1/auth/session") {
+                    let resp = test_auth_response(
+                        "usr_alice",
+                        "alice",
+                        "Alice",
+                        "mbs_pre",
+                        "2026-12-29T13:00:00Z",
+                        "mbr_pre",
+                    );
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&resp).unwrap(),
+                    });
+                }
+                if req.url.ends_with("/healthz") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"status":"ok"}"#.to_vec(),
+                    });
+                }
+                if req.url.ends_with("/api/v1/server") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&test_server_info("Main")).unwrap(),
+                    });
+                }
+                if req.url.ends_with("/api/v1/channels") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&serde_json::json!({
+                            "channels": [test_root_channel()]
+                        }))
+                        .unwrap(),
+                    });
+                }
+                if req.url.ends_with("/api/v1/presence") {
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: br#"{"participants":[]}"#.to_vec(),
+                    });
+                }
+                if req.url.contains("/token") {
+                    let tok = JoinTokenResponse {
+                        url: "ws://127.0.0.1:7880".to_string(),
+                        token: "lk-jwt-authed".to_string(),
+                        channel_id: "root".to_string(),
+                        room_name: "mumbo-root".to_string(),
+                        identity: "usr_alice".to_string(),
+                        display_name: "Alice".to_string(),
+                        audio_profile: None,
+                        audio_preset: None,
+                        allow_screen_share: true,
+                        allow_video: true,
+                        e2ee_enabled: false,
+                        e2ee_mode: "none".to_string(),
+                        expires_at: "2026-12-29T13:00:00Z".to_string(),
+                    };
+                    return Ok(crate::api::HttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::to_vec(&tok).unwrap(),
+                    });
+                }
+                Ok(crate::api::HttpResponse {
+                    status: 404,
+                    headers: Vec::new(),
+                    body: br#"{"error":"not_found"}"#.to_vec(),
+                })
+            }),
+        });
+        let client =
+            MumboApiClient::with_transport(url, Arc::clone(&transport) as Arc<dyn HttpTransport>)
+                .unwrap();
+        let bm = ServerBookmark {
+            id: "bm".to_string(),
+            name: "Main".to_string(),
+            base_url: url.to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let pre = prepare_pre_connect_auth(
+            &client,
+            &bm,
+            Some("pw-123"),
+            Some(true),
+            &store,
+            None,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pre.access_token.as_deref(), Some("mbs_pre"));
+        assert!(matches!(
+            pre.password_action,
+            PreConnectPasswordAction::Save { .. }
+        ));
+        let _bundle = fetch_connect_bundle_with_auth(
+            &client,
+            &bm,
+            Some("root"),
+            pre.access_token.as_deref(),
+            pre.summary.as_ref().map(|s| s.user_id.as_str()),
+            pre.summary.as_ref().map(|s| s.preferred_display_label()),
+        )
+        .unwrap();
+
+        let calls = transport.calls.lock().unwrap();
+        let login_idx = calls
+            .iter()
+            .position(|(_, u, _, _)| u.ends_with("/api/v1/auth/session"))
+            .expect("login call");
+        let token_idx = calls
+            .iter()
+            .position(|(_, u, _, _)| u.contains("/token"))
+            .expect("token call");
+        assert!(login_idx < token_idx);
+        assert_eq!(calls[token_idx].2.as_deref(), Some("Bearer mbs_pre"));
+        let token_calls = calls
+            .iter()
+            .filter(|(_, u, _, _)| u.contains("/token"))
+            .count();
+        assert_eq!(token_calls, 1);
+    }
+
+    #[test]
+    fn bookmark_json_backward_compat_permissions_and_secret_stripping() {
+        let legacy_json = r#"[
+            {"id":"old-1","name":"Legacy","base_url":"https://legacy.example.com","identity":"pat","display_name":"Pat"}
+        ]"#;
+        let parsed = import_bookmarks_json(legacy_json).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].auth_mode, BookmarkAuthMode::Guest);
+        assert_eq!(parsed[0].saved_username, None);
+        assert!(!parsed[0].remember_password);
+
+        let account_bm = ServerBookmark {
+            id: "acc-1".to_string(),
+            name: "Account".to_string(),
+            base_url: "https://voice.example.com".to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: Some("alice".to_string()),
+            remember_password: true,
+        };
+        let exported = export_bookmarks_json(std::slice::from_ref(&account_bm)).unwrap();
+        assert!(exported.contains(r#""remember_password": false"#));
+        assert!(!exported.contains("\"password\""));
+
+        let bad_import = r#"[{"id":"x","name":"X","base_url":"https://x.test","identity":"a","display_name":"A","password":"leak"}]"#;
+        assert_eq!(
+            import_bookmarks_json(bad_import),
+            Err(BookmarkImportError::ForbiddenSecretField(
+                "password".to_string()
+            ))
+        );
+        for key in ["accessToken", "refreshToken", "accountPassword"] {
+            let bad = format!(
+                r#"[{{"id":"x","name":"X","base_url":"https://x.test","identity":"a","display_name":"A","{key}":"leak"}}]"#
+            );
+            assert_eq!(
+                import_bookmarks_json(&bad),
+                Err(BookmarkImportError::ForbiddenSecretField(key.to_string()))
+            );
+        }
+        let usr_bm = ServerBookmark {
+            id: "u-1".to_string(),
+            name: "Usr".to_string(),
+            base_url: "https://voice.example.com".to_string(),
+            identity: "usr_abc".to_string(),
+            display_name: "usr_abc".to_string(),
+            auth_mode: BookmarkAuthMode::Account,
+            saved_username: None,
+            remember_password: false,
+        };
+        assert_eq!(usr_bm.display_subtitle_identity(), "Account");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mumbo-linux-bookmarks-test-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let path = tmp_dir.join("bookmarks.json");
+        let mut owners = HashMap::new();
+        owners.insert("https://voice.example.com".to_string(), "alice".to_string());
+        save_bookmarks_to_path(&path, &[account_bm], &owners).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = std::fs::metadata(&tmp_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+        let (loaded, loaded_owners) = load_bookmarks_from_path(&path).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert!(loaded[0].remember_password);
+        assert_eq!(
+            loaded_owners
+                .get("https://voice.example.com")
+                .map(String::as_str),
+            Some("alice")
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

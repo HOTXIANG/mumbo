@@ -34,6 +34,18 @@ use crate::capture_pipeline::{
     CAPTURE_FRAME_DURATION_US, CAPTURE_FRAME_SAMPLES, DEFAULT_RTF_CONSECUTIVE_FRAMES,
     DEFAULT_RTF_THRESHOLD,
 };
+use crate::ActiveAecMode;
+
+/// Derives `linear_aec_active` for [`NeuralAesStage`] from a truthful
+/// [`ActiveAecMode`] rather than `PlatformAudio::active_aec_type()`.
+///
+/// Returns `false` when [`ActiveAecMode::None`] (`music_hifi`, `hi_res_audio`,
+/// or user-disabled AEC), and `true` when linear adaptive echo cancellation
+/// ([`ActiveAecMode::SoftwareAec3`] or [`ActiveAecMode::Hardware`]) is active.
+#[inline]
+pub fn is_linear_aec_eligible(active_aec: ActiveAecMode) -> bool {
+    active_aec != ActiveAecMode::None
+}
 
 /// Canonical ADR 0006 model ID for the optional neural residual AES model.
 pub const DEFAULT_NEURAL_AES_MODEL_ID: &str = "neural.aes.residual.v1";
@@ -1544,5 +1556,102 @@ mod tests {
             )
             .expect("passthrough frame");
         assert_eq!(frame, vec![0.33_f32; FRAME_LEN]);
+    }
+
+    #[test]
+    fn active_aec_mode_gates_linear_aec_active_precondition() {
+        assert!(!is_linear_aec_eligible(ActiveAecMode::None));
+        assert!(is_linear_aec_eligible(ActiveAecMode::SoftwareAec3));
+        assert!(is_linear_aec_eligible(ActiveAecMode::Hardware));
+
+        let mut stage = NeuralAesStage::new(
+            NeuralAesConfig::default(),
+            SimulatedEchoSuppressor::new(0.1),
+        );
+        let far_ref = vec![0.5_f32; FRAME_LEN];
+        let dry = vec![0.6_f32; FRAME_LEN];
+
+        // ActiveAecMode::None bypasses with LinearAecInactive.
+        let mut frame = dry.clone();
+        stage
+            .process_frame_with_duration(
+                VoiceEnhancementTier::VoiceIsolationProTse,
+                &mut frame,
+                Some(&far_ref),
+                is_linear_aec_eligible(ActiveAecMode::None),
+                0.9,
+                Some(Duration::from_micros(500)),
+            )
+            .expect("ActiveAecMode::None bypass");
+        assert_eq!(frame, dry);
+        assert_eq!(
+            stage.telemetry().last_bypass_reason,
+            AesBypassReason::LinearAecInactive
+        );
+
+        // ActiveAecMode::SoftwareAec3 satisfies the linear-AEC precondition.
+        let mut suppressed = dry.clone();
+        stage
+            .process_frame_with_duration(
+                VoiceEnhancementTier::VoiceIsolationProTse,
+                &mut suppressed,
+                Some(&far_ref),
+                is_linear_aec_eligible(ActiveAecMode::SoftwareAec3),
+                0.9,
+                Some(Duration::from_micros(500)),
+            )
+            .expect("SoftwareAec3 active");
+        assert!(rms(&suppressed) < rms(&dry));
+        assert_eq!(stage.telemetry().frames_suppressed, 1);
+
+        // Still gates on lower tier, missing far-end ref, and hi-res bypass.
+        let mut lower_tier = dry.clone();
+        stage
+            .process_frame_with_duration(
+                VoiceEnhancementTier::StudioAi,
+                &mut lower_tier,
+                Some(&far_ref),
+                is_linear_aec_eligible(ActiveAecMode::SoftwareAec3),
+                0.9,
+                Some(Duration::from_micros(500)),
+            )
+            .expect("lower tier bypass");
+        assert_eq!(
+            stage.telemetry().last_bypass_reason,
+            AesBypassReason::TierInactive
+        );
+
+        let mut no_ref = dry.clone();
+        stage
+            .process_frame_with_duration(
+                VoiceEnhancementTier::VoiceIsolationProTse,
+                &mut no_ref,
+                None,
+                is_linear_aec_eligible(ActiveAecMode::SoftwareAec3),
+                0.9,
+                Some(Duration::from_micros(500)),
+            )
+            .expect("no ref bypass");
+        assert_eq!(
+            stage.telemetry().last_bypass_reason,
+            AesBypassReason::FarEndRefMissing
+        );
+
+        stage.set_hi_res_bypass(true);
+        let mut hi_res = dry.clone();
+        stage
+            .process_frame_with_duration(
+                VoiceEnhancementTier::VoiceIsolationProTse,
+                &mut hi_res,
+                Some(&far_ref),
+                is_linear_aec_eligible(ActiveAecMode::SoftwareAec3),
+                0.9,
+                Some(Duration::from_micros(500)),
+            )
+            .expect("hi-res bypass");
+        assert_eq!(
+            stage.telemetry().last_bypass_reason,
+            AesBypassReason::HiResMode
+        );
     }
 }

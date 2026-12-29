@@ -71,13 +71,17 @@ class IMessageChatPresentationTest {
     }
 
     @Test
-    fun tailSuppressedWhenMessageHasAttachments() {
-        assertTrue(IMessageChatPresentation.effectiveShowsTail(IMessageBubblePosition.SINGLE, false))
-        assertTrue(IMessageChatPresentation.effectiveShowsTail(IMessageBubblePosition.LAST, false))
-        assertFalse(IMessageChatPresentation.effectiveShowsTail(IMessageBubblePosition.FIRST, false))
-        assertFalse(IMessageChatPresentation.effectiveShowsTail(IMessageBubblePosition.MIDDLE, false))
-        assertFalse(IMessageChatPresentation.effectiveShowsTail(IMessageBubblePosition.SINGLE, true))
-        assertFalse(IMessageChatPresentation.effectiveShowsTail(IMessageBubblePosition.LAST, true))
+    fun imageAboveTextLeavesTheTailToTheTextBubble() {
+        for (position in IMessageBubblePosition.entries) {
+            val endsGroup = position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.LAST
+            val showsTail = IMessageChatPresentation.effectiveShowsTail(position)
+            assertEquals(endsGroup, showsTail)
+            assertFalse(IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = false, showsTail))
+            assertEquals(
+                endsGroup,
+                IMessageChatPresentation.effectiveShowsSingleImageTail(messageBodyIsBlank = true, showsTail),
+            )
+        }
     }
 
     @Test
