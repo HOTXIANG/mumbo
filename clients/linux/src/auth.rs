@@ -2,7 +2,13 @@
 //! privacy-safe error mappers aligned with Apple `AccountAuthSheet.swift` and
 //! `docs/ui-reference/account-auth-and-dm-access/README.md`.
 
+use mumbo_core::channel_switch::parse_rfc3339_millis;
+use mumbo_core::credentials::{
+    preferred_display_label_parts, preferred_handle_parts, CredentialStoreError,
+    ResolvedIdentitySummary,
+};
 use mumbo_core::AuthSessionRequest;
+use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, ServerCapabilities};
 
@@ -10,6 +16,171 @@ pub const MIN_USERNAME_LEN: usize = 3;
 pub const MAX_USERNAME_LEN: usize = 64;
 pub const MIN_PASSWORD_LEN: usize = 8;
 pub const MAX_PASSWORD_LEN: usize = 128;
+pub const ACCESS_TOKEN_REFRESH_LEEWAY_MS: i64 = 60_000;
+
+pub const KEYRING_FALLBACK_NOTICE: &str =
+    "System keyring is unavailable. Login stays in memory for this session only.";
+pub const KEYRING_FALLBACK_NO_DBUS_NOTICE: &str =
+    "System keyring is unavailable (no D-Bus session). Login stays in memory for this session only.";
+pub const KEYRING_FALLBACK_NO_TOOL_NOTICE: &str =
+    "System keyring is unavailable (secret-tool not installed). Login stays in memory for this session only.";
+pub const SESSION_EXPIRED_REAUTH_NOTICE: &str = "Your session expired. Please sign in again.";
+
+/// Connection auth mode stored as non-secret metadata on a server bookmark.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BookmarkAuthMode {
+    #[default]
+    Guest,
+    Account,
+}
+
+impl BookmarkAuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Guest => "guest",
+            Self::Account => "account",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("account") {
+            Self::Account
+        } else {
+            Self::Guest
+        }
+    }
+}
+
+/// Visibility policy for the connected sidebar identity footer.
+/// Both Guests and Signed-In Accounts keep a dedicated Leave Server button;
+/// Guests also display Sign In beside it (never replacing Leave Server).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SidebarFooterVisibility {
+    pub show_leave_server: bool,
+    pub show_sign_in: bool,
+}
+
+/// Computes sidebar footer button visibility for Guest, Signed-In, locked, and disconnected states.
+pub fn sidebar_footer_visibility(
+    is_connected: bool,
+    is_signed_in_account: bool,
+    is_credential_store_locked: bool,
+) -> SidebarFooterVisibility {
+    if !is_connected {
+        return SidebarFooterVisibility {
+            show_leave_server: false,
+            show_sign_in: false,
+        };
+    }
+    SidebarFooterVisibility {
+        show_leave_server: true,
+        show_sign_in: !is_signed_in_account && !is_credential_store_locked,
+    }
+}
+
+/// Returns `true` when `access_token` is missing, blank, unparseable, expired,
+/// or within `<= 60 s` of `access_expires_at` relative to `now_ms`.
+pub fn access_token_needs_refresh(
+    access_token: Option<&str>,
+    access_expires_at: Option<&str>,
+    now_ms: i64,
+) -> bool {
+    let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let _ = tok;
+    let Some(expires_raw) = access_expires_at.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(expires_ms) = parse_rfc3339_millis(expires_raw) else {
+        return true;
+    };
+    expires_ms.saturating_sub(now_ms) <= ACCESS_TOKEN_REFRESH_LEEWAY_MS
+}
+
+/// Returns `true` when `POST /api/v1/auth/refresh` failed due to auth rejection
+/// (`401`/`403` or known expired/revoked code) rather than a transient network/5xx error.
+pub fn is_refresh_auth_rejection(err: &ApiError) -> bool {
+    match err {
+        ApiError::Http {
+            status: 401 | 403, ..
+        } => true,
+        ApiError::Http { code, .. } => matches!(
+            code.trim().to_ascii_lowercase().as_str(),
+            "refresh_token_reused"
+                | "session_revoked"
+                | "refresh_token_expired"
+                | "invalid_refresh_token"
+                | "unauthorized"
+                | "invalid_credentials"
+        ),
+        _ => false,
+    }
+}
+
+/// Formats a redacted, non-blocking warning when saving credentials fails.
+pub fn credential_save_failure_notice(err: &CredentialStoreError) -> String {
+    match err {
+        CredentialStoreError::InteractionNotAllowed => {
+            "Couldn't save login to system keyring (keyring locked). You may need to sign in again next launch.".to_string()
+        }
+        CredentialStoreError::NotSupported => KEYRING_FALLBACK_NOTICE.to_string(),
+        CredentialStoreError::StorageFailed { code } => format!(
+            "Couldn't save login to system keyring (status {code}). You may need to sign in again next launch."
+        ),
+        other => format!(
+            "Couldn't save login to system keyring ({}). You may need to sign in again next launch.",
+            other.code()
+        ),
+    }
+}
+
+/// Resolves a peer's human-readable label for DM headers/rows/mentions without
+/// leaking raw `usr_...` account IDs when a display name is absent.
+pub fn resolve_peer_display_label<'a>(
+    display_name: Option<&'a str>,
+    peer_identity: &'a str,
+) -> &'a str {
+    let is_guest = !peer_identity.trim().starts_with("usr_");
+    preferred_display_label_parts(display_name, None, Some(peer_identity), is_guest)
+}
+
+/// Resolves a peer's `@handle` component (without leading `@`), returning `None`
+/// for raw `usr_...` identities so user-facing chrome never renders `@usr_...`.
+pub fn resolve_peer_handle(peer_identity: &str) -> Option<&str> {
+    preferred_handle_parts(None, Some(peer_identity))
+}
+
+/// Returns `true` when clicking a saved `Account` bookmark requires an ephemeral
+/// password prompt because neither a matching non-guest cached session nor a
+/// matching bound remembered password is present. Fails closed on missing/mismatched owner.
+pub fn bookmark_needs_password_prompt(
+    auth_mode: BookmarkAuthMode,
+    expected_username: Option<&str>,
+    hydrated_summary: Option<&ResolvedIdentitySummary>,
+    has_bound_remembered_password: bool,
+    is_credential_store_locked: bool,
+) -> bool {
+    if auth_mode != BookmarkAuthMode::Account || is_credential_store_locked {
+        return false;
+    }
+    let expected = expected_username
+        .map(normalized_username)
+        .unwrap_or_default();
+    if expected.is_empty() {
+        return true;
+    }
+    let has_matching_session = hydrated_summary.is_some_and(|summary| {
+        !summary.is_guest
+            && summary
+                .username
+                .as_deref()
+                .map(normalized_username)
+                .is_some_and(|u| !u.is_empty() && u == expected)
+    });
+    !has_matching_session && !has_bound_remembered_password
+}
 
 pub const DIRECT_MESSAGES_REQUIRE_ACCOUNT: &str = "Direct messages require a signed-in account.";
 pub const DIRECT_MESSAGE_FAILURE_GENERIC: &str = "Direct message could not be sent.";
@@ -610,6 +781,173 @@ mod tests {
             false,
             Some(false),
             true
+        ));
+    }
+
+    #[test]
+    fn sidebar_footer_visibility_always_shows_leave_when_connected() {
+        assert_eq!(
+            sidebar_footer_visibility(false, false, false),
+            SidebarFooterVisibility {
+                show_leave_server: false,
+                show_sign_in: false,
+            }
+        );
+        // Guest sees both Sign In and Leave Server.
+        assert_eq!(
+            sidebar_footer_visibility(true, false, false),
+            SidebarFooterVisibility {
+                show_leave_server: true,
+                show_sign_in: true,
+            }
+        );
+        // Signed-in account sees Leave Server without Sign In.
+        assert_eq!(
+            sidebar_footer_visibility(true, true, false),
+            SidebarFooterVisibility {
+                show_leave_server: true,
+                show_sign_in: false,
+            }
+        );
+        // Locked credential store keeps Leave Server accessible without Sign In.
+        assert_eq!(
+            sidebar_footer_visibility(true, false, true),
+            SidebarFooterVisibility {
+                show_leave_server: true,
+                show_sign_in: false,
+            }
+        );
+    }
+
+    #[test]
+    fn access_token_refresh_window_and_rejection_policy() {
+        let now = parse_rfc3339_millis("2026-12-29T12:00:00Z").unwrap();
+        // Missing / empty / unparseable tokens require refresh.
+        assert!(access_token_needs_refresh(
+            None,
+            Some("2026-12-29T13:00:00Z"),
+            now
+        ));
+        assert!(access_token_needs_refresh(
+            Some("  "),
+            Some("2026-12-29T13:00:00Z"),
+            now
+        ));
+        assert!(access_token_needs_refresh(
+            Some("tok"),
+            Some("not-a-timestamp"),
+            now
+        ));
+        // Exactly 60s remaining and < 60s trigger proactive refresh.
+        assert!(access_token_needs_refresh(
+            Some("tok"),
+            Some("2026-12-29T12:01:00Z"),
+            now
+        ));
+        assert!(access_token_needs_refresh(
+            Some("tok"),
+            Some("2026-12-29T11:59:59Z"),
+            now
+        ));
+        // 61s remaining stays fresh.
+        assert!(!access_token_needs_refresh(
+            Some("tok"),
+            Some("2026-12-29T12:01:01Z"),
+            now
+        ));
+
+        assert!(is_refresh_auth_rejection(&ApiError::Http {
+            status: 401,
+            code: "unauthorized".to_string(),
+            message: String::new(),
+        }));
+        assert!(is_refresh_auth_rejection(&ApiError::Http {
+            status: 403,
+            code: "session_revoked".to_string(),
+            message: String::new(),
+        }));
+        assert!(!is_refresh_auth_rejection(&ApiError::Http {
+            status: 503,
+            code: "unavailable".to_string(),
+            message: String::new(),
+        }));
+        assert!(!is_refresh_auth_rejection(&ApiError::Transport(
+            "timeout".to_string()
+        )));
+    }
+
+    #[test]
+    fn peer_label_and_password_prompt_policies() {
+        assert_eq!(resolve_peer_display_label(None, "usr_123"), "Member");
+        assert_eq!(
+            resolve_peer_display_label(Some("usr_123"), "usr_123"),
+            "Member"
+        );
+        assert_eq!(
+            resolve_peer_display_label(Some("Alice"), "usr_123"),
+            "Alice"
+        );
+        assert_eq!(resolve_peer_display_label(None, "guest-bob"), "guest-bob");
+        assert_eq!(resolve_peer_handle("usr_123"), None);
+        assert_eq!(resolve_peer_handle("guest-bob"), Some("guest-bob"));
+
+        assert_eq!(
+            BookmarkAuthMode::parse("account"),
+            BookmarkAuthMode::Account
+        );
+        assert_eq!(BookmarkAuthMode::parse("guest"), BookmarkAuthMode::Guest);
+        assert_eq!(BookmarkAuthMode::parse(""), BookmarkAuthMode::Guest);
+
+        let alice_summary = ResolvedIdentitySummary {
+            canonical_server_url: "https://voice.example.com".to_string(),
+            user_id: "usr_alice".to_string(),
+            display_name: "Alice".to_string(),
+            username: Some("alice".to_string()),
+            provider: mumbo_core::AuthIdentityProvider::Local,
+            auth_method: "local_login".to_string(),
+            roles: Vec::new(),
+            is_guest: false,
+            has_stored_credentials: true,
+            is_credential_store_locked: false,
+        };
+        assert!(!bookmark_needs_password_prompt(
+            BookmarkAuthMode::Account,
+            Some("alice"),
+            Some(&alice_summary),
+            false,
+            false,
+        ));
+        // Wrong user session must NOT satisfy bob's bookmark — fail closed & prompt!
+        assert!(bookmark_needs_password_prompt(
+            BookmarkAuthMode::Account,
+            Some("bob"),
+            Some(&alice_summary),
+            false,
+            false,
+        ));
+        // Bound remembered password skips prompt.
+        assert!(!bookmark_needs_password_prompt(
+            BookmarkAuthMode::Account,
+            Some("bob"),
+            None,
+            true,
+            false,
+        ));
+        // Locked store must not prompt over locked credentials.
+        assert!(!bookmark_needs_password_prompt(
+            BookmarkAuthMode::Account,
+            Some("alice"),
+            None,
+            false,
+            true,
+        ));
+        // Empty expected username fails closed.
+        assert!(bookmark_needs_password_prompt(
+            BookmarkAuthMode::Account,
+            Some(" "),
+            Some(&alice_summary),
+            true,
+            false,
         ));
     }
 }

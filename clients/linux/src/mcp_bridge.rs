@@ -396,6 +396,12 @@ mod tests {
             auth_summary: None,
             active_join_token_identity: None,
             direct_message_requires_account: false,
+            credential_store_fallback_notice: None,
+            hydrated_identities: HashMap::new(),
+            hydrated_locked_urls: HashSet::new(),
+            remembered_password_urls: HashSet::new(),
+            account_password_owners: HashMap::new(),
+            active_has_remembered_password: false,
         }
     }
 

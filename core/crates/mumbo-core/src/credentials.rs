@@ -17,6 +17,7 @@ pub enum CredentialKind {
     RefreshToken,
     AccessToken,
     ServerPassphrase,
+    AccountPassword,
 }
 
 impl CredentialKind {
@@ -25,6 +26,7 @@ impl CredentialKind {
         CredentialKind::RefreshToken,
         CredentialKind::AccessToken,
         CredentialKind::ServerPassphrase,
+        CredentialKind::AccountPassword,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -33,6 +35,7 @@ impl CredentialKind {
             Self::RefreshToken => "refresh_token",
             Self::AccessToken => "access_token",
             Self::ServerPassphrase => "server_passphrase",
+            Self::AccountPassword => "account_password",
         }
     }
 
@@ -42,6 +45,7 @@ impl CredentialKind {
             "refresh_token" => Some(Self::RefreshToken),
             "access_token" => Some(Self::AccessToken),
             "server_passphrase" => Some(Self::ServerPassphrase),
+            "account_password" => Some(Self::AccountPassword),
             _ => None,
         }
     }
@@ -202,7 +206,77 @@ pub struct ResolvedIdentitySummary {
     pub is_credential_store_locked: bool,
 }
 
+fn normalized_handle_component(raw: Option<&str>) -> Option<&str> {
+    let mut trimmed = raw?.trim();
+    if let Some(stripped) = trimmed.strip_prefix('@') {
+        trimmed = stripped.trim();
+    }
+    if trimmed.is_empty() || trimmed.starts_with("usr_") {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Resolves a human-readable display label that never leaks a raw `usr_...`
+/// account ID when a display name or username is available, and falls back to
+/// `"Member"` for non-guest users (or `user_id` / `"Guest"` for guests).
+pub fn preferred_display_label_parts<'a>(
+    display_name: Option<&'a str>,
+    username: Option<&'a str>,
+    user_id: Option<&'a str>,
+    is_guest: bool,
+) -> &'a str {
+    if let Some(name) = display_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("usr_"))
+    {
+        return name;
+    }
+    if let Some(handle) = normalized_handle_component(username) {
+        return handle;
+    }
+    let id = user_id.map(str::trim).unwrap_or("");
+    if is_guest {
+        if id.is_empty() {
+            "Guest"
+        } else {
+            id
+        }
+    } else {
+        "Member"
+    }
+}
+
+/// Resolves a human-readable handle (without leading `@`), returning `None`
+/// instead of exposing a raw `usr_...` account ID.
+pub fn preferred_handle_parts<'a>(
+    username: Option<&'a str>,
+    user_id: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(handle) = normalized_handle_component(username) {
+        return Some(handle);
+    }
+    let id = user_id?.trim();
+    if id.is_empty() || id.starts_with("usr_") {
+        return None;
+    }
+    Some(id)
+}
+
 impl ResolvedIdentitySummary {
+    pub fn preferred_display_label(&self) -> &str {
+        preferred_display_label_parts(
+            Some(self.display_name.as_str()),
+            self.username.as_deref(),
+            Some(self.user_id.as_str()),
+            self.is_guest,
+        )
+    }
+
+    pub fn preferred_handle(&self) -> Option<&str> {
+        preferred_handle_parts(self.username.as_deref(), Some(self.user_id.as_str()))
+    }
+
     pub fn with_locked(&self, locked: bool) -> Self {
         let mut copy = self.clone();
         copy.is_credential_store_locked = locked;
@@ -315,6 +389,38 @@ pub trait SecureCredentialStore: Send + Sync {
         String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| CredentialStoreError::SerializationFailed)
+    }
+
+    fn save_account_password(
+        &self,
+        server_url: &str,
+        password: &str,
+    ) -> Result<(), CredentialStoreError> {
+        let key = CredentialKey::new(server_url, CredentialKind::AccountPassword)?;
+        self.save_secret(&key, password.as_bytes())
+    }
+
+    fn load_account_password(
+        &self,
+        server_url: &str,
+    ) -> Result<Option<String>, CredentialStoreError> {
+        let key = CredentialKey::new(server_url, CredentialKind::AccountPassword)?;
+        let Some(bytes) = self.load_secret(&key)? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| CredentialStoreError::SerializationFailed)
+    }
+
+    fn delete_account_password(&self, server_url: &str) -> Result<(), CredentialStoreError> {
+        let key = CredentialKey::new(server_url, CredentialKind::AccountPassword)?;
+        self.delete_secret(&key)
+    }
+
+    fn has_account_password(&self, server_url: &str) -> Result<bool, CredentialStoreError> {
+        let key = CredentialKey::new(server_url, CredentialKind::AccountPassword)?;
+        Ok(self.load_secret(&key)?.is_some())
     }
 }
 
@@ -647,5 +753,96 @@ mod tests {
             .load_auth_session("https://voice.example.com:8443/beta")
             .unwrap()
             .is_some());
+    }
+
+    #[test]
+    fn account_password_kind_and_delete_all_semantics() {
+        assert_eq!(CredentialKind::AccountPassword.as_str(), "account_password");
+        assert_eq!(
+            CredentialKind::parse("ACCOUNT_PASSWORD"),
+            Some(CredentialKind::AccountPassword)
+        );
+        assert!(CredentialKind::ALL.contains(&CredentialKind::AccountPassword));
+
+        let store = InMemoryCredentialStore::new();
+        let alpha = "HTTPS://Voice.Example.COM:443/alpha/";
+        let beta = "https://voice.example.com/beta";
+        store
+            .save_account_password(alpha, "pw-alpha-secret")
+            .unwrap();
+        store.save_account_password(beta, "pw-beta-secret").unwrap();
+        assert!(store
+            .has_account_password("https://voice.example.com/alpha")
+            .unwrap());
+        assert_eq!(
+            store
+                .load_account_password("https://voice.example.com/alpha")
+                .unwrap()
+                .as_deref(),
+            Some("pw-alpha-secret")
+        );
+
+        store.delete_all_for_server(alpha).unwrap();
+        assert!(!store.has_account_password(alpha).unwrap());
+        assert_eq!(
+            store.load_account_password(beta).unwrap().as_deref(),
+            Some("pw-beta-secret")
+        );
+
+        store.delete_account_password(beta).unwrap();
+        assert_eq!(store.load_account_password(beta).unwrap(), None);
+    }
+
+    #[test]
+    fn preferred_display_label_and_handle_suppress_raw_usr_ids() {
+        assert_eq!(
+            preferred_display_label_parts(Some("Alice"), Some("alice"), Some("usr_1"), false),
+            "Alice"
+        );
+        assert_eq!(
+            preferred_display_label_parts(Some("usr_1"), Some(" @alice "), Some("usr_1"), false),
+            "alice"
+        );
+        assert_eq!(
+            preferred_display_label_parts(Some("usr_1"), None, Some("usr_1"), false),
+            "Member"
+        );
+        assert_eq!(
+            preferred_display_label_parts(Some(" "), Some("usr_bad"), Some("usr_1"), false),
+            "Member"
+        );
+        assert_eq!(
+            preferred_display_label_parts(Some(""), None, Some("guest-bob"), true),
+            "guest-bob"
+        );
+        assert_eq!(
+            preferred_display_label_parts(Some("usr_g"), None, Some("guest-bob"), true),
+            "guest-bob"
+        );
+        assert_eq!(
+            preferred_display_label_parts(Some(""), None, Some(""), true),
+            "Guest"
+        );
+
+        let mut summary = sample_session(
+            "https://voice.example.com",
+            "usr_alice",
+            AuthIdentityProvider::Local,
+        )
+        .redacted_summary(true, false);
+        assert_eq!(summary.preferred_display_label(), "Alice");
+        assert_eq!(summary.preferred_handle(), Some("alice"));
+
+        summary.display_name = "usr_alice".to_string();
+        assert_eq!(summary.preferred_display_label(), "alice");
+
+        summary.username = None;
+        assert_eq!(summary.preferred_display_label(), "Member");
+        assert_eq!(summary.preferred_handle(), None);
+        assert_eq!(
+            preferred_handle_parts(None, Some("guest-bob")),
+            Some("guest-bob")
+        );
+        assert_eq!(preferred_handle_parts(None, Some("usr_abc")), None);
     }
 }
