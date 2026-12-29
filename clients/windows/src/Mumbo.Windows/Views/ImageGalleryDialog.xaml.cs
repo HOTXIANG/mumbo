@@ -470,17 +470,24 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         }
     }
 
-    private void ApplyStableDimensionsForCurrentImage()
+    private bool ApplyStableDimensionsForCurrentImage(
+        int? decodedPixelWidth = null,
+        int? decodedPixelHeight = null)
     {
         if (CurrentAttachmentId is not string id)
         {
-            return;
+            return false;
         }
 
         (int Width, int Height)? dims = _dimensionsProvider?.Invoke(id);
         if (dims is null && _metadataProvider(id) is { Width: > 0, Height: > 0 } meta)
         {
             dims = (meta.Width, meta.Height);
+        }
+
+        if (dims is null && decodedPixelWidth is > 0 && decodedPixelHeight is > 0)
+        {
+            dims = (decodedPixelWidth.Value, decodedPixelHeight.Value);
         }
 
         double viewportW = XamlRoot is { Size.Width: > 0 } ? XamlRoot.Size.Width : 1440.0;
@@ -496,6 +503,11 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             StageChromeWidth,
             StageChromeHeight);
 
+        bool sizeChanged = !double.IsFinite(GalleryRootGrid.Width)
+            || !double.IsFinite(GalleryRootGrid.Height)
+            || Math.Abs(GalleryRootGrid.Width - panelW) > 0.5
+            || Math.Abs(GalleryRootGrid.Height - panelH) > 0.5;
+
         GalleryRootGrid.Width = panelW;
         GalleryRootGrid.Height = panelH;
         GalleryImage.MaxWidth = panelW - StageChromeWidth;
@@ -506,6 +518,8 @@ public sealed partial class ImageGalleryDialog : ContentDialog
             GalleryImage.MaxWidth = Math.Min(GalleryImage.MaxWidth, Math.Ceiling(size.Width / backingScale));
             GalleryImage.MaxHeight = Math.Min(GalleryImage.MaxHeight, Math.Ceiling(size.Height / backingScale));
         }
+
+        return sizeChanged;
     }
 
     private void ImageContextFlyout_Opening(object sender, object e)
@@ -698,6 +712,12 @@ public sealed partial class ImageGalleryDialog : ContentDialog
         LoadingRing.Visibility = Visibility.Collapsed;
         ErrorPanel.Visibility = Visibility.Collapsed;
         ExpiredPlaceholderPanel.Visibility = Visibility.Collapsed;
+        if (bitmap.PixelWidth > 0 && bitmap.PixelHeight > 0
+            && ApplyStableDimensionsForCurrentImage(bitmap.PixelWidth, bitmap.PixelHeight))
+        {
+            GalleryRootGrid.UpdateLayout();
+        }
+
         GalleryImage.Source = bitmap;
         ZoomEdgeOverlay.HasContent = true;
         ZoomEdgeOverlay.Refresh();

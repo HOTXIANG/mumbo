@@ -990,6 +990,7 @@ public sealed partial class MainWindow : Window
             _lastDirectPeerId = null;
             ChannelTreePane.ClearAvatarLoads();
             DecodedImageCache.ClearAll();
+            MessagesPane.ClearAttachmentDimensionCache();
             SyncWelcomeServers();
             FloatingPtt.ForceRelease();
             FloatingPtt.Visibility = Visibility.Collapsed;

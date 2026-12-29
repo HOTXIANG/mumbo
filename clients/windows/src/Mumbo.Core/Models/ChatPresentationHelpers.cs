@@ -939,6 +939,122 @@ public sealed class QuickLookFrameStore
 }
 
 /// <summary>
+/// Bounded, thread-safe LRU cache preserving measured attachment pixel dimensions across
+/// timeline folding, recycling, and rebuilds (mirroring Apple's <c>MumboAttachmentDimensionCache</c>,
+/// <c>defaultMaxEntries = 512</c>). Cleared on server disconnect / session change.
+/// </summary>
+public sealed class AttachmentDimensionCache
+{
+    public const int DefaultMaxEntries = 512;
+
+    private readonly object _sync = new();
+    private readonly int _maxEntries;
+    private readonly Dictionary<string, LinkedListNode<(string Id, int Width, int Height)>> _entries;
+    private readonly LinkedList<(string Id, int Width, int Height)> _lru = new();
+
+    public AttachmentDimensionCache(int maxEntries = DefaultMaxEntries)
+    {
+        if (maxEntries <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxEntries), "Maximum entries must be positive.");
+        }
+
+        _maxEntries = maxEntries;
+        _entries = new Dictionary<string, LinkedListNode<(string Id, int Width, int Height)>>(StringComparer.Ordinal);
+    }
+
+    public int MaxEntries => _maxEntries;
+
+    public int Count
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _entries.Count;
+            }
+        }
+    }
+
+    /// <summary>Records positive measured pixel dimensions for <paramref name="attachmentId"/>.</summary>
+    public void Record(string? attachmentId, int width, int height)
+    {
+        if (string.IsNullOrEmpty(attachmentId) || width <= 0 || height <= 0)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_entries.TryGetValue(attachmentId, out LinkedListNode<(string Id, int Width, int Height)>? existing))
+            {
+                existing.Value = (attachmentId, width, height);
+                _lru.Remove(existing);
+                _lru.AddFirst(existing);
+                return;
+            }
+
+            LinkedListNode<(string Id, int Width, int Height)> node = _lru.AddFirst((attachmentId, width, height));
+            _entries[attachmentId] = node;
+
+            while (_entries.Count > _maxEntries && _lru.Last is { } oldest)
+            {
+                _lru.RemoveLast();
+                _entries.Remove(oldest.Value.Id);
+            }
+        }
+    }
+
+    /// <summary>Looks up cached dimensions, promoting hits to most-recently-used.</summary>
+    public bool TryGet(string? attachmentId, out int width, out int height)
+    {
+        width = 0;
+        height = 0;
+        if (string.IsNullOrEmpty(attachmentId))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            if (!_entries.TryGetValue(attachmentId, out LinkedListNode<(string Id, int Width, int Height)>? node))
+            {
+                return false;
+            }
+
+            _lru.Remove(node);
+            _lru.AddFirst(node);
+            width = node.Value.Width;
+            height = node.Value.Height;
+            return true;
+        }
+    }
+
+    /// <summary>Resolves dimensions giving positive server metadata precedence over cached fallback dims.</summary>
+    public (int Width, int Height)? Resolve(string? attachmentId, int metadataWidth, int metadataHeight)
+    {
+        if (metadataWidth > 0 && metadataHeight > 0)
+        {
+            return (metadataWidth, metadataHeight);
+        }
+
+        return TryGet(attachmentId, out int width, out int height)
+            ? (width, height)
+            : null;
+    }
+
+    /// <summary>Clears all cached dimensions (call on server disconnect / session change).</summary>
+    public void Clear()
+    {
+        lock (_sync)
+        {
+            _entries.Clear();
+            _lru.Clear();
+        }
+    }
+}
+
+/// <summary>
 /// Pure volume/gain percentage rounding and 100% magnetic-snap helper shared by
 /// per-user audio flyouts and mixer sliders (tick-free slider UX aligned with #707).
 /// </summary>

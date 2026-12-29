@@ -147,6 +147,7 @@ public sealed partial class MessagesPane : UserControl
     private readonly List<ChatMessage> _messages = new();
     private readonly List<PendingAttachmentItem> _pendingAttachments = new();
     private readonly List<PhotoStackControl> _activePhotoStacks = new();
+    private readonly AttachmentDimensionCache _attachmentDimensions = new();
     private readonly QuickLookFrameStore _quickLookFrameStore = new();
     private readonly Dictionary<string, (ChatMessageDeliveryState State, string? ErrorReason)> _deliveryOverrides =
         new(StringComparer.Ordinal);
@@ -985,6 +986,9 @@ public sealed partial class MessagesPane : UserControl
             stack.UpdateOriginalDownloadState(attachmentId, state);
         }
     }
+
+    /// <summary>Clears cached attachment dimensions on server disconnect / session change.</summary>
+    public void ClearAttachmentDimensionCache() => _attachmentDimensions.Clear();
 
     /// <summary>Cancels active thumbnail/upload tasks, closes any open Reader Inspector, and resets media stacks on channel or server switch.</summary>
     public void ResetForChannelSwitch()
@@ -1868,7 +1872,8 @@ public sealed partial class MessagesPane : UserControl
                     OriginalAttachmentBytesProvider,
                     LoadLiveVideoFileAsync,
                     ShouldMuteLivePhotoByDefault,
-                    RetentionPolicyProvider);
+                    RetentionPolicyProvider,
+                    _attachmentDimensions);
                 photoStack.AttachQuickLookFrameStore(_quickLookFrameStore, ResolveMessagesScrollViewportRect);
                 bool showSingleImageTail = BubbleGroupingHelper.ShouldShowSingleImageTail(
                     position, message.Body, attachmentIds!.Count);
