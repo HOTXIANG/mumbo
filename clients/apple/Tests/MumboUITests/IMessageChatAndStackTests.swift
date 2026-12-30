@@ -68,6 +68,7 @@ final class IMessageChatAndStackTests: XCTestCase {
         XCTAssertEqual(IMessageBubbleMetrics.tailWidth, 7)
         XCTAssertEqual(IMessageBubbleMetrics.tailHeight, 11)
         XCTAssertEqual(IMessageBubbleMetrics.timestampGapInterval, 900)
+        XCTAssertEqual(MumboMessageGrouper.defaultWindowSeconds, IMessageBubbleMetrics.timestampGapInterval)
         XCTAssertEqual(IMessageBubbleMetrics.swipeTimestampRevealMax, 56)
 
         // Uniform 4-corner radii across all positions and sides (Apple-First v2 benchmark).
@@ -146,6 +147,7 @@ final class IMessageChatAndStackTests: XCTestCase {
 
     // MARK: - Centered Time Separators & Delivery Captions
 
+    @MainActor
     func testTimeSeparatorThresholdsAndFormatting() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 0)!
@@ -190,6 +192,25 @@ final class IMessageChatAndStackTests: XCTestCase {
                 calendar: calendar
             )
         )
+
+        // Grouping and centered time separators agree 1:1 at 899 s, 900 s, and midnight crossings.
+        let gBase = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "0", sentAt: base)
+        let g899 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "899", sentAt: shortGap)
+        let g900 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "900", sentAt: exactGap)
+        let gNight = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "night", sentAt: lateNight)
+        let gNext = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "next", sentAt: nextDay)
+
+        let grouped899 = MumboMessageGrouper.group([gBase, g899], calendar: calendar)
+        XCTAssertEqual(grouped899.count, 1)
+        XCTAssertEqual(MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: grouped899, calendar: calendar).count, 1)
+
+        let grouped900 = MumboMessageGrouper.group([gBase, g900], calendar: calendar)
+        XCTAssertEqual(grouped900.count, 2)
+        XCTAssertEqual(MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: grouped900, calendar: calendar).count, 2)
+
+        let groupedMidnight = MumboMessageGrouper.group([gNight, gNext], calendar: calendar)
+        XCTAssertEqual(groupedMidnight.count, 2)
+        XCTAssertEqual(MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: groupedMidnight, calendar: calendar).count, 2)
 
         let enUS = Locale(identifier: "en_US_POSIX")
         let todayLabel = IMessageTimeSeparatorHelper.formattedSeparatorLabel(

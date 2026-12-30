@@ -354,6 +354,11 @@ public struct MessagesView: View {
     @State private var dismissedMentionToken: String?
     @State private var swipeRevealOffset: CGFloat = 0
     @State private var inspectingProfileGroupID: String?
+    @State private var inspectingPinnedProfileGroupID: String?
+    #if os(macOS)
+    @State private var pinnedHeaderGroupID: String?
+    @State private var pinnedHeaderRoundedOffset: CGFloat = 0
+    #endif
     @State private var knownMessageIDs: Set<UUID> = []
     @State private var hasSeededInitialMessages: Bool = false
     @State private var attachmentQueue = MumboPendingAttachmentQueue()
@@ -922,47 +927,53 @@ public struct MessagesView: View {
 
             ZStack(alignment: .bottom) {
                 ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(spacing: 0) {
-                            #if os(iOS)
-                            // iOS / iPadOS: LazyVStack cell recycling for ProMotion 120 Hz scrolling & memory hygiene.
-                            LazyVStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
-                                timelineItemsContent(
-                                    timeline: timeline,
-                                    separatorIDs: separatorIDs,
-                                    positionsByGroupID: positionsByGroupID,
-                                    latestSentMineID: latestSentMineID,
-                                    latestReadChannelMineID: latestReadChannelMineID,
-                                    latestReadDMMineID: latestReadDMMineID,
-                                    historySenderNames: historySenderNames,
-                                    watermarksByMessageID: watermarksByMessageID,
-                                    isDedicatedDM: isDedicatedDM
-                                )
-                            }
-                            .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
-                            .padding(.top, MumboChatStyle.timelineVerticalPadding)
-                            .padding(.bottom, 4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            #else
-                            // macOS: Strictly preserve bounded non-lazy VStack fixed-length scrollbar guarantee (#610).
-                            VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
-                                timelineItemsContent(
-                                    timeline: timeline,
-                                    separatorIDs: separatorIDs,
-                                    positionsByGroupID: positionsByGroupID,
-                                    latestSentMineID: latestSentMineID,
-                                    latestReadChannelMineID: latestReadChannelMineID,
-                                    latestReadDMMineID: latestReadDMMineID,
-                                    historySenderNames: historySenderNames,
-                                    watermarksByMessageID: watermarksByMessageID,
-                                    isDedicatedDM: isDedicatedDM
-                                )
-                            }
-                            .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
-                            .padding(.top, MumboChatStyle.timelineVerticalPadding)
-                            .padding(.bottom, 4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            #endif
+                    ZStack(alignment: .topLeading) {
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                #if os(iOS)
+                                // iOS / iPadOS: LazyVStack cell recycling with pinned sender Section headers
+                                // (time separators live outside Section header: so they scroll away naturally).
+                                LazyVStack(
+                                    alignment: .leading,
+                                    spacing: MumboChatStyle.timelineGroupSpacing,
+                                    pinnedViews: [.sectionHeaders]
+                                ) {
+                                    timelineItemsContent(
+                                        timeline: timeline,
+                                        separatorIDs: separatorIDs,
+                                        positionsByGroupID: positionsByGroupID,
+                                        latestSentMineID: latestSentMineID,
+                                        latestReadChannelMineID: latestReadChannelMineID,
+                                        latestReadDMMineID: latestReadDMMineID,
+                                        historySenderNames: historySenderNames,
+                                        watermarksByMessageID: watermarksByMessageID,
+                                        isDedicatedDM: isDedicatedDM
+                                    )
+                                }
+                                .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                                .padding(.top, MumboChatStyle.timelineVerticalPadding)
+                                .padding(.bottom, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                #else
+                                // macOS: Strictly preserve bounded non-lazy VStack fixed-length scrollbar guarantee (#610).
+                                VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
+                                    timelineItemsContent(
+                                        timeline: timeline,
+                                        separatorIDs: separatorIDs,
+                                        positionsByGroupID: positionsByGroupID,
+                                        latestSentMineID: latestSentMineID,
+                                        latestReadChannelMineID: latestReadChannelMineID,
+                                        latestReadDMMineID: latestReadDMMineID,
+                                        historySenderNames: historySenderNames,
+                                        watermarksByMessageID: watermarksByMessageID,
+                                        isDedicatedDM: isDedicatedDM
+                                    )
+                                }
+                                .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                                .padding(.top, MumboChatStyle.timelineVerticalPadding)
+                                .padding(.bottom, 4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                #endif
 
                         Color.clear
                             .frame(height: 1)
@@ -1063,6 +1074,40 @@ public struct MessagesView: View {
                             .allowsHitTesting(false)
                         }
                     }
+                    #if os(macOS)
+                    // Zero-height anchor recording the exact safe-area-aligned top edge in "mumbo-chat-scroll".
+                    Color.clear
+                        .frame(height: 0)
+                        .background(alignment: .top) {
+                            GeometryReader { geo in
+                                Color.clear.preference(
+                                    key: StickyHeaderTopInsetKey.self,
+                                    value: geo.frame(in: .named("mumbo-chat-scroll")).minY
+                                )
+                            }
+                            .allowsHitTesting(false)
+                        }
+                        .allowsHitTesting(false)
+
+                    // Floating sticky sender ID overlay sitting above `.mumboScrollEdgeEffect` and clipped at the top edge.
+                    // Because this overlay is already safe-area-aligned at `y = topInset`, local `.offset(y: roundedPushOffset)`
+                    // produces `topInset + min(0, groupMaxY - topInset - headerHeight)` in "mumbo-chat-scroll".
+                    if let activeGroupID = pinnedHeaderGroupID,
+                       let activeGroup = timeline.compactMap({ item -> MumboMessageGroup? in
+                           guard case let .group(group) = item, group.id == activeGroupID else { return nil }
+                           return group
+                       }).first {
+                        let isMine = (activeGroup.senderID == localIdentity)
+                        let isPM = (activeGroup.kind == .directMessage)
+                        if isDedicatedDM ? !isMine : (!isMine || isPM) {
+                            stickyGroupHeader(activeGroup, isElevated: true, isPinnedOverlay: true)
+                                .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                                .offset(y: pinnedHeaderRoundedOffset)
+                                .clipped()
+                        }
+                    }
+                    #endif
+                    }
                     .onAppear {
                         if !hasSeededInitialMessages {
                             knownMessageIDs = Set(filteredMessages.map(\.id))
@@ -1105,6 +1150,11 @@ public struct MessagesView: View {
                         interactionStore.resetForConversationChange()
                         visibleWindowLimit = MumboChatStyle.autoFoldMessageWindow
                         inspectingProfileGroupID = nil
+                        #if os(macOS)
+                        pinnedHeaderGroupID = nil
+                        pinnedHeaderRoundedOffset = 0
+                        inspectingPinnedProfileGroupID = nil
+                        #endif
                         isLockedToBottom = true
                         hasUnseenBelow = false
                         unseenCount = 0
@@ -1128,6 +1178,11 @@ public struct MessagesView: View {
                         interactionStore.resetForConversationChange()
                         visibleWindowLimit = MumboChatStyle.autoFoldMessageWindow
                         inspectingProfileGroupID = nil
+                        #if os(macOS)
+                        pinnedHeaderGroupID = nil
+                        pinnedHeaderRoundedOffset = 0
+                        inspectingPinnedProfileGroupID = nil
+                        #endif
                         isLockedToBottom = true
                         hasUnseenBelow = false
                         unseenCount = 0
@@ -1186,6 +1241,23 @@ public struct MessagesView: View {
                             recomputeScrollVisibility()
                         }
                     }
+                    #if os(macOS)
+                    .onPreferenceChange(StickyHeaderTopInsetKey.self) { topInset in
+                        interactionStore.stickyHeaderTopInset = Double(topInset)
+                        recomputePinnedHeader(for: timeline)
+                    }
+                    .onPreferenceChange(StickyGroupHeaderHeightKey.self) { heights in
+                        interactionStore.stickyHeaderHeights = heights
+                        recomputePinnedHeader(for: timeline)
+                    }
+                    .onPreferenceChange(StickyGroupFrameKey.self) { frames in
+                        interactionStore.stickyGroupFrames = frames
+                        recomputePinnedHeader(for: timeline)
+                    }
+                    .onChange(of: timeline.map(\.id)) { _, _ in
+                        recomputePinnedHeader(for: timeline)
+                    }
+                    #endif
                     .onChange(of: latestReadableServerMessageKey) { _, _ in
                         reportLatestReadIfVisible()
                     }
@@ -1573,6 +1645,9 @@ public struct MessagesView: View {
                 cleanupIOSQuickLookSession()
             }
             #else
+            pinnedHeaderGroupID = nil
+            pinnedHeaderRoundedOffset = 0
+            inspectingPinnedProfileGroupID = nil
             macQuickLookController.dismiss()
             quickLookFrameStore.clearAll()
             onCleanupGalleryPreviews?()
@@ -1695,7 +1770,11 @@ public struct MessagesView: View {
         )
     }
 
-    private func stickyGroupHeader(_ group: MumboMessageGroup) -> some View {
+    private func stickyGroupHeader(
+        _ group: MumboMessageGroup,
+        isElevated: Bool = false,
+        isPinnedOverlay: Bool = false
+    ) -> some View {
         let isMine = (group.senderID == localIdentity)
         let isDedicatedDM = (directMessageTarget != nil)
         let isLegacyPMCard = (group.kind == .directMessage) && !isDedicatedDM
@@ -1708,22 +1787,38 @@ public struct MessagesView: View {
             padding: scaledHeaderAvatarInset
         )
         let popoverBinding = Binding<Bool>(
-            get: { inspectingProfileGroupID == group.id },
+            get: {
+                isPinnedOverlay
+                    ? inspectingPinnedProfileGroupID == group.id
+                    : inspectingProfileGroupID == group.id
+            },
             set: { isPresented in
-                if !isPresented && inspectingProfileGroupID == group.id {
-                    inspectingProfileGroupID = nil
+                if !isPresented {
+                    if isPinnedOverlay && inspectingPinnedProfileGroupID == group.id {
+                        inspectingPinnedProfileGroupID = nil
+                    } else if !isPinnedOverlay && inspectingProfileGroupID == group.id {
+                        inspectingProfileGroupID = nil
+                    }
                 }
             }
         )
         return HStack(spacing: 8) {
             if isMine && !isLegacyPMCard {
-                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissComposerFocus() }
+                if isPinnedOverlay {
+                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                } else {
+                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissComposerFocus() }
+                }
             }
 
             Button {
-                inspectingProfileGroupID = group.id
+                if isPinnedOverlay {
+                    inspectingPinnedProfileGroupID = group.id
+                } else {
+                    inspectingProfileGroupID = group.id
+                }
             } label: {
                 HStack(spacing: 7) {
                     if isLegacyPMCard {
@@ -1775,7 +1870,7 @@ public struct MessagesView: View {
                 .padding(.vertical, isLegacyPMCard ? MumboChatStyle.headerVerticalPadding : headerMetrics.avatarInset)
                 .frame(height: isLegacyPMCard ? nil : headerMetrics.capsuleHeight)
                 .contentShape(Capsule())
-                .modifier(ChatGlassCapsuleModifier(isElevated: false))
+                .modifier(ChatGlassCapsuleModifier(isElevated: isElevated))
             }
             .buttonStyle(.plain)
             .accessibilityHint("Shows user profile")
@@ -1790,7 +1885,11 @@ public struct MessagesView: View {
                     onLoadProfile: onLoadUserProfile,
                     onLoadAvatar: onLoadUserAvatar,
                     onSendDirectMessage: (!targetParticipant.isSelf && (onStartDirectMessageFromProfile != nil || onStartDirectMessage != nil)) ? {
-                        inspectingProfileGroupID = nil
+                        if isPinnedOverlay {
+                            inspectingPinnedProfileGroupID = nil
+                        } else {
+                            inspectingProfileGroupID = nil
+                        }
                         if let onStartDirectMessageFromProfile {
                             onStartDirectMessageFromProfile(targetParticipant)
                         } else {
@@ -1821,16 +1920,22 @@ public struct MessagesView: View {
             }
 
             if !isMine || isLegacyPMCard {
-                Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
-                    .contentShape(Rectangle())
-                    .onTapGesture { dismissComposerFocus() }
+                if isPinnedOverlay {
+                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                } else {
+                    Spacer(minLength: MumboChatStyle.oppositeBubbleMinSpacer)
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissComposerFocus() }
+                }
             }
         }
         .padding(.top, 2)
         .background {
-            Color.clear
-                .contentShape(Rectangle())
-                .onTapGesture { dismissComposerFocus() }
+            if !isPinnedOverlay {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture { dismissComposerFocus() }
+            }
         }
     }
 
@@ -1843,8 +1948,93 @@ public struct MessagesView: View {
             .background(isMine ? Color.accentColor : Color.secondary, in: Circle())
     }
 
-    private func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
-        MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: timeline)
+    private func computeTimeSeparatorIDs(
+        for timeline: [MumboMessageTimelineItem],
+        calendar: Calendar = .current
+    ) -> Set<String> {
+        MumboMessageTimelineMemoizer.computeTimeSeparatorIDs(for: timeline, calendar: calendar)
+    }
+
+    #if os(macOS)
+    private func recomputePinnedHeader(for timeline: [MumboMessageTimelineItem]) {
+        let isDedicatedDM = (directMessageTarget != nil)
+        let defaultHeaderHeight = Double(MumboChatHeaderMetrics.defaultCapsuleHeight + 2)
+        var candidates: [MumboStickySenderHeaderCalculator.Candidate] = []
+        candidates.reserveCapacity(timeline.count)
+        for item in timeline {
+            guard case let .group(group) = item else { continue }
+            let isMine = (group.senderID == localIdentity)
+            let isPM = (group.kind == .directMessage)
+            let showsGroupHeader = isDedicatedDM ? !isMine : (!isMine || isPM)
+            guard showsGroupHeader,
+                  let frame = interactionStore.stickyGroupFrames[group.id] else {
+                continue
+            }
+            let measuredHeight = interactionStore.stickyHeaderHeights[group.id] ?? frame.headerHeight
+            candidates.append(
+                MumboStickySenderHeaderCalculator.Candidate(
+                    groupID: group.id,
+                    minY: frame.minY,
+                    maxY: frame.maxY,
+                    headerHeight: measuredHeight > 0 ? measuredHeight : defaultHeaderHeight,
+                    hasHeader: true
+                )
+            )
+        }
+        let resolved = MumboStickySenderHeaderCalculator.resolve(
+            candidates: candidates,
+            topInset: interactionStore.stickyHeaderTopInset
+        )
+        let nextGroupID = resolved?.groupID
+        let nextRoundedOffset = CGFloat(resolved?.roundedPushOffset ?? 0.0)
+        if inspectingPinnedProfileGroupID != nil && inspectingPinnedProfileGroupID != nextGroupID {
+            inspectingPinnedProfileGroupID = nil
+        }
+        if pinnedHeaderGroupID != nextGroupID {
+            pinnedHeaderGroupID = nextGroupID
+        }
+        if pinnedHeaderRoundedOffset != nextRoundedOffset {
+            pinnedHeaderRoundedOffset = nextRoundedOffset
+        }
+    }
+    #endif
+
+    @ViewBuilder
+    private func groupMessagesStack(
+        group: MumboMessageGroup,
+        positions: [IMessageBubblePosition],
+        latestSentMineID: UUID?,
+        latestReadChannelMineID: UUID?,
+        latestReadDMMineID: UUID?,
+        historySenderNames: [String: String],
+        watermarksByMessageID: [String: [MumboMessageReader]],
+        isDedicatedDM: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
+            ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
+                let pos = positions.indices.contains(idx) ? positions[idx] : .single
+                let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
+                let scopedLatestReadID = (message.kind == .directMessage)
+                    ? latestReadDMMineID
+                    : latestReadChannelMineID
+                messageRow(
+                    message,
+                    position: pos,
+                    latestSentOutgoingMessageID: latestSentMineID,
+                    latestReadOutgoingMessageID: scopedLatestReadID,
+                    historySenderNames: historySenderNames,
+                    watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
+                )
+                .modifier(
+                    IMessageEntranceModifier(
+                        isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
+                        shouldAnimate: isNewArrival,
+                        reduceMotion: reduceMotion
+                    )
+                )
+                .id(message.id)
+            }
+        }
     }
 
     @ViewBuilder
@@ -1898,41 +2088,117 @@ public struct MessagesView: View {
                     let showSeparator = separatorIDs.contains(item.id)
                     let positions = positionsByGroupID[group.id] ?? IMessageBubblePosition.classifyGroup(group.messages)
 
+                    #if os(iOS)
+                    if showsGroupHeader {
+                        // Keep `timeSeparatorHeader` outside `Section`'s `header:` closure and keep
+                        // `Section` a direct child of `LazyVStack` so only the sender ID pill pins.
+                        if showSeparator {
+                            timeSeparatorHeader(for: group.startedAt)
+                                .padding(.bottom, -(MumboChatStyle.timelineGroupSpacing - 6))
+                                .id("\(item.id)-separator")
+                        }
+                        Section {
+                            groupMessagesStack(
+                                group: group,
+                                positions: positions,
+                                latestSentMineID: latestSentMineID,
+                                latestReadChannelMineID: latestReadChannelMineID,
+                                latestReadDMMineID: latestReadDMMineID,
+                                historySenderNames: historySenderNames,
+                                watermarksByMessageID: watermarksByMessageID,
+                                isDedicatedDM: isDedicatedDM
+                            )
+                            .padding(.top, 6)
+                            .padding(.bottom, 4)
+                        } header: {
+                            stickyGroupHeader(group, isElevated: true)
+                        }
+                        .id(item.id)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if showSeparator {
+                                timeSeparatorHeader(for: group.startedAt)
+                            }
+                            groupMessagesStack(
+                                group: group,
+                                positions: positions,
+                                latestSentMineID: latestSentMineID,
+                                latestReadChannelMineID: latestReadChannelMineID,
+                                latestReadDMMineID: latestReadDMMineID,
+                                historySenderNames: historySenderNames,
+                                watermarksByMessageID: watermarksByMessageID,
+                                isDedicatedDM: isDedicatedDM
+                            )
+                            .padding(.bottom, 4)
+                        }
+                        .id(item.id)
+                    }
+                    #else
                     VStack(alignment: .leading, spacing: 6) {
                         if showSeparator {
                             timeSeparatorHeader(for: group.startedAt)
                         }
                         if showsGroupHeader {
-                            stickyGroupHeader(group)
-                        }
-                        VStack(alignment: .leading, spacing: MumboChatStyle.timelineMessageSpacing) {
-                            ForEach(Array(group.messages.enumerated()), id: \.element.id) { idx, message in
-                                let pos = positions.indices.contains(idx) ? positions[idx] : .single
-                                let isNewArrival = hasSeededInitialMessages && !knownMessageIDs.contains(message.id)
-                                let scopedLatestReadID = (message.kind == .directMessage)
-                                    ? latestReadDMMineID
-                                    : latestReadChannelMineID
-                                messageRow(
-                                    message,
-                                    position: pos,
-                                    latestSentOutgoingMessageID: latestSentMineID,
-                                    latestReadOutgoingMessageID: scopedLatestReadID,
+                            // Measure below `timeSeparatorHeader` so the macOS floating overlay pins
+                            // only after the centered separator has scrolled away naturally.
+                            VStack(alignment: .leading, spacing: 6) {
+                                stickyGroupHeader(group, isElevated: false)
+                                    .opacity(pinnedHeaderGroupID == group.id ? 0 : 1)
+                                    .accessibilityHidden(pinnedHeaderGroupID == group.id)
+                                    .background {
+                                        GeometryReader { headerGeo in
+                                            Color.clear.preference(
+                                                key: StickyGroupHeaderHeightKey.self,
+                                                value: [group.id: Double(headerGeo.size.height)]
+                                            )
+                                        }
+                                        .allowsHitTesting(false)
+                                    }
+                                groupMessagesStack(
+                                    group: group,
+                                    positions: positions,
+                                    latestSentMineID: latestSentMineID,
+                                    latestReadChannelMineID: latestReadChannelMineID,
+                                    latestReadDMMineID: latestReadDMMineID,
                                     historySenderNames: historySenderNames,
-                                    watermarkReaders: message.serverMessageID.flatMap { watermarksByMessageID[$0] } ?? []
+                                    watermarksByMessageID: watermarksByMessageID,
+                                    isDedicatedDM: isDedicatedDM
                                 )
-                                .modifier(
-                                    IMessageEntranceModifier(
-                                        isOutgoing: isDedicatedDM ? (message.senderID == localIdentity) : (message.senderID == localIdentity && message.kind != .directMessage),
-                                        shouldAnimate: isNewArrival,
-                                        reduceMotion: reduceMotion
-                                    )
-                                )
-                                .id(message.id)
+                                .padding(.bottom, 4)
                             }
+                            .background {
+                                GeometryReader { groupGeo in
+                                    let frame = groupGeo.frame(in: .named("mumbo-chat-scroll"))
+                                    let fallbackHeight = Double(MumboChatHeaderMetrics.defaultCapsuleHeight + 2)
+                                    Color.clear.preference(
+                                        key: StickyGroupFrameKey.self,
+                                        value: [
+                                            group.id: StickyGroupFrame(
+                                                minY: Double(frame.minY),
+                                                maxY: Double(frame.maxY),
+                                                headerHeight: interactionStore.stickyHeaderHeights[group.id] ?? fallbackHeight
+                                            )
+                                        ]
+                                    )
+                                }
+                                .allowsHitTesting(false)
+                            }
+                        } else {
+                            groupMessagesStack(
+                                group: group,
+                                positions: positions,
+                                latestSentMineID: latestSentMineID,
+                                latestReadChannelMineID: latestReadChannelMineID,
+                                latestReadDMMineID: latestReadDMMineID,
+                                historySenderNames: historySenderNames,
+                                watermarksByMessageID: watermarksByMessageID,
+                                isDedicatedDM: isDedicatedDM
+                            )
+                            .padding(.bottom, 4)
                         }
-                        .padding(.bottom, 4)
                     }
                     .id(item.id)
+                    #endif
                 }
             }
         }
@@ -4313,18 +4579,63 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
     @Environment(\.colorScheme) private var colorScheme
     let isElevated: Bool
 
+    private var elevatedBackingColor: Color {
+        colorScheme == .light
+            ? Color.white.opacity(0.72)
+            : Color(red: 54.0 / 255.0, green: 54.0 / 255.0, blue: 58.0 / 255.0).opacity(0.78)
+    }
+
+    private var elevatedGlassTint: Color {
+        colorScheme == .light
+            ? Color.white.opacity(0.45)
+            : Color(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0).opacity(0.55)
+    }
+
+    private var strokeStyle: AnyShapeStyle {
+        if isElevated {
+            if colorScheme == .light {
+                return AnyShapeStyle(Color.black.opacity(0.14))
+            }
+            return AnyShapeStyle(
+                LinearGradient(
+                    colors: [Color.white.opacity(0.28), Color.white.opacity(0.16)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+        return AnyShapeStyle(colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12))
+    }
+
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
-            content
-                .glassEffect(.regular.interactive(), in: Capsule())
-                .modifier(
-                    ConditionalShadowModifier(
-                        color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.06) : nil,
-                        radius: isElevated ? 8 : 4,
-                        y: isElevated ? 3 : 1
+            if isElevated {
+                content
+                    .background(elevatedBackingColor, in: Capsule())
+                    .glassEffect(.regular.tint(elevatedGlassTint).interactive(), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(strokeStyle, lineWidth: 1)
                     )
-                )
+                    .modifier(
+                        ConditionalShadowModifier(
+                            color: colorScheme == .light ? .black.opacity(0.12) : nil,
+                            radius: 8,
+                            y: 3
+                        )
+                    )
+            } else {
+                content
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .modifier(
+                        ConditionalShadowModifier(
+                            color: colorScheme == .light ? .black.opacity(0.06) : nil,
+                            radius: 4,
+                            y: 1
+                        )
+                    )
+            }
         } else {
             fallbackBody(content)
         }
@@ -4335,13 +4646,11 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
 
     private func fallbackBody(_ content: Content) -> some View {
         content
+            .background(isElevated ? elevatedBackingColor : .clear, in: Capsule())
             .background(.ultraThinMaterial, in: Capsule())
             .overlay(
                 Capsule()
-                    .strokeBorder(
-                        colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12),
-                        lineWidth: 1
-                    )
+                    .strokeBorder(strokeStyle, lineWidth: 1)
             )
             .modifier(
                 ConditionalShadowModifier(
@@ -4765,6 +5074,35 @@ private struct ComposerTopOffsetKey: PreferenceKey {
     }
 }
 
+#if os(macOS)
+private struct StickyGroupFrame: Equatable {
+    let minY: Double
+    let maxY: Double
+    let headerHeight: Double
+}
+
+private struct StickyGroupFrameKey: PreferenceKey {
+    static var defaultValue: [String: StickyGroupFrame] = [:]
+    static func reduce(value: inout [String: StickyGroupFrame], nextValue: () -> [String: StickyGroupFrame]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private struct StickyGroupHeaderHeightKey: PreferenceKey {
+    static var defaultValue: [String: Double] = [:]
+    static func reduce(value: inout [String: Double], nextValue: () -> [String: Double]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+private struct StickyHeaderTopInsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+#endif
+
 /// Non-publishing interaction & geometry store keeping high-frequency scroll/hover
 /// tracking completely off SwiftUI's render graph to guarantee 60/120fps scrolling.
 @MainActor
@@ -4773,6 +5111,11 @@ private final class ChatTimelineInteractionStore: ObservableObject {
     var scrollBottomSafeAreaInset: CGFloat = 0
     var lastBottomAnchorY: CGFloat = 0
     var composerTopY: CGFloat = 0
+    #if os(macOS)
+    var stickyHeaderTopInset: Double = 0
+    var stickyHeaderHeights: [String: Double] = [:]
+    var stickyGroupFrames: [String: StickyGroupFrame] = [:]
+    #endif
     var activeDragSwipeAllowed: Bool? = nil
     var isTrackpadSwipeActive: Bool = false
     var isDraggingPhotoStack: Bool = false
@@ -4805,6 +5148,10 @@ private final class ChatTimelineInteractionStore: ObservableObject {
         isDraggingPhotoStack = false
         hoveredPhotoStackIDs.removeAll()
         hoveredBubbleIDs.removeAll()
+        #if os(macOS)
+        stickyHeaderHeights.removeAll()
+        stickyGroupFrames.removeAll()
+        #endif
     }
 }
 
@@ -5152,6 +5499,7 @@ public final class MumboMessageTimelineMemoizer {
         let socialPreferences: [String: ParticipantSocialPreference]
         let presenceParticipants: [PresenceParticipant]
         let channelParticipants: [MumboParticipant]
+        let calendar: Calendar
     }
 
     private struct Entry {
@@ -5200,7 +5548,8 @@ public final class MumboMessageTimelineMemoizer {
         excludingIdentity: String?,
         socialPreferences: [String: ParticipantSocialPreference],
         presenceParticipants: [PresenceParticipant],
-        channelParticipants: [MumboParticipant]
+        channelParticipants: [MumboParticipant],
+        calendar: Calendar = .current
     ) -> Snapshot {
         let inputs = Inputs(
             messages: messages,
@@ -5208,7 +5557,8 @@ public final class MumboMessageTimelineMemoizer {
             excludingIdentity: excludingIdentity,
             socialPreferences: socialPreferences,
             presenceParticipants: presenceParticipants,
-            channelParticipants: channelParticipants
+            channelParticipants: channelParticipants,
+            calendar: calendar
         )
 
         if let matchIndex = entries.firstIndex(where: { $0.inputs == inputs }) {
@@ -5222,8 +5572,8 @@ public final class MumboMessageTimelineMemoizer {
         }
 
         misses += 1
-        let timeline = MumboMessageGrouper.group(messages)
-        let separatorIDs = Self.computeTimeSeparatorIDs(for: timeline)
+        let timeline = MumboMessageGrouper.group(messages, calendar: calendar)
+        let separatorIDs = Self.computeTimeSeparatorIDs(for: timeline, calendar: calendar)
         let historySenderNames = MumboReadReceiptPolicy.historySenderNames(from: messages)
         let watermarksByMessageID = MumboReadReceiptPolicy.watermarkReadersByMessage(
             messages: messages,
@@ -5259,7 +5609,10 @@ public final class MumboMessageTimelineMemoizer {
         entries.removeAll(keepingCapacity: false)
     }
 
-    public static func computeTimeSeparatorIDs(for timeline: [MumboMessageTimelineItem]) -> Set<String> {
+    public static func computeTimeSeparatorIDs(
+        for timeline: [MumboMessageTimelineItem],
+        calendar: Calendar = .current
+    ) -> Set<String> {
         var ids = Set<String>()
         var previousDate: Date?
         for item in timeline {
@@ -5272,7 +5625,8 @@ public final class MumboMessageTimelineMemoizer {
             }
             if IMessageTimeSeparatorHelper.shouldShowSeparator(
                 previousDate: previousDate,
-                currentDate: itemDate
+                currentDate: itemDate,
+                calendar: calendar
             ) {
                 ids.insert(item.id)
             }

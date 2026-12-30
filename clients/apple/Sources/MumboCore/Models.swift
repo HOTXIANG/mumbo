@@ -4413,13 +4413,16 @@ public struct MumboMessageGroup: Identifiable, Equatable, Sendable {
 }
 
 public enum MumboMessageGrouper {
-    public static let defaultWindowSeconds: TimeInterval = 300 // 5 minutes
+    public static let defaultWindowSeconds: TimeInterval = 900 // 15 minutes
 
-    /// Groups consecutive messages from the same sender/kind/recipient within `windowSeconds`
-    /// for sticky sender headers while keeping synthesized system events as standalone pills.
+    /// Groups consecutive non-system messages from the same sender/kind/recipient when they
+    /// fall on the same local calendar day and strictly within `< windowSeconds`
+    /// (aligned with `IMessageTimeSeparatorHelper.shouldShowSeparator`'s `>= 900` gap rule),
+    /// while keeping synthesized system events as standalone pills.
     public static func group(
         _ messages: [MumboChatMessage],
-        windowSeconds: TimeInterval = defaultWindowSeconds
+        windowSeconds: TimeInterval = defaultWindowSeconds,
+        calendar: Calendar = .current
     ) -> [MumboMessageTimelineItem] {
         var items: [MumboMessageTimelineItem] = []
         for message in messages {
@@ -4431,7 +4434,8 @@ public enum MumboMessageGrouper {
                lastGroup.senderID == message.senderID,
                lastGroup.kind == message.kind,
                lastGroup.recipientID == message.recipientID,
-               abs(message.sentAt.timeIntervalSince(lastGroup.lastSentAt)) <= windowSeconds {
+               calendar.isDate(lastGroup.lastSentAt, inSameDayAs: message.sentAt),
+               abs(message.sentAt.timeIntervalSince(lastGroup.lastSentAt)) < windowSeconds {
                 lastGroup.messages.append(message)
                 items[items.count - 1] = .group(lastGroup)
             } else {
@@ -4453,6 +4457,97 @@ public enum MumboMessageGrouper {
             }
         }
         return items
+    }
+}
+
+/// Pure, Foundation-only calculator resolving the active pinned sender ID header and
+/// push-up collision offset for non-lazy chat timelines (macOS `#610`).
+public enum MumboStickySenderHeaderCalculator {
+    public static let defaultHeaderHeight: Double = 32.0
+    public static let defaultRoundingQuantum: Double = 0.5
+
+    public struct Candidate: Equatable, Sendable {
+        public let groupID: String
+        public let minY: Double
+        public let maxY: Double
+        public let headerHeight: Double
+        public let hasHeader: Bool
+
+        public init(
+            groupID: String,
+            minY: Double,
+            maxY: Double,
+            headerHeight: Double,
+            hasHeader: Bool
+        ) {
+            self.groupID = groupID
+            self.minY = minY
+            self.maxY = maxY
+            self.headerHeight = headerHeight
+            self.hasHeader = hasHeader
+        }
+    }
+
+    public struct ResolvedHeader: Equatable, Sendable {
+        public let groupID: String
+        public let pushOffset: Double
+        public let roundedPushOffset: Double
+
+        public init(
+            groupID: String,
+            pushOffset: Double,
+            roundedPushOffset: Double
+        ) {
+            self.groupID = groupID
+            self.pushOffset = pushOffset
+            self.roundedPushOffset = roundedPushOffset
+        }
+    }
+
+    /// Resolves which header-bearing group should pin at `topInset` and its push-up offset
+    /// (`min(0, maxY - topInset - headerHeight)`), quantized to `roundingQuantum` with `-0.0`
+    /// normalized to `0.0` so callers only mutate UI state when `(groupID, roundedPushOffset)` changes.
+    public static func resolve(
+        candidates: [Candidate],
+        topInset: Double = 0.0,
+        roundingQuantum: Double = defaultRoundingQuantum
+    ) -> ResolvedHeader? {
+        guard topInset.isFinite else { return nil }
+        var selected: Candidate?
+        for candidate in candidates {
+            guard candidate.hasHeader,
+                  candidate.minY.isFinite,
+                  candidate.maxY.isFinite,
+                  candidate.minY < topInset,
+                  candidate.maxY > topInset else {
+                continue
+            }
+            if let current = selected {
+                if candidate.minY > current.minY {
+                    selected = candidate
+                }
+            } else {
+                selected = candidate
+            }
+        }
+        guard let active = selected else { return nil }
+        let effectiveHeight = (active.headerHeight.isFinite && active.headerHeight > 0)
+            ? active.headerHeight
+            : defaultHeaderHeight
+        let rawPushOffset = min(0.0, active.maxY - topInset - effectiveHeight)
+        let pushOffset = rawPushOffset == 0.0 ? 0.0 : rawPushOffset
+        let roundedPushOffset: Double
+        if roundingQuantum.isFinite && roundingQuantum > 0 {
+            let quantized = (pushOffset / roundingQuantum).rounded() * roundingQuantum
+            roundedPushOffset = quantized == 0.0 ? 0.0 : quantized
+        } else {
+            roundedPushOffset = pushOffset
+        }
+        return ResolvedHeader(
+            groupID: active.groupID,
+            pushOffset: pushOffset,
+            roundedPushOffset: roundedPushOffset
+        )
     }
 }
 
