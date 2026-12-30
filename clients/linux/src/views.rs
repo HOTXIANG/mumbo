@@ -141,27 +141,28 @@ use crate::read_receipts::{
     OVERFLOW_CAPSULE_MIN_WIDTH, POPOVER_MAX_HEIGHT, POPOVER_WIDTH,
 };
 use crate::state::{
-    bookmarks_storage_path, channel_is_enterable, derive_tray_menu_state, describe_move_error,
-    device_picker_selection, execute_participant_move_with_fallback,
-    fetch_connect_bundle_with_auth, format_bitrate_tier_label, format_dbfs_percent_label,
-    format_user_count, format_volume_percent, is_stream_not_split_error, map_live_api_error,
+    bookmarks_storage_path, channel_is_enterable, derive_tray_menu_state,
+    derive_tray_status_from_speaking, describe_move_error, device_picker_selection,
+    execute_participant_move_with_fallback, fetch_connect_bundle_with_auth,
+    format_bitrate_tier_label, format_dbfs_percent_label, format_tray_tooltip, format_user_count,
+    format_volume_percent, is_stream_not_split_error, map_live_api_error,
     move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
     participant_move_scope_matches, ping_quality_class, prepare_pre_connect_auth,
     probe_health_url_with_transport, probe_server_url_with_transport,
     quantized_switch_progress_pct, resolve_channel_row_tap, resolve_participant_move_action,
     selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    toggle_channel_collapsed, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
-    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
-    CreateChannelWithNodesRequest, DeferredPostJoinQueue, DeferredPostJoinScope,
-    DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole, MediaNode, MoveScopeGuard,
-    MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState, PreConnectAuthError,
-    PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
-    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity,
-    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
-    MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS, SERVER_HEALTH_POLL_INTERVAL_SECS,
-    SERVER_PROBE_REFRESH_INTERVAL_SECS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
-    SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS, SYSTEM_DEFAULT_DEVICE_ID,
-    USER_VOLUME_MAX,
+    toggle_channel_collapsed, tray_tooltip_matches, visible_channel_entries, AppearanceMode,
+    AudioMeterSnapshot, ChannelMessage, ChannelPresentationKind, ChannelRowPresentation,
+    ChannelRowTapAction, CreateChannelWithNodesRequest, DeferredPostJoinQueue,
+    DeferredPostJoinScope, DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole,
+    MediaNode, MoveScopeGuard, MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState,
+    PreConnectAuthError, PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError,
+    SessionSnapshot, SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage,
+    ToastSeverity, TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta,
+    VoicePollTelemetry, MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
+    SERVER_HEALTH_POLL_INTERVAL_SECS, SERVER_PROBE_REFRESH_INTERVAL_SECS,
+    SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS,
+    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
 use crate::update_view::{
@@ -2086,6 +2087,7 @@ const SNI_INTERFACE_XML: &str = r#"
     <property name="Title" type="s" access="read"/>
     <property name="Status" type="s" access="read"/>
     <property name="IconName" type="s" access="read"/>
+    <property name="IconPixmap" type="a(iiay)" access="read"/>
     <property name="IconThemePath" type="s" access="read"/>
     <property name="ItemIsMenu" type="b" access="read"/>
     <property name="ToolTip" type="(sa(iiay)ss)" access="read"/>
@@ -2208,6 +2210,7 @@ impl StatusNotifierHost {
                         s.to_variant()
                     }
                     "IconName" => status.icon_name().to_variant(),
+                    "IconPixmap" => crate::tray_icon::icon_pixmap(status).to_variant(),
                     "IconThemePath" => "".to_variant(),
                     "ItemIsMenu" => false.to_variant(),
                     "ToolTip" => {
@@ -2260,17 +2263,57 @@ impl StatusNotifierHost {
 
     fn update(&self, snapshot: &SessionSnapshot, window_visible: bool) {
         let menu_state = derive_tray_menu_state(snapshot, window_visible);
-        let changed = if let Ok(mut guard) = self.shared.lock() {
-            let icon_changed = guard.status != menu_state.status;
-            let tip_changed = guard.tooltip != menu_state.tooltip;
-            guard.status = menu_state.status;
-            guard.tooltip = menu_state.tooltip.clone();
+        self.apply_status_and_tooltip(menu_state.status, menu_state.tooltip);
+    }
+
+    fn update_speaking(
+        &self,
+        snapshot: &SessionSnapshot,
+        local_speaking: bool,
+        participants: &[ParticipantSpeakingState],
+    ) {
+        let status = derive_tray_status_from_speaking(snapshot, local_speaking, participants);
+        let server_name = snapshot.server_info.as_ref().map(|info| info.name.as_str());
+        self.update_status(status, server_name);
+    }
+
+    fn update_status(&self, status: TrayVoiceStatus, server_name: Option<&str>) {
+        let (icon_changed, tip_changed) = if let Ok(mut guard) = self.shared.lock() {
+            let icon_changed = guard.status != status;
+            let tip_changed = !tray_tooltip_matches(&guard.tooltip, server_name, status);
+            if icon_changed {
+                guard.status = status;
+            }
+            if tip_changed {
+                guard.tooltip = format_tray_tooltip(server_name, status);
+            }
             (icon_changed, tip_changed)
         } else {
             return;
         };
-        if changed.0 {
-            let status_str = match menu_state.status {
+        self.emit_changes(status, icon_changed, tip_changed);
+    }
+
+    fn apply_status_and_tooltip(&self, status: TrayVoiceStatus, tooltip: String) {
+        let (icon_changed, tip_changed) = if let Ok(mut guard) = self.shared.lock() {
+            let icon_changed = guard.status != status;
+            let tip_changed = guard.tooltip != tooltip;
+            if icon_changed {
+                guard.status = status;
+            }
+            if tip_changed {
+                guard.tooltip = tooltip;
+            }
+            (icon_changed, tip_changed)
+        } else {
+            return;
+        };
+        self.emit_changes(status, icon_changed, tip_changed);
+    }
+
+    fn emit_changes(&self, status: TrayVoiceStatus, icon_changed: bool, tip_changed: bool) {
+        if icon_changed {
+            let status_str = match status {
                 TrayVoiceStatus::Disconnected => "Passive",
                 _ => "Active",
             };
@@ -2289,7 +2332,7 @@ impl StatusNotifierHost {
                 Some(&(status_str,).to_variant()),
             );
         }
-        if changed.1 {
+        if tip_changed {
             let _ = self.connection.emit_signal(
                 None,
                 "/StatusNotifierItem",
@@ -4510,6 +4553,10 @@ pub fn build_main_window_with_startup_guard(
                     local_speaking,
                     &participants,
                 );
+                if let Some(tray) = ctx_poll.tray.borrow().as_ref() {
+                    let snapshot = ctx_poll.latest_snapshot.borrow();
+                    tray.update_speaking(&snapshot, local_speaking, &participants);
+                }
             }
             Some(Ok(VoicePollDelta::SwitchProgressOnly(status))) => {
                 sync_switch_progress_leaf(&ctx_poll, &status);

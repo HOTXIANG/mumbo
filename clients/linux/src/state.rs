@@ -1036,12 +1036,70 @@ impl TrayVoiceStatus {
     }
 }
 
+fn effective_local_audio_flags_with_local_state(
+    snapshot: &SessionSnapshot,
+    local_participant_id: Option<&str>,
+    local_participant_muted: bool,
+    local_participant_deafened: bool,
+) -> (bool, bool) {
+    let local_id = snapshot
+        .local_identity
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .or_else(|| {
+            local_participant_id
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        });
+    let active_channel = snapshot
+        .active_channel_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let (server_muted, server_deafened) = if let Some(id) = local_id {
+        let mut s_muted = false;
+        let mut s_deafened = false;
+        for p in &snapshot.presence {
+            if p.identity.trim() != id {
+                continue;
+            }
+            if let Some(ch_id) = active_channel {
+                if !p.channel_id.trim().is_empty() && p.channel_id.trim() != ch_id {
+                    continue;
+                }
+            }
+            s_muted |= p.server_muted;
+            s_deafened |= p.server_deafened;
+        }
+        (s_muted, s_deafened)
+    } else {
+        (false, false)
+    };
+    let effective_deafened = snapshot.is_deafened || local_participant_deafened || server_deafened;
+    let effective_muted =
+        snapshot.is_muted || local_participant_muted || server_muted || effective_deafened;
+    (effective_muted, effective_deafened)
+}
+
+fn effective_local_audio_flags(snapshot: &SessionSnapshot) -> (bool, bool) {
+    let local_p = snapshot.local_participants.iter().find(|p| p.is_local);
+    effective_local_audio_flags_with_local_state(
+        snapshot,
+        local_p.map(|p| p.identity.as_str()),
+        local_p.is_some_and(|p| p.is_muted),
+        local_p.is_some_and(|p| p.is_deafened),
+    )
+}
+
 /// Strictly resolves local participant speaking state from post-VAD /
-/// post-PTT uplink flags via [`mumbo_voice::resolve_local_speaking`].
+/// post-PTT uplink flags via [`mumbo_voice::resolve_local_speaking`],
+/// gated by local and server-enforced mute/deafen state.
 /// Never triggers from pre-VAD raw mic preview level or lagged server events.
 pub fn is_local_speaking(snapshot: &SessionSnapshot) -> bool {
     let connected = snapshot.is_connected
         && matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
+    let (effective_muted, effective_deafened) = effective_local_audio_flags(snapshot);
     let transport_local_speaking = snapshot
         .local_participants
         .iter()
@@ -1049,8 +1107,8 @@ pub fn is_local_speaking(snapshot: &SessionSnapshot) -> bool {
         .is_some_and(|p| p.is_speaking);
     resolve_local_speaking(LocalSpeakingInputs {
         connected,
-        is_muted: snapshot.is_muted,
-        is_deafened: snapshot.is_deafened,
+        is_muted: effective_muted,
+        is_deafened: effective_deafened,
         transmitting: snapshot.is_transmitting,
         loopback_active: snapshot.loopback.mode.is_active() || snapshot.loopback.uplink_paused,
         transmit_mode: snapshot.transmit_mode.to_voice_mode(),
@@ -1061,20 +1119,89 @@ pub fn is_local_speaking(snapshot: &SessionSnapshot) -> bool {
 }
 
 /// Computes the 5-state tray icon status from the current session snapshot.
+/// Precedence: `!is_connected -> Disconnected`, otherwise
+/// `Deafened > Muted > Speaking > Idle` (including `server_deafened` / `server_muted`).
 pub fn derive_tray_status(snapshot: &SessionSnapshot) -> TrayVoiceStatus {
     if !snapshot.is_connected {
         return TrayVoiceStatus::Disconnected;
     }
-    if snapshot.is_deafened {
+    let (effective_muted, effective_deafened) = effective_local_audio_flags(snapshot);
+    if effective_deafened {
         return TrayVoiceStatus::Deafened;
     }
-    if snapshot.is_muted {
+    if effective_muted {
         return TrayVoiceStatus::Muted;
     }
     if is_local_speaking(snapshot) {
         return TrayVoiceStatus::Speaking;
     }
     TrayVoiceStatus::Idle
+}
+
+/// Lightweight tray status derivation for `VoicePollDelta::SpeakingOnly` ticks,
+/// avoiding a full `SessionSnapshot` clone while preserving local + server
+/// mute/deafen precedence.
+pub fn derive_tray_status_from_speaking(
+    snapshot: &SessionSnapshot,
+    local_speaking: bool,
+    participants: &[ParticipantSpeakingState],
+) -> TrayVoiceStatus {
+    if !snapshot.is_connected {
+        return TrayVoiceStatus::Disconnected;
+    }
+    let local_p = participants.iter().find(|p| p.is_local);
+    let (effective_muted, effective_deafened) = effective_local_audio_flags_with_local_state(
+        snapshot,
+        local_p.map(|p| p.identity.as_str()),
+        local_p.is_some_and(|p| p.is_muted),
+        local_p.is_some_and(|p| p.is_deafened),
+    );
+    if effective_deafened {
+        return TrayVoiceStatus::Deafened;
+    }
+    if effective_muted {
+        return TrayVoiceStatus::Muted;
+    }
+    let voice_connected = matches!(snapshot.voice_state, VoiceConnectionState::Connected { .. });
+    if voice_connected
+        && local_speaking
+        && !snapshot.loopback.mode.is_active()
+        && !snapshot.loopback.uplink_paused
+    {
+        return TrayVoiceStatus::Speaking;
+    }
+    TrayVoiceStatus::Idle
+}
+
+/// Formats the StatusNotifierItem tooltip matching `derive_tray_menu_state`.
+pub fn format_tray_tooltip(server_name: Option<&str>, status: TrayVoiceStatus) -> String {
+    if let Some(name) = server_name {
+        format!("Mumbo — {} ({})", name, status.status_label())
+    } else {
+        format!("Mumbo — {}", status.status_label())
+    }
+}
+
+/// Returns `true` when `current` already matches `format_tray_tooltip(server_name, status)`
+/// without allocating a temporary `String`.
+pub fn tray_tooltip_matches(
+    current: &str,
+    server_name: Option<&str>,
+    status: TrayVoiceStatus,
+) -> bool {
+    let Some(rest) = current.strip_prefix("Mumbo — ") else {
+        return false;
+    };
+    let label = status.status_label();
+    match server_name {
+        Some(name) => {
+            rest.strip_prefix(name)
+                .and_then(|s| s.strip_prefix(" ("))
+                .and_then(|s| s.strip_suffix(')'))
+                == Some(label)
+        }
+        None => rest == label,
+    }
 }
 
 /// Derived state for the StatusNotifierItem tray tooltip and context menu.
@@ -1092,11 +1219,11 @@ pub struct TrayMenuState {
 /// Builds the tray menu/tooltip state from `snapshot` and current window visibility.
 pub fn derive_tray_menu_state(snapshot: &SessionSnapshot, window_visible: bool) -> TrayMenuState {
     let status = derive_tray_status(snapshot);
-    let tooltip = if let Some(info) = &snapshot.server_info {
-        format!("Mumbo — {} ({})", info.name, status.status_label())
-    } else {
-        format!("Mumbo — {}", status.status_label())
-    };
+    let (is_muted, is_deafened) = effective_local_audio_flags(snapshot);
+    let tooltip = format_tray_tooltip(
+        snapshot.server_info.as_ref().map(|info| info.name.as_str()),
+        status,
+    );
     TrayMenuState {
         status,
         show_window_label: if window_visible {
@@ -1105,8 +1232,8 @@ pub fn derive_tray_menu_state(snapshot: &SessionSnapshot, window_visible: bool) 
             "Show Mumbo"
         },
         show_audio_controls: snapshot.is_connected,
-        is_muted: snapshot.is_muted,
-        is_deafened: snapshot.is_deafened,
+        is_muted,
+        is_deafened,
         can_disconnect: snapshot.is_connected,
         tooltip,
     }
@@ -11233,6 +11360,146 @@ mod tests {
         let menu_shown = derive_tray_menu_state(&snap, true);
         assert_eq!(menu_shown.show_window_label, "Hide Mumbo");
         assert!(menu_shown.show_audio_controls);
+        assert!(menu_shown.is_deafened);
+        assert!(menu_shown.is_muted);
+
+        // Reset local mute/deafen and verify server_muted / server_deafened gating
+        // from snapshot.presence matching snapshot.local_identity (and active channel).
+        snap.is_muted = false;
+        snap.is_deafened = false;
+        snap.local_identity = Some("alice".to_string());
+        snap.active_channel_id = Some("root".to_string());
+        let speaking_alice = vec![ParticipantSpeakingState {
+            identity: "alice".to_string(),
+            is_local: true,
+            is_speaking: true,
+            is_muted: false,
+            is_deafened: false,
+        }];
+        let silent_alice = vec![ParticipantSpeakingState {
+            identity: "alice".to_string(),
+            is_local: true,
+            is_speaking: false,
+            is_muted: false,
+            is_deafened: false,
+        }];
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Speaking);
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, true, &speaking_alice),
+            TrayVoiceStatus::Speaking
+        );
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, false, &silent_alice),
+            TrayVoiceStatus::Idle
+        );
+
+        // Remote-only speaking delta keeps tray Idle when local is silent.
+        let remote_speaking = vec![
+            silent_alice[0].clone(),
+            ParticipantSpeakingState {
+                identity: "bob".to_string(),
+                is_local: false,
+                is_speaking: true,
+                is_muted: false,
+                is_deafened: false,
+            },
+        ];
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, false, &remote_speaking),
+            TrayVoiceStatus::Idle
+        );
+
+        // Server-muted remote peer must not affect local status.
+        snap.presence = vec![PresenceParticipant {
+            identity: "bob".to_string(),
+            display_name: "Bob".to_string(),
+            channel_id: "root".to_string(),
+            room_name: "mumbo-root".to_string(),
+            is_muted: true,
+            server_muted: true,
+            server_deafened: true,
+            joined_at: "2026-12-25T00:00:00Z".to_string(),
+        }];
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Speaking);
+
+        // Server-muted local user overrides Speaking.
+        snap.presence.push(PresenceParticipant {
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            channel_id: "root".to_string(),
+            room_name: "mumbo-root".to_string(),
+            is_muted: false,
+            server_muted: true,
+            server_deafened: false,
+            joined_at: "2026-12-25T00:00:00Z".to_string(),
+        });
+        assert!(!is_local_speaking(&snap));
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Muted);
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, true, &speaking_alice),
+            TrayVoiceStatus::Muted
+        );
+        let menu_server_muted = derive_tray_menu_state(&snap, true);
+        assert!(menu_server_muted.is_muted);
+        assert!(!menu_server_muted.is_deafened);
+
+        // Server-deafened local user overrides Muted and Speaking.
+        snap.presence[1].server_deafened = true;
+        assert!(!is_local_speaking(&snap));
+        assert_eq!(derive_tray_status(&snap), TrayVoiceStatus::Deafened);
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, true, &speaking_alice),
+            TrayVoiceStatus::Deafened
+        );
+        let menu_server_deafened = derive_tray_menu_state(&snap, true);
+        assert!(menu_server_deafened.is_muted);
+        assert!(menu_server_deafened.is_deafened);
+
+        // Local ParticipantState mute/deafen flags also gate SpeakingOnly helper.
+        snap.presence.clear();
+        let muted_local_delta = vec![ParticipantSpeakingState {
+            identity: "alice".to_string(),
+            is_local: true,
+            is_speaking: true,
+            is_muted: true,
+            is_deafened: false,
+        }];
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, true, &muted_local_delta),
+            TrayVoiceStatus::Muted
+        );
+        let deafened_local_delta = vec![ParticipantSpeakingState {
+            identity: "alice".to_string(),
+            is_local: true,
+            is_speaking: true,
+            is_muted: false,
+            is_deafened: true,
+        }];
+        assert_eq!(
+            derive_tray_status_from_speaking(&snap, true, &deafened_local_delta),
+            TrayVoiceStatus::Deafened
+        );
+
+        // Zero-allocation tooltip matcher mirrors format_tray_tooltip.
+        let tip_with_server = format_tray_tooltip(Some("Mumbo (Dev)"), TrayVoiceStatus::Speaking);
+        assert_eq!(tip_with_server, "Mumbo — Mumbo (Dev) (Speaking)");
+        assert!(tray_tooltip_matches(
+            &tip_with_server,
+            Some("Mumbo (Dev)"),
+            TrayVoiceStatus::Speaking
+        ));
+        assert!(!tray_tooltip_matches(
+            &tip_with_server,
+            Some("Mumbo (Dev)"),
+            TrayVoiceStatus::Idle
+        ));
+        let tip_no_server = format_tray_tooltip(None, TrayVoiceStatus::Disconnected);
+        assert_eq!(tip_no_server, "Mumbo — Disconnected");
+        assert!(tray_tooltip_matches(
+            &tip_no_server,
+            None,
+            TrayVoiceStatus::Disconnected
+        ));
     }
 
     #[test]

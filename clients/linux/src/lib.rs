@@ -19,6 +19,7 @@ pub mod mcp_bridge;
 pub mod message_alerts;
 pub mod read_receipts;
 pub mod state;
+pub mod tray_icon;
 pub mod updater;
 pub mod voice;
 pub mod voice_ai;
