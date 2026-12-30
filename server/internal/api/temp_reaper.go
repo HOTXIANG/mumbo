@@ -12,6 +12,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/channel"
 	"github.com/mumbo-org/mumbo/server/internal/events"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
 )
 
@@ -42,6 +43,7 @@ type TempChannelReaperOptions struct {
 	GracePeriod time.Duration
 	Clock       ReaperClock
 	Logger      *slog.Logger
+	Metrics     *observability.Metrics
 }
 
 type pendingReap struct {
@@ -65,6 +67,7 @@ type TempChannelReaper struct {
 	gracePeriod time.Duration
 	clock       ReaperClock
 	logger      *slog.Logger
+	metrics     *observability.Metrics
 
 	mu                 sync.Mutex
 	started            bool
@@ -100,6 +103,7 @@ func NewTempChannelReaper(opts TempChannelReaperOptions) *TempChannelReaper {
 		gracePeriod: grace,
 		clock:       clock,
 		logger:      logger,
+		metrics:     opts.Metrics,
 		pending:     make(map[string]pendingReap),
 	}
 }
@@ -116,6 +120,12 @@ func (r *TempChannelReaper) Run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	defer func() {
+		if rec := recover(); rec != nil {
+			observability.LogRecoveredPanic(r.logger, r.metrics, "temp_reaper", rec)
+			r.Stop()
+		}
+	}()
 	r.Start(ctx)
 	<-ctx.Done()
 	r.Stop()
@@ -329,7 +339,9 @@ func (r *TempChannelReaper) scheduleIfEligible(channelID string) {
 	r.nextGen++
 	gen := r.nextGen
 	timer := r.clock.AfterFunc(r.gracePeriod, func() {
-		r.onTimerFired(channelID, gen)
+		observability.RecoverPanic(r.logger, r.metrics, "temp_reaper", func() {
+			r.onTimerFired(channelID, gen)
+		})
 	})
 	r.pending[channelID] = pendingReap{gen: gen, timer: timer}
 	r.mu.Unlock()

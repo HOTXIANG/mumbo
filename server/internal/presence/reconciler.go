@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/observability"
 )
 
 const (
@@ -164,7 +165,9 @@ func (r *Reconciler) Run(ctx context.Context) {
 		return
 	}
 
-	r.RunOnce(ctx)
+	observability.RecoverPanic(r.logger, r.panicRecorder(), "presence_reconciler", func() {
+		r.RunOnce(ctx)
+	})
 	if r.interval <= 0 {
 		return
 	}
@@ -177,7 +180,16 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			r.RunOnce(ctx)
+			observability.RecoverPanic(r.logger, r.panicRecorder(), "presence_reconciler", func() {
+				r.RunOnce(ctx)
+			})
 		}
 	}
+}
+
+func (r *Reconciler) panicRecorder() observability.PanicRecorder {
+	if pr, ok := r.metrics.(observability.PanicRecorder); ok {
+		return pr
+	}
+	return nil
 }

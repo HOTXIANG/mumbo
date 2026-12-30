@@ -622,13 +622,16 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		EventLog:    eventLog,
 		GracePeriod: cfg.TempChannelGracePeriod,
 		Logger:      logger,
+		Metrics:     metrics,
 	})
 	if cfg.TempChannelGracePeriod > 0 {
 		reaperCtx, cancelReaper := context.WithCancel(ctx)
 		reaperDone := make(chan struct{})
 		go func() {
 			defer close(reaperDone)
-			reaper.Run(reaperCtx)
+			observability.RecoverPanic(logger, metrics, "temp_reaper", func() {
+				reaper.Run(reaperCtx)
+			})
 		}()
 		defer func() {
 			cancelReaper()
@@ -646,6 +649,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		AttachmentRetentionTTL: effectiveAttRetentionTTL,
 		MaxTTL:                 cfg.RetentionMaxTTL,
 		Logger:                 logger,
+		Metrics:                metrics,
 	})
 
 	if cfg.MessageCleanupInterval > 0 {
@@ -653,7 +657,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		msgSweepDone := make(chan struct{})
 		go func() {
 			defer close(msgSweepDone)
-			retentionCoord.RunMessageSweeper(msgSweepCtx, cfg.MessageCleanupInterval)
+			observability.RecoverPanic(logger, metrics, "message_sweeper", func() {
+				retentionCoord.RunMessageSweeper(msgSweepCtx, cfg.MessageCleanupInterval)
+			})
 		}()
 		defer func() {
 			cancelMsgSweep()
@@ -669,6 +675,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 
 	if cfg.AttachmentCleanupInterval > 0 {
 		attachmentCleaner := attachments.NewCleaner(attachmentStore, cfg.AttachmentCleanupInterval, logger)
+		attachmentCleaner.SetMetrics(metrics)
 		attachmentCleaner.SetOnSweep(func(removed int, freedBytes int64, sweptAt time.Time) {
 			retentionCoord.RecordAttachmentSweep(removed, freedBytes, sweptAt)
 		})
@@ -676,7 +683,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		cleanerDone := make(chan struct{})
 		go func() {
 			defer close(cleanerDone)
-			attachmentCleaner.Run(cleanerCtx)
+			observability.RecoverPanic(logger, metrics, "attachment_cleaner", func() {
+				attachmentCleaner.Run(cleanerCtx)
+			})
 		}()
 		defer func() {
 			cancelCleaner()
@@ -699,13 +708,16 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		EventLog:       eventLog,
 		IdleTTL:        cfg.LiveWHIPIdleTTL,
 		Logger:         logger,
+		Metrics:        metrics,
 	})
 	if cfg.LiveWHIPIdleTTL > 0 {
 		whipCtx, cancelWHIP := context.WithCancel(ctx)
 		whipDone := make(chan struct{})
 		go func() {
 			defer close(whipDone)
-			whipReaper.Run(whipCtx)
+			observability.RecoverPanic(logger, metrics, "whip_reaper", func() {
+				whipReaper.Run(whipCtx)
+			})
 		}()
 		defer func() {
 			cancelWHIP()
@@ -737,7 +749,9 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	reconcileDone := make(chan struct{})
 	go func() {
 		defer close(reconcileDone)
-		reconciler.Run(reconcileCtx)
+		observability.RecoverPanic(logger, metrics, "presence_reconciler", func() {
+			reconciler.Run(reconcileCtx)
+		})
 	}()
 	defer func() {
 		cancelReconcile()
@@ -775,6 +789,8 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		LiveKit:          roomManager,
 		RedisAddr:        cfg.RedisAddr,
 		PersistenceProbe: persistenceProbe,
+		Metrics:          metrics,
+		Logger:           logger,
 	})
 
 	var mcpServer *mcp.Server
@@ -899,10 +915,24 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		})
 	}
 
-	return serveHTTPServers(ctx, cfg, srv, adminSrv, logger, extraSrvs...)
+	return serveHTTPServers(ctx, cfg, srv, adminSrv, logger, metrics, extraSrvs...)
 }
 
-func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *http.Server, logger *slog.Logger, extra ...*http.Server) error {
+var errHTTPServerPanic = errors.New("http server listener panicked")
+
+func runHTTPListener(logger *slog.Logger, metrics *observability.Metrics, errCh chan<- error, fn func() error) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			observability.LogRecoveredPanic(logger, metrics, "http_server", rec)
+			errCh <- errHTTPServerPanic
+		}
+	}()
+	if err := fn(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		errCh <- err
+	}
+}
+
+func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *http.Server, logger *slog.Logger, metrics *observability.Metrics, extra ...*http.Server) error {
 	servers := 1 + len(extra)
 	if adminSrv != nil {
 		servers++
@@ -910,32 +940,32 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 	errCh := make(chan error, servers)
 
 	go func() {
-		logger.Info("mumbo-server listening",
-			"addr", srv.Addr,
-			"livekit_url", cfg.LiveKitURL,
-			"version", cfg.ServerVersion,
-			"mcp_enabled", cfg.MCPEnabled,
-			"mcp_path", cfg.MCPPath,
-			"admin_enabled", cfg.AdminReady(),
-			"admin_mount_path", cfg.AdminMountPath,
-			"admin_ui_embedded", adminui.HasEmbedded(),
-			"admin_ui_dir", cfg.AdminUIDir,
-			"metrics_addr", cfg.MetricsAddr,
-		)
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-		}
+		runHTTPListener(logger, metrics, errCh, func() error {
+			logger.Info("mumbo-server listening",
+				"addr", srv.Addr,
+				"livekit_url", cfg.LiveKitURL,
+				"version", cfg.ServerVersion,
+				"mcp_enabled", cfg.MCPEnabled,
+				"mcp_path", cfg.MCPPath,
+				"admin_enabled", cfg.AdminReady(),
+				"admin_mount_path", cfg.AdminMountPath,
+				"admin_ui_embedded", adminui.HasEmbedded(),
+				"admin_ui_dir", cfg.AdminUIDir,
+				"metrics_addr", cfg.MetricsAddr,
+			)
+			return srv.ListenAndServe()
+		})
 	}()
 
 	if adminSrv != nil {
 		go func() {
-			logger.Info("mumbo-server admin listener listening",
-				"addr", adminSrv.Addr,
-				"cookie_secure", cfg.AdminCookieSecure,
-			)
-			if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-			}
+			runHTTPListener(logger, metrics, errCh, func() error {
+				logger.Info("mumbo-server admin listener listening",
+					"addr", adminSrv.Addr,
+					"cookie_secure", cfg.AdminCookieSecure,
+				)
+				return adminSrv.ListenAndServe()
+			})
 		}()
 	}
 
@@ -944,10 +974,10 @@ func serveHTTPServers(ctx context.Context, cfg config.Config, srv, adminSrv *htt
 			continue
 		}
 		go func(s *http.Server) {
-			logger.Info("mumbo-server auxiliary listener listening", "addr", s.Addr)
-			if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				errCh <- err
-			}
+			runHTTPListener(logger, metrics, errCh, func() error {
+				logger.Info("mumbo-server auxiliary listener listening", "addr", s.Addr)
+				return s.ListenAndServe()
+			})
 		}(extraSrv)
 	}
 

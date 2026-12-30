@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+
+	"github.com/mumbo-org/mumbo/server/internal/observability"
 )
 
 // MessagePruner removes persisted messages created strictly before cutoff.
@@ -32,6 +34,7 @@ type CoordinatorOptions struct {
 	MaxTTL                 time.Duration
 	Now                    func() time.Time
 	Logger                 *slog.Logger
+	Metrics                *observability.Metrics
 }
 
 // Coordinator executes periodic and manual retention sweeps for messages and
@@ -49,6 +52,7 @@ type Coordinator struct {
 	hasLastSweep bool
 	now          func() time.Time
 	logger       *slog.Logger
+	metrics      *observability.Metrics
 }
 
 // NewCoordinator constructs a Coordinator with normalized defaults.
@@ -86,6 +90,7 @@ func NewCoordinator(opts CoordinatorOptions) *Coordinator {
 		maxTTL:      maxTTL,
 		now:         now,
 		logger:      logger,
+		metrics:     opts.Metrics,
 	}
 }
 
@@ -279,7 +284,9 @@ func (c *Coordinator) RunMessageSweeper(ctx context.Context, interval time.Durat
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, _ = c.SweepMessages(ctx)
+			observability.RecoverPanic(c.logger, c.metrics, "message_sweeper", func() {
+				_, _ = c.SweepMessages(ctx)
+			})
 		}
 	}
 }

@@ -713,7 +713,7 @@ func NewHandlerWithOptions(
 		}
 	}
 
-	return s.loggingMiddleware(s.metricsMiddleware(rejectMalformedReactionEmojiMiddleware(mux)))
+	return s.loggingMiddleware(s.metricsMiddleware(s.recoveryMiddleware(rejectMalformedReactionEmojiMiddleware(mux))))
 }
 
 // rejectMalformedReactionEmojiMiddleware rejects empty, slash-containing (including %2F),
@@ -2011,12 +2011,24 @@ func writeErrorDetail(w http.ResponseWriter, status int, detail errorDetail) {
 
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
-	r.status = code
+	if !r.wroteHeader && (code >= 200 || code == http.StatusSwitchingProtocols) {
+		r.status = code
+		r.wroteHeader = true
+	}
 	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *statusRecorder) Write(b []byte) (int, error) {
+	if !r.wroteHeader {
+		r.status = http.StatusOK
+		r.wroteHeader = true
+	}
+	return r.ResponseWriter.Write(b)
 }
 
 func (r *statusRecorder) Unwrap() http.ResponseWriter {
@@ -2025,8 +2037,63 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 
 func (r *statusRecorder) Flush() {
 	if f, ok := r.ResponseWriter.(http.Flusher); ok {
+		if !r.wroteHeader {
+			r.status = http.StatusOK
+			r.wroteHeader = true
+		}
 		f.Flush()
 	}
+}
+
+func (s *Server) recoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			if recVal := recover(); recVal != nil {
+				if recVal == http.ErrAbortHandler {
+					panic(recVal)
+				}
+				observability.LogRecoveredPanic(
+					s.logger,
+					s.metrics,
+					"http",
+					recVal,
+					slog.String("method", normalizeLogHTTPMethod(r.Method)),
+					slog.String("route", panicRouteLabel(r)),
+				)
+				if !rec.wroteHeader {
+					writeError(rec, http.StatusInternalServerError, "internal_error", "internal server error")
+				}
+			}
+		}()
+		next.ServeHTTP(rec, r)
+	})
+}
+
+func normalizeLogHTTPMethod(method string) string {
+	switch strings.ToUpper(strings.TrimSpace(method)) {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return strings.ToUpper(strings.TrimSpace(method))
+	default:
+		return "OTHER"
+	}
+}
+
+func panicRouteLabel(r *http.Request) string {
+	if r == nil {
+		return "/[unmatched]"
+	}
+	if r.Pattern != "" {
+		if _, route, ok := strings.Cut(r.Pattern, " "); ok && route != "" {
+			return route
+		}
+		return r.Pattern
+	}
+	if r.URL != nil && strings.Contains(r.URL.Path, livekit.LoopbackRoomPrefix) {
+		return "/[loopback-redacted]"
+	}
+	return "/[unmatched]"
 }
 
 func (s *Server) metricsMiddleware(next http.Handler) http.Handler {

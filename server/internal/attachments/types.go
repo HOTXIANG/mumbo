@@ -138,13 +138,27 @@ var (
 
 var validIDPattern = regexp.MustCompile(`^att_[0-9a-f]{32}$`)
 
-// NewID generates a cryptographically random, path-safe attachment identifier.
-func NewID() string {
+// GenerateID generates a cryptographically random, path-safe attachment identifier.
+func GenerateID() (string, error) {
+	return generateIDWithReader(rand.Reader)
+}
+
+func generateIDWithReader(r io.Reader) (string, error) {
 	var buf [16]byte
-	if _, err := rand.Read(buf[:]); err != nil {
-		panic("attachments: crypto/rand failed: " + err.Error())
+	if _, err := io.ReadFull(r, buf[:]); err != nil {
+		return "", fmt.Errorf("attachments: crypto/rand failed: %w", err)
 	}
-	return "att_" + hex.EncodeToString(buf[:])
+	return "att_" + hex.EncodeToString(buf[:]), nil
+}
+
+// NewID generates a cryptographically random, path-safe attachment identifier.
+// Production handlers should prefer GenerateID so RNG failures return an error.
+func NewID() string {
+	id, err := GenerateID()
+	if err != nil {
+		panic(err.Error())
+	}
+	return id
 }
 
 // IsValidID reports whether id matches the strict canonical attachment ID format.
