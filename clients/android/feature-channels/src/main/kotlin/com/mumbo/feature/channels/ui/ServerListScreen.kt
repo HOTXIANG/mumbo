@@ -150,6 +150,8 @@ fun ServerListScreen(
     onApplyCustomUpdateManifestUrl: (String) -> Unit = {},
     onResetCustomUpdateManifestUrl: () -> Unit = {},
     onOpenUnknownSourcesSettings: () -> Unit = {},
+    onExportDiagnostics: (() -> Unit)? = null,
+    onShareDiagnostics: (() -> Unit)? = null,
     onRefreshServerStatuses: () -> Unit = {},
     onQuickConnectUrlChanged: (String) -> Unit = {},
     onServerHubForegroundChanged: (Boolean) -> Unit = {},
@@ -242,6 +244,15 @@ fun ServerListScreen(
                 )
                 VerticalDivider(color = palette.glassBorder)
                 Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    state.updateState.mandatoryNoticeVersion?.let { requiredVer ->
+                        MandatoryUpdateBanner(
+                            version = requiredVer,
+                            minSupportedVersion = state.updateState.mandatoryMinSupportedVersion,
+                            isVoiceActive = state.connectionState is VoiceConnectionState.Connected,
+                            onViewUpdate = onOpenUpdateSheet,
+                            isChinese = isChinese,
+                        )
+                    }
                     WelcomeFeedback(state, metrics, onDismissFeedback)
                     Box(modifier = Modifier.weight(1f).fillMaxWidth().mochiBackdropSource(welcomeBackdrop)) {
                     when (section) {
@@ -351,6 +362,15 @@ fun ServerListScreen(
                     )
                 }
                 WelcomeFeedback(state, metrics, onDismissFeedback)
+                state.updateState.mandatoryNoticeVersion?.let { requiredVer ->
+                    MandatoryUpdateBanner(
+                        version = requiredVer,
+                        minSupportedVersion = state.updateState.mandatoryMinSupportedVersion,
+                        isVoiceActive = state.connectionState is VoiceConnectionState.Connected,
+                        onViewUpdate = onOpenUpdateSheet,
+                        isChinese = isChinese,
+                    )
+                }
                 ServerCards(
                     state = state,
                     metrics = metrics,
@@ -481,6 +501,12 @@ fun ServerListScreen(
                 showAudioSettings = false
                 onOpenUpdateSheet()
             },
+            onExportDiagnostics = onExportDiagnostics?.let { exportAction ->
+                {
+                    showAudioSettings = false
+                    exportAction()
+                }
+            },
             onDismiss = { showAudioSettings = false },
         )
     }
@@ -501,6 +527,8 @@ fun ServerListScreen(
             onApplyCustomManifestUrl = onApplyCustomUpdateManifestUrl,
             onResetCustomManifestUrl = onResetCustomUpdateManifestUrl,
             onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+            onExportDiagnostics = onExportDiagnostics,
+            onShareDiagnostics = onShareDiagnostics,
         )
     }
 }

@@ -53,7 +53,7 @@ object AppUpdateDefaults {
     const val MAX_MIRROR_URL_COUNT = 16
     const val MAX_RELEASE_NOTES_LENGTH = 16_384
     const val MAX_REDIRECT_HOPS = 5
-    const val DEFAULT_AUTO_CHECK_INTERVAL_MS = 86_400_000L // 24h
+    const val DEFAULT_AUTO_CHECK_INTERVAL_MS = 14_400_000L // 4h
     const val UPDATES_CACHE_SUBDIR = "updates"
 }
 
@@ -1364,6 +1364,23 @@ class AppUpdateService(
             if (mb < 1024.0) return String.format(Locale.US, "%.1f MB", mb)
             val gb = mb / 1024.0
             return String.format(Locale.US, "%.2f GB", gb)
+        }
+
+        /**
+         * Returns `true` when an automatic OTA update check should run given the toggle state,
+         * last successful/attempted check timestamp, current wall clock, and interval (`4 h` default).
+         */
+        fun shouldRunAutoCheck(
+            autoCheckEnabled: Boolean,
+            lastCheckedAtMs: Long?,
+            nowMs: Long,
+            intervalMs: Long = AppUpdateDefaults.DEFAULT_AUTO_CHECK_INTERVAL_MS,
+        ): Boolean {
+            if (!autoCheckEnabled || intervalMs <= 0L) return false
+            if (lastCheckedAtMs == null || lastCheckedAtMs <= 0L) return true
+            val elapsedMs = nowMs - lastCheckedAtMs
+            if (elapsedMs < 0L) return true
+            return elapsedMs >= intervalMs
         }
     }
 }

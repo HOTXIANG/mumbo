@@ -32,4 +32,27 @@
     <string name="auth_invalid_credentials">用户名或密码错误。</string>
     <string name="auth_username_taken">该用户名已被占用。</string>
     <string name="auth_rate_limited">尝试次数过多，请稍后再试。</string>
+    <string name="safe_mode_title">安全模式恢复</string>
+    <string name="safe_mode_badge">恢复</string>
+    <string name="safe_mode_subtitle">Mumbo 检测到启动过程发生意外中断。</string>
+    <string name="safe_mode_crash_loop_reason">Mumbo 在启动后 %2$d 秒内连续意外退出 %1$d 次。</string>
+    <string name="safe_mode_description">以安全模式启动将禁用可选功能，同时保留您已保存的偏好设置与账号凭据。</string>
+    <string name="safe_mode_keystore_preserved">您在 Android Keystore 中保存的账号凭据将被完整保留，不会被清除。</string>
+    <string name="safe_mode_last_crash_title">上次崩溃摘要（已脱敏）</string>
+    <string name="safe_mode_clear">清除</string>
+    <string name="safe_mode_start_action">禁用可选功能 / 安全模式</string>
+    <string name="safe_mode_continue_action">正常继续</string>
+    <string name="update_required_badge">必需</string>
+    <string name="update_mandatory_title">必需的安全或兼容性更新</string>
+    <string name="update_mandatory_below_min">您当前安装的版本（%1$s）低于最低支持版本（%2$s）。此更新为必需更新，无法跳过。</string>
+    <string name="update_remind_after_call">通话后提醒</string>
+    <string name="update_active_call_safe">语音通话进行中 — 您可以立即下载；未经您确认，通话不会被中断。</string>
+    <string name="update_view_action">查看更新…</string>
+    <string name="diagnostics_title">诊断</string>
+    <string name="diagnostics_export_action">导出脱敏诊断包…</string>
+    <string name="diagnostics_share_action">分享…</string>
+    <string name="diagnostics_share_title">Mumbo 脱敏诊断包</string>
+    <string name="diagnostics_export_description">导出双重脱敏诊断包，包含版本、安全模式状态、更新状态、可选崩溃摘要和近期日志。密钥、令牌、查询参数、私信正文与对端 ID 均已移除。</string>
+    <string name="diagnostics_export_success">已导出脱敏诊断包。</string>
+    <string name="diagnostics_export_failed">无法导出诊断包。</string>
 </resources>

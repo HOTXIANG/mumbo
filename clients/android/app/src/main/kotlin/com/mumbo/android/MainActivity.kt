@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,12 +23,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import com.mumbo.android.ui.MumboTheme
 import com.mumbo.android.update.ApkInstallLaunchResult
+import com.mumbo.core.network.AppUpdateDefaults
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.DiagnosticBundleDefaults
+import com.mumbo.core.network.StartupCrashGuardDefaults
 import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceForegroundService
 import com.mumbo.core.voice.VoiceNotificationActionListener
@@ -40,11 +45,14 @@ import com.mumbo.feature.channels.ui.ChannelTreeScreen
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
 import com.mumbo.feature.channels.ui.MobileCameraOverlay
 import com.mumbo.feature.channels.ui.PasteClassification
+import com.mumbo.feature.channels.ui.SafeModeRecoverySheet
+import com.mumbo.feature.channels.ui.SafeModeRecoveryUiState
 import com.mumbo.feature.channels.ui.ServerListScreen
 import com.mumbo.feature.channels.ui.SessionScreenTransition
 import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -74,6 +82,30 @@ class MainActivity : ComponentActivity() {
     private var cameraPermissionGranted by mutableStateOf(false)
     private var cameraPermissionDenied by mutableStateOf(false)
     private var micPermissionGranted by mutableStateOf(false)
+    private var safeModeState by mutableStateOf(SafeModeRecoveryUiState())
+
+    private val exportDiagnosticsLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        lifecycleScope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bundleJson = buildCurrentDiagnosticsBundleJson()
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(bundleJson.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: error("Unable to open destination document.")
+                }.isSuccess
+            }
+            val msgRes = if (saved) {
+                R.string.diagnostics_export_success
+            } else {
+                R.string.diagnostics_export_failed
+            }
+            Toast.makeText(this@MainActivity, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val cameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
@@ -202,6 +234,20 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val appOnCreate = application as MumboApplication
+        val startupSnapshot = appOnCreate.startupCrashGuard.currentSnapshot
+        safeModeState = SafeModeRecoveryUiState(
+            isVisible = startupSnapshot.shouldEnterSafeMode,
+            safeModeActive = appOnCreate.isSafeModeSession || startupSnapshot.safeModeActive,
+            uncleanExitCount = startupSnapshot.uncleanExitCount,
+            threshold = startupSnapshot.threshold,
+            stabilityWindowMs = startupSnapshot.stabilityWindowMs,
+            lastCrashBreadcrumb = if (startupSnapshot.shouldEnterSafeMode) {
+                appOnCreate.crashBreadcrumbStore.loadRedacted()
+            } else {
+                null
+            },
+            preservesKeychainCredentials = startupSnapshot.preservesKeychainCredentials,
+        )
         viewModel.setCanRequestPackageInstalls(appOnCreate.apkInstallHelper.canRequestPackageInstalls())
         lifecycleScope.launch(Dispatchers.IO) {
             appOnCreate.apkInstallHelper.cleanupStaleApks(
@@ -234,6 +280,15 @@ class MainActivity : ComponentActivity() {
                 val app = application as MumboApplication
                 val state by viewModel.uiState.collectAsStateWithLifecycle()
                 val originalStates by viewModel.originalDownloadStates.collectAsStateWithLifecycle()
+
+                LaunchedEffect(safeModeState.isVisible, app.isSafeModeSession) {
+                    if (!safeModeState.isVisible && !app.isSafeModeSession) {
+                        delay(StartupCrashGuardDefaults.DEFAULT_STABILITY_WINDOW_MS)
+                        withContext(Dispatchers.IO) {
+                            app.startupCrashGuard.markLaunchStabilized()
+                        }
+                    }
+                }
 
                 LaunchedEffect(state.connectionState, state.isMuted, state.isDeafened, state.isScreenSharing) {
                     when (val conn = state.connectionState) {
@@ -287,6 +342,8 @@ class MainActivity : ComponentActivity() {
                             onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
                             onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
                             onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
+                            onExportDiagnostics = ::triggerExportDiagnostics,
+                            onShareDiagnostics = ::triggerShareDiagnostics,
                             onRefreshServerStatuses = { viewModel.refreshServerStatuses(force = true) },
                             onQuickConnectUrlChanged = viewModel::probeQuickConnectUrl,
                             onServerHubForegroundChanged = viewModel::setServerHubForeground,
@@ -490,6 +547,8 @@ class MainActivity : ComponentActivity() {
                             onApplyCustomUpdateManifestUrl = viewModel::applyCustomUpdateManifestUrl,
                             onResetCustomUpdateManifestUrl = viewModel::resetCustomUpdateManifestUrl,
                             onOpenUnknownSourcesSettings = ::openUnknownAppSourcesSettings,
+                            onExportDiagnostics = ::triggerExportDiagnostics,
+                            onShareDiagnostics = ::triggerShareDiagnostics,
                             onOpenAccountAuth = viewModel::openAccountAuthSheet,
                             onDismissAccountAuth = viewModel::dismissAccountAuthSheet,
                             onClearAccountAuthError = viewModel::clearAccountAuthError,
@@ -501,6 +560,44 @@ class MainActivity : ComponentActivity() {
                             onFeedbackAction = viewModel::handleFeedbackAction,
                         )
                     }
+                }
+
+                if (safeModeState.isVisible && !state.updateState.isSheetVisible) {
+                    SafeModeRecoverySheet(
+                        state = safeModeState,
+                        onStartInSafeMode = {
+                            app.isSafeModeSession = true
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                app.startupCrashGuard.markSafeModeEntered()
+                            }
+                            safeModeState = safeModeState.copy(
+                                isVisible = false,
+                                safeModeActive = true,
+                            )
+                        },
+                        onExportDiagnostics = ::triggerExportDiagnostics,
+                        onShareDiagnostics = ::triggerShareDiagnostics,
+                        onCheckForUpdates = {
+                            viewModel.checkForUpdates(manual = true)
+                        },
+                        onContinueNormally = {
+                            app.isSafeModeSession = false
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                app.startupCrashGuard.acknowledgeAndResetForNormalLaunch()
+                            }
+                            safeModeState = safeModeState.copy(
+                                isVisible = false,
+                                safeModeActive = false,
+                                uncleanExitCount = 0,
+                            )
+                        },
+                        onClearCrashBreadcrumb = {
+                            lifecycleScope.launch(Dispatchers.IO) {
+                                app.crashBreadcrumbStore.clear()
+                            }
+                            safeModeState = safeModeState.copy(lastCrashBreadcrumb = null)
+                        },
+                    )
                 }
 
                 if (showCameraOverlay) {
@@ -543,16 +640,22 @@ class MainActivity : ComponentActivity() {
             cameraPermissionDenied = false
         }
         viewModel.setAppForeground(true)
+        viewModel.checkForUpdatesIfStale()
+        viewModel.startPeriodicUpdateChecks(
+            initialDelayMs = AppUpdateDefaults.DEFAULT_AUTO_CHECK_INTERVAL_MS,
+        )
     }
 
     override fun onPause() {
         viewModel.releasePtt()
+        viewModel.stopPeriodicUpdateChecks()
         viewModel.setAppForeground(false)
         super.onPause()
     }
 
     override fun onStop() {
         viewModel.releasePtt()
+        viewModel.stopPeriodicUpdateChecks()
         viewModel.setAppForeground(false)
         super.onStop()
     }
@@ -624,6 +727,72 @@ class MainActivity : ComponentActivity() {
             viewModel.reportUpdateInstallError(
                 "Unable to open unknown app sources settings on this device.",
             )
+        }
+    }
+
+    private fun buildCurrentDiagnosticsBundleJson(): String {
+        val app = application as MumboApplication
+        val updateState = viewModel.uiState.value.updateState
+        return app.buildRedactedDiagnosticBundleJson(
+            updateStateSummary = updateState.redactedUpdateStateSummary(),
+            updateChannel = updateState.channel.wireValue,
+            lastUpdateCheckAtMs = updateState.lastCheckedAtMs,
+        )
+    }
+
+    private fun triggerExportDiagnostics() {
+        runCatching {
+            exportDiagnosticsLauncher.launch(DiagnosticBundleDefaults.DEFAULT_FILE_NAME)
+        }.onFailure {
+            Toast.makeText(
+                this,
+                getString(R.string.diagnostics_export_failed),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    private fun triggerShareDiagnostics() {
+        val app = application as MumboApplication
+        lifecycleScope.launch {
+            val shareIntent = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bundleJson = buildCurrentDiagnosticsBundleJson()
+                    val shareFile = app.writeDiagnosticShareFile(bundleJson)
+                    val contentUri = FileProvider.getUriForFile(
+                        this@MainActivity,
+                        app.apkInstallHelper.providerAuthority,
+                        shareFile,
+                    )
+                    Intent(Intent.ACTION_SEND).apply {
+                        type = "application/json"
+                        putExtra(Intent.EXTRA_STREAM, contentUri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                }.getOrNull()
+            }
+            if (shareIntent == null) {
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.diagnostics_export_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return@launch
+            }
+            runCatching {
+                startActivity(
+                    Intent.createChooser(
+                        shareIntent,
+                        getString(R.string.diagnostics_share_title),
+                    ),
+                )
+            }.onFailure {
+                Toast.makeText(
+                    this@MainActivity,
+                    getString(R.string.diagnostics_export_failed),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
     }
 

@@ -534,4 +534,101 @@ class AppUpdateServiceTest {
         assertEquals("111111111111…", AppUpdateManifestValidator.shortSha256("1".repeat(64)))
         assertNull(AppUpdateManifestValidator.shortSha256("bad"))
     }
+
+    @Test
+    fun `default auto check interval is 4 hours and shouldRunAutoCheck enforces staleness`() {
+        assertEquals(14_400_000L, AppUpdateDefaults.DEFAULT_AUTO_CHECK_INTERVAL_MS)
+
+        val now = 1_700_000_000_000L
+        assertFalse(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = false,
+                lastCheckedAtMs = null,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = null,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = 0L,
+                nowMs = now,
+            ),
+        )
+        assertFalse(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = now - 14_399_999L,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = now - 14_400_000L,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = now + 60_000L,
+                nowMs = now,
+            ),
+        )
+        assertFalse(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = null,
+                nowMs = now,
+                intervalMs = 0L,
+            ),
+        )
+    }
+
+    @Test
+    fun `serialized UpdateManifest with explicitNulls false passes strict validator`() {
+        val strictEncoder = Json {
+            encodeDefaults = true
+            explicitNulls = false
+        }
+        val cases = listOf(
+            "0.1.0" to null,
+            "0.2.0" to "0.1.0",
+            "0.3.0" to "0.2.0",
+        )
+        for ((version, minSupported) in cases) {
+            val manifest = UpdateManifest(
+                schemaVersion = 1,
+                channel = UpdateChannel.STABLE,
+                version = version,
+                tag = "v$version",
+                generatedAt = "2026-12-30T05:00:00Z",
+                minSupportedVersion = minSupported,
+                releaseNotesMarkdown = "Synthetic update $version",
+                artifacts = listOf(
+                    UpdateArtifact(
+                        platform = UpdatePlatform.ANDROID,
+                        arch = UpdateArch.ARM64,
+                        format = UpdateArtifactFormat.APK,
+                        installMode = UpdateInstallMode.APK_PACKAGE_INSTALLER,
+                        url = "https://example.invalid/releases/v$version/mumbo-android-arm64.apk",
+                        filename = "mumbo-android-arm64.apk",
+                        sha256 = "a".repeat(64),
+                        sizeBytes = 1024L,
+                    ),
+                ),
+            )
+            val encoded = strictEncoder.encodeToString(UpdateManifest.serializer(), manifest)
+            val parsed = AppUpdateManifestValidator.parseAndValidate(encoded)
+            assertEquals(version, parsed.version)
+            assertEquals(minSupported, parsed.minSupportedVersion)
+        }
+    }
 }

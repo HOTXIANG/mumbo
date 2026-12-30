@@ -587,6 +587,8 @@ fun ChannelTreeScreen(
     onApplyCustomUpdateManifestUrl: (String) -> Unit = {},
     onResetCustomUpdateManifestUrl: () -> Unit = {},
     onOpenUnknownSourcesSettings: () -> Unit = {},
+    onExportDiagnostics: (() -> Unit)? = null,
+    onShareDiagnostics: (() -> Unit)? = null,
     onRetrySplitStream: () -> Unit = {},
     onCreateChannelWithNodes: ((parentId: String, name: String, description: String, voiceNodeId: String?, streamNodeId: String?) -> Unit)? = null,
     onOpenAccountAuth: () -> Unit = {},
@@ -767,6 +769,15 @@ fun ChannelTreeScreen(
                 onOpenAccountAuth = onOpenAccountAuth,
                 onSignOutAccount = onSignOutAccount,
             )
+
+            state.updateState.mandatoryNoticeVersion?.let { requiredVer ->
+                MandatoryUpdateBanner(
+                    version = requiredVer,
+                    minSupportedVersion = state.updateState.mandatoryMinSupportedVersion,
+                    isVoiceActive = state.connectionState is VoiceConnectionState.Connected,
+                    onViewUpdate = onOpenUpdateSheet,
+                )
+            }
 
             // Apple-benchmark hairline progress indicator + translucent phase status capsule
             ChannelSwitchTransitionBanner(
@@ -1327,6 +1338,12 @@ fun ChannelTreeScreen(
                 showAudioSettings = false
                 onOpenUpdateSheet()
             },
+            onExportDiagnostics = onExportDiagnostics?.let { exportAction ->
+                {
+                    showAudioSettings = false
+                    exportAction()
+                }
+            },
             activeAuthAccount = state.activeAuthAccount,
             isAuthSessionLocked = state.isAuthSessionLocked,
             hasRememberedPassword = state.hasMatchingRememberedPassword,
@@ -1371,6 +1388,8 @@ fun ChannelTreeScreen(
             onApplyCustomManifestUrl = onApplyCustomUpdateManifestUrl,
             onResetCustomManifestUrl = onResetCustomUpdateManifestUrl,
             onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+            onExportDiagnostics = onExportDiagnostics,
+            onShareDiagnostics = onShareDiagnostics,
         )
     }
 
