@@ -1,24 +1,34 @@
 # Real-User QA Release Testing Runbook
 
-Before sharing a rolling preview or release build with human testers, run the **5-Gate Real-User Release Gate** in addition to unit tests and MCP contract suites. Both scripts use Python 3 stdlib only, bypass local HTTP proxies (`ProxyHandler({})`), and accept all hosts, URLs, credentials, and artifact paths via CLI flags.
+Before sharing a rolling preview or release build with human testers, run the **7-Gate Real-User Release Gate** in addition to unit tests and MCP contract suites. Both scripts use Python 3 stdlib only, bypass local HTTP proxies (`ProxyHandler({})`), and accept all hosts, URLs, credentials, and artifact paths via CLI flags.
 
 > **Security Rule:** Never hardcode or commit private LAN IP addresses, hostnames, usernames, SSH targets, or bearer tokens into scripts, tests, docs, Issues, or PRs.
 
-## The 5-Gate Release Gate
+## The 7-Gate Release Gate
 
 | Gate | Tier | Tool | What It Verifies |
 |---|---|---|---|
-| **1. Launch (macOS)** | Tier A | `scripts/qa_real_user_gate.py` | Launches packaged `Mumbo.app` for 4s, asserts no early exit (`dyld`, `Fatal error:`, `SIGTRAP`), and terminates cleanly. |
+| **1. Launch (macOS)** | Tier A | `scripts/qa_real_user_gate.py` | Launches packaged `Mumbo.app` for 4s, asserts no early exit (`dyld`, `Fatal error:`, `SIGTRAP`), sends `SIGTERM`, and fails if the process group does not exit cleanly within `3.0s` (reaping with `SIGKILL` only on failure). |
 | **2. Real-Time Channel Sync** | Tier A | `scripts/qa_real_user_gate.py` | Opens `GET /api/v1/events` (`text/event-stream`), waits for `: connected`, creates and deletes a throwaway channel through the admin API (cleaned up in `finally`; needs `--admin-url` and `--admin-token` or `MUMBO_ADMIN_BOOTSTRAP_TOKEN`), and asserts `channel_created` and `channel_deleted` arrive within 3s. |
 | **3. Presence Reconciliation** | Tier A | `scripts/qa_real_user_gate.py` | Checks `GET /readyz` (`livekit`, `redis`, `persistence`) and validates `GET /api/v1/presence` JSON schema. |
 | **4. Remote Audio Playback** | Tier A | `scripts/qa_real_user_gate.py` | Performs a comment-stripped audit of `core/crates/mumbo-voice/src/livekit_adapter.rs` (`RoomEvent::TrackSubscribed`, `RoomEvent::TrackUnsubscribed`, and a remote playback sink such as `NativeAudioStream`), and optionally checks live `AUDIO`/`MICROPHONE` tracks via LiveKit Twirp `ListParticipants`. |
 | **5. LiveKit SFU Ready** | Tier A | `scripts/qa_real_user_gate.py` | Mints an HMAC-SHA256 admin JWT (`roomAdmin`, `roomList`) and verifies `POST /twirp/livekit.RoomService/ListRooms`. |
+| **6. Daily-Use Smoke Journey** | Tier A | `scripts/qa_real_user_gate.py` | Exercises `GET /api/v1/server` (skips cleanly if `allow_local_accounts` is `false`), registers two ephemeral users (`local_register`), rotates user A's refresh token, mints join tokens, uploads/downloads a synthetic 1x1 PNG attachment, posts/fetches a channel message and DM round-trip, and cleans up tombstones, logouts, and optional admin `PATCH` deactivation in `finally` with redacted output. Opt out with `--skip-daily-smoke`. |
+| **7. OTA Manifest Completeness** | Tier A | `scripts/qa_real_user_gate.py` | When `--manifest <path>` is passed (skips otherwise), reuses `scripts/generate_update_manifest.py` `validate_manifest` for schema v1, checks `--require-platforms`, cross-checks downloadable artifacts against `--sha256sums`, and optionally verifies artifact URL reachability via `--check-manifest-urls` (`HEAD` with `GET Range: bytes=0-0` fallback only on HTTP `405`). |
 | **Linux Runtime Compat** | Tier B | `scripts/qa_real_user_gate.py` | Optional `--linux-tarball` check inspecting ELF64 `GLIBC_x.y` requirements inside `libmumbo_voice.so`, `libmumbo_core.so`, and `mumbo-linux`. Shared libraries enforce required and weak `<= GLIBC_2.35` (Ubuntu 22.04 LTS); `mumbo-linux` enforces required `<= GLIBC_2.35` (currently `GLIBC_2.34`) and caps optional `VER_FLG_WEAK` references (such as `pidfd_spawnp`/`pidfd_getpid@GLIBC_2.39` from Rust `std::process::Command` linked on Ubuntu 24.04) at `<= GLIBC_2.39`. The GTK 4.12 / libadwaita 1.4 GUI binary still targets Ubuntu 24.04+. |
 
 ### Tier Policy
 
-- **Tier A (`Launch`, `Real-Time Channel Sync`, `Presence Reconciliation`, `Remote Audio Playback`, `LiveKit SFU Ready`):** Release blockers. Any Tier A failure prints `VERDICT: BLOCKED (DO NOT HAND TO HUMANS)` and exits with status `1`.
+- **Tier A (`Launch (macOS)`, `Real-Time Channel Sync`, `Presence Reconciliation`, `Remote Audio Playback`, `LiveKit SFU Ready`, `Daily-Use Smoke Journey`, `OTA Manifest Completeness`):** Release blockers. Any Tier A failure prints `VERDICT: BLOCKED (DO NOT HAND TO HUMANS)` and exits with status `1`.
 - **Tier B (`Linux Runtime Compat`):** Compatibility warning/report. Reported in the scorecard without flipping a passing Tier A verdict to blocked.
+
+### Additional CLI Flags
+
+- `--skip-daily-smoke`: Skip Gate 6 (`Daily-Use Smoke Journey`).
+- `--manifest <path>`: Path to `update-manifest.json` to enable Gate 7 (`OTA Manifest Completeness`).
+- `--sha256sums <path>`: Optional `SHA256SUMS` file cross-checked against downloadable manifest entries (`filename` + `sha256`).
+- `--require-platforms <csv>`: Optional comma-separated list of required platforms (for example, `macos,windows,linux,android,web`).
+- `--check-manifest-urls`: Optional flag enabling public HTTPS `HEAD` reachability checks on manifest artifact URLs (proxy-bypassed, redirects not followed, rejects `localhost` and non-global literal/DNS-resolved IPs, falling back to `GET` with `Range: bytes=0-0` only on HTTP `405`, expecting `2xx`/`3xx`).
 
 ## Runnable Commands
 
@@ -41,7 +51,7 @@ python3 -B scripts/qa_real_user_gate.py \
   --skip-release-binaries
 ```
 
-Against a staged preview server and release artifacts:
+Against a staged preview server and release artifacts (including OTA manifest completeness):
 
 ```bash
 python3 -B scripts/qa_real_user_gate.py \
@@ -51,6 +61,10 @@ python3 -B scripts/qa_real_user_gate.py \
   --livekit-secret <LIVEKIT_API_SECRET> \
   --macos-app /path/to/Mumbo.app \
   --linux-tarball /path/to/mumbo-linux-x64.tar.gz \
+  --manifest /path/to/update-manifest.json \
+  --sha256sums /path/to/SHA256SUMS \
+  --require-platforms macos,windows,linux,android,web \
+  --check-manifest-urls \
   --check-room mumbo-root
 ```
 
