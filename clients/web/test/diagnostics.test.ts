@@ -527,3 +527,82 @@ test("bilingual diagnostic labels and zero-CDN / static-glass invariants hold", 
   assert.ok(cssSrc.includes(".update-prompt-pill.mandatory"));
   assert.ok(cssSrc.includes(".update-mandatory-banner"));
 });
+
+test("rev-1013 regressions: escaped JSON keys, header JSON boundaries, ReDoS linearity, and truncated passthrough", () => {
+  // 1. Escaped JSON keys & values must be fully redacted without breaking escaped quotes.
+  const escapedPayload =
+    '{\\"dm_body\\": \\"secret dm text\\", \\"peer_id\\": \\"u_secret\\", \\"token\\": \\"tok123\\", \\"cookie\\": \\"sid=secret999\\", \\"set-cookie\\": \\"sid=sc999; HttpOnly\\", \\"authorization\\": \\"Bearer tok999\\", \\"channel_id\\": \\"ch-7\\"}';
+  const redactedEscaped = redactDiagnosticsText(escapedPayload);
+  for (const secret of [
+    "secret dm text",
+    "u_secret",
+    "tok123",
+    "secret999",
+    "sc999",
+    "tok999",
+  ]) {
+    assert.equal(redactedEscaped.includes(secret), false, `Escaped JSON leaked: ${secret}`);
+  }
+  assert.equal(
+    redactedEscaped,
+    '{\\"dm_body\\": \\"<redacted>\\", \\"peer_id\\": \\"<redacted>\\", \\"token\\": \\"<redacted>\\", \\"cookie\\": \\"<redacted>\\", \\"set-cookie\\": \\"<redacted>\\", \\"authorization\\": \\"<redacted>\\", \\"channel_id\\": \\"ch-7\\"}',
+  );
+  assert.equal(doubleRedactText(redactedEscaped), redactedEscaped);
+
+  // 2. RELATIVE_QUERY_FRAGMENT_REGEX must remain linear on long slash runs (no quadratic ReDoS).
+  const hostilePath = `${"/".repeat(20_000)}!`;
+  const startMs = performance.now();
+  const outPath = redactDiagnosticsText(hostilePath);
+  const elapsedMs = performance.now() - startMs;
+  assert.equal(outPath, hostilePath);
+  assert.ok(elapsedMs < 50, `Expected linear redaction (< 50ms), took ${elapsedMs.toFixed(2)}ms`);
+
+  // 3. Serialized JSON containing Set-Cookie / Cookie / Authorization headers must preserve valid JSON & idempotency.
+  const headerMessages = [
+    "Set-Cookie: sid=s999; Expires=Wed, 01 Jan 2027 00:00:00 GMT; HttpOnly",
+    "Cookie: session=abc123; csrf=xyz789",
+    "Authorization: Bearer tok_header_secret",
+    '{"set-cookie": "sid=nested999; HttpOnly", "channel_id": "ch-9"}',
+  ];
+  for (const msg of headerMessages) {
+    const serialized = JSON.stringify({ message: msg, channel_id: "ch-1" });
+    const once = redactDiagnosticsText(serialized);
+    const twice = doubleRedactText(once);
+    assert.equal(twice, once, `Not idempotent for header JSON: ${msg}`);
+    const parsed = JSON.parse(once) as { message: string; channel_id: string };
+    assert.equal(parsed.channel_id, "ch-1");
+    assert.equal(parsed.message.includes("s999"), false);
+    assert.equal(parsed.message.includes("abc123"), false);
+    assert.equal(parsed.message.includes("xyz789"), false);
+    assert.equal(parsed.message.includes("tok_header_secret"), false);
+    assert.equal(parsed.message.includes("nested999"), false);
+  }
+
+  // Also verify already-redacted header placeholders inside compact JSON survive untouched.
+  const compactRedacted = [
+    '{"message":"Set-Cookie: <redacted>","channel_id":"ch-1"}',
+    '{"message":"Cookie: <redacted>","channel_id":"ch-1"}',
+    '{"message":"Authorization: <redacted>","channel_id":"ch-1"}',
+  ];
+  for (const sample of compactRedacted) {
+    assert.equal(doubleRedactText(sample), sample);
+    assert.deepEqual(JSON.parse(doubleRedactText(sample)), JSON.parse(sample));
+  }
+
+  // 4. buildRedactedDiagnosticBundle preserves crashBreadcrumb.truncated === true.
+  const truncatedBreadcrumb = normalizeCrashBreadcrumb({
+    source: "error_boundary",
+    name: "OverflowError",
+    message: "Too many frames",
+    stack: Array.from({ length: 20 }, (_, i) => `at fn${i} (app.js:${i}:1)`),
+    timestamp: "2026-12-30T12:00:00Z",
+    appVersion: "0.2.0",
+  });
+  assert.equal(truncatedBreadcrumb.call_stack_symbols.length, MAX_CRASH_STACK_FRAMES);
+  assert.equal(truncatedBreadcrumb.truncated, true);
+  const bundle = buildRedactedDiagnosticBundle({
+    appVersion: "0.2.0",
+    crashBreadcrumb: truncatedBreadcrumb,
+  });
+  assert.equal(bundle.crash_breadcrumb?.truncated, true);
+});

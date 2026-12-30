@@ -94,21 +94,30 @@ export const SENSITIVE_DIAGNOSTICS_KEYS: ReadonlySet<string> = new Set<string>([
 const SENSITIVE_INLINE_KEY_PATTERN =
   "livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|mumbo[_-]admin[_-]bootstrap[_-]token|channel[_-]password|server[_-]password|client[_-]secret|access[_-]token|refresh[_-]token|session[_-]token|auth[_-]token|id[_-]token|x[_-]api[_-]key|turn[_-]credential|audio[_-]samples|raw[_-]audio|message[_-]body|message[_-]text|dm[_-]body|dm[_-]text|peer[_-]id|set[_-]cookie|stream[_-]?key|whip[_-]?url|ingest[_-]?url|api[_-]?key|passphrase|authorization|password|cookie|secret|bearer|token|body|content|jwt|pcm";
 
-const INLINE_VALUE_PATTERN =
-  '(\\\\"(?:\\\\.|[^"\\\\])*\\\\"|"(?:\\\\.|[^"\\\\])*"|\'(?:\\\\.|[^\'\\\\])*\'|\\[[^\\]]*\\]|[^\\s&,;"\'<>\\]\\)]+)';
+const ESCAPED_JSON_STRING_PATTERN = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"`;
+
+const INLINE_VALUE_PATTERN = `(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\\[[^\\]]*\\]|[^\\s&,;"'<>\\]\\)]+)`;
+
+function buildHeaderOrColonKeyPattern(keysPattern: string): string {
+  return `(\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})'|(?:${keysPattern}))`;
+}
+
+const HEADER_KEYS_PATTERN = "authorization|set[_-]cookie|cookie";
 
 export const BEARER_REGEX = /\b(Bearer)\s+([^\s,;"'<>\]\)]+)/gi;
 export const BASIC_AUTH_REGEX = /\b(Basic)\s+([A-Za-z0-9._~+/=-]{6,})(?=$|[\s,;"'<>\]\)])/gi;
 export const JWT_REGEX =
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])/g;
-export const HEADER_SECRET_REGEX =
-  /(?<![A-Za-z0-9_-])(["']?(?:authorization|set[_-]cookie|cookie)["']?)(\s*:\s*)(\\"(?:\\.|[^"\\])*\\"|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}]+)/gi;
+export const HEADER_SECRET_REGEX = new RegExp(
+  `(?<![A-Za-z0-9_-])${buildHeaderOrColonKeyPattern(HEADER_KEYS_PATTERN)}(\\s*:\\s*)(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\r\\n,}"'\\\\]+)`,
+  "gi",
+);
 export const KEY_VALUE_SECRET_REGEX = new RegExp(
   `(?<![A-Za-z0-9_-])(${SENSITIVE_INLINE_KEY_PATTERN})(\\s*=\\s*)${INLINE_VALUE_PATTERN}`,
   "gi",
 );
 export const COLON_SECRET_REGEX = new RegExp(
-  `(?<![A-Za-z0-9_-])(["']?(?:${SENSITIVE_INLINE_KEY_PATTERN})["']?)(\\s*:\\s*)${INLINE_VALUE_PATTERN}`,
+  `(?<![A-Za-z0-9_-])${buildHeaderOrColonKeyPattern(SENSITIVE_INLINE_KEY_PATTERN)}(\\s*:\\s*)${INLINE_VALUE_PATTERN}`,
   "gi",
 );
 export const IPV4_REGEX =
@@ -118,9 +127,10 @@ export const IPV6_REGEX =
 
 const URL_CREDENTIALS_REGEX = /((?:https?|wss?):\/\/)[^/\s@"'<>]+@/gi;
 const URL_QUERY_FRAGMENT_REGEX = /((?:https?|wss?):\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi;
-const RELATIVE_QUERY_FRAGMENT_REGEX = /(\/[A-Za-z0-9._~/%-]*)[?#][^\s"'<>]*/g;
+const RELATIVE_QUERY_FRAGMENT_REGEX =
+  /(?<![A-Za-z0-9._~/%-])(\/[A-Za-z0-9._~/%-]*)[?#][^\s"'<>]*/g;
 const SET_COOKIE_UNQUOTED_REGEX =
-  /(?<![A-Za-z0-9_-])(set[_-]cookie)(\s*:\s*)([^\r\n}]+)/gi;
+  /(?<![A-Za-z0-9_-])(set[_-]cookie)(\s*:\s*)([^\r\n}"'\\]+)/gi;
 
 export type CrashSource = "error_boundary" | "window_error" | "unhandled_rejection";
 
@@ -412,6 +422,7 @@ export function normalizeCrashBreadcrumb(input: {
   stack?: string | readonly string[];
   timestamp?: string;
   appVersion?: string;
+  truncated?: boolean;
 }): CrashBreadcrumb {
   const safeName = truncateUtf16(
     doubleRedactText((input.name ?? "Error").replace(/[\r\n\t]+/g, " ").trim() || "Error"),
@@ -434,7 +445,7 @@ export function normalizeCrashBreadcrumb(input: {
       .filter((line) => line.length > 0);
   }
 
-  let truncated = safeName.truncated || safeMessage.truncated;
+  let truncated = Boolean(input.truncated) || safeName.truncated || safeMessage.truncated;
   if (rawFrames.length > MAX_CRASH_STACK_FRAMES) {
     truncated = true;
     rawFrames = rawFrames.slice(0, MAX_CRASH_STACK_FRAMES);
@@ -556,6 +567,7 @@ export function buildRedactedDiagnosticBundle(
         stack: input.crashBreadcrumb.call_stack_symbols,
         timestamp: input.crashBreadcrumb.timestamp,
         appVersion: input.crashBreadcrumb.app_version || appVersion,
+        truncated: input.crashBreadcrumb.truncated,
       })
     : null;
 
