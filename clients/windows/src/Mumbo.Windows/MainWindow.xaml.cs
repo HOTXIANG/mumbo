@@ -45,6 +45,7 @@ public sealed partial class MainWindow : Window
     private readonly IAudioPluginRackStore _audioRackStore;
     private readonly WindowsMicLevelMonitor _micLevelMonitor = new();
     private readonly Win32HotKeyService _hotKeyService = new();
+    private readonly Win32TrayIconService _trayIconService = new();
     private readonly AudioMeterModel _audioMeterModel = new();
     private readonly Stopwatch _meterClock = Stopwatch.StartNew();
 
@@ -74,6 +75,7 @@ public sealed partial class MainWindow : Window
     private int _needsFullUiUpdate;
     private int _needsMeterLeafUpdate;
     private int _needsSpeakingLeafUpdate;
+    private int _needsTraySync;
     private int _needsLatencyLeafUpdate;
     private int _needsChannelSwitchUpdate;
     private int _needsChatUpdate;
@@ -92,6 +94,7 @@ public sealed partial class MainWindow : Window
     private bool _isHotKeyPttActive;
     private bool _isEnforcingMinSize;
     private bool _isClosed;
+    private bool _isQuitting;
     private bool _micMonitorHeldForCall;
     private bool _preferencesHoldsMicPreview;
     private bool _mixerHoldsMicPreview;
@@ -207,6 +210,10 @@ public sealed partial class MainWindow : Window
         _hotKeyService.HotKeyReleased += OnHotKeyReleased;
         RegisterDefaultPttHotKey();
 
+        _trayIconService.RestoreRequested += TrayIconService_RestoreRequested;
+        _trayIconService.ActionInvoked += TrayIconService_ActionInvoked;
+        RegisterTrayIcon();
+
         Activated += MainWindow_Activated;
         RootGrid.Loaded += RootGrid_Loaded;
         RootGrid.SizeChanged += RootGrid_SizeChanged;
@@ -267,10 +274,32 @@ public sealed partial class MainWindow : Window
         {
             AppWindow.Resize(new global::Windows.Graphics.SizeInt32(DefaultWindowWidth, DefaultWindowHeight));
             AppWindow.Changed += MainAppWindow_Changed;
+            AppWindow.Closing += MainAppWindow_Closing;
         }
         catch
         {
             // Ignore resize/presenter errors on constrained or headless hosts.
+        }
+    }
+
+    private void MainAppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (!_isClosed
+            && !_isQuitting
+            && _appearancePrefs.MinimizeToTray
+            && _trayIconService.IsRegistered)
+        {
+            args.Cancel = true;
+            FloatingPtt.ForceRelease();
+            try
+            {
+                sender.Hide();
+            }
+            catch
+            {
+                // Fall back to closing normally if hiding fails so the app is never stranded.
+                args.Cancel = false;
+            }
         }
     }
 
@@ -540,6 +569,178 @@ public sealed partial class MainWindow : Window
         _hotKeyService.Register(hwnd, GlobalHotkeyConfig.DefaultPtt());
     }
 
+    private void RegisterTrayIcon()
+    {
+        nint hwnd = WindowNative.GetWindowHandle(this);
+        _trayIconService.Register(hwnd, BuildTrayMenuSnapshot());
+    }
+
+    private TrayMenuSnapshot BuildTrayMenuSnapshot()
+    {
+        bool connected = _session.IsConnected;
+        bool inVoice = _session.VoiceState == VoiceConnectionState.Connected;
+        bool isMuted = _session.IsMuted;
+        bool isServerMuted = _session.IsLocalServerMuted;
+        bool isDeafened = _session.IsDeafened;
+        bool isServerDeafened = _session.IsLocalServerDeafened;
+        bool canSpeak = inVoice && !isMuted && !isServerMuted && !isDeafened && !isServerDeafened;
+        var input = new TrayStatusInput(
+            IsConnected: connected,
+            IsVoiceConnected: inVoice,
+            IsMuted: isMuted,
+            IsServerMuted: isServerMuted,
+            IsDeafened: isDeafened,
+            IsServerDeafened: isServerDeafened,
+            IsLocalSpeaking: canSpeak && _session.IsLocalSpeaking,
+            ServerName: _session.ServerInfo?.Name,
+            ActiveChannelName: _session.ActiveChannel?.Name);
+        return TrayStatusReducer.BuildSnapshot(in input);
+    }
+
+    private void SyncTrayStatus()
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _trayIconService.UpdateStatus(BuildTrayMenuSnapshot());
+    }
+
+    private void RestoreFromTray()
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+        {
+            presenter.Restore();
+        }
+
+        AppWindow.Show();
+        Activate();
+    }
+
+    private void TrayIconService_RestoreRequested(object? sender, EventArgs e)
+    {
+        DispatcherQueue?.TryEnqueue(RestoreFromTray);
+    }
+
+    private void TrayIconService_ActionInvoked(object? sender, TrayMenuAction action)
+    {
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isClosed)
+            {
+                _ = HandleTrayActionAsync(action);
+            }
+        });
+    }
+
+    private async Task HandleTrayActionAsync(TrayMenuAction action)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        switch (action)
+        {
+            case TrayMenuAction.ShowMumbo:
+                RestoreFromTray();
+                break;
+
+            case TrayMenuAction.ToggleMute:
+                try
+                {
+                    await _session.ToggleMuteAsync();
+                }
+                catch (Exception ex)
+                {
+                    if (!_isClosed)
+                    {
+                        ToastBanner.Show(ToastKind.Error, "Mute failed", ex.Message);
+                    }
+                }
+                finally
+                {
+                    if (!_isClosed)
+                    {
+                        UpdateToolbarState(_session.IsConnected);
+                        UpdateFloatingPttState();
+                    }
+                }
+                break;
+
+            case TrayMenuAction.ToggleDeafen:
+                try
+                {
+                    await _session.ToggleDeafenAsync();
+                }
+                catch (Exception ex)
+                {
+                    if (!_isClosed)
+                    {
+                        ToastBanner.Show(ToastKind.Error, "Deafen failed", ex.Message);
+                    }
+                }
+                finally
+                {
+                    if (!_isClosed)
+                    {
+                        UpdateToolbarState(_session.IsConnected);
+                        UpdateFloatingPttState();
+                    }
+                }
+                break;
+
+            case TrayMenuAction.LeaveChannel:
+                if (_session.VoiceState == VoiceConnectionState.Disconnected)
+                {
+                    return;
+                }
+
+                try
+                {
+                    await _session.LeaveChannelAsync();
+                }
+                catch (Exception ex)
+                {
+                    if (!_isClosed)
+                    {
+                        ToastBanner.Show(ToastKind.Error, "Leave failed", ex.Message);
+                    }
+                }
+                break;
+
+            case TrayMenuAction.Disconnect:
+                try
+                {
+                    await _session.DisconnectAsync();
+                }
+                catch (Exception ex)
+                {
+                    if (!_isClosed)
+                    {
+                        ToastBanner.Show(ToastKind.Error, "Disconnect failed", ex.Message);
+                    }
+                }
+                break;
+
+            case TrayMenuAction.Settings:
+                RestoreFromTray();
+                OpenPreferencesWindow(PreferencesTab.Audio);
+                break;
+
+            case TrayMenuAction.Quit:
+                _isQuitting = true;
+                Close();
+                break;
+        }
+    }
+
     private async Task RestoreAudioDevicePreferencesSafeAsync()
     {
         try
@@ -578,11 +779,14 @@ public sealed partial class MainWindow : Window
         try
         {
             AppWindow.Changed -= MainAppWindow_Changed;
+            AppWindow.Closing -= MainAppWindow_Closing;
         }
         catch
         {
             // Ignore AppWindow teardown errors during close.
         }
+        _trayIconService.RestoreRequested -= TrayIconService_RestoreRequested;
+        _trayIconService.ActionInvoked -= TrayIconService_ActionInvoked;
         _hotKeyService.HotKeyPressed -= OnHotKeyPressed;
         _hotKeyService.HotKeyReleased -= OnHotKeyReleased;
         UnwireChildViewEvents();
@@ -686,6 +890,7 @@ public sealed partial class MainWindow : Window
 
         _micLevelMonitor.Dispose();
         _hotKeyService.Dispose();
+        _trayIconService.Dispose();
         _audioDeviceService?.Dispose();
         _session.Dispose();
     }
@@ -1050,8 +1255,9 @@ public sealed partial class MainWindow : Window
                 break;
 
             case SessionPropertyRoute.SpeakingLeafOnly:
-                // Speaking-only transitions update leaf speaking rings only.
+                // Speaking-only transitions update leaf speaking rings and local tray state only.
                 Interlocked.Exchange(ref _needsSpeakingLeafUpdate, 1);
+                Interlocked.Exchange(ref _needsTraySync, 1);
                 break;
 
             case SessionPropertyRoute.ParticipantsDelta:
@@ -1135,6 +1341,7 @@ public sealed partial class MainWindow : Window
             bool fullUpdate = Interlocked.Exchange(ref _needsFullUiUpdate, 0) != 0;
             bool meterUpdate = Interlocked.Exchange(ref _needsMeterLeafUpdate, 0) != 0;
             bool speakingUpdate = Interlocked.Exchange(ref _needsSpeakingLeafUpdate, 0) != 0;
+            bool traySync = Interlocked.Exchange(ref _needsTraySync, 0) != 0;
             bool chatUpdate = Interlocked.Exchange(ref _needsChatUpdate, 0) != 0;
             bool readReceiptUpdate = Interlocked.Exchange(ref _needsReadReceiptUpdate, 0) != 0;
             bool typingUpdate = Interlocked.Exchange(ref _needsTypingUpdate, 0) != 0;
@@ -1156,6 +1363,11 @@ public sealed partial class MainWindow : Window
                 if (speakingUpdate)
                 {
                     ChannelTreePane.UpdateSpeakingVisualsInPlace(_session.ParticipantsByChannel);
+                }
+
+                if (traySync)
+                {
+                    SyncTrayStatus();
                 }
 
                 if (latencyUpdate)
@@ -1308,6 +1520,7 @@ public sealed partial class MainWindow : Window
         SyncMixerParticipants();
         SyncPreferencesSocialLists();
         SyncPreferencesAccountContext();
+        SyncTrayStatus();
     }
 
     private void ApplyWorkspaceSplitLayout()
