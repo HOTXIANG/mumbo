@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use gtk4 as gtk;
-use gtk4::{cairo, gdk, gio, glib};
+use gtk4::{cairo, gdk, gio, glib, graphene, gsk};
 use libadwaita as adw;
 use mumbo_core::channel_switch::parse_rfc3339_millis;
 use mumbo_core::credentials::preferred_display_label_parts;
@@ -87,13 +87,14 @@ use crate::chat_presentation::{
     menu_edit_message_label, next_typing_expiry_delay_ms, partition_image_filenames,
     paste_rejection_message, plan_channel_tree_patch, plan_timeline_diff,
     resolve_delivery_caption_with_receipts, resolve_latest_editable_message,
-    resolve_message_copy_action, round_to_centi, should_show_scroll_to_bottom,
-    should_show_send_button, should_show_time_separator, show_message_text_pref_label,
-    stable_text_hash, tokenize_message_mentions, typing_dot_offset, typing_dot_opacity,
-    BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey, ChannelTreePatchOp,
-    ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState, MentionToken,
-    MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey, PasteDecision,
-    QuickLookBoundsRegistry, SharedQuickLookBoundsRegistry, TimelineDiffOp, TimelineRenderKey,
+    resolve_message_copy_action, round_to_centi, should_render_sender_header_for_context,
+    should_show_scroll_to_bottom, should_show_send_button, should_show_time_separator,
+    show_message_text_pref_label, stable_text_hash, tokenize_message_mentions, typing_dot_offset,
+    typing_dot_opacity, BubblePosition, ChannelRowLeafKey, ChannelRowStructuralKey,
+    ChannelTreePatchOp, ChannelTreeSnapshotKey, ComposerKeyAction, MentionAutocompleteState,
+    MentionToken, MentionUserInfo, ParticipantRowLeafKey, ParticipantRowStructuralKey,
+    PasteDecision, QuickLookBoundsRegistry, SharedQuickLookBoundsRegistry,
+    StickySenderHeaderCalculator, StickySenderHeaderGroup, TimelineDiffOp, TimelineRenderKey,
     TimelineRowStructuralKey, TimelineSwipeLatch, TimelineWindow, TypingComposerEmitter,
     TypingEmitCommand, TypingTarget, UiCoalescer, UiDirtyFlags, AUTO_FOLD_IDLE_DELAY_MS,
     AUTO_FOLD_MESSAGE_WINDOW, DM_BADGE_HEIGHT, DM_BADGE_MIN_WIDTH, DM_EMPTY_AVATAR_SIZE,
@@ -150,19 +151,19 @@ use crate::state::{
     participant_move_scope_matches, ping_quality_class, prepare_pre_connect_auth,
     probe_health_url_with_transport, probe_server_url_with_transport,
     quantized_switch_progress_pct, resolve_channel_row_tap, resolve_participant_move_action,
-    selectable_bitrate_tiers_bps, should_show_message_header, system_default_display_label,
-    toggle_channel_collapsed, tray_tooltip_matches, visible_channel_entries, AppearanceMode,
-    AudioMeterSnapshot, ChannelMessage, ChannelPresentationKind, ChannelRowPresentation,
-    ChannelRowTapAction, CreateChannelWithNodesRequest, DeferredPostJoinQueue,
-    DeferredPostJoinScope, DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole,
-    MediaNode, MoveScopeGuard, MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState,
-    PreConnectAuthError, PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError,
-    SessionSnapshot, SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage,
-    ToastSeverity, TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta,
-    VoicePollTelemetry, MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS,
-    SERVER_HEALTH_POLL_INTERVAL_SECS, SERVER_PROBE_REFRESH_INTERVAL_SECS,
-    SIDEBAR_SEARCH_PULL_THRESHOLD_PX, SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS,
-    SYSTEM_DEFAULT_DEVICE_ID, USER_VOLUME_MAX,
+    selectable_bitrate_tiers_bps, system_default_display_label, toggle_channel_collapsed,
+    tray_tooltip_matches, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
+    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
+    CreateChannelWithNodesRequest, DeferredPostJoinQueue, DeferredPostJoinScope,
+    DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole, MediaNode, MoveScopeGuard,
+    MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState, PreConnectAuthError,
+    PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
+    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity,
+    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
+    MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS, SERVER_HEALTH_POLL_INTERVAL_SECS,
+    SERVER_PROBE_REFRESH_INTERVAL_SECS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
+    SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS, SYSTEM_DEFAULT_DEVICE_ID,
+    USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
 use crate::update_view::{
@@ -664,6 +665,30 @@ const NEOMUMBLE_CSS: &str = r#"
 .mumbo-sender-time {
     color: alpha(@window_fg_color, 0.58);
     font-weight: 400;
+}
+/* Elevated high-contrast sticky sender header pill (docs/ui-reference/sticky-sender-headers/README.md).
+   Pure CSS frosted surface: zero shaders, zero per-row blur nodes. */
+.mumbo-dark .mumbo-sticky-sender-pill {
+    background-color: rgba(54, 54, 58, 0.94);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    box-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.20);
+    color: rgba(245, 245, 247, 0.94);
+}
+.mumbo-dark .mumbo-sticky-sender-pill:backdrop {
+    background-color: rgba(44, 44, 46, 0.92);
+    border-color: rgba(255, 255, 255, 0.14);
+    box-shadow: none;
+}
+.mumbo-light .mumbo-sticky-sender-pill {
+    background-color: rgba(255, 255, 255, 0.94);
+    border: 1px solid rgba(0, 0, 0, 0.14);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12), inset 0 0.75px 0 rgba(255, 255, 255, 0.85);
+    color: rgba(28, 28, 30, 0.94);
+}
+.mumbo-light .mumbo-sticky-sender-pill:backdrop {
+    background-color: rgba(245, 245, 247, 0.92);
+    border-color: rgba(0, 0, 0, 0.10);
+    box-shadow: none;
 }
 
 .mumbo-system-pill {
@@ -2480,6 +2505,7 @@ struct Widgets {
     bookmark_name_entry: gtk::Entry,
     messages_box: gtk::Box,
     messages_scroll: gtk::ScrolledWindow,
+    sticky_sender_fixed: gtk::Fixed,
     scroll_to_bottom_btn: gtk::Button,
     scroll_to_bottom_wrap: gtk::Overlay,
     scroll_to_bottom_badge: gtk::Label,
@@ -2601,10 +2627,30 @@ struct SwitchProgressLeafCache {
 struct TimelineRowHandles {
     /// Time separator or system pill mounted directly in `messages_box`.
     leading: Option<gtk::Widget>,
+    header: Option<gtk::Widget>,
+    group_key: Option<String>,
+    header_msg: Option<ChannelMessage>,
     group: Option<gtk::Box>,
     bubble_row: Option<gtk::Widget>,
     media_group: Option<gtk::Widget>,
     footer: Option<gtk::Widget>,
+}
+
+/// Top inset (px) where the floating sender header pill pins below the top edge
+/// of `messages_overlay`, matching the visual breathing room around scrolled pills.
+const STICKY_HEADER_TOP_INSET_PX: f64 = 6.0;
+const STICKY_SHADOW_MARGIN_X: i32 = 6;
+const STICKY_SHADOW_MARGIN_TOP: i32 = 4;
+const STICKY_SHADOW_MARGIN_BOTTOM: i32 = 8;
+const STICKY_EDGE_MARGIN_PX: i32 = 16 + TAIL_WIDTH - STICKY_SHADOW_MARGIN_X;
+const STICKY_FIXED_MARGIN_TOP: i32 = STICKY_HEADER_TOP_INSET_PX as i32 - STICKY_SHADOW_MARGIN_TOP;
+
+#[derive(Default)]
+struct StickySenderHeaderState {
+    active_group_key: Option<String>,
+    rounded_offset_px: Option<i32>,
+    slot: Option<gtk::Box>,
+    pinned_inline_header: Option<glib::WeakRef<gtk::Widget>>,
 }
 
 #[derive(Default)]
@@ -2641,6 +2687,8 @@ struct UiContext {
     inspected_message: InspectedMessageSlot,
     reader_popover: ReaderPopoverSlot,
     profile_popover: ProfilePopoverSlot,
+    profile_popover_is_sticky: Cell<bool>,
+    sticky_sender_state: RefCell<StickySenderHeaderState>,
     mention_state: MentionStateSlot,
     syncing_mention_entry: Cell<bool>,
     editing_message: RefCell<Option<ChannelMessage>>,
@@ -3578,10 +3626,20 @@ pub fn build_main_window_with_startup_guard(
     scroll_to_bottom_wrap.set_clip_overlay(&scroll_to_bottom_badge, false);
     scroll_to_bottom_wrap.set_visible(false);
 
+    let sticky_sender_fixed = gtk::Fixed::new();
+    sticky_sender_fixed.set_overflow(gtk::Overflow::Hidden);
+    sticky_sender_fixed.set_halign(gtk::Align::Start);
+    sticky_sender_fixed.set_valign(gtk::Align::Start);
+    sticky_sender_fixed.set_margin_top(STICKY_FIXED_MARGIN_TOP);
+    sticky_sender_fixed.set_margin_start(STICKY_EDGE_MARGIN_PX);
+    sticky_sender_fixed.set_visible(false);
+
     let messages_overlay = gtk::Overlay::new();
     messages_overlay.set_vexpand(true);
     messages_overlay.set_child(Some(&messages_fade));
     messages_overlay.add_overlay(&scroll_to_bottom_wrap);
+    messages_overlay.add_overlay(&sticky_sender_fixed);
+    messages_overlay.set_clip_overlay(&sticky_sender_fixed, true);
 
     let typing_avatar_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     typing_avatar_box.set_valign(gtk::Align::Center);
@@ -3965,6 +4023,7 @@ pub fn build_main_window_with_startup_guard(
         bookmark_name_entry,
         messages_box,
         messages_scroll,
+        sticky_sender_fixed,
         scroll_to_bottom_btn,
         scroll_to_bottom_wrap,
         scroll_to_bottom_badge,
@@ -4043,6 +4102,8 @@ pub fn build_main_window_with_startup_guard(
         inspected_message: Rc::new(RefCell::new(None)),
         reader_popover: Rc::new(RefCell::new(None)),
         profile_popover: Rc::new(RefCell::new(None)),
+        profile_popover_is_sticky: Cell::new(false),
+        sticky_sender_state: RefCell::new(StickySenderHeaderState::default()),
         mention_state: Rc::new(RefCell::new(MentionAutocompleteState::default())),
         syncing_mention_entry: Cell::new(false),
         editing_message: RefCell::new(None),
@@ -13834,9 +13895,7 @@ fn build_timeline_render_keys(
             .unwrap_or(BubblePosition::Single);
         let show_time_separator =
             !msg.is_system && should_show_time_separator(prev_non_system, msg);
-        let show_header = !msg.is_system
-            && should_show_message_header(prev, msg)
-            && (!msg.is_local || msg.is_direct);
+        let show_header = should_render_sender_header_for_context(prev, msg, is_dm_view);
         let shows_tail = if msg.is_system {
             false
         } else if !msg.body.is_empty() {
@@ -14252,6 +14311,321 @@ fn build_message_footer(
     }
 }
 
+fn build_sender_header_widget(
+    ctx: &Rc<UiContext>,
+    local_identity: Option<&str>,
+    msg: &ChannelMessage,
+    is_sticky: bool,
+) -> gtk::Widget {
+    if msg.is_direct {
+        let header_text = if msg.is_local {
+            let peer = msg.direct_peer.as_deref().unwrap_or("User");
+            format!("PM to {peer} · {}", msg.timestamp_label)
+        } else {
+            format!(
+                "PM from {} · {}",
+                msg.sender_display_name, msg.timestamp_label
+            )
+        };
+        let header = gtk::Label::new(Some(&header_text));
+        header.add_css_class("mumbo-sender-pill");
+        header.add_css_class("mumbo-sender-pill-pm");
+        if is_sticky {
+            header.add_css_class("mumbo-sticky-sender-pill");
+        }
+        header.set_halign(if msg.is_local {
+            gtk::Align::End
+        } else {
+            gtk::Align::Start
+        });
+        if !is_sticky {
+            if msg.is_local {
+                header.set_margin_end(TAIL_WIDTH);
+            } else {
+                header.set_margin_start(TAIL_WIDTH);
+            }
+        }
+        return header.upcast();
+    }
+
+    let metrics = default_sender_pill_metrics();
+    let avatar_px = metrics.avatar_diameter.round() as i32;
+    let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+
+    let initial = msg
+        .sender_display_name
+        .trim()
+        .chars()
+        .next()
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let avatar_badge = gtk::Label::new(Some(&initial));
+    avatar_badge.set_size_request(avatar_px, avatar_px);
+    avatar_badge.set_valign(gtk::Align::Center);
+    avatar_badge.set_halign(gtk::Align::Center);
+    avatar_badge.add_css_class("mumbo-sender-avatar");
+    if msg.is_local {
+        avatar_badge.add_css_class("mumbo-sender-avatar-local");
+    }
+
+    let name_lbl = gtk::Label::new(Some(&msg.sender_display_name));
+    name_lbl.set_valign(gtk::Align::Center);
+    if msg.is_local {
+        name_lbl.add_css_class("mumbo-sender-name-local");
+    }
+    let time_lbl = gtk::Label::new(Some(&msg.timestamp_label));
+    time_lbl.set_valign(gtk::Align::Center);
+    time_lbl.add_css_class("mumbo-sender-time");
+
+    if msg.is_local {
+        pill.append(&time_lbl);
+        pill.append(&name_lbl);
+        pill.append(&avatar_badge);
+    } else {
+        pill.append(&avatar_badge);
+        pill.append(&name_lbl);
+        pill.append(&time_lbl);
+    }
+
+    let pill_btn = gtk::Button::new();
+    pill_btn.add_css_class("flat");
+    pill_btn.add_css_class("mumbo-sender-pill");
+    pill_btn.add_css_class("mumbo-sender-pill-btn");
+    if is_sticky {
+        pill_btn.add_css_class("mumbo-sticky-sender-pill");
+    }
+    if msg.is_local {
+        pill_btn.add_css_class("mumbo-sender-pill-local");
+    }
+    pill_btn.set_halign(if msg.is_local {
+        gtk::Align::End
+    } else {
+        gtk::Align::Start
+    });
+    if !is_sticky {
+        if msg.is_local {
+            pill_btn.set_margin_end(TAIL_WIDTH);
+        } else {
+            pill_btn.set_margin_start(TAIL_WIDTH);
+        }
+    }
+    pill_btn.set_tooltip_text(Some("View user profile"));
+    pill_btn.set_child(Some(&pill));
+    let ctx_prof = Rc::clone(ctx);
+    let sender_id = msg.sender_identity.clone();
+    let sender_name = msg.sender_display_name.clone();
+    pill_btn.connect_clicked(move |btn| {
+        present_user_profile_popover(&ctx_prof, btn, &sender_id, &sender_name);
+        if is_sticky {
+            ctx_prof.profile_popover_is_sticky.set(true);
+        }
+    });
+    if !msg.is_local && local_identity != Some(msg.sender_identity.as_str()) {
+        attach_sender_dm_context_menu(
+            ctx,
+            &pill_btn,
+            &msg.sender_identity,
+            &msg.sender_display_name,
+        );
+    }
+    pill_btn.upcast()
+}
+
+fn clear_sticky_sender_header(ctx: &Rc<UiContext>) {
+    let (slot, prev_inline) = {
+        let mut st = ctx.sticky_sender_state.borrow_mut();
+        st.active_group_key = None;
+        st.rounded_offset_px = None;
+        (st.slot.take(), st.pinned_inline_header.take())
+    };
+    if ctx.profile_popover_is_sticky.get() {
+        close_profile_popover(ctx);
+    }
+    if let Some(prev) = prev_inline.and_then(|w| w.upgrade()) {
+        prev.set_opacity(1.0);
+    }
+    if let Some(old_slot) = slot {
+        ctx.widgets.sticky_sender_fixed.remove(&old_slot);
+    }
+    ctx.widgets.sticky_sender_fixed.set_visible(false);
+}
+
+fn apply_sticky_slot_transform(fixed: &gtk::Fixed, slot: &gtk::Box, rounded_px: i32) {
+    if rounded_px == 0 {
+        fixed.set_child_transform(slot, None);
+    } else {
+        let transform =
+            gsk::Transform::new().translate(&graphene::Point::new(0.0, rounded_px as f32));
+        fixed.set_child_transform(slot, Some(&transform));
+    }
+}
+
+fn sync_sticky_sender_header(ctx: &Rc<UiContext>) {
+    let scroll = &ctx.widgets.messages_scroll;
+    if !scroll.is_mapped() {
+        clear_sticky_sender_header(ctx);
+        return;
+    }
+
+    struct StickyCandidateMeta {
+        header: gtk::Widget,
+        msg: ChannelMessage,
+    }
+
+    let mut groups: Vec<StickySenderHeaderGroup> = Vec::new();
+    let mut metas: Vec<StickyCandidateMeta> = Vec::new();
+    {
+        let cache = ctx.timeline_cache.borrow();
+        let mut open_idx: Option<usize> = None;
+        for (key, row) in cache.keys.iter().zip(cache.rows.iter()) {
+            if key.structural.is_system {
+                open_idx = None;
+                continue;
+            }
+            if let (Some(header), Some(group_key), Some(header_msg)) =
+                (&row.header, &row.group_key, &row.header_msg)
+            {
+                open_idx = None;
+                let (Some(hb), Some(gb)) = (
+                    header.compute_bounds(scroll),
+                    row.group.as_ref().and_then(|g| g.compute_bounds(scroll)),
+                ) else {
+                    continue;
+                };
+                let header_height = f64::from(hb.height());
+                let group_min_y = f64::from(hb.y());
+                let group_max_y = f64::from(gb.y() + gb.height());
+                if header_height <= 0.0
+                    || !header_height.is_finite()
+                    || !group_min_y.is_finite()
+                    || !group_max_y.is_finite()
+                {
+                    continue;
+                }
+                open_idx = Some(groups.len());
+                groups.push(StickySenderHeaderGroup {
+                    group_key: group_key.clone(),
+                    group_min_y,
+                    group_max_y,
+                    header_height,
+                });
+                metas.push(StickyCandidateMeta {
+                    header: header.clone(),
+                    msg: header_msg.clone(),
+                });
+            } else if !key.structural.show_header
+                && !key.structural.show_time_separator
+                && matches!(key.position, BubblePosition::Middle | BubblePosition::Last)
+            {
+                if let (Some(idx), Some(gb)) = (
+                    open_idx,
+                    row.group.as_ref().and_then(|g| g.compute_bounds(scroll)),
+                ) {
+                    let bottom = f64::from(gb.y() + gb.height());
+                    if bottom.is_finite() {
+                        groups[idx].group_max_y = groups[idx].group_max_y.max(bottom);
+                    }
+                }
+            } else {
+                open_idx = None;
+            }
+        }
+    }
+
+    let Some(state) = StickySenderHeaderCalculator::compute(&groups, STICKY_HEADER_TOP_INSET_PX)
+    else {
+        clear_sticky_sender_header(ctx);
+        return;
+    };
+    let Some(selected_idx) = groups
+        .iter()
+        .position(|g| g.group_key == state.active_group_key)
+    else {
+        clear_sticky_sender_header(ctx);
+        return;
+    };
+    let rounded_px = StickySenderHeaderCalculator::rounded_offset_px(state.offset_y);
+    let candidate = &metas[selected_idx];
+
+    let (key_changed, needs_offset_update, existing_slot, prev_inline) = {
+        let st = ctx.sticky_sender_state.borrow();
+        let same_key = st.active_group_key.as_deref() == Some(state.active_group_key.as_str())
+            && st.slot.is_some();
+        (
+            !same_key,
+            st.rounded_offset_px != Some(rounded_px),
+            st.slot.clone(),
+            st.pinned_inline_header.clone(),
+        )
+    };
+
+    if !key_changed {
+        if let Some(slot) = existing_slot {
+            if needs_offset_update {
+                apply_sticky_slot_transform(&ctx.widgets.sticky_sender_fixed, &slot, rounded_px);
+                ctx.sticky_sender_state.borrow_mut().rounded_offset_px = Some(rounded_px);
+            }
+        }
+        if prev_inline.and_then(|w| w.upgrade()).as_ref() != Some(&candidate.header) {
+            let old = ctx
+                .sticky_sender_state
+                .borrow_mut()
+                .pinned_inline_header
+                .replace(candidate.header.downgrade());
+            if let Some(prev) = old.and_then(|w| w.upgrade()) {
+                prev.set_opacity(1.0);
+            }
+            candidate.header.set_opacity(0.0);
+        }
+        return;
+    }
+
+    if ctx.profile_popover_is_sticky.get() {
+        close_profile_popover(ctx);
+    }
+    let old_slot = {
+        let mut st = ctx.sticky_sender_state.borrow_mut();
+        st.slot.take()
+    };
+    if let Some(prev) = prev_inline.and_then(|w| w.upgrade()) {
+        prev.set_opacity(1.0);
+    }
+    if let Some(old) = old_slot {
+        ctx.widgets.sticky_sender_fixed.remove(&old);
+    }
+
+    let local_identity = ctx.latest_snapshot.borrow().local_identity.clone();
+    let pill = build_sender_header_widget(ctx, local_identity.as_deref(), &candidate.msg, true);
+    pill.set_margin_start(STICKY_SHADOW_MARGIN_X);
+    pill.set_margin_end(STICKY_SHADOW_MARGIN_X);
+    pill.set_margin_top(STICKY_SHADOW_MARGIN_TOP);
+    pill.set_margin_bottom(STICKY_SHADOW_MARGIN_BOTTOM);
+
+    let slot = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    slot.append(&pill);
+
+    let fixed = &ctx.widgets.sticky_sender_fixed;
+    if candidate.msg.is_local {
+        fixed.set_halign(gtk::Align::End);
+        fixed.set_margin_start(0);
+        fixed.set_margin_end(STICKY_EDGE_MARGIN_PX);
+    } else {
+        fixed.set_halign(gtk::Align::Start);
+        fixed.set_margin_start(STICKY_EDGE_MARGIN_PX);
+        fixed.set_margin_end(0);
+    }
+    fixed.put(&slot, 0.0, 0.0);
+    apply_sticky_slot_transform(fixed, &slot, rounded_px);
+    candidate.header.set_opacity(0.0);
+    fixed.set_visible(true);
+
+    let mut st = ctx.sticky_sender_state.borrow_mut();
+    st.active_group_key = Some(state.active_group_key);
+    st.rounded_offset_px = Some(rounded_px);
+    st.slot = Some(slot);
+    st.pinned_inline_header = Some(candidate.header.downgrade());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_timeline_row(
     ctx: &Rc<UiContext>,
@@ -14277,6 +14651,9 @@ fn build_timeline_row(
         ctx.widgets.messages_box.append(&pill);
         return TimelineRowHandles {
             leading: Some(pill.upcast()),
+            header: None,
+            group_key: None,
+            header_msg: None,
             group: None,
             bubble_row: None,
             media_group: None,
@@ -14308,109 +14685,18 @@ fn build_timeline_row(
         group.set_margin_end(48);
     }
 
-    if key.structural.show_header {
-        if msg.is_direct {
-            let header_text = if msg.is_local {
-                let peer = msg.direct_peer.as_deref().unwrap_or("User");
-                format!("PM to {peer} · {}", msg.timestamp_label)
-            } else {
-                format!(
-                    "PM from {} · {}",
-                    msg.sender_display_name, msg.timestamp_label
-                )
-            };
-            let header = gtk::Label::new(Some(&header_text));
-            header.add_css_class("mumbo-sender-pill");
-            header.add_css_class("mumbo-sender-pill-pm");
-            header.set_halign(if msg.is_local {
-                gtk::Align::End
-            } else {
-                gtk::Align::Start
-            });
-            if msg.is_local {
-                header.set_margin_end(TAIL_WIDTH);
-            } else {
-                header.set_margin_start(TAIL_WIDTH);
-            }
-            group.append(&header);
-        } else {
-            let metrics = default_sender_pill_metrics();
-            let avatar_px = metrics.avatar_diameter.round() as i32;
-            let pill = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-
-            let initial = msg
-                .sender_display_name
-                .trim()
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "?".to_string());
-            let avatar_badge = gtk::Label::new(Some(&initial));
-            avatar_badge.set_size_request(avatar_px, avatar_px);
-            avatar_badge.set_valign(gtk::Align::Center);
-            avatar_badge.set_halign(gtk::Align::Center);
-            avatar_badge.add_css_class("mumbo-sender-avatar");
-            if msg.is_local {
-                avatar_badge.add_css_class("mumbo-sender-avatar-local");
-            }
-
-            let name_lbl = gtk::Label::new(Some(&msg.sender_display_name));
-            name_lbl.set_valign(gtk::Align::Center);
-            if msg.is_local {
-                name_lbl.add_css_class("mumbo-sender-name-local");
-            }
-            let time_lbl = gtk::Label::new(Some(&msg.timestamp_label));
-            time_lbl.set_valign(gtk::Align::Center);
-            time_lbl.add_css_class("mumbo-sender-time");
-
-            if msg.is_local {
-                pill.append(&time_lbl);
-                pill.append(&name_lbl);
-                pill.append(&avatar_badge);
-            } else {
-                pill.append(&avatar_badge);
-                pill.append(&name_lbl);
-                pill.append(&time_lbl);
-            }
-
-            let pill_btn = gtk::Button::new();
-            pill_btn.add_css_class("flat");
-            pill_btn.add_css_class("mumbo-sender-pill");
-            pill_btn.add_css_class("mumbo-sender-pill-btn");
-            if msg.is_local {
-                pill_btn.add_css_class("mumbo-sender-pill-local");
-            }
-            pill_btn.set_halign(if msg.is_local {
-                gtk::Align::End
-            } else {
-                gtk::Align::Start
-            });
-            if msg.is_local {
-                pill_btn.set_margin_end(TAIL_WIDTH);
-            } else {
-                pill_btn.set_margin_start(TAIL_WIDTH);
-            }
-            pill_btn.set_tooltip_text(Some("View user profile"));
-            pill_btn.set_child(Some(&pill));
-            let ctx_prof = Rc::clone(ctx);
-            let sender_id = msg.sender_identity.clone();
-            let sender_name = msg.sender_display_name.clone();
-            pill_btn.connect_clicked(move |btn| {
-                present_user_profile_popover(&ctx_prof, btn, &sender_id, &sender_name);
-            });
-            if !msg.is_local
-                && snapshot.local_identity.as_deref() != Some(msg.sender_identity.as_str())
-            {
-                attach_sender_dm_context_menu(
-                    ctx,
-                    &pill_btn,
-                    &msg.sender_identity,
-                    &msg.sender_display_name,
-                );
-            }
-            group.append(&pill_btn);
-        }
-    }
+    let (header, group_key, header_msg) = if key.structural.show_header {
+        let widget =
+            build_sender_header_widget(ctx, snapshot.local_identity.as_deref(), msg, false);
+        group.append(&widget);
+        (
+            Some(widget),
+            Some(format!("grp-{}-{}", msg.id, msg.sender_identity)),
+            Some(msg.clone()),
+        )
+    } else {
+        (None, None, None)
+    };
 
     let valid_ids = key.structural.attachment_ids.clone();
     // Attachments sit above the text bubble, which then owns the tail.
@@ -14473,6 +14759,9 @@ fn build_timeline_row(
     ctx.widgets.messages_box.append(&group);
     TimelineRowHandles {
         leading,
+        header,
+        group_key,
+        header_msg,
         group: Some(group),
         bubble_row,
         media_group,
@@ -14510,6 +14799,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         || *ctx.last_rendered_dm_peer.borrow() != dm_peer_now;
     let should_animate_new = !channel_changed && animations_enabled();
     if channel_changed {
+        clear_sticky_sender_header(ctx);
         ctx.seen_message_ids.borrow_mut().clear();
         *ctx.last_rendered_dm_peer.borrow_mut() = dm_peer_now;
     }
@@ -14536,7 +14826,9 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     };
 
     let mut need_eager_download = false;
+    let mut timeline_changed = false;
     if timeline.is_empty() {
+        clear_sticky_sender_header(ctx);
         while let Some(child) = ctx.widgets.messages_box.first_child() {
             ctx.widgets.messages_box.remove(&child);
         }
@@ -14639,6 +14931,7 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 updated_receipt_indices,
                 appended_start,
             } => {
+                timeline_changed = true;
                 ctx.active_photo_stack_widgets
                     .borrow_mut()
                     .retain(|w| w.upgrade().is_some());
@@ -14778,6 +15071,8 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
                 ctx.timeline_cache.borrow_mut().keys = next_keys;
             }
             TimelineDiffOp::Reset => {
+                timeline_changed = true;
+                clear_sticky_sender_header(ctx);
                 ctx.show_earlier_button.borrow_mut().take();
                 while let Some(child) = ctx.widgets.messages_box.first_child() {
                     ctx.widgets.messages_box.remove(&child);
@@ -14892,9 +15187,16 @@ fn rebuild_messages(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
         if is_channel_open {
             adj.set_value((adj.upper() - adj.page_size()).max(0.0));
         }
+        let ctx_sticky = Rc::clone(ctx);
         // An idle callback can run before the new rows are laid out and stop short.
         after_next_layout(&ctx.widgets.messages_scroll, move || {
             adj.set_value((adj.upper() - adj.page_size()).max(0.0));
+            sync_sticky_sender_header(&ctx_sticky);
+        });
+    } else if timeline_changed {
+        let ctx_sticky = Rc::clone(ctx);
+        after_next_layout(&ctx.widgets.messages_scroll, move || {
+            sync_sticky_sender_header(&ctx_sticky);
         });
     }
 }
@@ -15364,6 +15666,7 @@ fn sync_timeline_scroll_position(ctx: &Rc<UiContext>) {
     } else {
         cancel_auto_fold(ctx);
     }
+    sync_sticky_sender_header(ctx);
 }
 
 fn cancel_auto_fold(ctx: &Rc<UiContext>) {
@@ -15429,6 +15732,11 @@ fn fold_older_messages(ctx: &Rc<UiContext>) {
         }
     }
     sync_show_earlier_button(ctx, TimelineWindow::folded_start(ids.len()));
+    sync_sticky_sender_header(ctx);
+    let ctx_sticky = Rc::clone(ctx);
+    after_next_layout(&ctx.widgets.messages_scroll, move || {
+        sync_sticky_sender_header(&ctx_sticky);
+    });
 }
 
 /// Shows, updates, or removes the `Show earlier messages (N)` button.
@@ -15476,6 +15784,7 @@ fn show_earlier_messages(ctx: &Rc<UiContext>) {
     after_next_layout(&ctx.widgets.messages_scroll, move || {
         ctx_done.showing_earlier.set(false);
         adj.set_value(adj.upper() - from_bottom);
+        sync_sticky_sender_header(&ctx_done);
     });
 }
 
@@ -19811,6 +20120,7 @@ fn close_direct_message_view(ctx: &Rc<UiContext>) {
 fn close_profile_popover(ctx: &Rc<UiContext>) {
     // Drop the `RefMut` guard before calling `popdown()`/`unparent()` so a
     // synchronous `connect_closed` handler never triggers `BorrowMutError`.
+    ctx.profile_popover_is_sticky.set(false);
     let existing = ctx.profile_popover.borrow_mut().take();
     if let Some(pop) = existing {
         pop.popdown();
