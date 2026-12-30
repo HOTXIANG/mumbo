@@ -374,6 +374,22 @@
                                             MaxOpacity="0.85"
                                             HasContent="False" />
 
+            <!-- Single top-aligned, clipped floating sticky sender header overlay (blank space clicks through) -->
+            <Grid x:Name="StickySenderHeaderHost"
+                  VerticalAlignment="Top"
+                  HorizontalAlignment="Stretch"
+                  Margin="16,8,16,0"
+                  Visibility="Collapsed"
+                  SizeChanged="StickySenderHeaderHost_SizeChanged">
+                <Grid x:Name="StickySenderHeaderContentHost"
+                      HorizontalAlignment="Stretch"
+                      VerticalAlignment="Top">
+                    <Grid.RenderTransform>
+                        <TranslateTransform x:Name="StickySenderHeaderTransform" Y="0" />
+                    </Grid.RenderTransform>
+                </Grid>
+            </Grid>
+
             <!-- Floating Circular 36x36 Glass Scroll-to-Bottom Button with Unread Capsule -->
             <Grid x:Name="JumpToLatestHost"
                   HorizontalAlignment="Center"

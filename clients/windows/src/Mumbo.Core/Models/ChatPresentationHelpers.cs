@@ -48,7 +48,7 @@ public static class IMessageBubbleMetrics
     public const double GroupedCornerRadius = 5.0;
     public const double TailWidth = 7.0;
     public const double TailHeight = 11.0;
-    public const double SenderGroupSeconds = 300.0; // MumboMessageGrouper.defaultWindowSeconds
+    public const double SenderGroupSeconds = 900.0; // 15 minutes (matches TimestampGapSeconds)
     public const double TimestampGapSeconds = 900.0; // 15 minutes
     public const double TypingDotDiameter = 6.5;
     public const double TypingDotSpacing = 4.0;
@@ -132,7 +132,8 @@ public static class BubbleGroupingHelper
 
     /// <summary>
     /// Returns whether two adjacent messages belong to the same consecutive sender group.
-    /// Groups break on system messages, sender changes, day changes, or gaps over five minutes.
+    /// Groups break on system messages, sender changes, direct-message/channel boundary changes,
+    /// day changes, or gaps &gt;= 15 minutes.
     /// </summary>
     public static bool ShouldJoinGroup(
         ChatMessage? previous,
@@ -150,8 +151,18 @@ public static class BubbleGroupingHelper
             return false;
         }
 
+        if (previous.IsDirectMessage != current.IsDirectMessage)
+        {
+            return false;
+        }
+
+        if (!string.Equals(previous.ChannelId, current.ChannelId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
         return previous.SentAt.ToLocalTime().Date == current.SentAt.ToLocalTime().Date
-            && Math.Abs((current.SentAt - previous.SentAt).TotalSeconds) <= gapSeconds;
+            && Math.Abs((current.SentAt - previous.SentAt).TotalSeconds) < gapSeconds;
     }
 
     /// <summary>
