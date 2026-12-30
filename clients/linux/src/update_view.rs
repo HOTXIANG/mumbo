@@ -522,9 +522,11 @@ impl UpdaterController {
         });
         view_btn.add_css_class("destructive-action");
         view_btn.set_valign(gtk::Align::Center);
-        let ctrl_btn = Rc::clone(self);
+        let ctrl_btn = Rc::downgrade(self);
         view_btn.connect_clicked(move |_| {
-            ctrl_btn.present_update_dialog();
+            if let Some(ctrl) = ctrl_btn.upgrade() {
+                ctrl.present_update_dialog();
+            }
         });
 
         container.append(&icon);

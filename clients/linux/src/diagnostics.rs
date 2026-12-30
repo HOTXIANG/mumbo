@@ -139,6 +139,13 @@ fn create_private_dir_all(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "diagnostics directory path is not a directory",
+            ));
+        }
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
     }
     Ok(())
@@ -166,14 +173,14 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         #[cfg(unix)]
         opts.mode(0o600);
         let mut file = opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp_path, path)?;
-        #[cfg(unix)]
-        {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
         Ok(())
     })();
 
@@ -520,7 +527,38 @@ fn redact_key_values(input: &str) -> String {
                                     continue;
                                 }
 
-                                let val_end = if is_cookie_key(&normalized) {
+                                // Handle Rust Debug `Option` values such as `token: Some("secret")`.
+                                if bytes[val_start..].starts_with(b"Some(\"")
+                                    || bytes[val_start..].starts_with(b"Some('")
+                                {
+                                    let quote = bytes[val_start + 5];
+                                    let close_q = find_closing_quote(bytes, val_start + 6, quote);
+                                    out.push_str("Some(");
+                                    out.push(quote as char);
+                                    out.push_str(REDACTED_VALUE);
+                                    if let Some(end_q) = close_q {
+                                        out.push(quote as char);
+                                        if end_q + 1 < bytes.len() && bytes[end_q + 1] == b')' {
+                                            out.push(')');
+                                            i = end_q + 2;
+                                        } else {
+                                            i = end_q + 1;
+                                        }
+                                    } else {
+                                        let mut eol = val_start + 6;
+                                        while eol < bytes.len()
+                                            && !matches!(bytes[eol], b'\r' | b'\n')
+                                        {
+                                            eol += 1;
+                                        }
+                                        i = eol;
+                                    }
+                                    continue;
+                                }
+
+                                let val_end = if is_cookie_key(&normalized)
+                                    || normalized == "authorization"
+                                {
                                     let mut end = val_start;
                                     while end < bytes.len() && !matches!(bytes[end], b'\r' | b'\n')
                                     {
@@ -626,7 +664,11 @@ fn redact_jwt_tokens(input: &str) -> String {
             while j < bytes.len() && (is_b64url_byte(bytes[j]) || matches!(bytes[j], b'.' | b'=')) {
                 j += 1;
             }
-            let candidate = &bytes[i..j];
+            let mut jwt_end = j;
+            while jwt_end > i && bytes[jwt_end - 1] == b'.' {
+                jwt_end -= 1;
+            }
+            let candidate = &bytes[i..jwt_end];
             let mut parts = candidate.split(|&b| b == b'.');
             let is_jwt = matches!(
                 (parts.next(), parts.next(), parts.next(), parts.next()),
@@ -637,7 +679,7 @@ fn redact_jwt_tokens(input: &str) -> String {
             );
             if is_jwt {
                 out.push_str(REDACTED_VALUE);
-                i = j;
+                i = jwt_end;
                 continue;
             }
         }
@@ -1469,6 +1511,38 @@ mod tests {
         assert!(scrubbed.contains("Cookie: <redacted>"));
         assert!(scrubbed.contains("channel_id=general"));
         assert_eq!(redact_diagnostics_text(&scrubbed), scrubbed);
+    }
+
+    #[test]
+    fn redacts_sentence_final_jwt_non_bearer_auth_and_rust_debug_option_secrets() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig_sentence_end";
+        let raw = format!(
+            "Rejected token {jwt}.\n\
+             Authorization: NTLM TlRMTVNTUAADAAAAGAAYA\n\
+             Authorization: Digest username=\"alice\", response=\"deadbeefdigest\"\n\
+             DebugState {{ token: Some(\"opt-tok-secret\"), password: Some('opt-pw-secret'), dm_body: Some(\"private opt dm\"), channel_id: Some(\"chan-7\") }}"
+        );
+        let once = redact_diagnostics_text(&raw);
+        let twice = redact_diagnostics_text(&once);
+        assert_eq!(once, twice, "redaction must be idempotent");
+
+        for leaked in [
+            "sig_sentence_end",
+            "TlRMTVNTUAADAAAAGAAYA",
+            "deadbeefdigest",
+            "username=\"alice\"",
+            "opt-tok-secret",
+            "opt-pw-secret",
+            "private opt dm",
+        ] {
+            assert!(!once.contains(leaked), "leaked `{leaked}` in `{once}`");
+        }
+        assert!(once.contains("Rejected token <redacted>."));
+        assert!(once.contains("Authorization: <redacted>\nAuthorization: <redacted>"));
+        assert!(once.contains("token: Some(\"<redacted>\")"));
+        assert!(once.contains("password: Some('<redacted>')"));
+        assert!(once.contains("dm_body: Some(\"<redacted>\")"));
+        assert!(once.contains("channel_id: Some(\"chan-7\")"));
     }
 
     #[test]
