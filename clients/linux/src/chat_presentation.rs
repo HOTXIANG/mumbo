@@ -269,12 +269,102 @@ pub fn is_same_bubble_group(previous: Option<&ChannelMessage>, current: &Channel
     let Some(prev) = previous else {
         return false;
     };
-    !prev.is_system
-        && prev.sender_identity == current.sender_identity
-        && prev.is_local == current.is_local
-        && prev.is_direct == current.is_direct
-        && prev.direct_peer == current.direct_peer
-        && prev.timestamp_label == current.timestamp_label
+    if prev.is_system
+        || prev.sender_identity != current.sender_identity
+        || prev.is_local != current.is_local
+        || prev.is_direct != current.is_direct
+        || prev.direct_peer != current.direct_peer
+    {
+        return false;
+    }
+    if prev.timestamp_label.trim().is_empty() || current.timestamp_label.trim().is_empty() {
+        prev.timestamp_label == current.timestamp_label
+    } else {
+        !should_show_time_separator(Some(prev), current)
+    }
+}
+
+/// Returns `true` when `current` should display (and participate in sticky pinning of)
+/// a sender ID header for the active conversation context.
+///
+/// Incoming peer groups (`!is_local`) and legacy inline PM cards in channel view
+/// (`is_direct && !is_dm_view`) show headers; regular outgoing self bubbles (in both
+/// channel view and dedicated 1:1 DM threads) and system pills omit redundant headers.
+pub fn should_render_sender_header_for_context(
+    previous: Option<&ChannelMessage>,
+    current: &ChannelMessage,
+    is_dm_view: bool,
+) -> bool {
+    !current.is_system
+        && crate::state::should_show_message_header(previous, current)
+        && (!current.is_local || (current.is_direct && !is_dm_view))
+}
+
+/// Viewport-coordinate span for a header-bearing consecutive sender group fed into
+/// [`StickySenderHeaderCalculator`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StickySenderHeaderGroup {
+    pub group_key: String,
+    /// Top Y of the group's inline sender header (excluding any centered time
+    /// separator above it) in scroll viewport coordinates.
+    pub group_min_y: f64,
+    /// Bottom Y of the group's last row widget in scroll viewport coordinates.
+    pub group_max_y: f64,
+    /// Measured height (px) of the group's inline sender header widget.
+    pub header_height: f64,
+}
+
+/// Active pinned sender header state computed by [`StickySenderHeaderCalculator`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StickySenderHeaderState {
+    pub active_group_key: String,
+    /// Non-positive push-up offset (px) in `(-header_height, 0.0]`.
+    pub offset_y: f64,
+}
+
+/// Pure-Rust sticky sender header pin and push-up collision calculator matching
+/// `docs/ui-reference/sticky-sender-headers/README.md`.
+pub struct StickySenderHeaderCalculator;
+
+impl StickySenderHeaderCalculator {
+    /// Selects the active pinned sender header for `top_inset` in scroll viewport coordinates.
+    ///
+    /// Spans with non-finite bounds or `header_height <= 0.0` are skipped. When multiple
+    /// spans transiently overlap `top_inset`, the last eligible group in timeline order wins.
+    pub fn compute(
+        groups: &[StickySenderHeaderGroup],
+        top_inset: f64,
+    ) -> Option<StickySenderHeaderState> {
+        if !top_inset.is_finite() {
+            return None;
+        }
+        let selected = groups.iter().rev().find(|g| {
+            g.group_min_y.is_finite()
+                && g.group_max_y.is_finite()
+                && g.header_height.is_finite()
+                && g.header_height > 0.0
+                && g.group_max_y > g.group_min_y
+                && g.group_min_y <= top_inset
+                && g.group_max_y > top_inset
+        })?;
+        let raw_offset = (selected.group_max_y - top_inset - selected.header_height).min(0.0);
+        if raw_offset <= -selected.header_height {
+            return None;
+        }
+        let offset_y = if raw_offset == 0.0 { 0.0 } else { raw_offset };
+        Some(StickySenderHeaderState {
+            active_group_key: selected.group_key.clone(),
+            offset_y,
+        })
+    }
+
+    /// Rounds `offset_y` to whole pixels so GTK skips transform updates when unchanged.
+    pub fn rounded_offset_px(offset_y: f64) -> i32 {
+        if !offset_y.is_finite() {
+            return 0;
+        }
+        offset_y.round() as i32
+    }
 }
 
 /// Classifies the [`BubblePosition`] for every message in `messages`.
@@ -3399,15 +3489,30 @@ mod tests {
 
     #[test]
     fn grouped_bubble_positions_and_tail_suppression() {
+        let mut dm_alice = msg(11, "maya", "dm-alice", "02:25", false);
+        dm_alice.is_direct = true;
+        dm_alice.direct_peer = Some("alice".to_string());
+        let mut dm_bob = dm_alice.clone();
+        dm_bob.id = 12;
+        dm_bob.direct_peer = Some("bob".to_string());
+        let mut local_same_id = msg(13, "maya", "local-flip", "02:25", true);
+        local_same_id.is_direct = false;
+
         let msgs = vec![
             msg(1, "maya", "one", "01:52", false),
             msg(2, "maya", "two", "01:52", false),
-            msg(3, "maya", "three", "01:52", false),
-            msg(4, "alex", "reply", "01:52", true),
-            sys_msg(5, "Sam joined"),
-            msg(6, "sam", "first", "01:52", false),
-            msg(7, "sam", "second", "01:52", false),
-            msg(8, "sam", "later", "01:53", false),
+            msg(3, "maya", "three", "01:53", false),
+            msg(4, "maya", "four-within-15m", "02:06", false),
+            msg(5, "maya", "five-at-15m-gap", "02:21", false),
+            msg(6, "alex", "reply", "02:21", true),
+            sys_msg(7, "Sam joined"),
+            msg(8, "sam", "first", "02:21", false),
+            msg(9, "sam", "second", "02:22", false),
+            msg(10, "sam", "next-day", "Yesterday 23:55", false),
+            msg(14, "sam", "after-midnight", "Today 00:02", false),
+            dm_alice,
+            dm_bob,
+            local_same_id,
         ];
         let pos = classify_message_positions(&msgs);
         assert_eq!(
@@ -3415,14 +3520,27 @@ mod tests {
             vec![
                 BubblePosition::First,
                 BubblePosition::Middle,
+                BubblePosition::Middle,
                 BubblePosition::Last,
+                BubblePosition::Single,
                 BubblePosition::Single,
                 BubblePosition::Single,
                 BubblePosition::First,
                 BubblePosition::Last,
                 BubblePosition::Single,
+                BubblePosition::Single,
+                BubblePosition::Single,
+                BubblePosition::Single,
+                BubblePosition::Single,
             ]
         );
+        // Empty timestamp does not silently merge with a timestamped message.
+        let ts_msg = msg(20, "maya", "has-ts", "01:52", false);
+        let empty_ts_msg = msg(21, "maya", "no-ts", "", false);
+        let empty_ts_msg_2 = msg(22, "maya", "no-ts-2", "", false);
+        assert!(!is_same_bubble_group(Some(&ts_msg), &empty_ts_msg));
+        assert!(!is_same_bubble_group(Some(&empty_ts_msg), &ts_msg));
+        assert!(is_same_bubble_group(Some(&empty_ts_msg), &empty_ts_msg_2));
         assert!(BubblePosition::Single.shows_tail());
         assert!(BubblePosition::Last.shows_tail());
         assert!(!BubblePosition::First.shows_tail());
@@ -3432,6 +3550,176 @@ mod tests {
         assert!(BubblePosition::Last.shows_image_tail(true));
         assert!(!BubblePosition::Last.shows_image_tail(false));
         assert!(!BubblePosition::First.shows_image_tail(true));
+    }
+
+    #[test]
+    fn sender_header_visibility_matrix_matches_context() {
+        let incoming = msg(1, "maya", "hi", "10:00", false);
+        let incoming_followup = msg(2, "maya", "still here", "10:14", false);
+        let incoming_after_gap = msg(3, "maya", "later", "10:29", false);
+        let outgoing = msg(4, "me", "yo", "10:29", true);
+        let sys = sys_msg(5, "Joined");
+
+        let mut dm_in = msg(6, "maya", "dm hi", "10:30", false);
+        dm_in.is_direct = true;
+        dm_in.direct_peer = Some("maya".to_string());
+        let mut dm_out = msg(7, "me", "dm reply", "10:30", true);
+        dm_out.is_direct = true;
+        dm_out.direct_peer = Some("maya".to_string());
+
+        // Channel view.
+        assert!(should_render_sender_header_for_context(
+            None, &incoming, false
+        ));
+        assert!(!should_render_sender_header_for_context(
+            Some(&incoming),
+            &incoming_followup,
+            false
+        ));
+        assert!(should_render_sender_header_for_context(
+            Some(&incoming_followup),
+            &incoming_after_gap,
+            false
+        ));
+        assert!(!should_render_sender_header_for_context(
+            Some(&incoming_after_gap),
+            &outgoing,
+            false
+        ));
+        assert!(!should_render_sender_header_for_context(
+            Some(&outgoing),
+            &sys,
+            false
+        ));
+        assert!(should_render_sender_header_for_context(
+            Some(&sys),
+            &dm_in,
+            false
+        ));
+        assert!(should_render_sender_header_for_context(
+            Some(&dm_in),
+            &dm_out,
+            false
+        ));
+
+        // Dedicated 1:1 DM view suppresses redundant self outgoing headers.
+        assert!(should_render_sender_header_for_context(None, &dm_in, true));
+        assert!(!should_render_sender_header_for_context(
+            Some(&dm_in),
+            &dm_out,
+            true
+        ));
+        assert!(!should_render_sender_header_for_context(
+            None, &dm_out, true
+        ));
+        assert!(!should_render_sender_header_for_context(None, &sys, true));
+    }
+
+    #[test]
+    fn sticky_sender_header_calculator_handles_pin_pushup_handoff_and_guards() {
+        assert_eq!(StickySenderHeaderCalculator::compute(&[], 6.0), None);
+
+        // Above pin threshold (e.g., centered time separator already scrolled out above pill).
+        let above = vec![StickySenderHeaderGroup {
+            group_key: "grp-1".to_string(),
+            group_min_y: 12.0,
+            group_max_y: 140.0,
+            header_height: 26.0,
+        }];
+        assert_eq!(StickySenderHeaderCalculator::compute(&above, 6.0), None);
+
+        // Pinned flush at top_inset (`offset_y == 0.0`, no `-0.0`).
+        let pinned = vec![StickySenderHeaderGroup {
+            group_key: "grp-1".to_string(),
+            group_min_y: 6.0,
+            group_max_y: 140.0,
+            header_height: 26.0,
+        }];
+        let state = StickySenderHeaderCalculator::compute(&pinned, 6.0).expect("pinned");
+        assert_eq!(state.active_group_key, "grp-1");
+        assert_eq!(state.offset_y, 0.0);
+        assert!(state.offset_y.is_sign_positive());
+        assert_eq!(StickySenderHeaderCalculator::rounded_offset_px(0.0), 0);
+        assert_eq!(StickySenderHeaderCalculator::rounded_offset_px(-0.0), 0);
+
+        // Push-up collision as trailing edge enters `(top_inset, top_inset + header_height)`.
+        let pushing = vec![StickySenderHeaderGroup {
+            group_key: "grp-1".to_string(),
+            group_min_y: -120.0,
+            group_max_y: 20.6,
+            header_height: 26.0,
+        }];
+        let push_state = StickySenderHeaderCalculator::compute(&pushing, 6.0).expect("pushing");
+        assert!((push_state.offset_y - (-11.4)).abs() < 1e-9);
+        assert_eq!(
+            StickySenderHeaderCalculator::rounded_offset_px(push_state.offset_y),
+            -11
+        );
+
+        // Scrolled completely past top_inset.
+        let past = vec![StickySenderHeaderGroup {
+            group_key: "grp-1".to_string(),
+            group_min_y: -120.0,
+            group_max_y: 6.0,
+            header_height: 26.0,
+        }];
+        assert_eq!(StickySenderHeaderCalculator::compute(&past, 6.0), None);
+
+        // Transient overlap selects last eligible group in timeline order.
+        let overlap = vec![
+            StickySenderHeaderGroup {
+                group_key: "grp-1".to_string(),
+                group_min_y: -90.0,
+                group_max_y: 30.0,
+                header_height: 26.0,
+            },
+            StickySenderHeaderGroup {
+                group_key: "grp-2".to_string(),
+                group_min_y: 4.0,
+                group_max_y: 180.0,
+                header_height: 26.0,
+            },
+        ];
+        assert_eq!(
+            StickySenderHeaderCalculator::compute(&overlap, 6.0)
+                .expect("overlap")
+                .active_group_key,
+            "grp-2"
+        );
+
+        // Guards for NaN, Infinity, zero/negative header height, and inverted span.
+        let invalid = vec![
+            StickySenderHeaderGroup {
+                group_key: "nan".to_string(),
+                group_min_y: f64::NAN,
+                group_max_y: 100.0,
+                header_height: 26.0,
+            },
+            StickySenderHeaderGroup {
+                group_key: "inf".to_string(),
+                group_min_y: -10.0,
+                group_max_y: f64::INFINITY,
+                header_height: 26.0,
+            },
+            StickySenderHeaderGroup {
+                group_key: "zero-h".to_string(),
+                group_min_y: -10.0,
+                group_max_y: 100.0,
+                header_height: 0.0,
+            },
+            StickySenderHeaderGroup {
+                group_key: "inverted".to_string(),
+                group_min_y: 10.0,
+                group_max_y: 5.0,
+                header_height: 26.0,
+            },
+        ];
+        assert_eq!(StickySenderHeaderCalculator::compute(&invalid, 6.0), None);
+        assert_eq!(
+            StickySenderHeaderCalculator::compute(&pinned, f64::NAN),
+            None
+        );
+        assert_eq!(StickySenderHeaderCalculator::rounded_offset_px(f64::NAN), 0);
     }
 
     #[test]

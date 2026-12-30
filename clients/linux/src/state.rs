@@ -971,23 +971,13 @@ pub fn normalize_server_key(base_url: &str) -> String {
 }
 
 /// Determines whether `current` should display a sender header above its bubble
-/// (groups consecutive same-sender non-system messages in the same minute).
+/// (groups consecutive same-sender non-system messages within `< 15 min` matching
+/// centered time separators).
 pub fn should_show_message_header(
     previous: Option<&ChannelMessage>,
     current: &ChannelMessage,
 ) -> bool {
-    if current.is_system {
-        return false;
-    }
-    let Some(prev) = previous else {
-        return true;
-    };
-    prev.is_system
-        || prev.sender_identity != current.sender_identity
-        || prev.is_local != current.is_local
-        || prev.is_direct != current.is_direct
-        || prev.direct_peer != current.direct_peer
-        || prev.timestamp_label != current.timestamp_label
+    !current.is_system && !crate::chat_presentation::is_same_bubble_group(previous, current)
 }
 
 /// 5-state system tray status matching `MUStatusBarController` in
@@ -11296,8 +11286,8 @@ mod tests {
         session.append_system_message("root", "Connected");
         assert_eq!(session.messages_for_channel("root").len(), 1);
 
-        let m1 = session.send_local_message("root", "Hello").expect("m1");
-        let m2 = session.send_local_message("root", "World").expect("m2");
+        let mut m1 = session.send_local_message("root", "Hello").expect("m1");
+        let mut m2 = session.send_local_message("root", "World").expect("m2");
         assert!(session.send_local_message("root", "   ").is_none());
         assert!(should_show_message_header(None, &m1));
         assert!(!should_show_message_header(Some(&m1), &m2));
@@ -11305,6 +11295,29 @@ mod tests {
         let sys = &session.messages_for_channel("root")[0];
         assert!(!should_show_message_header(None, sys));
         assert!(should_show_message_header(Some(sys), &m1));
+
+        // Unifies `< 15 min` same-day merge and `>= 15 min` / day-prefix / DM splits.
+        m1.timestamp_label = "10:00".to_string();
+        m2.timestamp_label = "10:14".to_string();
+        assert!(!should_show_message_header(Some(&m1), &m2));
+
+        let mut m_gap = m2.clone();
+        m_gap.timestamp_label = "10:15".to_string();
+        assert!(should_show_message_header(Some(&m1), &m_gap));
+
+        let mut m_prev_day = m1.clone();
+        m_prev_day.timestamp_label = "Yesterday 23:55".to_string();
+        let mut m_curr_day = m2.clone();
+        m_curr_day.timestamp_label = "Today 00:02".to_string();
+        assert!(should_show_message_header(Some(&m_prev_day), &m_curr_day));
+
+        let mut m_direct_a = m1.clone();
+        m_direct_a.is_direct = true;
+        m_direct_a.direct_peer = Some("alice".to_string());
+        let mut m_direct_b = m_direct_a.clone();
+        m_direct_b.direct_peer = Some("bob".to_string());
+        assert!(should_show_message_header(Some(&m1), &m_direct_a));
+        assert!(should_show_message_header(Some(&m_direct_a), &m_direct_b));
     }
 
     #[test]
