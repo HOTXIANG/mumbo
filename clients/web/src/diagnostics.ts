@@ -94,39 +94,56 @@ export const SENSITIVE_DIAGNOSTICS_KEYS: ReadonlySet<string> = new Set<string>([
 const SENSITIVE_INLINE_KEY_PATTERN =
   "livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|mumbo[_-]admin[_-]bootstrap[_-]token|channel[_-]password|server[_-]password|client[_-]secret|access[_-]token|refresh[_-]token|session[_-]token|auth[_-]token|id[_-]token|x[_-]api[_-]key|turn[_-]credential|audio[_-]samples|raw[_-]audio|message[_-]body|message[_-]text|dm[_-]body|dm[_-]text|peer[_-]id|set[_-]cookie|stream[_-]?key|whip[_-]?url|ingest[_-]?url|api[_-]?key|passphrase|authorization|password|cookie|secret|bearer|token|body|content|jwt|pcm";
 
-const ESCAPED_JSON_STRING_PATTERN = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]|\\[^"\\]|[^"\\])*\\"`;
+const MAX_JSON_REDACTION_DEPTH = 8;
+const MAX_JSON_STRUCT_DEPTH = 64;
 
-const INLINE_VALUE_PATTERN = `(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\\[[^\\]]*\\]|[^\\s&,;"'<>\\]\\)]+)`;
+const TRIPLE_ESCAPED_JSON_STRING_PATTERN = String.raw`\\\\\\"(?:[^"\\\r\n]|\\(?!\\\\"))*(?:\\\\\\"|(?=\r|\n|$))`;
+const ESCAPED_JSON_STRING_PATTERN = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])*(?:\\"|(?=\r|\n|$))`;
+const DOUBLE_QUOTED_VALUE_PATTERN = String.raw`"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))`;
+const SINGLE_QUOTED_VALUE_PATTERN = String.raw`'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))`;
+
+const INLINE_VALUE_PATTERN = `(${TRIPLE_ESCAPED_JSON_STRING_PATTERN}|${ESCAPED_JSON_STRING_PATTERN}|${DOUBLE_QUOTED_VALUE_PATTERN}|${SINGLE_QUOTED_VALUE_PATTERN}|\\[[^\\]]*\\]|[^\\s&,;"'<>\\]\\)]+)`;
 
 function buildQuotedKeyPattern(keysPattern: string): string {
-  return `(\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})')`;
+  return `(\\\\\\"(?:${keysPattern})\\\\\\"|\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})')`;
 }
 
 function buildHeaderOrColonKeyPattern(keysPattern: string): string {
-  return `(\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})'|(?:${keysPattern}))`;
+  return `(\\\\\\"(?:${keysPattern})\\\\\\"|\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})'|(?:${keysPattern}))`;
 }
 
+// Fixed-length lookbehind (O(1) in V8); even-backslash false positives like `\\ntoken=`
+// are filtered out in O(1)/linear time via `isValidKeyBoundary`.
+const KEY_BOUNDARY_LOOKBEHIND = String.raw`(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))`;
 const HEADER_KEYS_PATTERN = "authorization|set[_-]cookie|cookie";
 
-export const BEARER_REGEX = /\b(Bearer)\s+([^\s,;"'<>\]\)]+)/gi;
-export const BASIC_AUTH_REGEX = /\b(Basic)\s+([A-Za-z0-9._~+/=-]{6,})(?=$|[\s,;"'<>\]\)])/gi;
-export const JWT_REGEX =
-  /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])/g;
+export const BEARER_REGEX = new RegExp(
+  `${KEY_BOUNDARY_LOOKBEHIND}(Bearer)[ \\t]+([^\\s,;"'<>\\]\\)]+)`,
+  "gi",
+);
+export const BASIC_AUTH_REGEX = new RegExp(
+  `${KEY_BOUNDARY_LOOKBEHIND}(Basic)[ \\t]+([A-Za-z0-9._~+/=-]{6,})(?=$|[\\s,;"'<>\\]\\)])`,
+  "gi",
+);
+export const JWT_REGEX = new RegExp(
+  `${KEY_BOUNDARY_LOOKBEHIND}eyJ[A-Za-z0-9_-]+={0,2}\\.[A-Za-z0-9_-]+={0,2}\\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])`,
+  "g",
+);
 /**
  * Matches quoted/escaped-quoted `Authorization`, `Cookie`, and `Set-Cookie` keys.
  * Bare header lines (including JSON-embedded `Set-Cookie: ...` messages) are
- * handled by the linear single-pass scanner `redactBareHeaderSecrets`.
+ * handled by structured JSON parsing (Layers 1–2) and `redactBareHeaderSecrets` (Layer 3).
  */
 export const HEADER_SECRET_REGEX = new RegExp(
-  `(?<![A-Za-z0-9_-])${buildQuotedKeyPattern(HEADER_KEYS_PATTERN)}([ \\t]*:[ \\t]*)(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s\\r\\n,}"'\\\\][^\\r\\n,}"'\\\\]*)`,
+  `${KEY_BOUNDARY_LOOKBEHIND}${buildQuotedKeyPattern(HEADER_KEYS_PATTERN)}([ \\t]*:[ \\t]*)(${TRIPLE_ESCAPED_JSON_STRING_PATTERN}|${ESCAPED_JSON_STRING_PATTERN}|${DOUBLE_QUOTED_VALUE_PATTERN}|${SINGLE_QUOTED_VALUE_PATTERN}|[^\\s\\r\\n,}"'\\\\][^\\r\\n,}"'\\\\]*)`,
   "gi",
 );
 export const KEY_VALUE_SECRET_REGEX = new RegExp(
-  `(?<![A-Za-z0-9_-])(${SENSITIVE_INLINE_KEY_PATTERN})(\\s*=\\s*)${INLINE_VALUE_PATTERN}`,
+  `${KEY_BOUNDARY_LOOKBEHIND}(${SENSITIVE_INLINE_KEY_PATTERN})([ \\t]*=[ \\t]*)${INLINE_VALUE_PATTERN}`,
   "gi",
 );
 export const COLON_SECRET_REGEX = new RegExp(
-  `(?<![A-Za-z0-9_-])${buildHeaderOrColonKeyPattern(SENSITIVE_INLINE_KEY_PATTERN)}(\\s*:\\s*)${INLINE_VALUE_PATTERN}`,
+  `${KEY_BOUNDARY_LOOKBEHIND}${buildHeaderOrColonKeyPattern(SENSITIVE_INLINE_KEY_PATTERN)}([ \\t]*:[ \\t]*)${INLINE_VALUE_PATTERN}`,
   "gi",
 );
 export const IPV4_REGEX =
@@ -138,8 +155,11 @@ const URL_CREDENTIALS_REGEX = /((?:https?|wss?):\/\/)[^/\s@"'<>]+@/gi;
 const URL_QUERY_FRAGMENT_REGEX = /((?:https?|wss?):\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi;
 const RELATIVE_QUERY_FRAGMENT_REGEX =
   /(?<![A-Za-z0-9._~/%-])(\/[A-Za-z0-9._~/%-]*)[?#][^\s"'<>]*/g;
-const BARE_HEADER_KEY_REGEX =
-  /(?<![A-Za-z0-9_-])(authorization|set[_-]cookie|cookie)([ \t]*:[ \t]*)/gi;
+const BARE_HEADER_KEY_REGEX = new RegExp(
+  `${KEY_BOUNDARY_LOOKBEHIND}(authorization|set[_-]cookie|cookie)([ \\t]*:[ \\t]*)`,
+  "gi",
+);
+const IP_ONLY_SENSITIVE_KEYS = new Set(["ip", "client_ip", "remote_ip", "candidate_ip"]);
 
 export type CrashSource = "error_boundary" | "window_error" | "unhandled_rejection";
 
@@ -268,19 +288,45 @@ export function isSensitiveDiagnosticsKey(key: string): boolean {
   return SENSITIVE_DIAGNOSTICS_KEYS.has(normalized) || isAuthSessionStorageKey(key);
 }
 
+function isValidKeyBoundary(input: string, offset: number): boolean {
+  if (offset <= 0) return true;
+  const prev = input[offset - 1];
+  if (!/[A-Za-z0-9_-]/.test(prev)) {
+    return true;
+  }
+  if ((prev === "n" || prev === "r" || prev === "t") && offset >= 2 && input[offset - 2] === "\\") {
+    let slashCount = 0;
+    let idx = offset - 2;
+    while (idx >= 0 && input[idx] === "\\") {
+      slashCount += 1;
+      idx -= 1;
+    }
+    return slashCount % 2 === 1;
+  }
+  return false;
+}
+
 function replaceQuotedSecret(
-  _match: string,
+  match: string,
   prefix: string,
   sep: string,
   rawValue: string,
+  offset: number,
+  fullInput: string,
 ): string {
-  if (rawValue.length >= 4 && rawValue.startsWith('\\"') && rawValue.endsWith('\\"')) {
+  if (!isValidKeyBoundary(fullInput, offset)) {
+    return match;
+  }
+  if (rawValue.startsWith('\\\\\\"')) {
+    return `${prefix}${sep}\\\\\\"${REDACTED_VALUE}\\\\\\"`;
+  }
+  if (rawValue.startsWith('\\"')) {
     return `${prefix}${sep}\\"${REDACTED_VALUE}\\"`;
   }
-  if (rawValue.length >= 2 && rawValue.startsWith('"') && rawValue.endsWith('"')) {
+  if (rawValue.startsWith('"')) {
     return `${prefix}${sep}"${REDACTED_VALUE}"`;
   }
-  if (rawValue.length >= 2 && rawValue.startsWith("'") && rawValue.endsWith("'")) {
+  if (rawValue.startsWith("'")) {
     return `${prefix}${sep}'${REDACTED_VALUE}'`;
   }
   return `${prefix}${sep}${REDACTED_VALUE}`;
@@ -294,10 +340,316 @@ export function stripUrlQueryAndFragment(input: string): string {
     .replace(RELATIVE_QUERY_FRAGMENT_REGEX, "$1");
 }
 
+function skipWs(src: string, idx: number, len: number): number {
+  let i = idx;
+  while (i < len) {
+    const ch = src[i];
+    if (ch !== " " && ch !== "\t" && ch !== "\n" && ch !== "\r") break;
+    i += 1;
+  }
+  return i;
+}
+
+function scanJsonStringEnd(src: string, startQuoteIdx: number): number {
+  const len = src.length;
+  let i = startQuoteIdx + 1;
+  while (i < len) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === '"') {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return len;
+}
+
+function exceedsJsonStructDepth(src: string, maxDepth: number): boolean {
+  const len = src.length;
+  let depth = 0;
+  let inString = false;
+  let i = 0;
+  while (i < len) {
+    const ch = src[i];
+    if (inString) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{" || ch === "[") {
+      depth += 1;
+      if (depth > maxDepth) return true;
+    } else if (ch === "}" || ch === "]") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function skipJsonValueEnd(src: string, startIdx: number): number {
+  const len = src.length;
+  const ch = src[startIdx];
+  if (ch === '"') {
+    return scanJsonStringEnd(src, startIdx);
+  }
+  if (ch === "{" || ch === "[") {
+    let depth = 0;
+    let inString = false;
+    let i = startIdx;
+    while (i < len) {
+      const c = src[i];
+      if (inString) {
+        if (c === "\\") {
+          i += 2;
+          continue;
+        }
+        if (c === '"') inString = false;
+        i += 1;
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === "{" || c === "[") {
+        depth += 1;
+      } else if (c === "}" || c === "]") {
+        depth -= 1;
+        if (depth === 0) return i + 1;
+      }
+      i += 1;
+    }
+    return len;
+  }
+  let i = startIdx;
+  while (i < len) {
+    const c = src[i];
+    if (c === "," || c === "}" || c === "]" || c === " " || c === "\t" || c === "\n" || c === "\r") {
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+const JSON_REDACTED_TOKEN = JSON.stringify(REDACTED_VALUE);
+const JSON_REDACTED_IP_TOKEN = JSON.stringify(REDACTED_IP);
+
+/**
+ * Layer 1 linear in-place token redactor for validated RFC 8259 JSON strings.
+ * Preserves all structural whitespace and indentation for byte-level idempotency.
+ */
+function redactValidatedJsonInPlace(
+  src: string,
+  depth: number,
+  structDepth: number,
+): string | null {
+  if (structDepth > MAX_JSON_STRUCT_DEPTH) return null;
+  const len = src.length;
+  let changed = false;
+  let out = "";
+
+  const walkValue = (startIdx: number, curStructDepth: number): number | null => {
+    if (curStructDepth > MAX_JSON_STRUCT_DEPTH) return null;
+    const ch = src[startIdx];
+    if (ch === '"') {
+      const endIdx = scanJsonStringEnd(src, startIdx);
+      const rawToken = src.slice(startIdx, endIdx);
+      const decoded = JSON.parse(rawToken) as string;
+      const redacted = redactDiagnosticsTextInternal(decoded, depth + 1);
+      if (redacted === decoded) {
+        out += rawToken;
+      } else {
+        out += JSON.stringify(redacted);
+        changed = true;
+      }
+      return endIdx;
+    }
+    if (ch === "{") {
+      if (curStructDepth + 1 > MAX_JSON_STRUCT_DEPTH) return null;
+      out += "{";
+      let i = startIdx + 1;
+      while (i < len) {
+        const wsEnd = skipWs(src, i, len);
+        out += src.slice(i, wsEnd);
+        i = wsEnd;
+        if (i >= len) return null;
+        if (src[i] === "}") {
+          out += "}";
+          return i + 1;
+        }
+        const keyEnd = scanJsonStringEnd(src, i);
+        const rawKeyToken = src.slice(i, keyEnd);
+        const decodedKey = JSON.parse(rawKeyToken) as string;
+        out += rawKeyToken;
+        i = keyEnd;
+
+        const colonIdx = skipWs(src, i, len);
+        out += src.slice(i, colonIdx);
+        if (src[colonIdx] !== ":") return null;
+        out += ":";
+        i = skipWs(src, colonIdx + 1, len);
+        out += src.slice(colonIdx + 1, i);
+
+        if (isSensitiveDiagnosticsKey(decodedKey)) {
+          const valEnd = skipJsonValueEnd(src, i);
+          const rawVal = src.slice(i, valEnd);
+          const normalizedKey = normalizeKey(decodedKey);
+          if (
+            rawVal === JSON_REDACTED_TOKEN ||
+            (IP_ONLY_SENSITIVE_KEYS.has(normalizedKey) && rawVal === JSON_REDACTED_IP_TOKEN)
+          ) {
+            out += rawVal;
+          } else {
+            out += JSON_REDACTED_TOKEN;
+            changed = true;
+          }
+          i = valEnd;
+        } else {
+          const nextIdx = walkValue(i, curStructDepth + 1);
+          if (nextIdx === null) return null;
+          i = nextIdx;
+        }
+
+        const postWsEnd = skipWs(src, i, len);
+        out += src.slice(i, postWsEnd);
+        i = postWsEnd;
+        if (src[i] === ",") {
+          out += ",";
+          i += 1;
+        } else if (src[i] === "}") {
+          out += "}";
+          return i + 1;
+        } else {
+          return null;
+        }
+      }
+      return null;
+    }
+    if (ch === "[") {
+      if (curStructDepth + 1 > MAX_JSON_STRUCT_DEPTH) return null;
+      out += "[";
+      let i = startIdx + 1;
+      while (i < len) {
+        const wsEnd = skipWs(src, i, len);
+        out += src.slice(i, wsEnd);
+        i = wsEnd;
+        if (i >= len) return null;
+        if (src[i] === "]") {
+          out += "]";
+          return i + 1;
+        }
+        const nextIdx = walkValue(i, curStructDepth + 1);
+        if (nextIdx === null) return null;
+        i = nextIdx;
+
+        const postWsEnd = skipWs(src, i, len);
+        out += src.slice(i, postWsEnd);
+        i = postWsEnd;
+        if (src[i] === ",") {
+          out += ",";
+          i += 1;
+        } else if (src[i] === "]") {
+          out += "]";
+          return i + 1;
+        } else {
+          return null;
+        }
+      }
+      return null;
+    }
+    const valEnd = skipJsonValueEnd(src, startIdx);
+    out += src.slice(startIdx, valEnd);
+    return valEnd;
+  };
+
+  const end = walkValue(0, structDepth);
+  if (end === null || end !== len) return null;
+  return changed ? out : src;
+}
+
+function getTrimOffsets(input: string): { start: number; end: number } {
+  let start = 0;
+  let end = input.length;
+  while (start < end && /\s/.test(input[start])) start += 1;
+  while (end > start && /\s/.test(input[end - 1])) end -= 1;
+  return { start, end };
+}
+
+function tryRedactStructuredJson(input: string, depth: number): string | null {
+  if (depth >= MAX_JSON_REDACTION_DEPTH) return null;
+  const { start, end } = getTrimOffsets(input);
+  if (end - start < 2) return null;
+  const first = input[start];
+  const last = input[end - 1];
+  if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) {
+    return null;
+  }
+  const trimmed = input.slice(start, end);
+  if (exceedsJsonStructDepth(trimmed, MAX_JSON_STRUCT_DEPTH)) {
+    return null;
+  }
+  try {
+    JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  let redactedTrimmed: string | null = null;
+  try {
+    redactedTrimmed = redactValidatedJsonInPlace(trimmed, depth, 0);
+  } catch {
+    return null;
+  }
+  if (redactedTrimmed === null) return null;
+  if (redactedTrimmed === trimmed) return input;
+  return `${input.slice(0, start)}${redactedTrimmed}${input.slice(end)}`;
+}
+
+function tryUnwrapEscapedJson(input: string, depth: number): string | null {
+  if (depth >= MAX_JSON_REDACTION_DEPTH) return null;
+  const { start, end } = getTrimOffsets(input);
+  if (end - start < 2) return null;
+  const first = input[start];
+  const last = input[end - 1];
+  if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) {
+    return null;
+  }
+  const trimmed = input.slice(start, end);
+  if (!trimmed.includes('\\"')) return null;
+  let unescaped: unknown;
+  try {
+    unescaped = JSON.parse(`"${trimmed}"`);
+  } catch {
+    return null;
+  }
+  if (typeof unescaped !== "string") return null;
+  const redactedUnescaped = tryRedactJsonOrEscapedJson(unescaped, depth + 1);
+  if (redactedUnescaped === null) return null;
+  if (redactedUnescaped === unescaped) return input;
+  const reescaped = JSON.stringify(redactedUnescaped).slice(1, -1);
+  return `${input.slice(0, start)}${reescaped}${input.slice(end)}`;
+}
+
+function tryRedactJsonOrEscapedJson(input: string, depth: number): string | null {
+  const structured = tryRedactStructuredJson(input, depth);
+  if (structured !== null) return structured;
+  return tryUnwrapEscapedJson(input, depth);
+}
+
 interface LineScanContext {
-  quoteMode: "none" | "double" | "single" | "escaped_double";
-  inInnerEscapedDouble: boolean;
+  containerMode: "none" | "json_double" | "json_escaped_double";
   openBraces: number;
+  lastNonWs: string;
 }
 
 function advanceLineContext(input: string, from: number, to: number, ctx: LineScanContext): void {
@@ -305,143 +657,163 @@ function advanceLineContext(input: string, from: number, to: number, ctx: LineSc
   while (i < to) {
     const ch = input[i];
     if (ch === "\n" || ch === "\r") {
-      ctx.quoteMode = "none";
-      ctx.inInnerEscapedDouble = false;
+      ctx.containerMode = "none";
       ctx.openBraces = 0;
+      ctx.lastNonWs = "";
       i += 1;
       continue;
     }
-    if (ctx.quoteMode === "none") {
+    if (ctx.containerMode === "none") {
       if (ch === "\\" && input[i + 1] === '"') {
-        ctx.quoteMode = "escaped_double";
+        if (ctx.openBraces > 0 && ctx.lastNonWs === ":") {
+          ctx.containerMode = "json_escaped_double";
+        }
+        ctx.lastNonWs = '"';
         i += 2;
         continue;
       }
       if (ch === '"') {
-        ctx.quoteMode = "double";
-        ctx.inInnerEscapedDouble = false;
+        if (ctx.openBraces > 0 && ctx.lastNonWs === ":") {
+          ctx.containerMode = "json_double";
+        }
+        ctx.lastNonWs = '"';
         i += 1;
         continue;
       }
-      if (ch === "'") {
-        ctx.quoteMode = "single";
+      if (ch === "{") {
+        ctx.openBraces += 1;
+        ctx.lastNonWs = "{";
         i += 1;
         continue;
       }
-      if (ch === "{") ctx.openBraces += 1;
-      else if (ch === "}" && ctx.openBraces > 0) ctx.openBraces -= 1;
+      if (ch === "}") {
+        if (ctx.openBraces > 0) ctx.openBraces -= 1;
+        ctx.lastNonWs = "}";
+        i += 1;
+        continue;
+      }
+      if (ch !== " " && ch !== "\t") {
+        ctx.lastNonWs = ch;
+      }
       i += 1;
       continue;
     }
-    if (ctx.quoteMode === "double") {
+    if (ctx.containerMode === "json_double") {
       if (ch === "\\") {
-        if (input[i + 1] === '"') {
-          ctx.inInnerEscapedDouble = !ctx.inInnerEscapedDouble;
-        }
         i += i + 1 < to ? 2 : 1;
         continue;
       }
       if (ch === '"') {
-        ctx.quoteMode = "none";
-        ctx.inInnerEscapedDouble = false;
+        ctx.containerMode = "none";
+        ctx.lastNonWs = '"';
       }
       i += 1;
       continue;
     }
-    if (ctx.quoteMode === "single") {
-      if (ch === "\\") {
-        i += i + 1 < to ? 2 : 1;
-        continue;
-      }
-      if (ch === "'") {
-        ctx.quoteMode = "none";
-      }
-      i += 1;
+    // containerMode === "json_escaped_double"
+    if (ch === "\\" && input[i + 1] === "\\") {
+      i += 2;
       continue;
     }
-    // quoteMode === "escaped_double"
-    if (ch === "\\") {
-      if (input[i + 1] === "\\") {
-        if (input[i + 2] === "\\" && input[i + 3] === '"') {
-          i += 4;
-          continue;
-        }
-        i += 2;
-        continue;
-      }
-      if (input[i + 1] === '"') {
-        ctx.quoteMode = "none";
-        i += 2;
-        continue;
-      }
-      i += i + 1 < to ? 2 : 1;
+    if (ch === "\\" && input[i + 1] === '"') {
+      ctx.containerMode = "none";
+      ctx.lastNonWs = '"';
+      i += 2;
       continue;
     }
     i += 1;
   }
 }
 
+function isJsonDoubleClose(input: string, quotePos: number): boolean {
+  const len = input.length;
+  let i = quotePos + 1;
+  while (i < len && (input[i] === " " || input[i] === "\t")) i += 1;
+  if (i >= len) return true;
+  const ch = input[i];
+  if (ch === "}" || ch === "]" || ch === "\r" || ch === "\n") return true;
+  if (ch === ",") {
+    i += 1;
+    while (i < len && (input[i] === " " || input[i] === "\t")) i += 1;
+    return input[i] === '"';
+  }
+  return false;
+}
+
+function isJsonEscapedDoubleClose(input: string, backslashPos: number): boolean {
+  const len = input.length;
+  let i = backslashPos + 2;
+  while (i < len && (input[i] === " " || input[i] === "\t")) i += 1;
+  if (i >= len) return true;
+  const ch = input[i];
+  if (ch === "}" || ch === "]" || ch === "\r" || ch === "\n") return true;
+  if (ch === ",") {
+    i += 1;
+    while (i < len && (input[i] === " " || input[i] === "\t")) i += 1;
+    return input[i] === "\\" && input[i + 1] === '"';
+  }
+  return false;
+}
+
 function findBareHeaderValueEnd(input: string, valueStart: number, ctx: LineScanContext): number {
   const len = input.length;
   let i = valueStart;
-  if (ctx.quoteMode === "none") {
-    while (i < len) {
-      const ch = input[i];
-      if (ch === "\n" || ch === "\r") break;
-      if (ch === "}" && ctx.openBraces > 0) break;
-      i += 1;
-    }
-    return i;
-  }
-  if (ctx.quoteMode === "double") {
-    while (i < len) {
-      const ch = input[i];
-      if (ch === "\n" || ch === "\r") break;
-      if (ch === '"') break;
-      if (ch === "\\") {
-        const next = input[i + 1];
-        if (next === "n" || next === "r") break;
-        if (next === '"' && ctx.inInnerEscapedDouble) break;
-        i += i + 1 < len ? 2 : 1;
-        continue;
-      }
-      i += 1;
-    }
-    return i;
-  }
-  if (ctx.quoteMode === "single") {
-    while (i < len) {
-      const ch = input[i];
-      if (ch === "\n" || ch === "\r" || ch === "'") break;
-      if (ch === "\\") {
-        const next = input[i + 1];
-        if (next === "n" || next === "r") break;
-        i += i + 1 < len ? 2 : 1;
-        continue;
-      }
-      i += 1;
-    }
-    return i;
-  }
-  // quoteMode === "escaped_double"
+  let innerBraces = 0;
+
   while (i < len) {
     const ch = input[i];
     if (ch === "\n" || ch === "\r") break;
+
     if (ch === "\\") {
-      if (input[i + 1] === '"') break;
-      if (input[i + 1] === "\\") {
-        if (input[i + 2] === "n" || input[i + 2] === "r") break;
-        if (input[i + 2] === "\\" && input[i + 3] === '"') {
-          i += 4;
-          continue;
-        }
-        i += 2;
+      // Count consecutive backslashes once so even pairs (`\\n`, `\\`) stay intact
+      // while odd backslashes before `n`/`r` break cleanly at the escape boundary.
+      let slashCount = 0;
+      let j = i;
+      while (j < len && input[j] === "\\") {
+        slashCount += 1;
+        j += 1;
+      }
+      const after = j < len ? input[j] : "";
+      if (slashCount % 2 === 1 && (after === "n" || after === "r")) {
+        return j - 1;
+      }
+      if (ctx.containerMode === "json_double") {
+        i = slashCount % 2 === 1 && j < len ? j + 1 : j;
         continue;
       }
-      if (input[i + 1] === "n" || input[i + 1] === "r") break;
-      i += i + 1 < len ? 2 : 1;
+      if (ctx.containerMode === "json_escaped_double") {
+        if (slashCount % 2 === 1 && after === '"') {
+          if (isJsonEscapedDoubleClose(input, j - 1)) {
+            return j - 1;
+          }
+          i = j + 1;
+          continue;
+        }
+        i = j;
+        continue;
+      }
+      i = j;
       continue;
     }
+
+    if (ctx.containerMode === "none") {
+      if (ch === "{") {
+        innerBraces += 1;
+      } else if (ch === "}") {
+        if (innerBraces > 0) {
+          innerBraces -= 1;
+        } else if (ctx.openBraces > 0) {
+          break;
+        }
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ctx.containerMode === "json_double" && ch === '"' && isJsonDoubleClose(input, i)) {
+      break;
+    }
+
     i += 1;
   }
   return i;
@@ -449,9 +821,7 @@ function findBareHeaderValueEnd(input: string, valueStart: number, ctx: LineScan
 
 /**
  * Single-pass O(N) redactor for unquoted `Authorization:`, `Cookie:`, and
- * `Set-Cookie:` headers. Tracks whether the header appears on a bare line or
- * inside a JSON / escaped-JSON string literal so header values containing quotes,
- * backslashes, or commas are fully scrubbed without breaking JSON delimiters.
+ * `Set-Cookie:` headers in non-JSON / malformed fallback text.
  */
 function redactBareHeaderSecrets(input: string): string {
   BARE_HEADER_KEY_REGEX.lastIndex = 0;
@@ -459,16 +829,16 @@ function redactBareHeaderSecrets(input: string): string {
   if (!match) return input;
 
   const ctx: LineScanContext = {
-    quoteMode: "none",
-    inInnerEscapedDouble: false,
+    containerMode: "none",
     openBraces: 0,
+    lastNonWs: "",
   };
   let cursor = 0;
   let out = "";
 
   while (match !== null) {
     const matchStart = match.index;
-    if (matchStart < cursor) {
+    if (matchStart < cursor || !isValidKeyBoundary(input, matchStart)) {
       match = BARE_HEADER_KEY_REGEX.exec(input);
       continue;
     }
@@ -486,19 +856,51 @@ function redactBareHeaderSecrets(input: string): string {
   return out;
 }
 
-export function redactDiagnosticsText(input: string): string {
-  if (!input) return input;
+function replaceIfValidBoundary(
+  regex: RegExp,
+  input: string,
+  formatReplacement: (args: string[]) => string,
+): string {
+  return input.replace(regex, (...rawArgs: unknown[]) => {
+    const match = String(rawArgs[0]);
+    const fullInput = String(rawArgs[rawArgs.length - 1]);
+    const offset = Number(rawArgs[rawArgs.length - 2]);
+    if (!isValidKeyBoundary(fullInput, offset)) {
+      return match;
+    }
+    const captures = rawArgs.slice(1, rawArgs.length - 2).map((item) => String(item ?? ""));
+    return formatReplacement(captures);
+  });
+}
+
+function redactPlainDiagnosticsText(input: string): string {
   let out = stripUrlQueryAndFragment(input);
   out = out.replace(HEADER_SECRET_REGEX, replaceQuotedSecret);
   out = redactBareHeaderSecrets(out);
-  out = out.replace(BEARER_REGEX, `$1 ${REDACTED_VALUE}`);
-  out = out.replace(BASIC_AUTH_REGEX, `$1 ${REDACTED_VALUE}`);
+  out = replaceIfValidBoundary(BEARER_REGEX, out, (c) => `${c[0]} ${REDACTED_VALUE}`);
+  out = replaceIfValidBoundary(BASIC_AUTH_REGEX, out, (c) => `${c[0]} ${REDACTED_VALUE}`);
   out = out.replace(KEY_VALUE_SECRET_REGEX, replaceQuotedSecret);
   out = out.replace(COLON_SECRET_REGEX, replaceQuotedSecret);
-  out = out.replace(JWT_REGEX, REDACTED_VALUE);
+  out = replaceIfValidBoundary(JWT_REGEX, out, () => REDACTED_VALUE);
   out = out.replace(IPV6_REGEX, REDACTED_IP);
   out = out.replace(IPV4_REGEX, REDACTED_IP);
   return out;
+}
+
+function redactDiagnosticsTextInternal(input: string, depth: number): string {
+  if (!input) return input;
+  // Layer 1 & Layer 2: validated JSON (preserving whitespace) and escaped JSON wrappers.
+  const structured = tryRedactJsonOrEscapedJson(input, depth);
+  if (structured !== null) {
+    return structured;
+  }
+  // Layer 3: hardened non-JSON / truncated / malformed fallback.
+  return redactPlainDiagnosticsText(input);
+}
+
+export function redactDiagnosticsText(input: string): string {
+  if (!input) return input;
+  return redactDiagnosticsTextInternal(input, 0);
 }
 
 export function doubleRedactText(input: string): string {

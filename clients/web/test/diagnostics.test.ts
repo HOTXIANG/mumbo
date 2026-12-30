@@ -695,3 +695,215 @@ test("rev-1013r2 regressions: quoted/unclosed headers, embedded quotes/backslash
     channel_id: "ch-1",
   });
 });
+
+test("rev-1013r3 regressions: 3-layer JSON/escaped-JSON pipeline, escaped newlines, apostrophes, braces, unclosed quotes, and ReDoS", () => {
+  // 1. Escaped \n / \r / \t headers and keys (JSON.stringify and bare literal forms).
+  const escapedNewlineCases: Array<{ raw: string; forbidden: string[]; keep?: string[] }> = [
+    {
+      raw: JSON.stringify({ message: "error\nSet-Cookie: sid=s999; HttpOnly", channel_id: "ch-1" }),
+      forbidden: ["s999"],
+      keep: ["ch-1"],
+    },
+    { raw: "error\\rSet-Cookie: sid=s999; HttpOnly", forbidden: ["s999"] },
+    { raw: "error\\tSet-Cookie: sid=s999; HttpOnly", forbidden: ["s999"] },
+    { raw: "error\\nCookie: sid=c999; csrf=x999", forbidden: ["c999", "x999"] },
+    {
+      raw: 'error\\nAuthorization: Digest username="alice", response="secret123"',
+      forbidden: ["alice", "secret123"],
+    },
+    {
+      raw: "Cookie: a=111; b=222\\nSet-Cookie: c=333; HttpOnly\\nchannel_id=ch-5",
+      forbidden: ["111", "222", "333"],
+      keep: ["channel_id=ch-5"],
+    },
+    {
+      raw: JSON.stringify({
+        message: "Cookie: a=111; b=222\nSet-Cookie: c=333; HttpOnly\nchannel_id=ch-5",
+        channel_id: "ch-1",
+      }),
+      forbidden: ["111", "222", "333"],
+      keep: ["channel_id=ch-5", "ch-1"],
+    },
+    { raw: 'error\\n"set-cookie": "sid=s999"', forbidden: ["s999"] },
+    { raw: "error\\ntoken=tok999", forbidden: ["tok999"] },
+    { raw: "error\\ntoken: tok999", forbidden: ["tok999"] },
+  ];
+  for (const { raw, forbidden, keep } of escapedNewlineCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Escaped newline leaked "${secret}" in ${once}`);
+    }
+    for (const item of keep ?? []) {
+      assert.ok(once.includes(item), `Expected "${item}" preserved in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+  // Even backslash before `n` must NOT trigger a fake newline boundary.
+  assert.equal(redactDiagnosticsText("foo\\\\ntoken=keep_safe"), "foo\\\\ntoken=keep_safe");
+
+  // 2. Inline English apostrophes must not poison header redaction.
+  const apostropheCases: Array<{ raw: string; forbidden: string[] }> = [
+    { raw: "can't auth: Cookie: sid='s999' csrf=xyz789", forbidden: ["s999", "xyz789"] },
+    {
+      raw: "user's request failed: Authorization: Bearer tok'999_secret",
+      forbidden: ["tok'999_secret", "999_secret"],
+    },
+    {
+      raw: "user's token failed; Authorization: Digest realm='x', response='secret123'",
+      forbidden: ["secret123"],
+    },
+    { raw: "can't authenticate; Set-Cookie: sid='s999'; HttpOnly", forbidden: ["s999"] },
+  ];
+  for (const { raw, forbidden } of apostropheCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Apostrophe case leaked "${secret}" in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+
+  // 3. Unclosed/orphan quotes and double-serialized JSON.
+  const orphanCases: Array<{ raw: string; forbidden: string[]; keep?: string[] }> = [
+    {
+      raw: 'Failed on "header Authorization: Digest username="alice", response="secret123"',
+      forbidden: ["alice", "secret123"],
+    },
+    {
+      raw: JSON.stringify({
+        message: 'Saw "Set-Cookie: sid="s999"; HttpOnly" channel_id=ch-7',
+        channel_id: "ch-1",
+      }),
+      forbidden: ["s999"],
+      keep: ["ch-1"],
+    },
+    {
+      raw: JSON.stringify({
+        message: 'Error "bad Authorization: Digest username="alice", response="secret123""',
+        channel_id: "ch-1",
+      }),
+      forbidden: ["alice", "secret123"],
+      keep: ["ch-1"],
+    },
+    {
+      raw: 'foo \\" Authorization: Digest username=\\"alice\\", response=\\"secret123\\"',
+      forbidden: ["alice", "secret123"],
+    },
+  ];
+  for (const { raw, forbidden, keep } of orphanCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Orphan quote leaked "${secret}" in ${once}`);
+    }
+    for (const item of keep ?? []) {
+      assert.ok(once.includes(item), `Expected "${item}" preserved in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+
+  const doubleJsonHeaders = [
+    'Set-Cookie: "sid=s999"',
+    'Cookie: "sid=c999',
+    'Set-Cookie: sid="s999"; HttpOnly',
+    'Authorization: Bearer "tok999"',
+    'Authorization: Digest username="alice", response="secret123"',
+    'Set-Cookie: sid="s999"\\',
+    '{"note":"Set-Cookie: sid=nested999; HttpOnly","channel_id":"ch-9"}',
+  ];
+  for (const innerMessage of doubleJsonHeaders) {
+    const doubleSerialized = JSON.stringify({
+      message: JSON.stringify({ message: innerMessage, channel_id: "ch-1" }),
+      channel_id: "outer-1",
+    });
+    const once = redactDiagnosticsText(doubleSerialized);
+    assert.equal(doubleRedactText(once), once, `Double JSON not idempotent: ${innerMessage}`);
+    for (const secret of ["s999", "c999", "tok999", "alice", "secret123", "nested999"]) {
+      assert.equal(once.includes(secret), false, `Double JSON leaked "${secret}" in ${once}`);
+    }
+    const outer = JSON.parse(once) as { message: string; channel_id: string };
+    assert.equal(outer.channel_id, "outer-1");
+    const inner = JSON.parse(outer.message) as { message: string; channel_id: string };
+    assert.equal(inner.channel_id, "ch-1");
+    if (innerMessage.startsWith('{"note"')) {
+      assert.deepEqual(JSON.parse(inner.message), {
+        note: "Set-Cookie: <redacted>",
+        channel_id: "ch-9",
+      });
+    }
+  }
+
+  const escapedInnerBackslash =
+    '{\\"msg\\":\\"a\\\\\\",\\"b\\":\\"Set-Cookie: sid=s999; HttpOnly\\",\\"channel_id\\":\\"ch-2\\"}';
+  const redactedInnerBs = redactDiagnosticsText(escapedInnerBackslash);
+  assert.equal(redactedInnerBs.includes("s999"), false, `Leaked s999 in ${redactedInnerBs}`);
+  assert.ok(redactedInnerBs.includes('\\"msg\\":\\"a\\\\\\"'), `Lost msg in ${redactedInnerBs}`);
+  assert.ok(
+    redactedInnerBs.includes('\\"channel_id\\":\\"ch-2\\"'),
+    `Lost channel_id in ${redactedInnerBs}`,
+  );
+  assert.equal(doubleRedactText(redactedInnerBs), redactedInnerBs);
+
+  // 4. Relative brace depth tracking.
+  const braceCases: Array<{ raw: string; forbidden: string[]; keep?: string[] }> = [
+    { raw: "Request { Set-Cookie: sid={s999}tail; HttpOnly", forbidden: ["s999", "tail"] },
+    { raw: "ctx { Authorization: Bearer {tok}secret123", forbidden: ["tok", "secret123"] },
+    {
+      raw: "req { Authorization: Bearer a{b}c; sig=secret123\nchannel_id=ch-1",
+      forbidden: ["secret123"],
+      keep: ["channel_id=ch-1"],
+    },
+    {
+      raw: "Request { Set-Cookie: sid={s999}tail; HttpOnly } channel_id=ch-1",
+      forbidden: ["s999", "tail"],
+      keep: ["channel_id=ch-1"],
+    },
+  ];
+  for (const { raw, forbidden, keep } of braceCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Brace case leaked "${secret}" in ${once}`);
+    }
+    for (const item of keep ?? []) {
+      assert.ok(once.includes(item), `Expected "${item}" preserved in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+
+  // 5. Unclosed quoted keys/values, double-escaped keys, cross-line header separator, depth safety, and ReDoS.
+  const unclosedCases: Array<{ raw: string; forbidden: string[] }> = [
+    { raw: '{"cookie": "sid=c999', forbidden: ["c999"] },
+    { raw: '{"set-cookie": "sid=s999', forbidden: ["s999"] },
+    { raw: "{'cookie': 'sid=c999", forbidden: ["c999"] },
+    { raw: '{\\"cookie\\": \\"sid=c999', forbidden: ["c999"] },
+    { raw: '{\\\\\\"set-cookie\\\\\\": \\\\\\"sid=nested999; HttpOnly\\\\\\"}', forbidden: ["nested999"] },
+    { raw: 'token="tok999', forbidden: ["tok999"] },
+    { raw: 'dm_body="secret_dm', forbidden: ["secret_dm"] },
+    { raw: '{"dm_body": "secret_dm', forbidden: ["secret_dm"] },
+  ];
+  for (const { raw, forbidden } of unclosedCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Unclosed case leaked "${secret}" in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+
+  assert.equal(
+    redactDiagnosticsText("Cookie:\nSet-Cookie: sid=s999; HttpOnly"),
+    "Cookie:\nSet-Cookie: <redacted>",
+  );
+
+  // Depth safety and ReDoS linearity checks (< 50ms each).
+  const perfVectors = [
+    `${"[".repeat(5_000)}${"]".repeat(5_000)}`,
+    `${"/".repeat(20_000)}!`,
+    `${"\\".repeat(50_000)}ntoken=x`,
+    "\\n".repeat(25_000),
+    `{"cookie":"${"a".repeat(30_000)}`,
+  ];
+  for (const vec of perfVectors) {
+    const t0 = performance.now();
+    assert.doesNotThrow(() => redactDiagnosticsText(vec));
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `Expected < 50ms for vector len=${vec.length}, took ${elapsedMs.toFixed(2)}ms`);
+  }
+});
