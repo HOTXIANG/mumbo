@@ -154,6 +154,77 @@ final class ScrollPerformanceAndCacheTests: XCTestCase {
     }
 
     @MainActor
+    func testMessageTimelineMemoizerInvalidatesOnCalendarChangeAndSyncsSeparators() {
+        let memoizer = MumboMessageTimelineMemoizer(capacity: 4)
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0)!
+        var est = Calendar(identifier: .gregorian)
+        est.timeZone = TimeZone(secondsFromGMT: -5 * 3600)!
+
+        // 899 s merges with 1 separator; 900 s splits with 2 separators.
+        let base = utc.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 14, minute: 0))!
+        let m1 = MumboChatMessage(serverMessageID: "s-1", seq: 1, senderID: "alice", senderName: "Alice", channelID: "root", body: "a", sentAt: base)
+        let m899 = MumboChatMessage(serverMessageID: "s-2", seq: 2, senderID: "alice", senderName: "Alice", channelID: "root", body: "b", sentAt: base.addingTimeInterval(899))
+        let m900 = MumboChatMessage(serverMessageID: "s-3", seq: 3, senderID: "alice", senderName: "Alice", channelID: "root", body: "c", sentAt: base.addingTimeInterval(900))
+
+        let merged = memoizer.resolve(
+            messages: [m1, m899],
+            cursors: [],
+            excludingIdentity: nil,
+            socialPreferences: [:],
+            presenceParticipants: [],
+            channelParticipants: [],
+            calendar: utc
+        )
+        XCTAssertEqual(merged.timeline.count, 1)
+        XCTAssertEqual(merged.separatorIDs.count, 1)
+
+        let split = memoizer.resolve(
+            messages: [m1, m900],
+            cursors: [],
+            excludingIdentity: nil,
+            socialPreferences: [:],
+            presenceParticipants: [],
+            channelParticipants: [],
+            calendar: utc
+        )
+        XCTAssertEqual(split.timeline.count, 2)
+        XCTAssertEqual(split.separatorIDs, Set(split.timeline.map(\.id)))
+
+        // Changing calendar invalidates cache: 23:59 -> 00:01 UTC splits in UTC, merges in EST (18:59 -> 19:01).
+        let lateNight = utc.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 23, minute: 59))!
+        let nextDay = utc.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 0, minute: 1))!
+        let nightMsg = MumboChatMessage(serverMessageID: "n-1", seq: 4, senderID: "alice", senderName: "Alice", channelID: "root", body: "night", sentAt: lateNight)
+        let morningMsg = MumboChatMessage(serverMessageID: "n-2", seq: 5, senderID: "alice", senderName: "Alice", channelID: "root", body: "morning", sentAt: nextDay)
+
+        let utcSnap = memoizer.resolve(
+            messages: [nightMsg, morningMsg],
+            cursors: [],
+            excludingIdentity: nil,
+            socialPreferences: [:],
+            presenceParticipants: [],
+            channelParticipants: [],
+            calendar: utc
+        )
+        let missesAfterUTC = memoizer.misses
+        XCTAssertEqual(utcSnap.timeline.count, 2)
+        XCTAssertEqual(utcSnap.separatorIDs.count, 2)
+
+        let estSnap = memoizer.resolve(
+            messages: [nightMsg, morningMsg],
+            cursors: [],
+            excludingIdentity: nil,
+            socialPreferences: [:],
+            presenceParticipants: [],
+            channelParticipants: [],
+            calendar: est
+        )
+        XCTAssertEqual(memoizer.misses, missesAfterUTC + 1)
+        XCTAssertEqual(estSnap.timeline.count, 1)
+        XCTAssertEqual(estSnap.separatorIDs.count, 1)
+    }
+
+    @MainActor
     func testRestrictedMessageBodyCacheBoundsAndMemoryWarningEviction() {
         let cache = MumboRestrictedMessageBodyCache(maxEntries: 2)
         let keyA = MumboRestrictedMessageBodyCache.CacheKey(

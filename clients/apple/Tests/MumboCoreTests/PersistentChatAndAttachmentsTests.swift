@@ -473,6 +473,148 @@ final class PersistentChatAndAttachmentsTests: XCTestCase {
         XCTAssertEqual(g2.messages.map(\.body), ["c"])
     }
 
+    func testMessageGrouperUses15MinuteStrictWindowAndCalendarDayBoundaries() {
+        XCTAssertEqual(MumboMessageGrouper.defaultWindowSeconds, 900)
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let base = calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 14, minute: 0))!
+
+        // 899 s gap stays in one group; exact 900 s and > 900 s gaps split.
+        let m1 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "1", sentAt: base)
+        let m2 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "2", sentAt: base.addingTimeInterval(899))
+        let m3 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "3", sentAt: base.addingTimeInterval(899 + 900))
+        let m4 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "4", sentAt: base.addingTimeInterval(899 + 900 + 901))
+
+        let gapTimeline = MumboMessageGrouper.group([m1, m2, m3, m4], calendar: calendar)
+        XCTAssertEqual(gapTimeline.count, 3)
+        guard case let .group(g1) = gapTimeline[0],
+              case let .group(g2) = gapTimeline[1],
+              case let .group(g3) = gapTimeline[2] else {
+            return XCTFail("Unexpected gap timeline structure")
+        }
+        XCTAssertEqual(g1.messages.map(\.body), ["1", "2"])
+        XCTAssertEqual(g2.messages.map(\.body), ["3"])
+        XCTAssertEqual(g3.messages.map(\.body), ["4"])
+
+        // Midnight crossing (23:59 -> 00:01) splits under injected Calendar even at 2 min gap.
+        let lateNight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 25, hour: 23, minute: 59))!
+        let nextDay = calendar.date(from: DateComponents(year: 2026, month: 12, day: 26, hour: 0, minute: 1))!
+        let nightMsg = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "night", sentAt: lateNight)
+        let morningMsg = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "morning", sentAt: nextDay)
+        XCTAssertEqual(MumboMessageGrouper.group([nightMsg, morningMsg], calendar: calendar).count, 2)
+
+        // Same UTC instants fall on the same local day in UTC-5 (18:59 -> 19:01) and stay merged.
+        var estCalendar = Calendar(identifier: .gregorian)
+        estCalendar.timeZone = TimeZone(secondsFromGMT: -5 * 3600)!
+        XCTAssertEqual(MumboMessageGrouper.group([nightMsg, morningMsg], calendar: estCalendar).count, 1)
+
+        // Sender, kind (channel vs PM), and recipientID boundaries always split.
+        let b1 = MumboChatMessage(senderID: "alice", senderName: "Alice", channelID: "root", body: "ch", sentAt: base)
+        let b2 = MumboChatMessage(senderID: "bob", senderName: "Bob", channelID: "root", body: "bob", sentAt: base.addingTimeInterval(10))
+        let b3 = MumboChatMessage(senderID: "bob", senderName: "Bob", recipientID: "alice", recipientName: "Alice", channelID: "root", body: "pm1", kind: .directMessage, sentAt: base.addingTimeInterval(20))
+        let b4 = MumboChatMessage(senderID: "bob", senderName: "Bob", recipientID: "carol", recipientName: "Carol", channelID: "root", body: "pm2", kind: .directMessage, sentAt: base.addingTimeInterval(30))
+        XCTAssertEqual(MumboMessageGrouper.group([b1, b2, b3, b4], calendar: calendar).count, 4)
+    }
+
+    // MARK: - Sticky Sender Header Calculator
+
+    func testStickySenderHeaderCalculatorEdgeCases() {
+        typealias Candidate = MumboStickySenderHeaderCalculator.Candidate
+
+        // Empty list returns nil.
+        XCTAssertNil(MumboStickySenderHeaderCalculator.resolve(candidates: []))
+
+        // Above/flush with viewport top (minY >= topInset) does not pin.
+        XCTAssertNil(
+            MumboStickySenderHeaderCalculator.resolve(
+                candidates: [
+                    Candidate(groupID: "g-above", minY: 12, maxY: 160, headerHeight: 32, hasHeader: true),
+                    Candidate(groupID: "g-flush", minY: 0, maxY: 120, headerHeight: 32, hasHeader: true),
+                ],
+                topInset: 0
+            )
+        )
+
+        // Scrolled completely past (maxY <= topInset) returns nil.
+        XCTAssertNil(
+            MumboStickySenderHeaderCalculator.resolve(
+                candidates: [
+                    Candidate(groupID: "g-past", minY: -200, maxY: 0, headerHeight: 32, hasHeader: true),
+                    Candidate(groupID: "g-far-past", minY: -300, maxY: -10, headerHeight: 32, hasHeader: true),
+                ],
+                topInset: 0
+            )
+        )
+
+        // Non-header outgoing self groups (hasHeader == false) are excluded.
+        XCTAssertNil(
+            MumboStickySenderHeaderCalculator.resolve(
+                candidates: [
+                    Candidate(groupID: "g-self", minY: -40, maxY: 120, headerHeight: 32, hasHeader: false),
+                ],
+                topInset: 0
+            )
+        )
+
+        // Actively pinned inside group gives exact 0.0 (never -0.0).
+        let active = MumboStickySenderHeaderCalculator.resolve(
+            candidates: [
+                Candidate(groupID: "g-active", minY: -45, maxY: 120, headerHeight: 32, hasHeader: true),
+            ],
+            topInset: 10
+        )
+        XCTAssertEqual(active?.groupID, "g-active")
+        XCTAssertEqual(active?.pushOffset, 0.0)
+        XCTAssertEqual(active?.roundedPushOffset, 0.0)
+        XCTAssertEqual(active?.pushOffset.sign, .plus)
+        XCTAssertEqual(active?.roundedPushOffset.sign, .plus)
+
+        // Push-up collision transition (-headerHeight < pushOffset < 0).
+        let pushing = MumboStickySenderHeaderCalculator.resolve(
+            candidates: [
+                Candidate(groupID: "g-push", minY: -100, maxY: 29.74, headerHeight: 32, hasHeader: true),
+            ],
+            topInset: 10,
+            roundingQuantum: 0.5
+        )
+        XCTAssertEqual(pushing?.groupID, "g-push")
+        XCTAssertEqual(pushing?.pushOffset ?? 0, -12.26, accuracy: 0.001)
+        XCTAssertEqual(pushing?.roundedPushOffset, -12.5)
+
+        // Rounding near zero normalizes -0.0 to +0.0.
+        let nearZero = MumboStickySenderHeaderCalculator.resolve(
+            candidates: [
+                Candidate(groupID: "g-near-zero", minY: -50, maxY: 31.9, headerHeight: 32, hasHeader: true),
+            ],
+            topInset: 0,
+            roundingQuantum: 0.5
+        )
+        XCTAssertEqual(nearZero?.roundedPushOffset, 0.0)
+        XCTAssertEqual(nearZero?.roundedPushOffset.sign, .plus)
+
+        // Overlapping transient frames select the candidate with the largest minY still < topInset.
+        let overlap = MumboStickySenderHeaderCalculator.resolve(
+            candidates: [
+                Candidate(groupID: "g-earlier", minY: -120, maxY: 25, headerHeight: 32, hasHeader: true),
+                Candidate(groupID: "g-later", minY: -15, maxY: 140, headerHeight: 32, hasHeader: true),
+                Candidate(groupID: "g-next", minY: 10, maxY: 180, headerHeight: 32, hasHeader: true),
+            ],
+            topInset: 0
+        )
+        XCTAssertEqual(overlap?.groupID, "g-later")
+        XCTAssertEqual(overlap?.pushOffset, 0.0)
+
+        // Non-positive headerHeight clamps to safe positive default (32.0).
+        let clamped = MumboStickySenderHeaderCalculator.resolve(
+            candidates: [
+                Candidate(groupID: "g-zero-h", minY: -40, maxY: 20, headerHeight: 0, hasHeader: true),
+            ],
+            topInset: 0
+        )
+        XCTAssertEqual(clamped?.pushOffset, -12.0)
+    }
+
     // MARK: - Same-server identity switch isolation
 
     func testSameServerIdentitySwitchClearsMessagesCacheAndToken() async throws {
