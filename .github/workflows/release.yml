@@ -5,12 +5,104 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      min_supported_version:
+        description: "Optional minimum supported client SemVer 2.0.0 (no leading 'v') for emergency update-manifest.json hotfix"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  resolve-version:
+    name: Resolve Release Version & Validate Inputs
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      numeric_version: ${{ steps.ver.outputs.numeric_version }}
+      tag: ${{ steps.ver.outputs.tag }}
+      is_tag: ${{ steps.ver.outputs.is_tag }}
+      android_version_code: ${{ steps.ver.outputs.android_version_code }}
+      min_supported_version: ${{ steps.ver.outputs.min_supported_version }}
+    steps:
+      - name: Resolve SemVer, numeric version, Android versionCode, and validate min_supported_version
+        id: ver
+        env:
+          INPUT_MIN_SUPPORTED_VERSION: ${{ inputs.min_supported_version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import sys
+
+          semver_re = re.compile(
+              r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+              r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+          )
+
+          def validate_semver(value: str, label: str) -> re.Match[str]:
+              if len(value) < 5 or len(value) > 64:
+                  print(
+                      f"::error::{label} must be valid SemVer 2.0.0 without leading 'v' (got {value!r})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              match = semver_re.fullmatch(value)
+              if not match:
+                  print(
+                      f"::error::{label} must be valid SemVer 2.0.0 without leading 'v' (got {value!r})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              return match
+
+          github_ref = os.environ["GITHUB_REF"]
+          github_ref_name = os.environ["GITHUB_REF_NAME"]
+          github_sha = os.environ["GITHUB_SHA"]
+          run_number = max(1, int(os.environ.get("GITHUB_RUN_NUMBER", "1") or "1"))
+
+          if github_ref.startswith("refs/tags/v"):
+              tag = github_ref_name
+              version = github_ref_name[1:]
+              is_tag = "true"
+          else:
+              version = f"0.0.0-{github_sha[:7]}"
+              tag = f"v{version}"
+              is_tag = "false"
+
+          match = validate_semver(version, "release version")
+          major, minor, patch = int(match.group(1)), int(match.group(2)), int(match.group(3))
+          numeric_version = f"{major}.{minor}.{patch}"
+
+          # Deterministic positive Android versionCode (<= 2,100,000,000 for Google Play).
+          if (major, minor, patch) != (0, 0, 0) and major < 2000 and minor < 1000 and patch < 1000:
+              android_version_code = major * 1_000_000 + minor * 1_000 + patch
+          else:
+              android_version_code = min(2_100_000_000, run_number)
+
+          min_supported = os.environ.get("INPUT_MIN_SUPPORTED_VERSION", "").strip()
+          if min_supported:
+              validate_semver(min_supported, "min_supported_version")
+
+          outputs = {
+              "version": version,
+              "numeric_version": numeric_version,
+              "tag": tag,
+              "is_tag": is_tag,
+              "android_version_code": str(android_version_code),
+              "min_supported_version": min_supported,
+          }
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              for key, val in outputs.items():
+                  fh.write(f"{key}={val}\n")
+          for key, val in outputs.items():
+              print(f"{key}={val}")
+          PY
+
   build-admin:
     name: Build Admin Ops Panel
     runs-on: ubuntu-latest
@@ -83,32 +175,26 @@ jobs:
           if-no-files-found: error
 
   build-macos-dmg:
-    name: Build macOS Universal Notarized DMG
+    name: Build macOS Universal DMG & ZIP
+    needs: resolve-version
     runs-on: macos-latest
     outputs:
-      dmg_built: ${{ steps.secrets_check.outputs.signing_ready }}
+      dmg_built: "true"
+      signing_mode: ${{ steps.secrets_check.outputs.signing_mode }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
 
-      - name: Resolve release version
-        id: ver
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="0.0.0-${GITHUB_SHA::7}"
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
       - name: Preflight macOS packaging script
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
         run: |
           bash -n scripts/package-macos-dmg.sh
           ./scripts/package-macos-dmg.sh \
             --dry-run \
             --mode release \
             --universal \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "${VERSION}" \
             --bundle-id io.github.mumboorg.mumbo \
             --output-dir dist
 
@@ -135,15 +221,18 @@ jobs:
             fi
           done
           if [[ "${#missing[@]}" -gt 0 ]]; then
-            echo "::notice::macOS signing/notarization secrets not configured (${missing[*]}); skipping notarized DMG build."
+            echo "::warning::macOS signing/notarization secrets not configured (${missing[*]}); falling back to ad-hoc signed universal DMG and ZIP without Hardened Runtime or notarization."
             echo "signing_ready=false" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=ad-hoc" >> "$GITHUB_OUTPUT"
           else
             echo "signing_ready=true" >> "$GITHUB_OUTPUT"
+            echo "signing_mode=notarized" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build, sign, notarize, and package macOS universal DMG
         if: steps.secrets_check.outputs.signing_ready == 'true'
         env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
           APPLE_DEVELOPER_ID_CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12_BASE64 }}
           APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -154,26 +243,620 @@ jobs:
           ./scripts/package-macos-dmg.sh \
             --mode release \
             --universal \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "${VERSION}" \
             --build-number "${GITHUB_RUN_NUMBER}" \
             --bundle-id io.github.mumboorg.mumbo \
             --output-dir dist \
             --require-signing \
             --notarize
 
-      - name: Upload macOS DMG release artifacts
+      - name: Build and package ad-hoc signed macOS universal DMG
+        if: steps.secrets_check.outputs.signing_ready != 'true'
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          ./scripts/package-macos-dmg.sh \
+            --mode release \
+            --universal \
+            --version "${VERSION}" \
+            --build-number "${GITHUB_RUN_NUMBER}" \
+            --bundle-id io.github.mumboorg.mumbo \
+            --output-dir dist \
+            --ad-hoc
+
+      - name: Archive Mumbo.app into universal ZIP and clean app directory
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          test -d dist/Mumbo.app
+          test -f "dist/Mumbo-${VERSION}-macos-universal.dmg"
+          ditto -c -k --sequesterRsrc --keepParent dist/Mumbo.app dist/mumbo-macos-universal.zip
+          rm -rf dist/Mumbo.app
+          ls -lh dist
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: mumbo-macos-universal
+          path: |
+            dist/*.dmg
+            dist/mumbo-macos-universal.zip
+            dist/SHA256SUMS.macos
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Client (x64)
+    needs: resolve-version
+    runs-on: windows-latest
+    steps:
+      - name: Configure LF line endings on Windows
+        run: git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Build mumbo-core and mumbo-voice native libraries
+        working-directory: core
+        shell: pwsh
+        run: |
+          cargo build --release -p mumbo-core
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release -p mumbo-voice --features livekit,neural-ns-rnnoise
+
+      - name: Publish and package Windows client (x64)
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          NUMERIC_VERSION: ${{ needs.resolve-version.outputs.numeric_version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $csproj = "clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj"
+          if (-not (Test-Path $csproj)) {
+            Write-Error "Required Windows project not found: $csproj"
+            exit 1
+          }
+          $outDir = "dist/mumbo-windows-x64"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          dotnet publish $csproj `
+            -c Release `
+            -r win-x64 `
+            -p:Platform=x64 `
+            --self-contained true `
+            -p:DebugType=none `
+            -p:DebugSymbols=false `
+            -p:CopyOutputSymbolsToPublishDirectory=false `
+            -p:Version="$env:NUMERIC_VERSION" `
+            -p:InformationalVersion="$env:VERSION" `
+            -p:IncludeSourceRevisionInInformationalVersion=false `
+            -o $outDir
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item "core/target/release/mumbo_core.dll" -Destination $outDir -Force
+          Copy-Item "core/target/release/mumbo_voice.dll" -Destination $outDir -Force
+          $py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+          $pruneAndZip = @'
+          import pathlib
+          import re
+          import shutil
+          import sys
+          import zipfile
+
+          out_dir = pathlib.Path(sys.argv[1])
+          zip_path = pathlib.Path(sys.argv[2])
+
+          for dll_name in ("mumbo_core.dll", "mumbo_voice.dll"):
+              dll_path = out_dir / dll_name
+              if dll_path.is_file():
+                  print(f"Bundled {dll_name}: {dll_path.stat().st_size:,} B")
+
+          pdb_count = 0
+          pdb_bytes = 0
+          for pdb in sorted(out_dir.rglob("*.pdb")):
+              if pdb.is_file():
+                  pdb_count += 1
+                  pdb_bytes += pdb.stat().st_size
+                  pdb.unlink()
+
+          kept_langs = {"en", "en-us", "zh-cn", "zh-hans", "zh-hans-cn"}
+          lang_re = re.compile(r"^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$")
+          lang_dirs = 0
+          lang_files = 0
+          lang_bytes = 0
+          for entry in sorted(out_dir.iterdir()):
+              if not entry.is_dir():
+                  continue
+              low = entry.name.lower()
+              if low in kept_langs or low in ("assets", "runtimes"):
+                  continue
+              if not lang_re.match(entry.name):
+                  continue
+              files = [p for p in entry.rglob("*") if p.is_file()]
+              if files and all(p.suffix.lower() == ".mui" for p in files):
+                  lang_dirs += 1
+                  lang_files += len(files)
+                  lang_bytes += sum(p.stat().st_size for p in files)
+                  shutil.rmtree(entry)
+
+          print(
+              f"Pruned {pdb_count} PDB file(s) ({pdb_bytes:,} B) and "
+              f"{lang_dirs} unused locale dir(s) / {lang_files} .mui file(s) ({lang_bytes:,} B); "
+              f"kept en-US and zh-CN/zh-Hans."
+          )
+
+          if zip_path.exists():
+              zip_path.unlink()
+          file_count = 0
+          with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for fpath in sorted(p for p in out_dir.rglob("*") if p.is_file()):
+                  arcname = fpath.relative_to(out_dir).as_posix()
+                  zf.write(fpath, arcname=arcname)
+                  file_count += 1
+          print(f"Packaged {file_count} files into {zip_path} ({zip_path.stat().st_size:,} B, DEFLATE level 9).")
+          '@
+          $pruneAndZip | & $py -B - $outDir "dist/mumbo-windows-x64.zip"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $outDir
+          Get-ChildItem dist
+
+      - name: Check Windows package size budget
+        shell: pwsh
+        run: |
+          $py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+          & $py -B scripts/perf_budget.py size --platform windows-x64 --artifact dist/mumbo-windows-x64.zip --top 15
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mumbo-windows-x64
+          path: dist/mumbo-windows-x64.zip
+          if-no-files-found: error
+
+  # Build standalone C-ABI shared libraries on Ubuntu 22.04 (glibc 2.35) so
+  # FFI consumers on Ubuntu 22.04 LTS, 24.04 LTS, and newer distros can load
+  # libmumbo_core.so and libmumbo_voice.so without newer GLIBC_ symbol errors.
+  build-linux-core:
+    name: Build Linux Core & Voice Native Libs (x64, glibc 2.35)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install clang-21, ALSA, and GLib development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg libasound2-dev libglib2.0-dev pkg-config
+          sudo install -m 0755 -d /usr/share/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          sudo chmod a+r /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/jammy/ llvm-toolchain-jammy-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-21
+          clang-21 --version
+          clang++-21 --version
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build mumbo-core and mumbo-voice native libraries
+        working-directory: core
+        env:
+          CC: clang-21
+          CXX: clang++-21
+        run: |
+          cargo build --release --locked -p mumbo-core
+          cargo build --release --locked -p mumbo-voice --features livekit,neural-ns-rnnoise
+
+      - name: Check GLIBC symbol version floor (<= 2.35 required & weak)
+        env:
+          MAX_GLIBC_VERSION: "2.35"
+        run: |
+          python3 -B - "$MAX_GLIBC_VERSION" \
+            core/target/release/libmumbo_core.so \
+            core/target/release/libmumbo_voice.so <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from qa_real_user_gate import _glibc_tuple, extract_glibc_symbol_versions_from_elf_bytes
+
+          max_str = sys.argv[1]
+          max_ver = _glibc_tuple(max_str)
+          paths = sys.argv[2:]
+          if not paths:
+              print("ERROR: no binaries provided for GLIBC version check", file=sys.stderr)
+              sys.exit(1)
+
+          failed = False
+          for path in paths:
+              if not os.path.isfile(path):
+                  print(f"ERROR: file not found: {path}", file=sys.stderr)
+                  failed = True
+                  continue
+              parsed = extract_glibc_symbol_versions_from_elf_bytes(pathlib.Path(path).read_bytes())
+              if parsed is None:
+                  print(f"ERROR: failed to parse ELF64 symbol version tables in {path}", file=sys.stderr)
+                  failed = True
+                  continue
+              required, weak = parsed
+              if not required and not weak:
+                  print(f"ERROR: no GLIBC_ symbol versions found in {path}", file=sys.stderr)
+                  failed = True
+                  continue
+              req_max = required[-1] if required else "none"
+              weak_max = weak[-1] if weak else "none"
+              print(f"{path}: required max {req_max} (tail={required[-5:]}), weak max {weak_max} (tail={weak[-5:]}); allowed <= GLIBC_{max_str}")
+              too_new_req = [v for v in required if _glibc_tuple(v) > max_ver]
+              too_new_weak = [v for v in weak if _glibc_tuple(v) > max_ver]
+              if too_new_req or too_new_weak:
+                  print(
+                      f"ERROR: {path} exceeds GLIBC_{max_str} (required={too_new_req}, weak={too_new_weak})",
+                      file=sys.stderr,
+                  )
+                  failed = True
+
+          if failed:
+              sys.exit(1)
+          PY
+
+      - name: Verify shared libraries load on Ubuntu 22.04 (glibc 2.35)
+        run: |
+          python3 - <<'PY'
+          import ctypes, os, platform
+          print("glibc:", platform.libc_ver())
+          core = ctypes.CDLL("./core/target/release/libmumbo_core.so", mode=os.RTLD_NOW)
+          print("loaded libmumbo_core.so:", core)
+          voice = ctypes.CDLL("./core/target/release/libmumbo_voice.so", mode=os.RTLD_NOW)
+          voice.mumbo_voice_version.restype = ctypes.c_char_p
+          raw = voice.mumbo_voice_version()
+          assert raw is not None, "mumbo_voice_version() returned NULL"
+          ver = raw.decode("utf-8")
+          print(f"mumbo_voice_version() = {ver!r}")
+          assert ver == "0.1.0", f"unexpected mumbo_voice_version: {ver!r}"
+          PY
+
+      - name: Upload glibc 2.35 native libraries
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-core-glibc235
+          path: |
+            core/target/release/libmumbo_core.so
+            core/target/release/libmumbo_voice.so
+          if-no-files-found: error
+          retention-days: 1
+
+  # Build the GTK4/libadwaita GUI binary on Ubuntu 24.04 (GTK >= 4.12,
+  # libadwaita >= 1.4, glibc 2.39) while bundling the glibc 2.35 shared
+  # libraries produced by build-linux-core. (Ubuntu 22.04 ships GTK 4.6 /
+  # libadwaita 1.1, below clients/linux/Cargo.toml feature requirements;
+  # ubuntu-latest has moved to Ubuntu 26.04 / glibc 2.43.)
+  build-linux:
+    name: Build Linux Client (x64)
+    needs: [resolve-version, build-linux-core]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install GTK4 and libadwaita development libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-dev libadwaita-1-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download glibc 2.35 native libraries
+        uses: actions/download-artifact@v8
+        with:
+          name: linux-core-glibc235
+          path: core/target/release
+
+      - name: Stamp transient release version in CI workspace and package Linux client
+        env:
+          MUMBO_BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          test -f core/target/release/libmumbo_core.so
+          test -f core/target/release/libmumbo_voice.so
+          test -f clients/linux/Cargo.toml
+
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import sys
+
+          version = os.environ["MUMBO_BUILD_VERSION"].strip()
+          if not version:
+              print("ERROR: MUMBO_BUILD_VERSION is empty", file=sys.stderr)
+              sys.exit(1)
+
+          cargo_toml = pathlib.Path("clients/linux/Cargo.toml")
+          toml_text = cargo_toml.read_text(encoding="utf-8")
+          pkg_re = re.compile(r"(?ms)(\[package\]\n.*?^version\s*=\s*\")[^\"]+(\")")
+          new_toml, toml_count = pkg_re.subn(rf"\g<1>{version}\g<2>", toml_text, count=1)
+          if toml_count != 1:
+              print(f"ERROR: expected to stamp [package].version once in {cargo_toml}, got {toml_count}", file=sys.stderr)
+              sys.exit(1)
+          cargo_toml.write_text(new_toml, encoding="utf-8")
+
+          cargo_lock = pathlib.Path("clients/linux/Cargo.lock")
+          lock_text = cargo_lock.read_text(encoding="utf-8")
+          lock_re = re.compile(
+              r"(?ms)(\[\[package\]\]\nname = \"mumbo-linux\"\nversion = \")[^\"]+(\")"
+          )
+          new_lock, lock_count = lock_re.subn(rf"\g<1>{version}\g<2>", lock_text, count=1)
+          if lock_count != 1:
+              print(f"ERROR: expected to stamp mumbo-linux version once in {cargo_lock}, got {lock_count}", file=sys.stderr)
+              sys.exit(1)
+          cargo_lock.write_text(new_lock, encoding="utf-8")
+          print(f"Transiently stamped mumbo-linux version={version} in Cargo.toml and Cargo.lock (not committed).")
+          PY
+
+          cargo build --release --locked --manifest-path clients/linux/Cargo.toml
+          mkdir -p dist/mumbo-linux-x64
+          cp core/target/release/libmumbo_core.so dist/mumbo-linux-x64/
+          cp core/target/release/libmumbo_voice.so dist/mumbo-linux-x64/
+          if [[ -f "core/crates/mumbo-core/include/mumbo_core.h" ]]; then
+            cp core/crates/mumbo-core/include/mumbo_core.h dist/mumbo-linux-x64/
+          fi
+          if [[ -f "core/crates/mumbo-voice/include/mumbo_voice.h" ]]; then
+            cp core/crates/mumbo-voice/include/mumbo_voice.h dist/mumbo-linux-x64/
+          fi
+          cp clients/linux/packaging/io.github.mumboorg.mumbo.linux.desktop dist/mumbo-linux-x64/
+          find clients/linux/target/release -maxdepth 1 -type f -executable ! -name '*.so' -exec cp {} dist/mumbo-linux-x64/ \;
+          tar -czf dist/mumbo-linux-x64.tar.gz -C dist mumbo-linux-x64
+          rm -rf dist/mumbo-linux-x64
+          ls -lh dist
+
+      - name: Check Linux package size budget
+        run: python3 -B scripts/perf_budget.py size --platform linux-x64 --artifact dist/mumbo-linux-x64.tar.gz
+
+      # Enforce required (non-weak) GLIBC symbols <= 2.35 on mumbo-linux so
+      # regressions beyond the existing GLIBC_2.34 baseline are caught early.
+      # Rust std::process::Command (used in clients/linux/src/hotkey.rs) emits
+      # optional VER_FLG_WEAK references to pidfd_spawnp/pidfd_getpid@GLIBC_2.39
+      # when linked on Ubuntu 24.04; cap weak references separately at <= 2.39.
+      # Runtime execution of the GUI binary still requires GTK >= 4.12 and
+      # libadwaita >= 1.4 (Ubuntu 24.04+).
+      - name: Check packaged mumbo-linux GLIBC floor (required <= 2.35, weak <= 2.39)
+        env:
+          MAX_REQUIRED_GLIBC_VERSION: "2.35"
+          MAX_WEAK_GLIBC_VERSION: "2.39"
+        run: |
+          python3 -B - "$MAX_REQUIRED_GLIBC_VERSION" "$MAX_WEAK_GLIBC_VERSION" clients/linux/target/release/mumbo-linux <<'PY'
+          import os, pathlib, sys
+          sys.path.insert(0, "scripts")
+          from qa_real_user_gate import _glibc_tuple, extract_glibc_symbol_versions_from_elf_bytes
+
+          max_req_str = sys.argv[1]
+          max_weak_str = sys.argv[2]
+          max_req = _glibc_tuple(max_req_str)
+          max_weak = _glibc_tuple(max_weak_str)
+          path = sys.argv[3]
+          if not os.path.isfile(path):
+              print(f"ERROR: file not found: {path}", file=sys.stderr)
+              sys.exit(1)
+          parsed = extract_glibc_symbol_versions_from_elf_bytes(pathlib.Path(path).read_bytes())
+          if parsed is None:
+              print(f"ERROR: failed to parse ELF64 symbol version tables in {path}", file=sys.stderr)
+              sys.exit(1)
+          required, weak = parsed
+          if not required and not weak:
+              print(f"ERROR: no GLIBC_ symbol versions found in {path}", file=sys.stderr)
+              sys.exit(1)
+          req_max = required[-1] if required else "none"
+          weak_max = weak[-1] if weak else "none"
+          print(
+              f"{path}: required max {req_max} (allowed <= GLIBC_{max_req_str}; tail={required[-5:]}), "
+              f"weak max {weak_max} (allowed <= GLIBC_{max_weak_str}; tail={weak[-5:]})"
+          )
+          too_new_req = [v for v in required if _glibc_tuple(v) > max_req]
+          too_new_weak = [v for v in weak if _glibc_tuple(v) > max_weak]
+          if too_new_req:
+              print(f"ERROR: {path} requires GLIBC versions newer than {max_req_str}: {too_new_req}", file=sys.stderr)
+              sys.exit(1)
+          if too_new_weak:
+              print(f"ERROR: {path} has weak GLIBC references newer than {max_weak_str}: {too_new_weak}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload Linux release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mumbo-linux-x64
+          path: dist/mumbo-linux-x64.tar.gz
+          if-no-files-found: error
+
+  build-android:
+    name: Build Android Signed Release APK
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    outputs:
+      apk_built: ${{ steps.secrets_check.outputs.signing_ready }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check Android release signing secrets
+        id: secrets_check
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for var in \
+            ANDROID_KEYSTORE_BASE64 \
+            ANDROID_KEYSTORE_PASSWORD \
+            ANDROID_KEY_ALIAS \
+            ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var:-}" ]]; then
+              missing+=("${var}")
+            fi
+          done
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::warning::Android release signing secrets not configured (${missing[*]}); skipping signed release APK build. Stable OTA builds never fall back to a debug keystore."
+            echo "signing_ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "signing_ready=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup JDK 17
+        if: steps.secrets_check.outputs.signing_ready == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Build, sign, and verify Android release APK
+        if: steps.secrets_check.outputs.signing_ready == 'true'
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          ANDROID_VERSION_CODE: ${{ needs.resolve-version.outputs.android_version_code }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="$(mktemp)"
+          cleanup() {
+            rm -f "${KS_PATH}"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | tr -d '[:space:]' | base64 --decode > "${KS_PATH}"
+          chmod 600 "${KS_PATH}"
+
+          export ANDROID_KEYSTORE_PATH="${KS_PATH}"
+          (
+            cd clients/android
+            chmod +x gradlew
+            ./gradlew :app:assembleRelease --no-daemon \
+              -PmumboVersionName="${VERSION}" \
+              -PmumboVersionCode="${ANDROID_VERSION_CODE}"
+          )
+
+          APK_SRC="clients/android/app/build/outputs/apk/release/app-release.apk"
+          if [[ ! -f "${APK_SRC}" ]]; then
+            echo "::error::Expected signed release APK not found at ${APK_SRC}; verify release signingConfig was attached."
+            exit 1
+          fi
+
+          mkdir -p dist
+          cp "${APK_SRC}" dist/mumbo-android-universal.apk
+
+          APKSIGNER=""
+          if command -v apksigner >/dev/null 2>&1; then
+            APKSIGNER="$(command -v apksigner)"
+          elif [[ -n "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}" ]]; then
+            SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+            APKSIGNER="$(find "${SDK_DIR}/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [[ -n "${APKSIGNER}" ]]; then
+            "${APKSIGNER}" verify --verbose dist/mumbo-android-universal.apk
+          else
+            jarsigner -verify dist/mumbo-android-universal.apk
+          fi
+          ls -lh dist/mumbo-android-universal.apk
+
+      - name: Upload Android release APK
         if: steps.secrets_check.outputs.signing_ready == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: mumbo-macos-universal-dmg
-          path: |
-            dist/*.dmg
-            dist/SHA256SUMS.macos
+          name: mumbo-android-universal
+          path: dist/mumbo-android-universal.apk
+          if-no-files-found: error
+
+  build-web:
+    name: Build Web Client (noarch)
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: clients/web/package-lock.json
+
+      - name: Install dependencies, type check, and test
+        working-directory: clients/web
+        run: npm ci && npm run check && npm run test
+
+      - name: Build Web client with stamped version
+        working-directory: clients/web
+        env:
+          VITE_MUMBO_VERSION: ${{ needs.resolve-version.outputs.version }}
+        run: |
+          npm run build
+          node -e '
+            const fs = require("node:fs");
+            const ver = process.env.VITE_MUMBO_VERSION;
+            const files = fs.readdirSync("dist/assets").filter((f) => f.endsWith(".js"));
+            if (!files.some((f) => fs.readFileSync(`dist/assets/${f}`, "utf8").includes(ver))) {
+              console.error(`Expected stamped version ${ver} in dist/assets/*.js`);
+              process.exit(1);
+            }
+            console.log(`VITE_MUMBO_VERSION stamped OK (${ver})`);
+          '
+
+      - name: Verify zero-CDN build output
+        working-directory: clients/web
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const html = fs.readFileSync("dist/index.html", "utf8");
+            if (/https?:\/\//i.test(html)) {
+              console.error("dist/index.html must not contain external http:// or https:// references");
+              process.exit(1);
+            }
+            console.log("zero-CDN HTML check OK");
+          '
+
+      - name: Archive Web bundle
+        run: |
+          mkdir -p dist
+          tar -czf dist/mumbo-web-noarch.tar.gz -C clients/web/dist .
+          ls -lh dist/mumbo-web-noarch.tar.gz
+
+      - name: Upload Web release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: mumbo-web-noarch
+          path: dist/mumbo-web-noarch.tar.gz
           if-no-files-found: error
 
   publish-release:
     name: Checksums & GitHub Release
-    needs: [build-binaries, build-macos-dmg]
+    needs:
+      - resolve-version
+      - build-binaries
+      - build-macos-dmg
+      - build-windows
+      - build-linux
+      - build-android
+      - build-web
+    if: |
+      !cancelled() &&
+      needs.resolve-version.result == 'success' &&
+      needs.build-binaries.result == 'success' &&
+      needs.build-macos-dmg.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-web.result == 'success' &&
+      (needs.build-android.result == 'success' || needs.build-android.result == 'skipped')
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -186,48 +869,114 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Download macOS notarized DMG artifact
-        if: needs.build-macos-dmg.outputs.dmg_built == 'true'
+      - name: Download macOS release artifacts
         uses: actions/download-artifact@v8
         with:
-          name: mumbo-macos-universal-dmg
+          name: mumbo-macos-universal
+          path: dist
+
+      - name: Download Windows release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mumbo-windows-x64
+          path: dist
+
+      - name: Download Linux release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mumbo-linux-x64
+          path: dist
+
+      - name: Download Android release APK
+        if: needs.build-android.outputs.apk_built == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: mumbo-android-universal
+          path: dist
+
+      - name: Download Web release artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: mumbo-web-noarch
           path: dist
 
       - name: Generate SHA256SUMS
         working-directory: dist
         run: |
-          rm -f SHA256SUMS.macos
+          rm -f SHA256SUMS SHA256SUMS.macos update-manifest.json
           shopt -s nullglob
-          files=(mumbo-server-* *.dmg)
+          files=(mumbo-server-* *.dmg *.zip *.tar.gz *.apk)
+          if [[ "${#files[@]}" -eq 0 ]]; then
+            echo "::error::No release artifacts found in dist/"
+            exit 1
+          fi
           sha256sum "${files[@]}" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Generate and verify update-manifest.json
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+          MIN_SUPPORTED_VERSION: ${{ needs.resolve-version.outputs.min_supported_version }}
+          APK_BUILT: ${{ needs.build-android.outputs.apk_built }}
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            TAG="${GITHUB_REF_NAME}"
-            VERSION="${GITHUB_REF_NAME#v}"
-          else
-            VERSION="0.0.0-${GITHUB_SHA::7}"
-            TAG="v${VERSION}"
-          fi
-          python3 -B scripts/generate_update_manifest.py \
-            --artifacts-dir dist \
-            --channel stable \
-            --version "${VERSION}" \
-            --tag "${TAG}" \
-            --sha256sums dist/SHA256SUMS \
-            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
-            --allow-empty-artifacts \
+          set -euo pipefail
+          args=(
+            --artifacts-dir dist
+            --channel stable
+            --version "${VERSION}"
+            --tag "${TAG}"
+            --sha256sums dist/SHA256SUMS
+            --base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
             --output dist/update-manifest.json
-          if [[ -f dist/update-manifest.json ]]; then
-            python3 -B scripts/generate_update_manifest.py --verify-only dist/update-manifest.json
+          )
+          if [[ -n "${MIN_SUPPORTED_VERSION}" ]]; then
+            args+=(--min-supported-version "${MIN_SUPPORTED_VERSION}")
           fi
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            args+=(--allow-empty-artifacts)
+          fi
+          python3 -B scripts/generate_update_manifest.py "${args[@]}"
+          python3 -B scripts/generate_update_manifest.py --verify-only dist/update-manifest.json
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          with open("dist/update-manifest.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          artifacts = data.get("artifacts", [])
+          if len(artifacts) < 1:
+              print("ERROR: update-manifest.json must contain at least one client artifact", file=sys.stderr)
+              sys.exit(1)
+
+          platforms = {item["platform"] for item in artifacts}
+          expected = {"macos", "windows", "linux", "web"}
+          if os.environ.get("APK_BUILT") == "true":
+              expected.add("android")
+          missing = sorted(expected - platforms)
+          if missing:
+              print(
+                  f"ERROR: update-manifest.json missing expected platform(s): {missing} (found: {sorted(platforms)})",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          min_ver = os.environ.get("MIN_SUPPORTED_VERSION", "").strip()
+          if min_ver and data.get("min_supported_version") != min_ver:
+              print(
+                  f"ERROR: min_supported_version mismatch: expected {min_ver!r}, got {data.get('min_supported_version')!r}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified update-manifest.json platforms={sorted(platforms)} artifacts={len(artifacts)}")
+          PY
 
       - name: Upload combined release bundle
         uses: actions/upload-artifact@v7
         with:
-          name: mumbo-server-release-bundle
+          name: mumbo-release-bundle
           path: dist/*
           if-no-files-found: error
 
