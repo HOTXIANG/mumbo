@@ -209,28 +209,38 @@ public enum MumboLogRedactor {
         "cookie",
         "set_cookie",
         "livekit_api_secret",
-        "mumbo_mcp_auth_token"
+        "mumbo_mcp_auth_token",
+        "peer_id",
+        "dm_body",
+        "message_body",
+        "body",
+        "content"
     ]
 
-    // Precompiled thread-safe regexes for inline secret detection.
-    private static let authSchemeRegex = makeRegex(
-        #"(?i)\b(Bearer|Basic)\s+([^\s,;\"'<>\])]+)"#
-    )
-    private static let urlCredentialsRegex = makeRegex(
-        #"(?i)(https?|wss?)://([^/\s:@]+):([^/\s@]+)@"#
-    )
-    private static let jwtRegex = makeRegex(
-        #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])"#
-    )
+    // Precompiled thread-safe regexes for inline secret detection (failable; never traps).
+    private static let authSchemePattern = #"(?i)\b(Bearer|Basic)\s+([^\s,;\"'<>\])]+)"#
+    private static let urlCredentialsPattern = #"(?i)(https?|wss?)://([^/\s:@]+):([^/\s@]+)@"#
+    private static let jwtPattern = #"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])"#
     // Longer keys come first so compound names match cleanly before shorter prefixes.
-    private static let keyValueRegex = makeRegex(
-        #"(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|channel[_-]password|server[_-]password|client[_-]secret|session[_-]token|refresh[_-]token|access[_-]token|auth[_-]token|x[_-]api[_-]key|id[_-]token|passphrase|api[_-]?key|password|secret|token|jwt)(\s*=\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
-    )
+    private static let keyValuePattern = #"(?i)(?<![A-Za-z0-9_])(livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|channel[_-]password|server[_-]password|client[_-]secret|session[_-]token|refresh[_-]token|access[_-]token|auth[_-]token|message[_-]body|x[_-]api[_-]key|set[_-]cookie|id[_-]token|passphrase|dm[_-]body|api[_-]?key|password|peer[_-]id|content|cookie|secret|token|jwt|body)(\s*=\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
     // Matches JSON-like or header-like `key: value` fragments (excluding `Authorization`,
     // which is handled by `authSchemeRegex` so `Authorization: Bearer <redacted>` stays readable).
-    private static let colonKeyValueRegex = makeRegex(
-        #"(?i)(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|channel[_-]password|server[_-]password|client[_-]secret|session[_-]token|refresh[_-]token|access[_-]token|auth[_-]token|x[_-]api[_-]key|id[_-]token|passphrase|api[_-]?key|password|secret|token|jwt)["']?)(\s*:\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
-    )
+    private static let colonKeyValuePattern = #"(?i)(?<![A-Za-z0-9_])(["']?(?:livekit[_-]api[_-]secret|mumbo[_-]mcp[_-]auth[_-]token|channel[_-]password|server[_-]password|client[_-]secret|session[_-]token|refresh[_-]token|access[_-]token|auth[_-]token|message[_-]body|x[_-]api[_-]key|set[_-]cookie|id[_-]token|passphrase|dm[_-]body|api[_-]?key|password|peer[_-]id|content|cookie|secret|token|jwt|body)["']?)(\s*:\s*)("[^"]*"|'[^']*'|[^\s&,;\"'<>\])]+)"#
+
+    private static let authSchemeRegex = makeRegex(authSchemePattern)
+    private static let urlCredentialsRegex = makeRegex(urlCredentialsPattern)
+    private static let jwtRegex = makeRegex(jwtPattern)
+    private static let keyValueRegex = makeRegex(keyValuePattern)
+    private static let colonKeyValueRegex = makeRegex(colonKeyValuePattern)
+
+    /// Returns whether every built-in redaction regex compiled successfully.
+    static var allBuiltInPatternsCompiled: Bool {
+        authSchemeRegex != nil &&
+            urlCredentialsRegex != nil &&
+            jwtRegex != nil &&
+            keyValueRegex != nil &&
+            colonKeyValueRegex != nil
+    }
 
     public static func isSensitiveKey(_ key: String) -> Bool {
         let normalized = key
@@ -275,19 +285,17 @@ public enum MumboLogRedactor {
         )
     }
 
-    private static func makeRegex(_ pattern: String) -> NSRegularExpression {
-        do {
-            return try NSRegularExpression(pattern: pattern, options: [])
-        } catch {
-            preconditionFailure("Invalid redaction regex pattern \(pattern): \(error)")
-        }
+    /// Failable regex helper; never traps at runtime if a pattern fails to compile.
+    static func makeRegex(_ pattern: String) -> NSRegularExpression? {
+        try? NSRegularExpression(pattern: pattern, options: [])
     }
 
     private static func replaceMatches(
         in text: String,
-        regex: NSRegularExpression,
+        regex: NSRegularExpression?,
         replacement: String
     ) -> String {
+        guard let regex else { return text }
         let fullRange = NSRange(location: 0, length: (text as NSString).length)
         let matches = regex.matches(in: text, options: [], range: fullRange)
         guard !matches.isEmpty else { return text }
@@ -301,10 +309,11 @@ public enum MumboLogRedactor {
 
     private static func replaceCaptureGroup(
         in text: String,
-        regex: NSRegularExpression,
+        regex: NSRegularExpression?,
         groupIndex: Int,
         replacement: String
     ) -> String {
+        guard let regex else { return text }
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         let matches = regex.matches(in: text, options: [], range: fullRange)
@@ -322,8 +331,9 @@ public enum MumboLogRedactor {
 
     private static func replaceKeyValueSecrets(
         in text: String,
-        regex: NSRegularExpression
+        regex: NSRegularExpression?
     ) -> String {
+        guard let regex else { return text }
         let nsText = text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         let matches = regex.matches(in: text, options: [], range: fullRange)
@@ -602,9 +612,92 @@ public struct MumboDiagnosticsHeader: Codable, Equatable, Sendable {
     }
 }
 
-/// Zero-dependency pure `Foundation` exporter producing redacted JSON Lines
-/// and readable plain text without invoking external subprocesses.
+/// Caller-supplied runtime metadata bundled into a 1-click redacted diagnostic export.
+public struct MumboDiagnosticsBundleInput: Equatable, Sendable {
+    public var buildNumber: String
+    public var osVersion: String
+    public var safeModeActive: Bool
+    public var crashLoopCount: Int
+    public var updateChannel: String
+    public var lastUpdateCheckAt: String?
+    public var updateStateSummary: String
+
+    public init(
+        buildNumber: String = "0",
+        osVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        safeModeActive: Bool = false,
+        crashLoopCount: Int = 0,
+        updateChannel: String = "stable",
+        lastUpdateCheckAt: String? = nil,
+        updateStateSummary: String = "idle"
+    ) {
+        self.buildNumber = buildNumber
+        self.osVersion = osVersion
+        self.safeModeActive = safeModeActive
+        self.crashLoopCount = max(0, crashLoopCount)
+        self.updateChannel = updateChannel
+        self.lastUpdateCheckAt = lastUpdateCheckAt
+        self.updateStateSummary = updateStateSummary
+    }
+}
+
+/// Sanitized metadata block emitted at the top of a redacted diagnostic bundle JSON file.
+public struct MumboDiagnosticsBundleMetadata: Codable, Equatable, Sendable {
+    public let platform: String
+    public let appVersion: String
+    public let buildNumber: String
+    public let osVersion: String
+    public let exportedAt: String
+    public let safeModeActive: Bool
+    public let crashLoopCount: Int
+    public let updateChannel: String
+    public let lastUpdateCheckAt: String?
+    public let updateStateSummary: String
+    public let entryCount: Int
+    public let hasCrashBreadcrumb: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case platform
+        case appVersion = "app_version"
+        case buildNumber = "build_number"
+        case osVersion = "os_version"
+        case exportedAt = "exported_at"
+        case safeModeActive = "safe_mode_active"
+        case crashLoopCount = "crash_loop_count"
+        case updateChannel = "update_channel"
+        case lastUpdateCheckAt = "last_update_check_at"
+        case updateStateSummary = "update_state_summary"
+        case entryCount = "entry_count"
+        case hasCrashBreadcrumb = "has_crash_breadcrumb"
+    }
+}
+
+/// Structured, double-redacted diagnostic bundle export (pure `Foundation`, zero subprocesses).
+public struct MumboDiagnosticsBundle: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let metadata: MumboDiagnosticsBundleMetadata
+    public let crashBreadcrumb: MumboCrashBreadcrumb?
+    public let entries: [MumboLogEntry]
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case metadata
+        case crashBreadcrumb = "crash_breadcrumb"
+        case entries
+    }
+}
+
+/// Zero-dependency pure `Foundation` exporter producing redacted JSON Lines,
+/// structured JSON diagnostic bundles, and readable plain text without invoking
+/// external subprocesses.
 public struct MumboDiagnosticsExporter: Sendable {
+    private static let urlQueryFragmentRegex = MumboLogRedactor.makeRegex(
+        #"https?://[^\s?#"']+[?#][^\s"']*"#
+    )
+    private static let wsQueryFragmentRegex = MumboLogRedactor.makeRegex(
+        #"wss?://[^\s?#"']+[?#][^\s"']*"#
+    )
+
     public let platform: String
     public let appVersion: String
     private let timestampProvider: @Sendable () -> Date
@@ -617,6 +710,108 @@ public struct MumboDiagnosticsExporter: Sendable {
         self.platform = platform
         self.appVersion = appVersion
         self.timestampProvider = timestampProvider
+    }
+
+    /// Strips query strings and fragments from embedded HTTP(S)/WS(S) URLs so tokens
+    /// and custom manifest parameters never leak into crash breadcrumbs or exported bundles.
+    public static func stripURLQueryAndFragment(_ raw: String) -> String {
+        guard !raw.isEmpty else { return raw }
+        var output = raw
+        for regex in [urlQueryFragmentRegex, wsQueryFragmentRegex] {
+            guard let regex else { continue }
+            let ns = output as NSString
+            let matches = regex.matches(in: output, options: [], range: NSRange(location: 0, length: ns.length))
+            guard !matches.isEmpty else { continue }
+            let mutable = NSMutableString(string: output)
+            for match in matches.reversed() {
+                let full = ns.substring(with: match.range)
+                let stripped = full.split(whereSeparator: { $0 == "?" || $0 == "#" }).first.map(String.init) ?? "<url>"
+                mutable.replaceCharacters(in: match.range, with: stripped)
+            }
+            output = mutable as String
+        }
+        return output
+    }
+
+    /// Applies defense-in-depth double redaction (URL query stripping + `MumboLogRedactor`).
+    public static func doubleRedactText(_ raw: String) -> String {
+        let pass1 = MumboLogRedactor.redactMessage(stripURLQueryAndFragment(raw))
+        return MumboLogRedactor.redactMessage(stripURLQueryAndFragment(pass1))
+    }
+
+    /// Builds a double-redacted diagnostic bundle combining metadata, optional crash
+    /// breadcrumb, and filtered ring-buffer entries.
+    public func makeRedactedBundle(
+        entries: [MumboLogEntry],
+        metadata input: MumboDiagnosticsBundleInput,
+        crashBreadcrumb: MumboCrashBreadcrumb? = nil
+    ) -> MumboDiagnosticsBundle {
+        let sanitizedEntries: [MumboLogEntry] = entries.map { raw in
+            let first = MumboLogRedactor.redact(raw)
+            let secondMessage = Self.doubleRedactText(first.message)
+            var secondMeta = [String: String](minimumCapacity: first.metadata.count)
+            for (k, v) in first.metadata {
+                if MumboLogRedactor.isSensitiveKey(k) {
+                    secondMeta[k] = MumboLogRedactor.redactedValue
+                } else {
+                    secondMeta[k] = Self.doubleRedactText(v)
+                }
+            }
+            return MumboLogEntry(
+                sequenceID: first.sequenceID,
+                timestampISO8601: Self.doubleRedactText(first.timestampISO8601),
+                level: first.level,
+                category: first.category,
+                message: secondMessage,
+                metadata: secondMeta
+            )
+        }
+
+        let sanitizedBreadcrumb = crashBreadcrumb?.redacted().redacted()
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        let bundleMetadata = MumboDiagnosticsBundleMetadata(
+            platform: Self.doubleRedactText(platform),
+            appVersion: Self.doubleRedactText(appVersion),
+            buildNumber: Self.doubleRedactText(input.buildNumber),
+            osVersion: Self.doubleRedactText(input.osVersion),
+            exportedAt: formatter.string(from: timestampProvider()),
+            safeModeActive: input.safeModeActive,
+            crashLoopCount: max(0, input.crashLoopCount),
+            updateChannel: Self.doubleRedactText(input.updateChannel),
+            lastUpdateCheckAt: input.lastUpdateCheckAt.map(Self.doubleRedactText),
+            updateStateSummary: Self.doubleRedactText(input.updateStateSummary),
+            entryCount: sanitizedEntries.count,
+            hasCrashBreadcrumb: sanitizedBreadcrumb != nil
+        )
+
+        return MumboDiagnosticsBundle(
+            schemaVersion: 1,
+            metadata: bundleMetadata,
+            crashBreadcrumb: sanitizedBreadcrumb,
+            entries: sanitizedEntries
+        )
+    }
+
+    /// Encodes a double-redacted diagnostic bundle as formatted UTF-8 JSON.
+    public func exportBundleJSON(
+        entries: [MumboLogEntry],
+        metadata input: MumboDiagnosticsBundleInput,
+        crashBreadcrumb: MumboCrashBreadcrumb? = nil
+    ) throws -> String {
+        let bundle = makeRedactedBundle(
+            entries: entries,
+            metadata: input,
+            crashBreadcrumb: crashBreadcrumb
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(bundle)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileWriteInapplicableStringEncoding)
+        }
+        return json
     }
 
     /// Exports a metadata header line followed by one JSON object per redacted entry.

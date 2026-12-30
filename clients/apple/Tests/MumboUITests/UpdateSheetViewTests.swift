@@ -107,6 +107,47 @@ final class UpdateSheetViewTests: XCTestCase {
         XCTAssertNotNil(renderer.cgImage)
     }
 
+    @MainActor
+    func testMandatoryHotfixSheetAndBannerRenderOffline() {
+        let (_, service, manifest, artifact) = makeFixtures(platform: .macos)
+        let mandatoryManifest = UpdateManifest(
+            channel: .stable,
+            version: "0.3.0",
+            tag: "v0.3.0",
+            generatedAt: "2026-12-30T00:00:00Z",
+            minSupportedVersion: "0.2.0",
+            releaseNotesURL: manifest.releaseNotesURL,
+            releaseNotesMarkdown: "## Mandatory Security Hotfix 0.3.0\n\nPlease upgrade immediately.",
+            artifacts: [artifact]
+        )
+        service.applyPreviewState(
+            .updateAvailable(
+                manifest: mandatoryManifest,
+                artifact: artifact,
+                currentVersion: "0.1.0",
+                isMandatory: true
+            )
+        )
+        XCTAssertTrue(service.isCurrentUpdateMandatory)
+        XCTAssertEqual(service.mandatoryUpdateNotice?.minSupportedVersion, "0.2.0")
+
+        for activeCall in [false, true] {
+            let sheet = UpdateSheetView(updateService: service, isVoiceActive: activeCall)
+            let sheetRenderer = ImageRenderer(content: sheet.frame(width: 480, height: 480))
+            XCTAssertNotNil(sheetRenderer.cgImage)
+
+            if let notice = service.mandatoryUpdateNotice {
+                let banner = MandatoryUpdateBannerView(
+                    notice: notice,
+                    isVoiceActive: activeCall,
+                    onViewUpdate: {}
+                )
+                let bannerRenderer = ImageRenderer(content: banner.frame(width: 680, height: 64))
+                XCTAssertNotNil(bannerRenderer.cgImage)
+            }
+        }
+    }
+
     #if os(macOS)
     @MainActor
     func testCaptureInAppUpdateReferenceScreenshots() throws {
