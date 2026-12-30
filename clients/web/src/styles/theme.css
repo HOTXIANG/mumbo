@@ -123,6 +123,9 @@
   --chat-pill-bg: rgba(255, 255, 255, 0.88);
   --chat-pill-border: rgba(0, 0, 0, 0.09);
   --chat-pill-shadow: 0 1px 4px rgba(0, 0, 0, 0.06), var(--glass-specular-edge);
+  --chat-sender-sticky-bg: rgba(255, 255, 255, 0.94);
+  --chat-sender-sticky-border: rgba(0, 0, 0, 0.14);
+  --chat-sender-sticky-shadow: 0 3px 8px rgba(0, 0, 0, 0.12), var(--glass-specular-edge);
   --chat-control-bg: rgba(255, 255, 255, 0.80);
   --chat-composer-fade-mid: rgba(255, 255, 255, 0.78);
   --chat-composer-fade-end: rgba(255, 255, 255, 0.94);
@@ -232,6 +235,9 @@
     --chat-pill-bg: rgba(44, 44, 46, 0.88);
     --chat-pill-border: rgba(255, 255, 255, 0.14);
     --chat-pill-shadow: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.08);
+    --chat-sender-sticky-bg: rgba(54, 54, 58, 0.94);
+    --chat-sender-sticky-border: rgba(255, 255, 255, 0.22);
+    --chat-sender-sticky-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.28), inset 0 0 0 0.75px rgba(255, 255, 255, 0.16);
     --chat-control-bg: rgba(44, 44, 46, 0.80);
     --chat-composer-fade-mid: rgba(30, 30, 32, 0.78);
     --chat-composer-fade-end: rgba(30, 30, 32, 0.94);
@@ -339,6 +345,9 @@
   --chat-pill-bg: rgba(44, 44, 46, 0.88);
   --chat-pill-border: rgba(255, 255, 255, 0.14);
   --chat-pill-shadow: inset 0 0.75px 0 var(--glass-specular-highlight), inset 0 0 0 0.75px rgba(255, 255, 255, 0.08);
+  --chat-sender-sticky-bg: rgba(54, 54, 58, 0.94);
+  --chat-sender-sticky-border: rgba(255, 255, 255, 0.22);
+  --chat-sender-sticky-shadow: inset 0 0.75px 0 rgba(255, 255, 255, 0.28), inset 0 0 0 0.75px rgba(255, 255, 255, 0.16);
   --chat-control-bg: rgba(44, 44, 46, 0.80);
   --chat-composer-fade-mid: rgba(30, 30, 32, 0.78);
   --chat-composer-fade-end: rgba(30, 30, 32, 0.94);
@@ -1605,6 +1614,10 @@ textarea:focus-visible {
   --sender-pill-h: 24px;
   --sender-pill-pad: 2px;
   --sender-avatar-d: 18px;
+  position: sticky;
+  top: 8px;
+  z-index: 4;
+  align-self: flex-start;
   box-sizing: border-box;
   display: inline-flex;
   align-items: center;
@@ -1612,9 +1625,9 @@ textarea:focus-visible {
   height: var(--sender-pill-h);
   padding: var(--sender-pill-pad) 10px var(--sender-pill-pad) var(--sender-pill-pad);
   border-radius: var(--radius-capsule);
-  background: var(--chat-pill-bg);
-  border: 1px solid var(--chat-pill-border);
-  box-shadow: var(--chat-pill-shadow);
+  background: var(--chat-sender-sticky-bg);
+  border: 1px solid var(--chat-sender-sticky-border);
+  box-shadow: var(--chat-sender-sticky-shadow);
   font-size: 11px;
   font-weight: 600;
   color: var(--text-secondary);
@@ -1622,6 +1635,7 @@ textarea:focus-visible {
 }
 
 .chat-sender.is-self {
+  align-self: flex-end;
   flex-direction: row-reverse;
   padding-inline-start: 10px;
   padding-inline-end: var(--sender-pill-pad);
@@ -1661,7 +1675,7 @@ textarea:focus-visible {
 }
 
 .chat-sender-btn:hover {
-  background: var(--glass-bg-elevated);
+  background: var(--glass-solid-bg-elevated);
 }
 
 .chat-sender-btn:focus-visible {
@@ -5072,6 +5086,12 @@ textarea:focus-visible {
     transform: none !important;
   }
 
+  .chat-sender {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+
   .chat-typing-dot {
     animation: none !important;
     opacity: 0.45 !important;
@@ -5103,9 +5123,8 @@ textarea:focus-visible {
   /* Never compress offscreen groups: that would shift the scrollbar while scrolling. */
   flex-shrink: 0;
   gap: 8px;
-  content-visibility: auto;
-  contain-intrinsic-size: auto 72px;
-  contain: layout style;
+  /* Omit layout/paint containment so .chat-sender position: sticky resolves against .chat-scroll. */
+  contain: style;
 }
 
 .chat-time-separator {
@@ -5135,6 +5154,8 @@ textarea:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  /* Keep Photo Stack overlay badges below sticky .chat-sender (z-index: 4) even under reduced motion. */
+  isolation: isolate;
 }
 
 /* Reserve 7px spine gutter on sender edge for razor-straight vertical alignment */
@@ -7512,6 +7533,11 @@ textarea:focus-visible {
   inset-inline-end: var(--chat-scrollbar-w, 0px);
 }
 
+.chat-scroll-host > .scroll-edge-overlay.top {
+  /* Keep sticky .chat-sender (z-index: 4) crisp above the top soft scroll-edge blur overlay. */
+  z-index: 3;
+}
+
 .channel-list-scroll-host {
   --scroll-edge-tint: var(--bg-pane);
 }
@@ -7993,7 +8019,8 @@ textarea:focus-visible {
   .dm-picker-popover,
   .user-profile-popover,
   .toast-banner,
-  .update-prompt-pill {
+  .update-prompt-pill,
+  .chat-sender {
     background: var(--glass-solid-bg-elevated);
   }
 

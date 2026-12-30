@@ -3750,7 +3750,8 @@ export function groupChatMessages(
       prev &&
       prev.kind === "chat" &&
       prev.senderId === entry.senderId &&
-      prev.items[0]?.entry.variant === entry.variant;
+      prev.items[0]?.entry.variant === entry.variant &&
+      (prev.items[0]?.entry.recipientIdentity ?? "") === (entry.recipientIdentity ?? "");
 
     const item: ChatMessageGroupItem = {
       entry,
@@ -3796,6 +3797,21 @@ export function groupChatMessages(
     }
   }
   return groups;
+}
+
+/**
+ * Determines whether a chat group shows (and pins while scrolling) its sender
+ * ID pill header. Incoming peer groups and legacy inline PM cards in channel
+ * view show headers; regular outgoing self bubbles (channel view, dedicated DM
+ * threads, and outgoing `friend`-variant messages) and system pills do not.
+ */
+export function shouldShowChatSenderHeader(
+  group: Pick<ChatMessageGroup, "kind" | "isSelf" | "items">,
+  isDirectMode: boolean,
+): boolean {
+  if (group.kind !== "chat") return false;
+  if (!isDirectMode && group.items[0]?.entry.variant === "pm") return true;
+  return !group.isSelf;
 }
 
 export interface TextSegment {

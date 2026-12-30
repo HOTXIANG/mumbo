@@ -653,8 +653,64 @@ test("theme.css removes per-row backdrop-filter inside .chat-scroll while preser
   const groupBlockBodies = extractCssRuleBodies(css, ".chat-group-block");
   assert.ok(groupBlockBodies.length > 0, "Expected CSS rule for .chat-group-block");
   const combinedGroupBlock = groupBlockBodies.join("\n");
-  assert.match(combinedGroupBlock, /content-visibility\s*:\s*auto/);
-  assert.match(combinedGroupBlock, /contain-intrinsic-size\s*:/);
+  assert.match(combinedGroupBlock, /flex-shrink\s*:\s*0/);
+  assert.match(combinedGroupBlock, /contain\s*:\s*style\b/);
+  assert.equal(/contain\s*:[^;]*\blayout\b/i.test(combinedGroupBlock), false);
+  assert.equal(/content-visibility\s*:\s*auto/i.test(combinedGroupBlock), false);
+  assert.equal(/contain-intrinsic-size\s*:/i.test(combinedGroupBlock), false);
+
+  const chatSenderBodies = extractCssRuleBodies(css, ".chat-sender");
+  assert.ok(chatSenderBodies.length > 0, "Expected CSS rule for .chat-sender");
+  const combinedChatSender = chatSenderBodies.join("\n");
+  assert.match(combinedChatSender, /position\s*:\s*sticky/);
+  assert.match(combinedChatSender, /top\s*:\s*8px/);
+  assert.match(combinedChatSender, /z-index\s*:\s*4/);
+  assert.match(combinedChatSender, /align-self\s*:\s*flex-start/);
+  assert.equal(/filter\s*:\s*[^;]*url\s*\(#/i.test(combinedChatSender), false);
+  assert.equal(/feDisplacementMap/i.test(combinedChatSender), false);
+
+  const chatSenderSelfBodies = extractCssRuleBodies(css, ".chat-sender.is-self");
+  assert.ok(chatSenderSelfBodies.length > 0, "Expected CSS rule for .chat-sender.is-self");
+  assert.match(chatSenderSelfBodies.join("\n"), /align-self\s*:\s*flex-end/);
+
+  const timeSepBodies = extractCssRuleBodies(css, ".chat-time-separator");
+  assert.ok(timeSepBodies.length > 0, "Expected CSS rule for .chat-time-separator");
+  assert.equal(/position\s*:\s*sticky/i.test(timeSepBodies.join("\n")), false);
+
+  const topEdgeBodies = extractCssRuleBodies(css, ".chat-scroll-host > .scroll-edge-overlay.top");
+  assert.ok(topEdgeBodies.length > 0, "Expected CSS rule for top chat scroll-edge overlay");
+  assert.match(topEdgeBodies.join("\n"), /z-index\s*:\s*3/);
+
+  const reducedTransparencyBlocks: string[] = [];
+  let rtCursor = 0;
+  while (rtCursor < css.length) {
+    const idx = css.indexOf("@media (prefers-reduced-transparency: reduce)", rtCursor);
+    if (idx === -1) break;
+    const openIdx = css.indexOf("{", idx);
+    if (openIdx === -1) break;
+    let depth = 1;
+    let endIdx = openIdx + 1;
+    while (endIdx < css.length && depth > 0) {
+      if (css[endIdx] === "{") depth += 1;
+      else if (css[endIdx] === "}") depth -= 1;
+      endIdx += 1;
+    }
+    reducedTransparencyBlocks.push(css.slice(openIdx + 1, endIdx - 1));
+    rtCursor = endIdx;
+  }
+  const rtSenderBodies = reducedTransparencyBlocks.flatMap((block) =>
+    extractCssRuleBodies(block, ".chat-sender"),
+  );
+  assert.ok(
+    rtSenderBodies.some((b) =>
+      /background\s*:\s*var\(\s*--glass-solid-bg-elevated\s*\)/.test(b),
+    ),
+    "@media (prefers-reduced-transparency: reduce) must fall back .chat-sender to var(--glass-solid-bg-elevated)",
+  );
+
+  const chatPaneSrc = readFileSync(join(WEB_ROOT, "src/app/ChatPane.tsx"), "utf8");
+  assert.equal(chatPaneSrc.includes("containIntrinsicSize"), false);
+  assert.ok(chatPaneSrc.includes("shouldShowChatSenderHeader(group, isDirectMode)"));
 
   const chatScrollBodies = extractCssRuleBodies(css, ".chat-scroll");
   assert.ok(chatScrollBodies.length > 0, "Expected CSS rule for .chat-scroll");
