@@ -646,4 +646,200 @@ final class AppUpdateServiceTests: XCTestCase {
         let summary = AppUpdateService.redactedURLSummary("https://user:pass@example.invalid/a/b?k=v")
         XCTAssertEqual(summary, "https://example.invalid/a/b")
     }
+
+    // MARK: - Periodic 4 h Background Checks & Mandatory Hotfix Surfacing
+
+    func testDefaultAutoCheckIntervalIsFourHours() {
+        XCTAssertEqual(AppUpdateDefaults.defaultAutoCheckIntervalSeconds, 14_400)
+    }
+
+    @MainActor
+    func testCheckForUpdatesIfStaleRespectsIntervalDisabledFlagAndVoiceCallPolicy() async throws {
+        let sha = String(repeating: "e", count: 64)
+        let optionalManifest = try sampleManifestJSON(
+            version: "0.2.0",
+            minSupportedVersion: "0.1.0",
+            macSHA256: sha,
+            macSizeBytes: 1024
+        )
+        let mandatoryManifest = try sampleManifestJSON(
+            version: "0.3.0",
+            minSupportedVersion: "0.2.0",
+            macSHA256: sha,
+            macSizeBytes: 1024
+        )
+
+        let transport = MockAppUpdateTransport(manifestHandler: { _ in optionalManifest })
+        let prefs = makePreferences()
+        var currentTime = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let service = AppUpdateService(
+            preferences: prefs,
+            currentVersion: "0.1.0",
+            platform: .macos,
+            transport: transport,
+            nowProvider: { currentTime }
+        )
+        XCTAssertEqual(service.autoCheckIntervalSeconds, 14_400)
+
+        // Disabled flag skips check completely.
+        prefs.autoCheckForUpdatesEnabled = false
+        let disabledResult = await service.checkForUpdatesIfStale(isVoiceActive: false, now: currentTime)
+        XCTAssertNil(disabledResult)
+        XCTAssertEqual(transport.requestedManifestURLs.count, 0)
+
+        // First enabled stale check runs and surfaces update (silent during active voice call).
+        prefs.autoCheckForUpdatesEnabled = true
+        guard let voiceOptional = await service.checkForUpdatesIfStale(isVoiceActive: true, now: currentTime) else {
+            return XCTFail("Expected optional update result")
+        }
+        XCTAssertFalse(AppUpdateService.shouldPresentUpdatePrompt(for: voiceOptional, isVoiceActive: true))
+        XCTAssertTrue(AppUpdateService.shouldPresentUpdatePrompt(for: voiceOptional, isVoiceActive: false))
+        XCTAssertFalse(service.isCurrentUpdateMandatory)
+        XCTAssertNil(service.mandatoryUpdateNotice)
+        XCTAssertEqual(transport.requestedManifestURLs.count, 1)
+
+        // Just before 4 h elapses, wake/resume check is throttled.
+        currentTime = currentTime.addingTimeInterval(14_399)
+        let freshSkip = await service.checkForUpdatesIfStale(isVoiceActive: false, now: currentTime)
+        XCTAssertNil(freshSkip)
+        XCTAssertEqual(transport.requestedManifestURLs.count, 1)
+
+        // At 4 h, wake/resume check runs and surfaces mandatory hotfix even during active voice call.
+        prefs.skippedUpdateVersion = "0.3.0"
+        transport.manifestHandler = { _ in mandatoryManifest }
+        currentTime = currentTime.addingTimeInterval(1)
+        guard let mandatoryResult = await service.checkForUpdatesIfStale(isVoiceActive: true, now: currentTime) else {
+            return XCTFail("Expected mandatory update result")
+        }
+        XCTAssertTrue(AppUpdateService.shouldPresentUpdatePrompt(for: mandatoryResult, isVoiceActive: true))
+        XCTAssertEqual(service.mandatoryUpdateNotice?.version, "0.3.0")
+        XCTAssertEqual(service.mandatoryUpdateNotice?.minSupportedVersion, "0.2.0")
+        XCTAssertTrue(service.isCurrentUpdateMandatory)
+
+        // Calling skipCurrentUpdate() must NOT suppress a mandatory update.
+        service.skipCurrentUpdate()
+        XCTAssertTrue(service.isCurrentUpdateMandatory)
+        if case let .updateAvailable(manifest, _, _, isMandatory) = service.state {
+            XCTAssertEqual(manifest.version, "0.3.0")
+            XCTAssertTrue(isMandatory)
+        } else {
+            XCTFail("Expected mandatory update to remain active after skip attempt")
+        }
+
+        // Calling skipCurrentUpdate() on a staged mandatory readyToInstall must NOT suppress it either.
+        if case let .updateAvailable(manifest, artifact, _, _) = service.state {
+            service.applyPreviewState(
+                .readyToInstall(
+                    manifest: manifest,
+                    artifact: artifact,
+                    stagedBundleURL: URL(fileURLWithPath: "/tmp/Mumbo-0.3.0.app"),
+                    deferredForActiveCall: true
+                )
+            )
+            service.skipCurrentUpdate()
+            XCTAssertTrue(service.isCurrentUpdateMandatory)
+        }
+    }
+
+    @MainActor
+    func testPeriodicCheckSchedulerRepeatsAndCancelsCleanlyWhenDisabled() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var checks = 0
+            var sleeps: [TimeInterval] = []
+            func incCheck() { lock.lock(); checks += 1; lock.unlock() }
+            func recordSleep(_ s: TimeInterval) { lock.lock(); sleeps.append(s); lock.unlock() }
+            func snapshot() -> (Int, [TimeInterval]) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (checks, sleeps)
+            }
+        }
+
+        let prefs = makePreferences()
+        let counter = Counter()
+        let done = expectation(description: "Scheduler stopped after disabling")
+
+        let scheduler = AppUpdateCheckScheduler()
+        scheduler.start(
+            intervalSeconds: 14_400,
+            initialDelaySeconds: 2.0,
+            isEnabled: { prefs.autoCheckForUpdatesEnabled },
+            performCheck: {
+                counter.incCheck()
+                if counter.snapshot().0 >= 2 {
+                    prefs.autoCheckForUpdatesEnabled = false
+                    done.fulfill()
+                }
+            },
+            sleep: { seconds in
+                counter.recordSleep(seconds)
+                try await Task.sleep(nanoseconds: 1_000_000)
+            }
+        )
+
+        await fulfillment(of: [done], timeout: 2.0)
+        // Give the loop one tick to observe disabled state and exit cleanly.
+        try? await Task.sleep(nanoseconds: 20_000_000)
+        let (checks, sleeps) = counter.snapshot()
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(sleeps.first, 2.0)
+        XCTAssertTrue(sleeps.dropFirst().contains(14_400))
+        XCTAssertFalse(scheduler.isRunning)
+    }
+
+    @MainActor
+    func testPeriodicCheckSchedulerRestartDoesNotClobberIsRunning() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var firstGenRan = false
+            var secondGenRan = false
+            func markFirst() { lock.lock(); firstGenRan = true; lock.unlock() }
+            func markSecond() { lock.lock(); secondGenRan = true; lock.unlock() }
+            func snapshot() -> (Bool, Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (firstGenRan, secondGenRan)
+            }
+        }
+
+        let counter = Counter()
+        let secondRan = expectation(description: "Second scheduler generation executed check")
+        let scheduler = AppUpdateCheckScheduler()
+
+        // Start generation 1 with a cancellable sleep.
+        scheduler.start(
+            intervalSeconds: 14_400,
+            initialDelaySeconds: 10.0,
+            isEnabled: { true },
+            performCheck: { counter.markFirst() },
+            sleep: { _ in try await Task.sleep(nanoseconds: 500_000_000) }
+        )
+        XCTAssertTrue(scheduler.isRunning)
+
+        // Immediately restart generation 2; generation 1's cancellation defer must NOT clear isRunning.
+        scheduler.start(
+            intervalSeconds: 14_400,
+            initialDelaySeconds: 0.0,
+            isEnabled: { true },
+            performCheck: {
+                counter.markSecond()
+                secondRan.fulfill()
+            },
+            sleep: { _ in try await Task.sleep(nanoseconds: 500_000_000) }
+        )
+        XCTAssertTrue(scheduler.isRunning)
+
+        await fulfillment(of: [secondRan], timeout: 2.0)
+        // Wait briefly so generation 1's deferred cleanup has definitely executed.
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let (firstRan, didSecondRun) = counter.snapshot()
+        XCTAssertFalse(firstRan)
+        XCTAssertTrue(didSecondRun)
+        XCTAssertTrue(scheduler.isRunning, "Canceled generation 1 must not clobber generation 2 isRunning flag")
+
+        scheduler.stop()
+        XCTAssertFalse(scheduler.isRunning)
+    }
 }
