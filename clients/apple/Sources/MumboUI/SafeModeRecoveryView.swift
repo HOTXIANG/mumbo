@@ -436,9 +436,9 @@ public struct SafeModeRecoveryView: View {
                 Spacer(minLength: 0)
             }
             HStack(spacing: 10) {
-                continueNormallyButton
+                continueNormallyButton()
                 Spacer(minLength: 0)
-                startSafeModeButton
+                startSafeModeButton()
             }
             #else
             ViewThatFits(in: .horizontal) {
@@ -462,13 +462,13 @@ public struct SafeModeRecoveryView: View {
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) {
-                    continueNormallyButton
+                    continueNormallyButton()
                     Spacer(minLength: 0)
-                    startSafeModeButton
+                    startSafeModeButton()
                 }
-                VStack(alignment: .stretch, spacing: 8) {
-                    startSafeModeButton
-                    continueNormallyButton
+                VStack(alignment: .leading, spacing: 8) {
+                    startSafeModeButton(expanded: true)
+                    continueNormallyButton(expanded: true)
                 }
             }
             #endif
@@ -500,15 +500,21 @@ public struct SafeModeRecoveryView: View {
         .disabled(updateService == nil && onCheckForUpdates == nil)
     }
 
-    private var continueNormallyButton: some View {
-        Button(l10n("Continue Normally"), action: onContinueNormally)
-            .buttonStyle(.bordered)
+    private func continueNormallyButton(expanded: Bool = false) -> some View {
+        Button(action: onContinueNormally) {
+            Text(l10n("Continue Normally"))
+                .frame(maxWidth: expanded ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
     }
 
-    private var startSafeModeButton: some View {
-        Button(l10n("Disable Optional Plugins / Safe Mode"), action: onStartSafeMode)
-            .keyboardShortcut(.defaultAction)
-            .buttonStyle(.borderedProminent)
+    private func startSafeModeButton(expanded: Bool = false) -> some View {
+        Button(action: onStartSafeMode) {
+            Text(l10n("Disable Optional Plugins / Safe Mode"))
+                .frame(maxWidth: expanded ? .infinity : nil)
+        }
+        .keyboardShortcut(.defaultAction)
+        .buttonStyle(.borderedProminent)
     }
 
     private func l10n(_ key: String) -> String {
