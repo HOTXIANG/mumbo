@@ -67,6 +67,11 @@ final class MumboAtomicU32: @unchecked Sendable {
     func storeRelease(_ value: UInt32) {
         mumbo_atomic_u32_store_release(storage, value)
     }
+
+    @inline(__always)
+    func exchangeAcqRel(_ value: UInt32) -> UInt32 {
+        mumbo_atomic_u32_exchange_acq_rel(storage, value)
+    }
 }
 
 /// Single-allocation C11 atomic `UInt64` wrapper.

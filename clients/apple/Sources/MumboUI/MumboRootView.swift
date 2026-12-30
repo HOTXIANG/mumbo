@@ -369,6 +369,22 @@ public struct SidebarSearchState: Equatable, Sendable {
     }
 }
 
+private struct MandatoryUpdateBannerHost: View {
+    @ObservedObject var updateService: AppUpdateService
+    let isVoiceActive: Bool
+    let onViewUpdate: () -> Void
+
+    var body: some View {
+        if let notice = updateService.mandatoryUpdateNotice {
+            MandatoryUpdateBannerView(
+                notice: notice,
+                isVoiceActive: isVoiceActive,
+                onViewUpdate: onViewUpdate
+            )
+        }
+    }
+}
+
 /// NeoMumble-styled workspace switching between `WelcomeView`, the connected `NavigationSplitView`,
 /// and the standalone `AudioPluginMixerView` page (on iOS/iPadOS; macOS opens a dedicated `Window`).
 public struct MumboWorkspaceView: View {
@@ -376,6 +392,7 @@ public struct MumboWorkspaceView: View {
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.mumboUpdateService) private var updateService
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
@@ -453,54 +470,66 @@ public struct MumboWorkspaceView: View {
     }
 
     private var workspaceStack: some View {
-        ZStack(alignment: .top) {
-            #if os(macOS)
-            macPersistentSplitView
-            #else
-            Group {
-                switch MumboAdaptiveWorkspaceLayout.root(
-                    isConnected: store.isConnectedToServer,
-                    isRegularWidth: isRegularWidth,
-                    activePage: activePage
-                ) {
-                case .splitView:
-                    adaptiveSplitView
-                case .audioMixer:
-                    audioMixerPage
-                case .compactWelcome:
-                    WelcomeView(store: store, preferences: preferences, hubState: welcomeHubState)
-                }
-            }
-            #endif
-
-            if store.isConnectedToServer && isPTTActive && preferences.showPTTButton {
-                PTTButton(isEnabled: true) { transmitting in
-                    Task { await store.setPushToTalkTransmitting(transmitting) }
-                }
+        VStack(spacing: 0) {
+            if let updateService {
+                MandatoryUpdateBannerHost(
+                    updateService: updateService,
+                    isVoiceActive: store.isVoiceActive,
+                    onViewUpdate: {
+                        NotificationCenter.default.post(name: .mumboPresentUpdateSheet, object: nil)
+                    }
+                )
             }
 
-            #if os(macOS)
-            if store.isConnectedToServer && isPTTActive {
-                PTTKeyboardMonitor(
-                    isEnabled: true,
-                    binding: preferences.pttBinding
-                ) { transmitting in
-                    Task { await store.setPushToTalkTransmitting(transmitting) }
-                }
-            }
-            #endif
-
-            if let toast = store.toast {
-                ToastView(toast: toast) { action in
-                    store.toast = nil
-                    if action == .openAccountAuth {
-                        showingAccountAuth = true
+            ZStack(alignment: .top) {
+                #if os(macOS)
+                macPersistentSplitView
+                #else
+                Group {
+                    switch MumboAdaptiveWorkspaceLayout.root(
+                        isConnected: store.isConnectedToServer,
+                        isRegularWidth: isRegularWidth,
+                        activePage: activePage
+                    ) {
+                    case .splitView:
+                        adaptiveSplitView
+                    case .audioMixer:
+                        audioMixerPage
+                    case .compactWelcome:
+                        WelcomeView(store: store, preferences: preferences, hubState: welcomeHubState)
                     }
                 }
-                .transition(.move(edge: .top).combined(with: .opacity))
-                .zIndex(100)
-                .onTapGesture {
-                    store.toast = nil
+                #endif
+
+                if store.isConnectedToServer && isPTTActive && preferences.showPTTButton {
+                    PTTButton(isEnabled: true) { transmitting in
+                        Task { await store.setPushToTalkTransmitting(transmitting) }
+                    }
+                }
+
+                #if os(macOS)
+                if store.isConnectedToServer && isPTTActive {
+                    PTTKeyboardMonitor(
+                        isEnabled: true,
+                        binding: preferences.pttBinding
+                    ) { transmitting in
+                        Task { await store.setPushToTalkTransmitting(transmitting) }
+                    }
+                }
+                #endif
+
+                if let toast = store.toast {
+                    ToastView(toast: toast) { action in
+                        store.toast = nil
+                        if action == .openAccountAuth {
+                            showingAccountAuth = true
+                        }
+                    }
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .zIndex(100)
+                    .onTapGesture {
+                        store.toast = nil
+                    }
                 }
             }
         }

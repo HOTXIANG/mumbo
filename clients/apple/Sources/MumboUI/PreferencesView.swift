@@ -83,6 +83,8 @@ public struct PreferencesView: View {
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var rackManager: AudioPluginRackManager
     private let logBuffer: MumboDiagnosticsLogBuffer
+    private let startupCrashGuard: MumboStartupCrashGuard
+    private let crashBreadcrumbRecorder: MumboCrashBreadcrumbRecorder
     private let externalSelectedTab: Binding<MumboPreferencesTab>?
     private let externalUpdateService: AppUpdateService?
     private let onOpenAudioMixer: (() -> Void)?
@@ -117,6 +119,8 @@ public struct PreferencesView: View {
         preferences: MumboPreferencesStore,
         rackManager: AudioPluginRackManager,
         logBuffer: MumboDiagnosticsLogBuffer = .shared,
+        startupCrashGuard: MumboStartupCrashGuard = .shared,
+        crashBreadcrumbRecorder: MumboCrashBreadcrumbRecorder = .shared,
         initialTab: MumboPreferencesTab = .profile,
         selectedTab: Binding<MumboPreferencesTab>? = nil,
         updateService: AppUpdateService? = nil,
@@ -126,6 +130,8 @@ public struct PreferencesView: View {
         self.preferences = preferences
         self.rackManager = rackManager
         self.logBuffer = logBuffer
+        self.startupCrashGuard = startupCrashGuard
+        self.crashBreadcrumbRecorder = crashBreadcrumbRecorder
         self.externalSelectedTab = selectedTab
         self.externalUpdateService = updateService
         self.onOpenAudioMixer = onOpenAudioMixer
@@ -1302,6 +1308,13 @@ public struct PreferencesView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
+                RedactedDiagnosticsExportControls(
+                    buildJSON: {
+                        makeRedactedBundleJSON(minLevel: viewerMinLevel, category: viewerCategory)
+                    },
+                    onStatusChange: { exportStatusMessage = $0 }
+                )
+
                 HStack(spacing: 12) {
                     Button {
                         exportDocument = MumboPlainTextExportDocument(text: makeRedactedPlainTextExport())
@@ -1517,6 +1530,23 @@ public struct PreferencesView: View {
                 )
             }
 
+            Section(l10n("Diagnostics")) {
+                Text(l10n("Export a double-redacted diagnostic bundle containing version, safe-mode state, update status, optional crash summary, and recent logs. Secrets, tokens, query strings, DM bodies, and peer IDs are removed."))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                RedactedDiagnosticsExportControls(
+                    buildJSON: { makeRedactedBundleJSON() },
+                    onStatusChange: { exportStatusMessage = $0 }
+                )
+
+                if let exportStatusMessage {
+                    Text(exportStatusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
             Section(l10n("License & Notices")) {
                 LabeledContent(l10n("License"), value: "Apache License 2.0")
 
@@ -1590,6 +1620,23 @@ public struct PreferencesView: View {
             minLevel: viewerMinLevel,
             category: viewerCategory,
             limit: 200
+        )
+    }
+
+    private func makeRedactedBundleJSON(
+        minLevel: MumboLogLevel? = nil,
+        category: MumboLogCategory? = nil
+    ) -> String {
+        MumboDiagnosticsBundleBuilder.makeBundleJSON(
+            logBuffer: logBuffer,
+            crashBreadcrumbRecorder: crashBreadcrumbRecorder,
+            startupCrashGuard: startupCrashGuard,
+            safeModeActive: rackManager.isSafeModeActive,
+            updateService: externalUpdateService ?? environmentUpdateService,
+            minLevel: minLevel,
+            category: category,
+            appVersion: Self.appShortVersion,
+            buildNumber: Self.appBuildNumber
         )
     }
 
