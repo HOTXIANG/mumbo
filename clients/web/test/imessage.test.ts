@@ -48,7 +48,7 @@ import {
   validateSendFileSelection,
 } from "../src/app/imessage.ts";
 import type { TypingTarget } from "../src/app/imessage.ts";
-import { groupChatMessages } from "../src/app/state.ts";
+import { groupChatMessages, shouldShowChatSenderHeader } from "../src/app/state.ts";
 import type { ChatMessageEntry } from "../src/app/state.ts";
 
 const WEB_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -197,6 +197,123 @@ test("groupChatMessages computes positions, tail suppression, separators, varian
   assert.equal(groups[2].items[1].isLatestSentOutgoing, true);
   assert.equal(groups[2].items[2].position, "last");
   assert.equal(groups[2].items[2].isLatestSentOutgoing, false);
+});
+
+test("groupChatMessages enforces unified 15m/day/sender/system/variant/recipientIdentity boundaries and header visibility", () => {
+  const now = new Date(2026, 11, 26, 12, 0, 0);
+  const msg = (
+    id: string,
+    sentAt: Date,
+    overrides: Partial<ChatMessageEntry> = {},
+  ): ChatMessageEntry => ({
+    id,
+    channelId: "lobby",
+    kind: "chat",
+    senderId: "maya",
+    senderName: "Maya",
+    body: id,
+    sentAtIso: sentAt.toISOString(),
+    status: "sent",
+    ...overrides,
+  });
+
+  const boundaryEntries: ChatMessageEntry[] = [
+    // Same local calendar day, 899s (14m59s) apart -> merges into 1 group.
+    msg("m1", new Date(2026, 11, 25, 23, 25, 0)),
+    msg("m2", new Date(2026, 11, 25, 23, 39, 59)),
+    // Exact 900s (15m00s) gap from m2 -> splits into new group with time separator.
+    msg("m3", new Date(2026, 11, 25, 23, 54, 59)),
+    // Local calendar-day change (421s < 15m across midnight) -> splits with separator.
+    msg("m4", new Date(2026, 11, 26, 0, 2, 0)),
+    // System event pill breaks surrounding messages from same sender.
+    msg("sys1", new Date(2026, 11, 26, 0, 3, 0), {
+      kind: "system",
+      senderId: "system",
+      senderName: "System",
+      body: "Maya moved to Voice",
+    }),
+    msg("m5", new Date(2026, 11, 26, 0, 4, 0)),
+    // Sender change splits.
+    msg("m6", new Date(2026, 11, 26, 0, 5, 0), {
+      senderId: "me",
+      senderName: "Me",
+    }),
+    // Variant change (channel -> friend -> pm) splits.
+    msg("m7", new Date(2026, 11, 26, 0, 6, 0), {
+      senderId: "me",
+      senderName: "Me",
+      variant: "friend",
+    }),
+    msg("m8", new Date(2026, 11, 26, 0, 7, 0), {
+      senderId: "me",
+      senderName: "Me",
+      variant: "pm",
+      recipientIdentity: "bob",
+    }),
+    // Same sender & pm variant, different recipientIdentity -> splits.
+    msg("m9", new Date(2026, 11, 26, 0, 8, 0), {
+      senderId: "me",
+      senderName: "Me",
+      variant: "pm",
+      recipientIdentity: "carol",
+    }),
+    // Same sender & pm variant & recipientIdentity within < 15m -> merges.
+    msg("m10", new Date(2026, 11, 26, 0, 9, 0), {
+      senderId: "me",
+      senderName: "Me",
+      variant: "pm",
+      recipientIdentity: "carol",
+    }),
+    // Switching from explicit recipientIdentity to undefined -> splits.
+    msg("m11", new Date(2026, 11, 26, 0, 10, 0), {
+      senderId: "me",
+      senderName: "Me",
+      variant: "pm",
+    }),
+    // Incoming inline pm in channel view.
+    msg("m12", new Date(2026, 11, 26, 0, 11, 0), {
+      senderId: "maya",
+      senderName: "Maya",
+      variant: "pm",
+      recipientIdentity: "me",
+    }),
+  ];
+
+  const groups = groupChatMessages(boundaryEntries, "me", now);
+  assert.deepEqual(
+    groups.map((g) => g.items.map((item) => item.entry.id)),
+    [
+      ["m1", "m2"],
+      ["m3"],
+      ["m4"],
+      ["sys1"],
+      ["m5"],
+      ["m6"],
+      ["m7"],
+      ["m8"],
+      ["m9", "m10"],
+      ["m11"],
+      ["m12"],
+    ],
+  );
+  assert.equal(groups[0].timeSeparatorLabel, "Yesterday 23:25");
+  assert.equal(groups[1].timeSeparatorLabel, "Yesterday 23:54");
+  assert.equal(groups[2].timeSeparatorLabel, "Today 00:02");
+  assert.equal(groups[3].timeSeparatorLabel, null);
+  assert.equal(groups[4].timeSeparatorLabel, null);
+  assert.equal(groups[4].senderId, "maya");
+
+  // Header visibility matrix (channel view vs dedicated DM).
+  assert.equal(shouldShowChatSenderHeader(groups[0], false), true); // peer channel
+  assert.equal(shouldShowChatSenderHeader(groups[0], true), true); // peer DM
+  assert.equal(shouldShowChatSenderHeader(groups[3], false), false); // system pill
+  assert.equal(shouldShowChatSenderHeader(groups[5], false), false); // self regular channel
+  assert.equal(shouldShowChatSenderHeader(groups[5], true), false); // self regular DM
+  assert.equal(shouldShowChatSenderHeader(groups[6], false), false); // self friend variant channel
+  assert.equal(shouldShowChatSenderHeader(groups[6], true), false); // self friend variant DM
+  assert.equal(shouldShowChatSenderHeader(groups[7], false), true); // self inline pm channel
+  assert.equal(shouldShowChatSenderHeader(groups[7], true), false); // self pm in dedicated DM
+  assert.equal(shouldShowChatSenderHeader(groups[10], false), true); // peer inline pm channel
 });
 
 test("Photo Stack bounds clamping, shrinking arrays, layer transforms, and swipe guards", () => {

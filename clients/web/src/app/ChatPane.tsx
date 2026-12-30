@@ -33,7 +33,6 @@ import {
   createRafCoalescer,
   detectPreferredLocale,
   effectiveLocalIdentityFromState,
-  estimateChatGroupHeight,
   extractActiveMentionQuery,
   extractMentionsFromBody,
   filterMentionCandidates,
@@ -61,6 +60,7 @@ import {
   resolveReaderDisplayName,
   resolveScrollToBottomState,
   shouldScheduleAutoFold,
+  shouldShowChatSenderHeader,
   shouldShowGuestDirectMessageBanner,
   messageTokenCache,
   resolveTypingDisplayName,
@@ -486,15 +486,10 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
         : group.items[0]?.entry.variant === "pm"
           ? " pm"
           : "";
-    const showSenderHeader = !group.isSelf || Boolean(variantClass);
+    const showSenderHeader = shouldShowChatSenderHeader(group, isDirectMode);
 
     return (
-      <div
-        class="chat-group-block"
-        style={{
-          containIntrinsicSize: `auto ${estimateChatGroupHeight(group, attachmentsById)}px`,
-        }}
-      >
+      <div class="chat-group-block">
         {group.timeSeparatorLabel && (
           <div class="chat-time-separator" role="separator">
             <span>{group.timeSeparatorLabel}</span>
