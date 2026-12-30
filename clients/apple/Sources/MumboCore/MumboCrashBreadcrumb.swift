@@ -417,7 +417,11 @@ public final class MumboCrashBreadcrumbRecorder: @unchecked Sendable {
 
         let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return false }
-        fchmod(fd, 0o600)
+        guard fchmod(fd, 0o600) == 0 else {
+            _ = close(fd)
+            unlink(tmpPath)
+            return false
+        }
 
         let writeSucceeded: Bool = data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return true }

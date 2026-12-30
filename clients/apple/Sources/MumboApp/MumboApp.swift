@@ -34,6 +34,7 @@ struct MumboApp: App {
     @State private var showingUpdateSheet = false
     @State private var settingsTab: MumboPreferencesTab = .profile
     @State private var pendingRecoveryContext: MumboSafeModeRecoveryContext?
+    @State private var presentMandatoryUpdateAfterRecoveryDismiss = false
     @State private var stabilityTimerTask: Task<Void, Never>?
     private let startupCrashGuard = MumboStartupCrashGuard.shared
     private let crashBreadcrumbRecorder = MumboCrashBreadcrumbRecorder.shared
@@ -265,7 +266,17 @@ struct MumboApp: App {
                     isPresented: Binding(
                         get: { pendingRecoveryContext != nil },
                         set: { if !$0 { pendingRecoveryContext = nil } }
-                    )
+                    ),
+                    onDismiss: {
+                        // Present mandatory update only after the recovery sheet dismissal finishes
+                        // to avoid sibling `.sheet` transition races on iOS 17+ / macOS.
+                        if presentMandatoryUpdateAfterRecoveryDismiss {
+                            presentMandatoryUpdateAfterRecoveryDismiss = false
+                            if updateService.isCurrentUpdateMandatory {
+                                showingUpdateSheet = true
+                            }
+                        }
+                    }
                 ) {
                     if let recovery = pendingRecoveryContext {
                         SafeModeRecoveryView(
@@ -285,19 +296,15 @@ struct MumboApp: App {
                             onStartSafeMode: {
                                 startupCrashGuard.markSafeModeEntered()
                                 stabilityTimerTask?.cancel()
+                                presentMandatoryUpdateAfterRecoveryDismiss = updateService.isCurrentUpdateMandatory
                                 pendingRecoveryContext = nil
-                                if updateService.isCurrentUpdateMandatory {
-                                    showingUpdateSheet = true
-                                }
                                 Task { await rackManager.initializeOnStartup(useSafeMode: true) }
                             },
                             onContinueNormally: {
                                 startupCrashGuard.acknowledgeAndResetForNormalLaunch()
+                                presentMandatoryUpdateAfterRecoveryDismiss = updateService.isCurrentUpdateMandatory
                                 pendingRecoveryContext = nil
                                 scheduleStartupStabilityTimer()
-                                if updateService.isCurrentUpdateMandatory {
-                                    showingUpdateSheet = true
-                                }
                                 Task { await rackManager.initializeOnStartup(useSafeMode: false) }
                             },
                             onClearCrashBreadcrumb: {
