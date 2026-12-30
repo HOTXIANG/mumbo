@@ -907,3 +907,105 @@ test("rev-1013r3 regressions: 3-layer JSON/escaped-JSON pipeline, escaped newlin
     assert.ok(elapsedMs < 50, `Expected < 50ms for vector len=${vec.length}, took ${elapsedMs.toFixed(2)}ms`);
   }
 });
+
+test("rev-1013r4 regressions: triple-escaped keys, truncated escaped values, root JSON strings, Bearer/Basic word boundaries, and 50k ReDoS", () => {
+  // 1. Triple-escaped keys in truncated, prefixed, and escaped-newline contexts.
+  const tripleCases: Array<{ raw: string; forbidden: string[]; keep?: string[] }> = [
+    { raw: String.raw`{\\\"cookie\\\": \\\"sid=c999`, forbidden: ["c999"] },
+    { raw: String.raw`{\\\"set-cookie\\\": \\\"sid=s999`, forbidden: ["s999"] },
+    { raw: String.raw`{\\\"token\\\": \\\"tok999`, forbidden: ["tok999"] },
+    { raw: String.raw`{\\\"dm_body\\\": \\\"secret_dm`, forbidden: ["secret_dm"] },
+    { raw: String.raw`prefix {\\\"set-cookie\\\": \\\"sid=s999; HttpOnly\\\"}`, forbidden: ["s999"] },
+    {
+      raw: String.raw`{\\\"set-cookie\\\": \\\"sid=s999; HttpOnly\\\", \\\"channel_id\\\": \\\"ch-1\\\"`,
+      forbidden: ["s999"],
+      keep: ["ch-1"],
+    },
+    { raw: String.raw`error\n\\\"set-cookie\\\": \\\"sid=s999; HttpOnly\\\"`, forbidden: ["s999"] },
+    { raw: String.raw`error\n\\\"dm_body\\\": \\\"secret_dm\\\"`, forbidden: ["secret_dm"] },
+    { raw: String.raw`token=\\\"a\\\\\"b999\\\"`, forbidden: ["b999"] },
+  ];
+  for (const { raw, forbidden, keep } of tripleCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Triple case leaked "${secret}" in ${once}`);
+    }
+    for (const item of keep ?? []) {
+      assert.ok(once.includes(item), `Expected "${item}" preserved in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+
+  // 2. Truncated/malformed escaped values must not stop at an isolated backslash.
+  const malformedEscaped: Array<{ raw: string; forbidden: string[]; keep?: string[] }> = [
+    {
+      raw: '{"message":"{\\"set-cookie\\": \\"sid=fzzddd","channel_id":"ch-1"',
+      forbidden: ["fzzddd"],
+      keep: ["ch-1"],
+    },
+    { raw: String.raw`\"token\": \"a\\"b999\"`, forbidden: ["b999"] },
+  ];
+  for (const { raw, forbidden, keep } of malformedEscaped) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Malformed escaped leaked "${secret}" in ${once}`);
+    }
+    for (const item of keep ?? []) {
+      assert.ok(once.includes(item), `Expected "${item}" preserved in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+
+  // 3. Root-level JSON-wrapped and prefixed double-serialized JSON strings.
+  const rootDouble1 = JSON.stringify(JSON.stringify({ "set-cookie": "sid=fzzccc" }));
+  const rootRedacted1 = redactDiagnosticsText(rootDouble1);
+  assert.equal(rootRedacted1.includes("fzzccc"), false, `Leaked fzzccc in ${rootRedacted1}`);
+  assert.deepEqual(JSON.parse(JSON.parse(rootRedacted1) as string), { "set-cookie": "<redacted>" });
+  assert.equal(doubleRedactText(rootRedacted1), rootRedacted1);
+
+  const prefixedDouble = `ERR ${rootDouble1}`;
+  const prefixedRedacted = redactDiagnosticsText(prefixedDouble);
+  assert.equal(prefixedRedacted.includes("fzzccc"), false, `Leaked fzzccc in ${prefixedRedacted}`);
+  assert.equal(doubleRedactText(prefixedRedacted), prefixedRedacted);
+
+  const rootDouble2 = JSON.stringify(
+    JSON.stringify({ message: "err\nSet-Cookie: sid=fzz777; HttpOnly", channel_id: "ch-1" }),
+  );
+  const rootRedacted2 = redactDiagnosticsText(rootDouble2);
+  assert.equal(rootRedacted2.includes("fzz777"), false, `Leaked fzz777 in ${rootRedacted2}`);
+  assert.deepEqual(JSON.parse(JSON.parse(rootRedacted2) as string), {
+    message: "err\nSet-Cookie: <redacted>",
+    channel_id: "ch-1",
+  });
+  assert.equal(doubleRedactText(rootRedacted2), rootRedacted2);
+
+  // 4. Bearer/Basic word boundaries (hyphen & newline allowed; identifier & even-backslash skipped).
+  const authCases: Array<{ raw: string; forbidden: string[] }> = [
+    { raw: "x-Bearer tok999", forbidden: ["tok999"] },
+    { raw: "x-Basic dXNlcjpwYXNz", forbidden: ["dXNlcjpwYXNz"] },
+    { raw: "Bearer\ntok999", forbidden: ["tok999"] },
+    { raw: "Basic\ndXNlcjpwYXNz", forbidden: ["dXNlcjpwYXNz"] },
+    { raw: "error\\nBearer tok999", forbidden: ["tok999"] },
+  ];
+  for (const { raw, forbidden } of authCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Auth boundary leaked "${secret}" in ${once}`);
+    }
+    assert.equal(doubleRedactText(once), once, `Not idempotent: ${once}`);
+  }
+  assert.equal(redactDiagnosticsText("myBearer tok999"), "myBearer tok999");
+  assert.equal(redactDiagnosticsText("foo\\\\nBearer keep_safe"), "foo\\\\nBearer keep_safe");
+
+  // 5. 50k backslash ReDoS checks (< 50ms each).
+  const bsPerfVectors = [
+    `${String.raw`token=\\\"`}${"\\".repeat(50_000)}!`,
+    `${String.raw`token=\"`}${"\\".repeat(50_000)}!`,
+  ];
+  for (const vec of bsPerfVectors) {
+    const t0 = performance.now();
+    assert.doesNotThrow(() => redactDiagnosticsText(vec));
+    const elapsedMs = performance.now() - t0;
+    assert.ok(elapsedMs < 50, `Expected < 50ms for len=${vec.length}, took ${elapsedMs.toFixed(2)}ms`);
+  }
+});

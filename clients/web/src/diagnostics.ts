@@ -97,32 +97,33 @@ const SENSITIVE_INLINE_KEY_PATTERN =
 const MAX_JSON_REDACTION_DEPTH = 8;
 const MAX_JSON_STRUCT_DEPTH = 64;
 
-const TRIPLE_ESCAPED_JSON_STRING_PATTERN = String.raw`\\\\\\"(?:[^"\\\r\n]|\\(?!\\\\"))*(?:\\\\\\"|(?=\r|\n|$))`;
-const ESCAPED_JSON_STRING_PATTERN = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n]|[^"\\\r\n])*(?:\\"|(?=\r|\n|$))`;
+const TRIPLE_ESCAPED_JSON_STRING_PATTERN = String.raw`\\\\\\"(?:[^"\\\r\n]|"(?![ \t]*(?:[,}\]\r\n]|$))|\\{4,}(?!\\)|\\{3}(?!\\)(?!["\\])|\\{1,2}(?!\\)"?)*(?:\\\\\\"|(?="[ \t]*(?:[,}\]\r\n]|$)|\r|\n|$))`;
+const ESCAPED_JSON_STRING_PATTERN = String.raw`\\"(?:\\\\\\"|\\\\(?!\\")|\\[^"\\\r\n]|[^"\\\r\n]|"(?![ \t]*(?:[,}\]\r\n]|$)))*(?:\\"|(?="[ \t]*(?:[,}\]\r\n]|$)|\r|\n|$))`;
 const DOUBLE_QUOTED_VALUE_PATTERN = String.raw`"(?:\\.|[^"\\\r\n])*(?:"|(?=\r|\n|$))`;
 const SINGLE_QUOTED_VALUE_PATTERN = String.raw`'(?:\\.|[^'\\\r\n])*(?:'|(?=\r|\n|$))`;
 
-const INLINE_VALUE_PATTERN = `(${TRIPLE_ESCAPED_JSON_STRING_PATTERN}|${ESCAPED_JSON_STRING_PATTERN}|${DOUBLE_QUOTED_VALUE_PATTERN}|${SINGLE_QUOTED_VALUE_PATTERN}|\\[[^\\]]*\\]|[^\\s&,;"'<>\\]\\)]+)`;
+const INLINE_VALUE_PATTERN = `(${TRIPLE_ESCAPED_JSON_STRING_PATTERN}|${ESCAPED_JSON_STRING_PATTERN}|${DOUBLE_QUOTED_VALUE_PATTERN}|${SINGLE_QUOTED_VALUE_PATTERN}|\\[[^\\]]*\\]|(?!\\\\")[^\\s&,;"'<>\\]\\)]+)`;
 
 function buildQuotedKeyPattern(keysPattern: string): string {
-  return `(\\\\\\"(?:${keysPattern})\\\\\\"|\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})')`;
+  return String.raw`(\\\\\\"(?:${keysPattern})\\\\\\"|\\"(?:${keysPattern})\\"|"(?:${keysPattern})"|'(?:${keysPattern})')`;
 }
 
 function buildHeaderOrColonKeyPattern(keysPattern: string): string {
-  return `(\\\\\\"(?:${keysPattern})\\\\\\"|\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})'|(?:${keysPattern}))`;
+  return String.raw`(\\\\\\"(?:${keysPattern})\\\\\\"|\\"(?:${keysPattern})\\"|"(?:${keysPattern})"|'(?:${keysPattern})'|(?:${keysPattern}))`;
 }
 
 // Fixed-length lookbehind (O(1) in V8); even-backslash false positives like `\\ntoken=`
-// are filtered out in O(1)/linear time via `isValidKeyBoundary`.
+// are filtered out in O(1)/linear time via `isValidKeyBoundary` / `isValidWordBoundary`.
 const KEY_BOUNDARY_LOOKBEHIND = String.raw`(?:(?<![A-Za-z0-9_-])|(?<=\\[nrt]))`;
+const WORD_BOUNDARY_LOOKBEHIND = String.raw`(?:(?<![A-Za-z0-9_])|(?<=\\[nrt]))`;
 const HEADER_KEYS_PATTERN = "authorization|set[_-]cookie|cookie";
 
 export const BEARER_REGEX = new RegExp(
-  `${KEY_BOUNDARY_LOOKBEHIND}(Bearer)[ \\t]+([^\\s,;"'<>\\]\\)]+)`,
+  `${WORD_BOUNDARY_LOOKBEHIND}(Bearer)\\s+([^\\s,;"'<>\\]\\)]+)`,
   "gi",
 );
 export const BASIC_AUTH_REGEX = new RegExp(
-  `${KEY_BOUNDARY_LOOKBEHIND}(Basic)[ \\t]+([A-Za-z0-9._~+/=-]{6,})(?=$|[\\s,;"'<>\\]\\)])`,
+  `${WORD_BOUNDARY_LOOKBEHIND}(Basic)\\s+([A-Za-z0-9._~+/=-]{6,})(?=$|[\\s,;"'<>\\]\\)])`,
   "gi",
 );
 export const JWT_REGEX = new RegExp(
@@ -292,6 +293,24 @@ function isValidKeyBoundary(input: string, offset: number): boolean {
   if (offset <= 0) return true;
   const prev = input[offset - 1];
   if (!/[A-Za-z0-9_-]/.test(prev)) {
+    return true;
+  }
+  if ((prev === "n" || prev === "r" || prev === "t") && offset >= 2 && input[offset - 2] === "\\") {
+    let slashCount = 0;
+    let idx = offset - 2;
+    while (idx >= 0 && input[idx] === "\\") {
+      slashCount += 1;
+      idx -= 1;
+    }
+    return slashCount % 2 === 1;
+  }
+  return false;
+}
+
+function isValidWordBoundary(input: string, offset: number): boolean {
+  if (offset <= 0) return true;
+  const prev = input[offset - 1];
+  if (!/[A-Za-z0-9_]/.test(prev)) {
     return true;
   }
   if ((prev === "n" || prev === "r" || prev === "t") && offset >= 2 && input[offset - 2] === "\\") {
@@ -592,6 +611,19 @@ function tryRedactStructuredJson(input: string, depth: number): string | null {
   if (end - start < 2) return null;
   const first = input[start];
   const last = input[end - 1];
+  if (first === '"' && last === '"') {
+    const trimmed = input.slice(start, end);
+    let decoded: unknown;
+    try {
+      decoded = JSON.parse(trimmed);
+    } catch {
+      return null;
+    }
+    if (typeof decoded !== "string") return null;
+    const redacted = redactDiagnosticsTextInternal(decoded, depth + 1);
+    if (redacted === decoded) return input;
+    return `${input.slice(0, start)}${JSON.stringify(redacted)}${input.slice(end)}`;
+  }
   if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) {
     return null;
   }
@@ -860,12 +892,13 @@ function replaceIfValidBoundary(
   regex: RegExp,
   input: string,
   formatReplacement: (args: string[]) => string,
+  validator: (input: string, offset: number) => boolean = isValidKeyBoundary,
 ): string {
   return input.replace(regex, (...rawArgs: unknown[]) => {
     const match = String(rawArgs[0]);
     const fullInput = String(rawArgs[rawArgs.length - 1]);
     const offset = Number(rawArgs[rawArgs.length - 2]);
-    if (!isValidKeyBoundary(fullInput, offset)) {
+    if (!validator(fullInput, offset)) {
       return match;
     }
     const captures = rawArgs.slice(1, rawArgs.length - 2).map((item) => String(item ?? ""));
@@ -877,8 +910,8 @@ function redactPlainDiagnosticsText(input: string): string {
   let out = stripUrlQueryAndFragment(input);
   out = out.replace(HEADER_SECRET_REGEX, replaceQuotedSecret);
   out = redactBareHeaderSecrets(out);
-  out = replaceIfValidBoundary(BEARER_REGEX, out, (c) => `${c[0]} ${REDACTED_VALUE}`);
-  out = replaceIfValidBoundary(BASIC_AUTH_REGEX, out, (c) => `${c[0]} ${REDACTED_VALUE}`);
+  out = replaceIfValidBoundary(BEARER_REGEX, out, (c) => `${c[0]} ${REDACTED_VALUE}`, isValidWordBoundary);
+  out = replaceIfValidBoundary(BASIC_AUTH_REGEX, out, (c) => `${c[0]} ${REDACTED_VALUE}`, isValidWordBoundary);
   out = out.replace(KEY_VALUE_SECRET_REGEX, replaceQuotedSecret);
   out = out.replace(COLON_SECRET_REGEX, replaceQuotedSecret);
   out = replaceIfValidBoundary(JWT_REGEX, out, () => REDACTED_VALUE);
