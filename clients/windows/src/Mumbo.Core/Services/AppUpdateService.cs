@@ -1151,13 +1151,14 @@ public sealed class AppUpdateService : IAppUpdateService
     public const string TargetPlatform = "windows";
     public const string TargetArch = "x64";
 
-    private static readonly TimeSpan AutoCheckInterval = TimeSpan.FromHours(6);
+    public static readonly TimeSpan DefaultAutoCheckInterval = TimeSpan.FromHours(4);
 
     private readonly IAppUpdatePreferenceStore _preferenceStore;
     private readonly IAppUpdateTransport _transport;
     private readonly IAppUpdateInstaller _installer;
     private readonly Func<DateTimeOffset> _nowProvider;
     private readonly Func<int> _currentProcessIdProvider;
+    private readonly TimeSpan _autoCheckInterval;
     private readonly object _gate = new();
 
     private AppUpdatePreferences _preferences;
@@ -1170,7 +1171,8 @@ public sealed class AppUpdateService : IAppUpdateService
         IAppUpdateInstaller installer,
         string currentVersion,
         Func<DateTimeOffset>? nowProvider = null,
-        Func<int>? currentProcessIdProvider = null)
+        Func<int>? currentProcessIdProvider = null,
+        TimeSpan? autoCheckInterval = null)
     {
         _preferenceStore = preferenceStore ?? throw new ArgumentNullException(nameof(preferenceStore));
         _transport = transport ?? throw new ArgumentNullException(nameof(transport));
@@ -1178,10 +1180,26 @@ public sealed class AppUpdateService : IAppUpdateService
         _nowProvider = nowProvider ?? (() => DateTimeOffset.UtcNow);
         _currentProcessIdProvider = currentProcessIdProvider ?? (() => Environment.ProcessId);
 
+        if (autoCheckInterval is { } interval)
+        {
+            if (interval <= TimeSpan.Zero)
+            {
+                throw new ArgumentOutOfRangeException(nameof(autoCheckInterval), "Auto-check interval must be positive.");
+            }
+
+            _autoCheckInterval = interval;
+        }
+        else
+        {
+            _autoCheckInterval = DefaultAutoCheckInterval;
+        }
+
         CurrentVersion = NormalizeAppVersion(currentVersion);
         _preferences = _preferenceStore.Load();
         _state = AppUpdateState.Idle(CurrentVersion, _preferences.Channel, _preferences.LastCheckedAtUtc);
     }
+
+    public TimeSpan AutoCheckInterval => _autoCheckInterval;
 
     public event EventHandler<AppUpdateState>? StateChanged;
 
@@ -1208,6 +1226,54 @@ public sealed class AppUpdateService : IAppUpdateService
     }
 
     public string CurrentVersion { get; }
+
+    /// <summary>
+    /// Resolves the running client version from <c>AssemblyInformationalVersionAttribute</c>
+    /// (stripping leading <c>v</c>/<c>V</c> and <c>+build</c> metadata), falling back to
+    /// <paramref name="assemblyVersion"/> (<c>Major.Minor.Build</c>), and safely defaulting
+    /// to <c>"0.1.0"</c> when missing or non-SemVer.
+    /// </summary>
+    public static string ResolveAppVersion(string? informationalVersion, Version? assemblyVersion)
+    {
+        if (TryNormalizeSemVer(informationalVersion, out string normalizedInfo))
+        {
+            return normalizedInfo;
+        }
+
+        if (assemblyVersion is not null)
+        {
+            int minor = Math.Max(0, assemblyVersion.Minor);
+            int build = Math.Max(0, assemblyVersion.Build);
+            string fromAssembly = string.Create(CultureInfo.InvariantCulture, $"{assemblyVersion.Major}.{minor}.{build}");
+            if (SemanticVersion.TryParse(fromAssembly, out _))
+            {
+                return fromAssembly;
+            }
+        }
+
+        return "0.1.0";
+    }
+
+    /// <summary>
+    /// Returns <see langword="true"/> when an update state should interrupt/prompt the user:
+    /// non-mandatory updates stay silent during active voice calls, whereas mandatory
+    /// (<c>min_supported_version</c>) hotfixes surface immediately even mid-call.
+    /// </summary>
+    public static bool ShouldPresentUpdatePrompt(AppUpdateState state, bool isVoiceActive)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        if (state.Manifest is null)
+        {
+            return false;
+        }
+
+        if (state.Kind is not (UpdateStateKind.UpdateAvailable or UpdateStateKind.ReadyToInstall or UpdateStateKind.FallbackReady))
+        {
+            return false;
+        }
+
+        return state.IsMandatory || !isVoiceActive;
+    }
 
     /// <summary>Returns <see langword="true"/> for Connecting, Connected, and Reconnecting voice states.</summary>
     public static bool IsVoiceCallActive(VoiceConnectionState voiceState) =>
@@ -1270,19 +1336,56 @@ public sealed class AppUpdateService : IAppUpdateService
 
     public bool ShouldRunAutomaticCheck(DateTimeOffset? nowUtc = null)
     {
-        AppUpdatePreferences prefs = Preferences;
-        if (!prefs.AutoCheckEnabled)
+        DateTimeOffset now = nowUtc ?? _nowProvider();
+        lock (_gate)
+        {
+            return ShouldRunAutomaticCheckUnsafe(now);
+        }
+    }
+
+    private bool ShouldRunAutomaticCheckUnsafe(DateTimeOffset now)
+    {
+        if (!_preferences.AutoCheckEnabled)
         {
             return false;
         }
 
-        DateTimeOffset now = nowUtc ?? _nowProvider();
-        if (prefs.LastCheckedAtUtc is not DateTimeOffset last)
+        if (_preferences.LastCheckedAtUtc is not DateTimeOffset last)
         {
             return true;
         }
 
-        return now - last >= AutoCheckInterval;
+        return now - last >= _autoCheckInterval;
+    }
+
+    /// <summary>Returns a redacted, query-free summary string for diagnostic bundles.</summary>
+    public string GetRedactedUpdateStateSummary()
+    {
+        AppUpdateState snapshot = State;
+        string version = snapshot.Manifest?.Version ?? string.Empty;
+        return snapshot.Kind switch
+        {
+            UpdateStateKind.Idle => "idle",
+            UpdateStateKind.Checking => "checking",
+            UpdateStateKind.UpToDate => "up_to_date",
+            UpdateStateKind.UpdateAvailable when snapshot.IsMandatory && version.Length > 0 =>
+                $"update_available_mandatory({version})",
+            UpdateStateKind.UpdateAvailable when version.Length > 0 =>
+                $"update_available({version})",
+            UpdateStateKind.Downloading when version.Length > 0 =>
+                $"downloading({version})",
+            UpdateStateKind.Verifying when version.Length > 0 =>
+                $"verifying({version})",
+            UpdateStateKind.ReadyToInstall when snapshot.IsMandatory && version.Length > 0 =>
+                $"ready_to_install_mandatory({version})",
+            UpdateStateKind.ReadyToInstall when version.Length > 0 =>
+                $"ready_to_install({version})",
+            UpdateStateKind.FallbackReady when version.Length > 0 =>
+                $"fallback_ready({version})",
+            UpdateStateKind.Error =>
+                $"error({DiagnosticRedactor.DoubleRedact(snapshot.ErrorCode ?? "unknown")})",
+            _ => "idle",
+        };
     }
 
     public Uri ResolveManifestUri(UpdateChannel? channel = null, string? customManifestUrl = null)
@@ -1318,7 +1421,40 @@ public sealed class AppUpdateService : IAppUpdateService
         return new Uri(candidate, UriKind.Absolute);
     }
 
-    public async Task<AppUpdateState> CheckForUpdatesAsync(
+    /// <summary>
+    /// Runs an automatic update check only when auto-checks are enabled, no update
+    /// operation is currently busy/in-flight, and at least <see cref="AutoCheckInterval"/>
+    /// has elapsed since the last check. Never overlaps active checks.
+    /// </summary>
+    public Task<AppUpdateState> CheckForUpdatesIfStaleAsync(
+        bool isVoiceActive,
+        CancellationToken cancellationToken = default)
+    {
+        CancellationTokenSource linkedCts;
+        AppUpdatePreferences prefs;
+        lock (_gate)
+        {
+            if (_state.IsBusy || !ShouldRunAutomaticCheckUnsafe(_nowProvider()))
+            {
+                return Task.FromResult(_state);
+            }
+
+            prefs = _preferences;
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            _activeCts = linkedCts;
+            _state = new AppUpdateState(
+                Kind: UpdateStateKind.Checking,
+                CurrentVersion: CurrentVersion,
+                ActiveChannel: prefs.Channel,
+                IsDeferredForActiveCall: isVoiceActive,
+                LastCheckedAtUtc: prefs.LastCheckedAtUtc);
+        }
+
+        RaiseStateChanged();
+        return CheckForUpdatesWithReservedOperationAsync(manual: false, isVoiceActive, prefs, linkedCts);
+    }
+
+    public Task<AppUpdateState> CheckForUpdatesAsync(
         bool manual,
         bool isVoiceActive,
         CancellationToken cancellationToken = default)
@@ -1332,6 +1468,15 @@ public sealed class AppUpdateService : IAppUpdateService
             IsDeferredForActiveCall: isVoiceActive,
             LastCheckedAtUtc: prefs.LastCheckedAtUtc));
 
+        return CheckForUpdatesWithReservedOperationAsync(manual, isVoiceActive, prefs, linkedCts);
+    }
+
+    private async Task<AppUpdateState> CheckForUpdatesWithReservedOperationAsync(
+        bool manual,
+        bool isVoiceActive,
+        AppUpdatePreferences prefs,
+        CancellationTokenSource linkedCts)
+    {
         try
         {
             Uri manifestUri = ResolveManifestUri(prefs.Channel, prefs.CustomManifestUrl);
@@ -1699,18 +1844,30 @@ public sealed class AppUpdateService : IAppUpdateService
     {
         _ = SemanticVersion.Parse(version);
         AppUpdatePreferences updated;
+        bool skipped = false;
         lock (_gate)
         {
+            if (_state.IsMandatory
+                && _state.Kind is UpdateStateKind.UpdateAvailable or UpdateStateKind.ReadyToInstall or UpdateStateKind.FallbackReady
+                && string.Equals(_state.Manifest?.Version, version, StringComparison.Ordinal))
+            {
+                return;
+            }
+
             updated = _preferences with { SkippedVersion = version };
             _preferences = updated;
             _preferenceStore.Save(updated);
+            skipped = true;
             if (_state.Kind == UpdateStateKind.UpdateAvailable && !_state.IsMandatory)
             {
                 _state = AppUpdateState.Idle(CurrentVersion, updated.Channel, updated.LastCheckedAtUtc);
             }
         }
 
-        RaiseStateChanged();
+        if (skipped)
+        {
+            RaiseStateChanged();
+        }
     }
 
     public void ClearSkippedVersion()
@@ -1747,15 +1904,19 @@ public sealed class AppUpdateService : IAppUpdateService
         }
     }
 
-    private static string NormalizeAppVersion(string? raw)
+    private static string NormalizeAppVersion(string? raw) =>
+        TryNormalizeSemVer(raw, out string normalized) ? normalized : "0.1.0";
+
+    private static bool TryNormalizeSemVer(string? raw, out string normalized)
     {
+        normalized = string.Empty;
         if (string.IsNullOrWhiteSpace(raw))
         {
-            return "0.1.0";
+            return false;
         }
 
         string candidate = raw.Trim();
-        if (candidate.StartsWith('v') || candidate.StartsWith('V'))
+        if (candidate.Length > 1 && candidate[0] is 'v' or 'V')
         {
             candidate = candidate[1..];
         }
@@ -1766,7 +1927,13 @@ public sealed class AppUpdateService : IAppUpdateService
             candidate = candidate[..plusIdx];
         }
 
-        return SemanticVersion.TryParse(candidate, out _) ? candidate : "0.1.0";
+        if (!SemanticVersion.TryParse(candidate, out _))
+        {
+            return false;
+        }
+
+        normalized = candidate;
+        return true;
     }
 
     private void PersistLastChecked(DateTimeOffset checkedAt)

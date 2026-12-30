@@ -2663,6 +2663,40 @@
                                 </StackPanel>
                             </Grid>
 
+                            <!-- Mandatory Hotfix Banner (Apple benchmark: red shield, cannot be skipped) -->
+                            <Border x:Name="UpdateMandatoryHotfixBanner"
+                                    Visibility="Collapsed"
+                                    CornerRadius="10"
+                                    Padding="10,8"
+                                    Background="{ThemeResource PrefDeafenBannerBgBrush}"
+                                    BorderBrush="{ThemeResource PrefDeafenBannerBorderBrush}"
+                                    BorderThickness="1">
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Grid.Column="0"
+                                              Glyph="&#xEA18;"
+                                              FontSize="14"
+                                              VerticalAlignment="Top"
+                                              Margin="0,1,0,0"
+                                              Foreground="{ThemeResource PrefRedBrush}" />
+                                    <StackPanel Grid.Column="1" Spacing="2">
+                                        <TextBlock x:Name="UpdateMandatoryBannerTitleText"
+                                                   Text="Required Security or Compatibility Update"
+                                                   FontSize="12"
+                                                   FontWeight="SemiBold"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource PrefRedBrush}" />
+                                        <TextBlock x:Name="UpdateMandatoryBannerBodyText"
+                                                   FontSize="11"
+                                                   TextWrapping="Wrap"
+                                                   Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
                             <!-- Active-Call Deferral Banner -->
                             <Border x:Name="UpdateActiveCallBanner"
                                     Visibility="Collapsed"
@@ -2922,6 +2956,46 @@
                                         FontSize="12"
                                         Click="ClearSkippedVersionButton_Click" />
                             </Grid>
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Diagnostics Section (Apple-parity layout from docs/ui-reference/reliability-and-ota-diagnostics) -->
+                    <Border x:Name="AboutDiagnosticsCard"
+                            CornerRadius="18"
+                            Padding="20,18"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="10">
+                            <TextBlock x:Name="DiagnosticsSectionTitleText"
+                                       Text="Diagnostics"
+                                       FontSize="15"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                            <TextBlock x:Name="DiagnosticsExportDescriptionText"
+                                       Text="Export a double-redacted diagnostic bundle containing version, safe-mode state, update status, optional crash summary, and recent logs. Secrets, tokens, query strings, DM bodies, and peer IDs are removed."
+                                       FontSize="12"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="ExportDiagnosticsButton"
+                                        CornerRadius="8"
+                                        Padding="12,6"
+                                        FontSize="12"
+                                        Click="ExportDiagnosticsButton_Click">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE74E;" FontSize="13" />
+                                        <TextBlock x:Name="ExportDiagnosticsButtonText"
+                                                   Text="Export Redacted Diagnostics…"
+                                                   FontSize="12" />
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                            <TextBlock x:Name="DiagnosticsExportStatusText"
+                                       Visibility="Collapsed"
+                                       FontSize="11"
+                                       TextWrapping="Wrap"
+                                       Foreground="{ThemeResource PrefSecondaryTextBrush}" />
                         </StackPanel>
                     </Border>
                 </StackPanel>

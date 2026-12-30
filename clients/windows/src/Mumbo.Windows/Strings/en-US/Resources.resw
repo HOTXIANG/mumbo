@@ -126,4 +126,29 @@
   <data name="OperatorMenuUnavailable" xml:space="preserve"><value>Operator Sign In (Unavailable)…</value></data>
   <data name="OperatorMenuDefault" xml:space="preserve"><value>Moderation Console…</value></data>
   <data name="OperatorTokenPlaceholder" xml:space="preserve"><value>Operator Token (MUMBO_ADMIN_BOOTSTRAP_TOKEN, memory only)</value></data>
+  <data name="SafeModeTitle" xml:space="preserve"><value>Safe Mode Recovery</value></data>
+  <data name="SafeModeBadge" xml:space="preserve"><value>Recovery</value></data>
+  <data name="SafeModeSubtitle" xml:space="preserve"><value>Mumbo detected an unexpected startup interruption.</value></data>
+  <data name="SafeModeCrashLoopReasonFormat" xml:space="preserve"><value>Mumbo exited unexpectedly {0} times within {1} seconds of launch.</value></data>
+  <data name="SafeModeAudioRackReason" xml:space="preserve"><value>Audio Rack plugins were active during the previous session.</value></data>
+  <data name="SafeModeExplanation" xml:space="preserve"><value>Starting in Safe Mode disables optional audio plugins while preserving your saved racks, presets, and preferences.</value></data>
+  <data name="SafeModeCredentialsPreserved" xml:space="preserve"><value>Your saved account credentials protected by Windows DPAPI are preserved and will not be cleared.</value></data>
+  <data name="SafeModeLastCrashHeader" xml:space="preserve"><value>Last Crash Summary (Redacted)</value></data>
+  <data name="SafeModeEnterButton" xml:space="preserve"><value>Disable Optional Plugins / Safe Mode</value></data>
+  <data name="SafeModeContinueButton" xml:space="preserve"><value>Continue Normally</value></data>
+  <data name="UpdateMandatoryTitle" xml:space="preserve"><value>Required Security or Compatibility Update</value></data>
+  <data name="UpdateMandatoryBodyPrefix" xml:space="preserve"><value>Your installed version is below the minimum supported version</value></data>
+  <data name="UpdateMandatoryBodySuffix" xml:space="preserve"><value>Please update as soon as possible. This update is required and cannot be skipped.</value></data>
+  <data name="UpdateMinSupportedLabel" xml:space="preserve"><value>Minimum supported version</value></data>
+  <data name="UpdateRemindAfterCallButton" xml:space="preserve"><value>Remind After Call</value></data>
+  <data name="UpdateCloseButton" xml:space="preserve"><value>Close</value></data>
+  <data name="UpdateActiveCallMandatoryNote" xml:space="preserve"><value>Voice call in progress — you can download now. Your call will not be interrupted without your confirmation.</value></data>
+  <data name="UpdateViewUpdateButton" xml:space="preserve"><value>View Update…</value></data>
+  <data name="DiagnosticsSectionTitle" xml:space="preserve"><value>Diagnostics</value></data>
+  <data name="DiagnosticsExportButton" xml:space="preserve"><value>Export Redacted Diagnostics…</value></data>
+  <data name="DiagnosticsExportDescription" xml:space="preserve"><value>Export a double-redacted diagnostic bundle containing version, safe-mode state, update status, optional crash summary, and recent logs. Secrets, tokens, query strings, DM bodies, and peer IDs are removed.</value></data>
+  <data name="DiagnosticsExportSucceededPrefix" xml:space="preserve"><value>Redacted diagnostic bundle saved</value></data>
+  <data name="DiagnosticsExportFailed" xml:space="preserve"><value>Could not export diagnostic bundle.</value></data>
+  <data name="DiagnosticsExportFallbackNotice" xml:space="preserve"><value>File picker unavailable — saved redacted bundle to logs folder.</value></data>
+  <data name="DiagnosticsBundleFileTypeLabel" xml:space="preserve"><value>Mumbo Redacted Diagnostics</value></data>
 </root>
