@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome white alpha mask: person silhouette with carved bottom-right speaker-slash badge (deafened). -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M10.0,4.5a3.4,3.4 0,1 0,0 6.8a3.4,3.4 0,1 0,0 -6.8z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.4,19.2A6.6,6.1 0,0 1,12.79 13.67A5.4,5.4 0,0 0,12.85 20.0H4.2Q3.4,20.0 3.4,19.2Z" />
+    <!-- Upper-right and lower-left speaker cone slices separated by diagonal slash gap. -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16.30,14.60L18.60,12.70L18.60,16.90Z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M13.70,15.10L13.80,15.10L18.60,19.90L18.60,20.50L15.70,18.10L13.70,18.10Z" />
+    <!-- Diagonal deafen slash. -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M13.9,13.7L20.6,20.4"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.2" />
+</vector>
