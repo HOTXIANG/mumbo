@@ -1103,6 +1103,7 @@ public struct MessagesView: View {
                             stickyGroupHeader(activeGroup, isElevated: true, isPinnedOverlay: true)
                                 .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
                                 .offset(y: pinnedHeaderRoundedOffset)
+                                .padding(.bottom, 16)
                                 .clipped()
                         }
                     }
