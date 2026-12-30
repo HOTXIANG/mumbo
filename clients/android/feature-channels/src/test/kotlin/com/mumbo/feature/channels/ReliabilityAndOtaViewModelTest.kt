@@ -50,7 +50,10 @@ import java.util.concurrent.atomic.AtomicInteger
 class ReliabilityAndOtaViewModelTest {
 
     private val testDispatcher = StandardTestDispatcher()
-    private val json = Json { encodeDefaults = true }
+    private val json = Json {
+        encodeDefaults = true
+        explicitNulls = false
+    }
 
     @Before
     fun setUp() {

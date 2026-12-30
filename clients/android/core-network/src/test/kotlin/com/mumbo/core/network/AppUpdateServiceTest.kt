@@ -591,4 +591,44 @@ class AppUpdateServiceTest {
             ),
         )
     }
+
+    @Test
+    fun `serialized UpdateManifest with explicitNulls false passes strict validator`() {
+        val strictEncoder = Json {
+            encodeDefaults = true
+            explicitNulls = false
+        }
+        val cases = listOf(
+            "0.1.0" to null,
+            "0.2.0" to "0.1.0",
+            "0.3.0" to "0.2.0",
+        )
+        for ((version, minSupported) in cases) {
+            val manifest = UpdateManifest(
+                schemaVersion = 1,
+                channel = UpdateChannel.STABLE,
+                version = version,
+                tag = "v$version",
+                generatedAt = "2026-12-30T05:00:00Z",
+                minSupportedVersion = minSupported,
+                releaseNotesMarkdown = "Synthetic update $version",
+                artifacts = listOf(
+                    UpdateArtifact(
+                        platform = UpdatePlatform.ANDROID,
+                        arch = UpdateArch.ARM64,
+                        format = UpdateArtifactFormat.APK,
+                        installMode = UpdateInstallMode.APK_PACKAGE_INSTALLER,
+                        url = "https://example.invalid/releases/v$version/mumbo-android-arm64.apk",
+                        filename = "mumbo-android-arm64.apk",
+                        sha256 = "a".repeat(64),
+                        sizeBytes = 1024L,
+                    ),
+                ),
+            )
+            val encoded = strictEncoder.encodeToString(UpdateManifest.serializer(), manifest)
+            val parsed = AppUpdateManifestValidator.parseAndValidate(encoded)
+            assertEquals(version, parsed.version)
+            assertEquals(minSupported, parsed.minSupportedVersion)
+        }
+    }
 }
