@@ -203,6 +203,7 @@ type Metrics struct {
 	reconcileGhostsRemoved uint64
 	reconcileMissingAdded  uint64
 	reconcileDuration      histogram
+	panics                 map[string]uint64
 }
 
 // NewMetrics constructs an empty bounded-cardinality Metrics registry.
@@ -223,6 +224,7 @@ func NewMetrics(startedAt time.Time) *Metrics {
 		reconcileDuration: histogram{
 			buckets: make([]uint64, len(defaultHTTPBuckets)),
 		},
+		panics: make(map[string]uint64),
 	}
 }
 
@@ -340,6 +342,20 @@ func (m *Metrics) RecordModerationAction(action string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.moderation[label]++
+}
+
+// RecordPanic increments the recovered panic counter using a strictly bounded component allowlist.
+func (m *Metrics) RecordPanic(component string) {
+	if m == nil {
+		return
+	}
+	label := NormalizePanicComponent(component)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.panics == nil {
+		m.panics = make(map[string]uint64)
+	}
+	m.panics[label]++
 }
 
 // RecordPresenceReconcile records a single presence reconciliation attempt with
@@ -500,6 +516,10 @@ func (m *Metrics) Render() []byte {
 		count:   m.reconcileDuration.count,
 		sum:     m.reconcileDuration.sum,
 	}
+	panics := make(map[string]uint64, len(m.panics))
+	for k, v := range m.panics {
+		panics[k] = v
+	}
 	m.mu.Unlock()
 
 	var snap StateSnapshot
@@ -643,6 +663,16 @@ func (m *Metrics) Render() []byte {
 	fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_bucket{le=\"+Inf\"} %d\n", reconcileDur.count)
 	fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_sum %s\n", formatFloat(reconcileDur.sum))
 	fmt.Fprintf(&buf, "mumbo_presence_reconcile_duration_seconds_count %d\n", reconcileDur.count)
+
+	writeHeader(&buf, "mumbo_panics_total", "counter", "Total recovered panics by normalized component.")
+	panicKeys := make([]string, 0, len(panics))
+	for k := range panics {
+		panicKeys = append(panicKeys, k)
+	}
+	sort.Strings(panicKeys)
+	for _, k := range panicKeys {
+		fmt.Fprintf(&buf, "mumbo_panics_total{component=\"%s\"} %d\n", escapeLabel(k), panics[k])
+	}
 
 	return buf.Bytes()
 }

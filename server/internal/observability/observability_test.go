@@ -2,9 +2,11 @@ package observability
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -388,5 +390,136 @@ func TestNormalizeAllowlistsSync(t *testing.T) {
 		if got := NormalizeModerationAction(action); got != action {
 			t.Errorf("NormalizeModerationAction(%q) = %q, want %q", action, got, action)
 		}
+	}
+}
+
+type panickingRoomLister struct {
+	panicVal any
+}
+
+func (p panickingRoomLister) ListRooms(context.Context) ([]livekit.RoomSnapshot, error) {
+	panic(p.panicVal)
+}
+
+func TestMetricsPanicCardinalityAndNilSafe(t *testing.T) {
+	var nilMetrics *Metrics
+	nilMetrics.RecordPanic("http")
+
+	m := NewMetrics(time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC))
+	allowlisted := []string{
+		"http",
+		"temp_reaper",
+		"message_sweeper",
+		"attachment_cleaner",
+		"whip_reaper",
+		"presence_reconciler",
+		"health_probe",
+		"http_server",
+		"other",
+	}
+	for _, comp := range allowlisted {
+		m.RecordPanic(comp)
+	}
+	m.RecordPanic("attacker-unbounded-component")
+	m.RecordPanic("")
+
+	body := string(m.Render())
+	if strings.Contains(body, "attacker-unbounded-component") {
+		t.Fatalf("metrics leaked unbounded panic component:\n%s", body)
+	}
+	for _, comp := range allowlisted {
+		wantCount := 1
+		if comp == "other" {
+			wantCount = 3
+		}
+		want := `mumbo_panics_total{component="` + comp + `"} ` + string(rune('0'+wantCount))
+		if !strings.Contains(body, want) {
+			t.Fatalf("metrics missing %q\n%s", want, body)
+		}
+	}
+}
+
+func TestLogRecoveredPanicRedactionAndStackCap(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
+	metrics := NewMetrics(time.Now().UTC())
+
+	if RecoverPanic(logger, metrics, "http", nil) {
+		t.Fatal("expected nil fn not to recover")
+	}
+	if RecoverPanic(logger, metrics, "http", func() {}) {
+		t.Fatal("expected normal fn not to recover")
+	}
+	if !RecoverPanic(logger, metrics, "unknown-worker", func() {
+		panic("super-secret-panic-value")
+	}) {
+		t.Fatal("expected panicking fn to recover")
+	}
+
+	raw := logBuf.String()
+	if strings.Contains(raw, "super-secret-panic-value") {
+		t.Fatalf("panic log leaked raw payload: %s", raw)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &entry); err != nil {
+		t.Fatalf("unmarshal panic log: %v", err)
+	}
+	if entry["component"] != "other" || entry["panic_type"] != "string" {
+		t.Fatalf("unexpected panic log entry: %+v", entry)
+	}
+
+	longStack := bytes.Repeat([]byte("a"), MaxPanicStackBytes+500)
+	capped := CapPanicStack(longStack)
+	if len(capped) > MaxPanicStackBytes {
+		t.Fatalf("CapPanicStack length = %d, want <= %d", len(capped), MaxPanicStackBytes)
+	}
+	if !strings.HasSuffix(capped, "\n...[truncated]") {
+		t.Fatalf("expected truncated suffix, got tail %q", capped[len(capped)-20:])
+	}
+}
+
+func TestCheckerRecoversPanickingProbes(t *testing.T) {
+	var logBuf bytes.Buffer
+	metrics := NewMetrics(time.Now().UTC())
+	c := NewChecker(CheckerOptions{
+		Timeout:   200 * time.Millisecond,
+		LiveKit:   panickingRoomLister{panicVal: "livekit-probe-secret"},
+		RedisAddr: "127.0.0.1:6379",
+		PersistenceProbe: func(context.Context) error {
+			panic("persistence-probe-secret")
+		},
+		RedisProbe: func(context.Context, string) error {
+			panic("redis-probe-secret")
+		},
+		Metrics: metrics,
+		Logger:  slog.New(slog.NewJSONHandler(&logBuf, nil)),
+	})
+
+	report := c.Check(context.Background())
+	if report.Ready || report.Status != StatusNotReady {
+		t.Fatalf("expected not_ready report, got %+v", report)
+	}
+	if report.Components["persistence"].Status != StatusNotReady || report.Components["persistence"].Ready {
+		t.Fatalf("unexpected persistence health: %+v", report.Components["persistence"])
+	}
+	if report.Components["livekit"].Status != StatusNotReady || report.Components["livekit"].Ready {
+		t.Fatalf("unexpected livekit health: %+v", report.Components["livekit"])
+	}
+	if report.Components["redis"].Status != StatusDegraded || report.Components["redis"].Ready {
+		t.Fatalf("unexpected redis health: %+v", report.Components["redis"])
+	}
+
+	encoded, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	combined := string(encoded) + "\n" + logBuf.String()
+	for _, secret := range []string{"livekit-probe-secret", "persistence-probe-secret", "redis-probe-secret"} {
+		if strings.Contains(combined, secret) {
+			t.Fatalf("checker output leaked %q: %s", secret, combined)
+		}
+	}
+	if !strings.Contains(string(metrics.Render()), `mumbo_panics_total{component="health_probe"} 3`) {
+		t.Fatalf("expected health_probe panic counter = 3:\n%s", metrics.Render())
 	}
 }

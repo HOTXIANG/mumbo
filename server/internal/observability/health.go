@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
 )
+
+var errProbePanic = errors.New("readiness probe panicked")
 
 const (
 	// StatusOK indicates a healthy, ready component or server.
@@ -65,6 +68,8 @@ type CheckerOptions struct {
 	PersistenceProbe func(ctx context.Context) error
 	RedisProbe       func(ctx context.Context, addr string) error
 	Now              func() time.Time
+	Metrics          *Metrics
+	Logger           *slog.Logger
 }
 
 // Checker runs concurrent bounded-timeout readiness probes for persistence,
@@ -77,6 +82,8 @@ type Checker struct {
 	persistenceProbe func(ctx context.Context) error
 	redisProbe       func(ctx context.Context, addr string) error
 	now              func() time.Time
+	metrics          *Metrics
+	logger           *slog.Logger
 }
 
 // NewChecker constructs a Checker with safe defaults.
@@ -97,6 +104,8 @@ func NewChecker(opts CheckerOptions) *Checker {
 		persistenceProbe: opts.PersistenceProbe,
 		redisProbe:       opts.RedisProbe,
 		now:              now,
+		metrics:          opts.Metrics,
+		logger:           opts.Logger,
 	}
 }
 
@@ -125,15 +134,21 @@ func (c *Checker) Check(ctx context.Context) ReadinessReport {
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		persistence = c.checkPersistence(ctx)
+		persistence = c.safeCheckProbe(StatusNotReady, func() ComponentHealth {
+			return c.checkPersistence(ctx)
+		})
 	}()
 	go func() {
 		defer wg.Done()
-		lkHealth = c.checkLiveKit(ctx)
+		lkHealth = c.safeCheckProbe(StatusNotReady, func() ComponentHealth {
+			return c.checkLiveKit(ctx)
+		})
 	}()
 	go func() {
 		defer wg.Done()
-		redisHealth = c.checkRedis(ctx)
+		redisHealth = c.safeCheckProbe(StatusDegraded, func() ComponentHealth {
+			return c.checkRedis(ctx)
+		})
 	}()
 	wg.Wait()
 
@@ -161,16 +176,30 @@ func (c *Checker) Check(ctx context.Context) ReadinessReport {
 	}
 }
 
+func (c *Checker) safeCheckProbe(failStatus string, fn func() ComponentHealth) (health ComponentHealth) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			LogRecoveredPanic(c.logger, c.metrics, "health_probe", rec)
+			health = ComponentHealth{
+				Status:    failStatus,
+				Ready:     false,
+				LatencyMS: 0,
+			}
+		}
+	}()
+	return fn()
+}
+
 func (c *Checker) checkPersistence(ctx context.Context) ComponentHealth {
 	if c.persistenceProbe != nil {
-		return runProbe(ctx, c.timeout, StatusNotReady, func(pCtx context.Context) error {
+		return runProbe(ctx, c.timeout, StatusNotReady, c.logger, c.metrics, func(pCtx context.Context) error {
 			return c.persistenceProbe(pCtx)
 		})
 	}
 	if c.dataPath == "" {
 		return ComponentHealth{Status: StatusNotConfigured, Ready: true, LatencyMS: 0}
 	}
-	return runProbe(ctx, c.timeout, StatusNotReady, func(pCtx context.Context) error {
+	return runProbe(ctx, c.timeout, StatusNotReady, c.logger, c.metrics, func(pCtx context.Context) error {
 		return probePersistencePath(pCtx, c.dataPath)
 	})
 }
@@ -179,7 +208,7 @@ func (c *Checker) checkLiveKit(ctx context.Context) ComponentHealth {
 	if c.livekit == nil {
 		return ComponentHealth{Status: StatusNotConfigured, Ready: true, LatencyMS: 0}
 	}
-	return runProbe(ctx, c.timeout, StatusNotReady, func(pCtx context.Context) error {
+	return runProbe(ctx, c.timeout, StatusNotReady, c.logger, c.metrics, func(pCtx context.Context) error {
 		_, err := c.livekit.ListRooms(pCtx)
 		return err
 	})
@@ -193,18 +222,24 @@ func (c *Checker) checkRedis(ctx context.Context) ComponentHealth {
 	if probe == nil {
 		probe = pingRedis
 	}
-	return runProbe(ctx, c.timeout, StatusDegraded, func(pCtx context.Context) error {
+	return runProbe(ctx, c.timeout, StatusDegraded, c.logger, c.metrics, func(pCtx context.Context) error {
 		return probe(pCtx, c.redisAddr)
 	})
 }
 
-func runProbe(ctx context.Context, timeout time.Duration, failStatus string, fn func(context.Context) error) ComponentHealth {
+func runProbe(ctx context.Context, timeout time.Duration, failStatus string, logger *slog.Logger, metrics *Metrics, fn func(context.Context) error) ComponentHealth {
 	pCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	start := time.Now()
 	errCh := make(chan error, 1)
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				LogRecoveredPanic(logger, metrics, "health_probe", rec)
+				errCh <- errProbePanic
+			}
+		}()
 		errCh <- fn(pCtx)
 	}()
 

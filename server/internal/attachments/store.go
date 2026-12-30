@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mumbo-org/mumbo/server/internal/observability"
 )
 
 // StoreOptions configures TTL, quota, and clock behavior for attachment stores.
@@ -1712,7 +1714,16 @@ type Cleaner struct {
 	interval time.Duration
 	now      func() time.Time
 	logger   *slog.Logger
+	metrics  *observability.Metrics
 	onSweep  func(removed int, freedBytes int64, sweptAt time.Time)
+}
+
+// SetMetrics registers an optional panic metrics registry for background sweeps.
+func (c *Cleaner) SetMetrics(m *observability.Metrics) {
+	if c == nil {
+		return
+	}
+	c.metrics = m
 }
 
 // SetOnSweep registers an optional callback invoked after each successful sweep pass.
@@ -1780,7 +1791,9 @@ func (c *Cleaner) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.Sweep(ctx)
+			observability.RecoverPanic(c.logger, c.metrics, "attachment_cleaner", func() {
+				c.Sweep(ctx)
+			})
 		}
 	}
 }

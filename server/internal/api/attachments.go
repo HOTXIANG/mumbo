@@ -257,7 +257,12 @@ func (s *Server) handleUploadAttachment(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	id := attachments.NewID()
+	id, err := attachments.GenerateID()
+	if err != nil {
+		s.logger.Error("generate attachment id failed", "error", "rng failure")
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
 	meta := attachments.Metadata{
 		ID:                id,
 		MIMEType:          processed.MIMEType,

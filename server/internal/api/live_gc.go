@@ -12,6 +12,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/channel"
 	"github.com/mumbo-org/mumbo/server/internal/events"
 	"github.com/mumbo-org/mumbo/server/internal/livekit"
+	"github.com/mumbo-org/mumbo/server/internal/observability"
 	"github.com/mumbo-org/mumbo/server/internal/presence"
 )
 
@@ -31,6 +32,7 @@ type WHIPReaperOptions struct {
 	SweepInterval  time.Duration
 	Now            func() time.Time
 	Logger         *slog.Logger
+	Metrics        *observability.Metrics
 }
 
 // WHIPReaper periodically reaps idle or expired non-publishing WHIP Ingress
@@ -47,6 +49,7 @@ type WHIPReaper struct {
 	sweepInterval  time.Duration
 	now            func() time.Time
 	logger         *slog.Logger
+	metrics        *observability.Metrics
 
 	mu            sync.Mutex
 	stopped       bool
@@ -89,6 +92,7 @@ func NewWHIPReaper(opts WHIPReaperOptions) *WHIPReaper {
 		sweepInterval:  interval,
 		now:            nowFn,
 		logger:         logger,
+		metrics:        opts.Metrics,
 		firstSeenIdle:  make(map[string]time.Time),
 	}
 }
@@ -116,7 +120,9 @@ func (r *WHIPReaper) Run(ctx context.Context) {
 		r.wg.Done()
 	}()
 
-	r.Sweep(runCtx)
+	observability.RecoverPanic(r.logger, r.metrics, "whip_reaper", func() {
+		r.Sweep(runCtx)
+	})
 
 	ticker := time.NewTicker(r.sweepInterval)
 	defer ticker.Stop()
@@ -126,7 +132,9 @@ func (r *WHIPReaper) Run(ctx context.Context) {
 		case <-runCtx.Done():
 			return
 		case <-ticker.C:
-			r.Sweep(runCtx)
+			observability.RecoverPanic(r.logger, r.metrics, "whip_reaper", func() {
+				r.Sweep(runCtx)
+			})
 		}
 	}
 }
