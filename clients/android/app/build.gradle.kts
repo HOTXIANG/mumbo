@@ -6,6 +6,47 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val mumboVersionName: String =
+    providers
+        .gradleProperty("mumboVersionName")
+        .orNull
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?: "0.1.0"
+
+val mumboVersionCode: Int =
+    providers
+        .gradleProperty("mumboVersionCode")
+        .orNull
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { raw ->
+            val parsed =
+                raw.toIntOrNull()
+                    ?: throw GradleException(
+                        "Invalid -PmumboVersionCode '$raw': must be a positive integer.",
+                    )
+            if (parsed <= 0) {
+                throw GradleException(
+                    "Invalid -PmumboVersionCode '$raw': must be greater than 0.",
+                )
+            }
+            parsed
+        }
+        ?: 1
+
+val releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+val releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD").orEmpty()
+val releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim().orEmpty()
+val releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD").orEmpty()
+val releaseKeystoreFile = if (releaseKeystorePath.isNotEmpty()) file(releaseKeystorePath) else null
+val hasReleaseSigning =
+    releaseKeystoreFile != null &&
+        releaseKeystoreFile.isFile &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
 android {
     namespace = "com.mumbo.android"
     compileSdk = 36
@@ -14,12 +55,27 @@ android {
         applicationId = "io.github.mumboorg.mumbo.android"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = mumboVersionCode
+        versionName = mumboVersionName
     }
+
+    val releaseSigningConfig =
+        if (hasReleaseSigning) {
+            signingConfigs.create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        } else {
+            null
+        }
 
     buildTypes {
         release {
+            if (releaseSigningConfig != null) {
+                signingConfig = releaseSigningConfig
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

@@ -4,10 +4,13 @@ import { defineConfig } from "vite";
 const pkg = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf8"),
 ) as { version?: unknown };
-const webVersion =
+const envVersion = process.env.VITE_MUMBO_VERSION?.trim();
+const pkgVersion =
   typeof pkg.version === "string" && pkg.version.trim().length > 0
     ? pkg.version.trim()
-    : "0.1.0";
+    : undefined;
+const webVersion =
+  envVersion && envVersion.length > 0 ? envVersion : (pkgVersion ?? "0.1.0");
 
 const base = process.env.MUMBO_WEB_BASE || "./";
 const apiTarget = process.env.MUMBO_WEB_API_TARGET || "http://127.0.0.1:8080";
