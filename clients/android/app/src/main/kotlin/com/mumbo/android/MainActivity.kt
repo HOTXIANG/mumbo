@@ -53,6 +53,8 @@ import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -290,7 +292,19 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                LaunchedEffect(state.connectionState, state.isMuted, state.isDeafened, state.isScreenSharing) {
+                val isLocalSpeaking by remember(viewModel) {
+                    viewModel.speakingState
+                        .map { it.isLocalSpeaking }
+                        .distinctUntilChanged()
+                }.collectAsStateWithLifecycle(initialValue = false)
+
+                LaunchedEffect(
+                    state.connectionState,
+                    state.isMuted,
+                    state.isDeafened,
+                    state.isScreenSharing,
+                    isLocalSpeaking,
+                ) {
                     when (val conn = state.connectionState) {
                         is VoiceConnectionState.Connected -> {
                             VoiceForegroundService.startOrUpdate(
@@ -299,6 +313,7 @@ class MainActivity : ComponentActivity() {
                                 isMuted = state.isMuted,
                                 isDeafened = state.isDeafened,
                                 isScreenSharing = state.isScreenSharing,
+                                isLocalSpeaking = isLocalSpeaking,
                             )
                         }
 

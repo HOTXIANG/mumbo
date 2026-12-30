@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome white alpha mask: NeoMumble person silhouette with symmetric acoustic arcs (speaking). -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,5.4a3.2,3.2 0,1 0,0 6.4a3.2,3.2 0,1 0,0 -6.4z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6.2,19.1c0,-3.2 2.6,-6.0 5.8,-6.0s5.8,2.8 5.8,6.0c0,0.5 -0.4,0.9 -0.9,0.9h-9.8c-0.5,0 -0.9,-0.4 -0.9,-0.9z" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M6.88,5.88A5.8,5.8 0,0 0,6.88 11.32"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M17.12,5.88A5.8,5.8 0,0 1,17.12 11.32"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M4.23,4.47A8.8,8.8 0,0 0,4.23 12.73"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M19.77,4.47A8.8,8.8 0,0 1,19.77 12.73"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="1.6" />
+</vector>
