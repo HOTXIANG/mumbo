@@ -1,10 +1,11 @@
-"""Offline unit tests for the 5-gate real-user release QA scripts."""
+"""Offline unit tests for the 7-gate real-user release QA scripts."""
 
 from __future__ import annotations
 
 import base64
 import hashlib
 import hmac
+import http.server
 import importlib.util
 import io
 import json
@@ -15,7 +16,10 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
+import urllib.parse
+import urllib.request
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -747,6 +751,483 @@ class RealUserGateTests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 2)
         self.assertIn("--crash-lookback-hours", res.stderr)
+
+    def _create_fake_macos_app(self, root: pathlib.Path, script_body: str) -> pathlib.Path:
+        app_dir = root / "Mumbo.app"
+        exe = app_dir / "Contents" / "MacOS" / "MumboApp"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text(script_body, encoding="utf-8")
+        exe.chmod(0o755)
+        return app_dir
+
+    def test_gate_macos_launch_clean_exit_and_sigkill_timeout_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            clean_app = self._create_fake_macos_app(
+                tmp_path / "clean",
+                f"#!{sys.executable}\nimport signal, sys, time\n"
+                "signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n"
+                "while True: time.sleep(0.05)\n",
+            )
+            res_ok = gate.gate_macos_launch(str(clean_app), False)
+            self.assertEqual(res_ok.status, "PASS", res_ok.detail)
+            self.assertIn("terminated cleanly", res_ok.detail)
+
+            hung_app = self._create_fake_macos_app(
+                tmp_path / "hung",
+                f"#!{sys.executable}\nimport signal, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "while True: time.sleep(0.05)\n",
+            )
+            res_fail = gate.gate_macos_launch(str(hung_app), False)
+            self.assertEqual(res_fail.status, "FAIL", res_fail.detail)
+            self.assertIn("SIGKILL", res_fail.detail)
+            self.assertIn("3.0s", res_fail.detail)
+
+    def test_gate_daily_use_smoke_happy_path_and_cleanup(self) -> None:
+        state: dict[str, object] = {
+            "users": {},
+            "access_to_user": {},
+            "refresh_to_user": {},
+            "join_to_user": {},
+            "attachments": {},
+            "channel_messages": {},
+            "dms": {},
+            "events": [],
+            "counter": 0,
+            "lock": threading.Lock(),
+        }
+        admin_tok = "admin-smoke-secret-989"
+
+        class MockSmokeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def _send_json(self, code: int, payload: dict) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _read_bytes(self) -> bytes:
+                length = int(self.headers.get("Content-Length", "0"))
+                return self.rfile.read(length) if length > 0 else b""
+
+            def _bearer(self) -> str:
+                auth = self.headers.get("Authorization", "")
+                return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urllib.parse.urlparse(self.path).path
+                if path == "/api/v1/server":
+                    self._send_json(200, {"root_channel_id": "root-qa", "allow_local_accounts": True})
+                    return
+                if path.startswith("/api/v1/attachments/"):
+                    tok = self._bearer()
+                    if tok not in state["join_to_user"]:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    att_id = urllib.parse.unquote(path.split("/api/v1/attachments/", 1)[1])
+                    blob = state["attachments"].get(att_id)
+                    if blob is None:
+                        self._send_json(404, {"error": {"code": "not_found"}})
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(blob)))
+                    self.end_headers()
+                    self.wfile.write(blob)
+                    return
+                if path == "/api/v1/channels/root-qa/messages":
+                    if self._bearer() not in state["join_to_user"]:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    self._send_json(200, {"messages": list(state["channel_messages"].values()), "has_more": False})
+                    return
+                if path.startswith("/api/v1/direct-messages/"):
+                    tok = self._bearer()
+                    if tok not in state["join_to_user"]:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    self._send_json(200, {"messages": list(state["dms"].values()), "has_more": False})
+                    return
+                self._send_json(404, {"error": {"code": "not_found"}})
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urllib.parse.urlparse(self.path).path
+                raw = self._read_bytes()
+                if path == "/api/v1/attachments":
+                    if self._bearer() not in state["join_to_user"]:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+                        self._send_json(415, {"error": {"code": "unsupported_media_type"}})
+                        return
+                    att_id = "att_" + "a" * 32
+                    state["attachments"][att_id] = raw
+                    state["events"].append(("upload_att", att_id))
+                    self._send_json(201, {"id": att_id, "mime_type": "image/png", "width": 1, "height": 1, "size_bytes": len(raw)})
+                    return
+
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                if path == "/api/v1/auth/session":
+                    assert payload.get("mode") == "local_register"
+                    assert len(payload.get("password", "")) >= 8
+                    with state["lock"]:
+                        state["counter"] = int(state["counter"]) + 1
+                        idx = state["counter"]
+                    uid = f"usr_smoke_{idx}"
+                    atok = f"mbs_init_{idx}"
+                    rtok = f"mbr_init_{idx}"
+                    state["users"][uid] = payload["username"]
+                    state["access_to_user"][atok] = uid
+                    state["refresh_to_user"][rtok] = uid
+                    state["events"].append(("register", uid))
+                    self._send_json(
+                        201,
+                        {
+                            "user": {"user_id": uid, "display_name": payload["display_name"]},
+                            "access_token": atok,
+                            "refresh_token": rtok,
+                        },
+                    )
+                    return
+                if path == "/api/v1/auth/refresh":
+                    old_r = payload.get("refresh_token", "")
+                    uid = state["refresh_to_user"].pop(old_r, None)
+                    if not uid:
+                        self._send_json(401, {"error": {"code": "invalid_refresh"}})
+                        return
+                    new_a = f"mbs_rot_{uid}"
+                    new_r = f"mbr_rot_{uid}"
+                    state["access_to_user"][new_a] = uid
+                    state["refresh_to_user"][new_r] = uid
+                    state["events"].append(("refresh", uid))
+                    self._send_json(200, {"user": {"user_id": uid}, "access_token": new_a, "refresh_token": new_r})
+                    return
+                if path == "/api/v1/channels/root-qa/token":
+                    uid = state["access_to_user"].get(self._bearer())
+                    if not uid:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    jtok = f"jwt_join_{uid}"
+                    state["join_to_user"][jtok] = uid
+                    state["events"].append(("token", uid))
+                    self._send_json(200, {"token": jtok, "identity": uid})
+                    return
+                if path == "/api/v1/channels/root-qa/messages":
+                    uid = state["join_to_user"].get(self._bearer())
+                    if not uid:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    mid = "msg_ch_1"
+                    state["channel_messages"][mid] = {"id": mid, "body": payload.get("body", ""), "attachment_ids": payload.get("attachment_ids", [])}
+                    state["events"].append(("post_ch_msg", mid))
+                    self._send_json(201, {"message": state["channel_messages"][mid], "deduplicated": False})
+                    return
+                if path.startswith("/api/v1/direct-messages/"):
+                    uid = state["join_to_user"].get(self._bearer())
+                    if not uid:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    did = "msg_dm_1"
+                    state["dms"][did] = {"id": did, "body": payload.get("body", "")}
+                    state["events"].append(("post_dm", did))
+                    self._send_json(201, {"message": state["dms"][did], "deduplicated": False})
+                    return
+                if path == "/api/v1/auth/logout":
+                    tok = self._bearer()
+                    uid = state["access_to_user"].get(tok)
+                    state["events"].append(("logout", uid or "unknown"))
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self._send_json(404, {"error": {"code": "not_found"}})
+
+            def do_DELETE(self) -> None:  # noqa: N802
+                path = urllib.parse.urlparse(self.path).path
+                if self._bearer() not in state["join_to_user"]:
+                    self._send_json(401, {"error": {"code": "unauthorized"}})
+                    return
+                if path == "/api/v1/channels/root-qa/messages/msg_ch_1":
+                    state["channel_messages"].pop("msg_ch_1", None)
+                    state["events"].append(("delete_ch_msg", "msg_ch_1"))
+                    self._send_json(200, {"message": {"id": "msg_ch_1"}, "deleted": True, "already_deleted": False})
+                    return
+                if path.startswith("/api/v1/direct-messages/") and path.endswith("/messages/msg_dm_1"):
+                    state["dms"].pop("msg_dm_1", None)
+                    state["events"].append(("delete_dm", "msg_dm_1"))
+                    self._send_json(200, {"message": {"id": "msg_dm_1"}, "deleted": True, "already_deleted": False})
+                    return
+                self._send_json(404, {"error": {"code": "not_found"}})
+
+            def do_PATCH(self) -> None:  # noqa: N802
+                path = urllib.parse.urlparse(self.path).path
+                if path.startswith("/api/v1/admin/users/"):
+                    if self._bearer() != admin_tok:
+                        self._send_json(401, {"error": {"code": "unauthorized"}})
+                        return
+                    payload = json.loads(self._read_bytes().decode("utf-8"))
+                    uid = urllib.parse.unquote(path.split("/api/v1/admin/users/", 1)[1])
+                    if payload.get("status") == "deactivated":
+                        state["events"].append(("deactivate", uid))
+                    self._send_json(200, {"id": uid, "status": payload.get("status")})
+                    return
+                self._send_json(404, {"error": {"code": "not_found"}})
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockSmokeHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            res = gate.gate_daily_use_smoke(base_url, admin_url=base_url, admin_token=admin_tok)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(res.status, "PASS", res.detail)
+        self.assertEqual(res.tier, "Tier A")
+        self.assertNotIn("mbs_", res.detail)
+        self.assertNotIn("mbr_", res.detail)
+        self.assertNotIn("jwt_join_", res.detail)
+        self.assertNotIn(admin_tok, res.detail)
+
+        events = state["events"]
+        self.assertIn(("refresh", "usr_smoke_1"), events)
+        self.assertIn(("upload_att", "att_" + "a" * 32), events)
+        self.assertIn(("delete_ch_msg", "msg_ch_1"), events)
+        self.assertIn(("delete_dm", "msg_dm_1"), events)
+        self.assertIn(("logout", "usr_smoke_1"), events)
+        self.assertIn(("logout", "usr_smoke_2"), events)
+        self.assertIn(("deactivate", "usr_smoke_1"), events)
+        self.assertIn(("deactivate", "usr_smoke_2"), events)
+
+    def test_gate_daily_use_smoke_skip_and_fail_redaction(self) -> None:
+        res_skip_flag = gate.gate_daily_use_smoke("http://127.0.0.1:1", skip=True)
+        self.assertEqual(res_skip_flag.status, "SKIP")
+
+        leaked_tok = "mbs_should_never_leak_12345"
+        mode = {"allow_local": False, "fail_refresh": False}
+        logouts: list[str] = []
+
+        class EdgeSmokeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def _send(self, code: int, body: bytes, ctype: str = "application/json") -> None:
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/v1/server":
+                    self._send(200, json.dumps({"root_channel_id": "root", "allow_local_accounts": mode["allow_local"]}).encode())
+                    return
+                self._send(404, b"{}")
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length) if length else b""
+                if self.path == "/api/v1/auth/session":
+                    self._send(
+                        201,
+                        json.dumps(
+                            {
+                                "user": {"user_id": "usr_1"},
+                                "access_token": leaked_tok,
+                                "refresh_token": "mbr_should_never_leak_12345",
+                            }
+                        ).encode(),
+                    )
+                    return
+                if self.path == "/api/v1/auth/refresh" and mode["fail_refresh"]:
+                    # Echo sensitive token in plain text error to verify redaction.
+                    self._send(500, f"boom {leaked_tok} mbr_should_never_leak_12345".encode(), "text/plain")
+                    return
+                if self.path == "/api/v1/auth/logout":
+                    logouts.append(self.headers.get("Authorization", ""))
+                    self.send_response(204)
+                    self.end_headers()
+                    return
+                self._send(404, b"{}")
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), EdgeSmokeHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base_url = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            res_disabled = gate.gate_daily_use_smoke(base_url)
+            self.assertEqual(res_disabled.status, "SKIP")
+            self.assertIn("allow_local_accounts", res_disabled.detail)
+
+            mode["allow_local"] = True
+            mode["fail_refresh"] = True
+            res_fail = gate.gate_daily_use_smoke(base_url)
+            self.assertEqual(res_fail.status, "FAIL")
+            self.assertNotIn(leaked_tok, res_fail.detail)
+            self.assertNotIn("mbr_should_never_leak_12345", res_fail.detail)
+            self.assertIn("[REDACTED]", res_fail.detail)
+            self.assertEqual(len(logouts), 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def _sample_manifest(self) -> dict:
+        return {
+            "schema_version": 1,
+            "channel": "stable",
+            "version": "1.2.3",
+            "tag": "v1.2.3",
+            "generated_at": "2026-12-30T00:00:00Z",
+            "artifacts": [
+                {
+                    "platform": "macos",
+                    "arch": "universal",
+                    "format": "dmg",
+                    "install_mode": "in_app_replace",
+                    "url": "https://releases.example.com/mumbo-macos-universal.dmg",
+                    "filename": "mumbo-macos-universal.dmg",
+                    "sha256": "1" * 64,
+                    "size_bytes": 1024,
+                },
+                {
+                    "platform": "linux",
+                    "arch": "x64",
+                    "format": "tar_gz",
+                    "install_mode": "in_app_replace",
+                    "url": "https://releases.example.com/mumbo-linux-x64.tar.gz",
+                    "filename": "mumbo-linux-x64.tar.gz",
+                    "sha256": "2" * 64,
+                    "size_bytes": 2048,
+                },
+                {
+                    "platform": "ios",
+                    "arch": "universal",
+                    "format": "release_link",
+                    "install_mode": "external_release_link",
+                    "url": "https://releases.example.com/ios-release",
+                },
+            ],
+        }
+
+    def test_gate_ota_manifest_schema_platforms_and_sha256sums(self) -> None:
+        self.assertEqual(gate.gate_ota_manifest(None).status, "SKIP")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest_file = root / "update-manifest.json"
+            sums_file = root / "SHA256SUMS"
+            manifest = self._sample_manifest()
+            manifest_file.write_text(json.dumps(manifest), encoding="utf-8")
+            sums_file.write_text(
+                f"{'1' * 64}  mumbo-macos-universal.dmg\n"
+                f"{'2' * 64} *mumbo-linux-x64.tar.gz\n",
+                encoding="utf-8",
+            )
+
+            res_ok = gate.gate_ota_manifest(
+                str(manifest_file),
+                sha256sums_path=str(sums_file),
+                require_platforms="macos,linux,ios",
+            )
+            self.assertEqual(res_ok.status, "PASS", res_ok.detail)
+            self.assertIn("SHA256SUMS verified", res_ok.detail)
+
+            res_missing_plat = gate.gate_ota_manifest(
+                str(manifest_file),
+                require_platforms="macos,windows,android",
+            )
+            self.assertEqual(res_missing_plat.status, "FAIL")
+            self.assertIn("windows", res_missing_plat.detail)
+            self.assertIn("android", res_missing_plat.detail)
+
+            bad_sums = root / "SHA256SUMS.bad"
+            bad_sums.write_text(f"{'f' * 64}  mumbo-macos-universal.dmg\n", encoding="utf-8")
+            res_bad_sums = gate.gate_ota_manifest(str(manifest_file), sha256sums_path=str(bad_sums))
+            self.assertEqual(res_bad_sums.status, "FAIL")
+            self.assertIn("SHA-256 mismatch", res_bad_sums.detail)
+            self.assertIn("missing SHA256SUMS entry for mumbo-linux-x64.tar.gz", res_bad_sums.detail)
+
+            empty_manifest = root / "empty.json"
+            bad_data = self._sample_manifest()
+            bad_data["artifacts"] = []
+            empty_manifest.write_text(json.dumps(bad_data), encoding="utf-8")
+            self.assertEqual(gate.gate_ota_manifest(str(empty_manifest)).status, "FAIL")
+
+            missing_file = root / "nope.json"
+            self.assertEqual(gate.gate_ota_manifest(str(missing_file)).status, "FAIL")
+
+    def test_gate_ota_manifest_url_reachability_head_range_fallback(self) -> None:
+        url_modes = {
+            "/mumbo-macos-universal.dmg": "head_200",
+            "/mumbo-linux-x64.tar.gz": "head_405_get_206",
+            "/ios-release": "head_200",
+        }
+        seen_ranges: list[str | None] = []
+
+        class MockAssetHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                pass
+
+            def do_HEAD(self) -> None:  # noqa: N802
+                mode = url_modes.get(self.path, "404")
+                if mode == "head_200":
+                    self.send_response(200)
+                elif mode == "head_405_get_206":
+                    self.send_response(405)
+                else:
+                    self.send_response(404)
+                self.end_headers()
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen_ranges.append(self.headers.get("Range"))
+                mode = url_modes.get(self.path, "404")
+                if mode == "head_405_get_206" and self.headers.get("Range") == "bytes=0-0":
+                    self.send_response(206)
+                    self.send_header("Content-Length", "1")
+                    self.end_headers()
+                    self.wfile.write(b"x")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockAssetHandler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        real_opener = gate.OPENER
+
+        class LoopbackRedirectOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 5.0):
+                parsed = urllib.parse.urlparse(req.full_url)
+                local_req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}{parsed.path}",
+                    headers=dict(req.header_items()),
+                    method=req.get_method(),
+                )
+                return real_opener.open(local_req, timeout=timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_file = pathlib.Path(tmp) / "update-manifest.json"
+            manifest_file.write_text(json.dumps(self._sample_manifest()), encoding="utf-8")
+            try:
+                gate.OPENER = LoopbackRedirectOpener()
+                res_ok = gate.gate_ota_manifest(str(manifest_file), check_urls=True)
+                self.assertEqual(res_ok.status, "PASS", res_ok.detail)
+                self.assertEqual(seen_ranges, ["bytes=0-0"])
+
+                url_modes["/mumbo-linux-x64.tar.gz"] = "404"
+                res_404 = gate.gate_ota_manifest(str(manifest_file), check_urls=True)
+                self.assertEqual(res_404.status, "FAIL", res_404.detail)
+                self.assertIn("404", res_404.detail)
+                # Ensure HTTP 404 on HEAD did NOT trigger a GET fallback.
+                self.assertEqual(seen_ranges, ["bytes=0-0"])
+            finally:
+                gate.OPENER = real_opener
+                server.shutdown()
+                server.server_close()
 
 
 if __name__ == "__main__":
