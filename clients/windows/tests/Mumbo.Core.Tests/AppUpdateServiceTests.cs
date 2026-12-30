@@ -469,6 +469,137 @@ public sealed class AppUpdateServiceTests : IDisposable
         Assert.Contains("https://***@example.invalid/update.json", redacted);
     }
 
+    [Fact]
+    public void DefaultAutoCheckInterval_IsFourHours()
+    {
+        Assert.Equal(TimeSpan.FromHours(4), AppUpdateService.DefaultAutoCheckInterval);
+    }
+
+    [Theory]
+    [InlineData("v1.2.3+sha.abcdef0", 0, 9, 0, "1.2.3")]
+    [InlineData("V2.4.1-rc.1+build.42", 0, 9, 0, "2.4.1-rc.1")]
+    [InlineData("0.5.0", 0, 9, 0, "0.5.0")]
+    [InlineData("   ", 1, 4, 2, "1.4.2")]
+    [InlineData(null, 3, 2, 1, "3.2.1")]
+    [InlineData("not-a-semver", 0, 8, 5, "0.8.5")]
+    [InlineData("vv1.2.3", 0, 7, 0, "0.7.0")]
+    [InlineData("invalid", -1, -1, -1, "0.1.0")]
+    public void ResolveAppVersion_HandlesMetadataPrefixAndFallbacks(
+        string? infoVersion,
+        int major,
+        int minor,
+        int build,
+        string expected)
+    {
+        Version? asmVersion = major >= 0 ? new Version(major, minor, build) : null;
+        string resolved = AppUpdateService.ResolveAppVersion(infoVersion, asmVersion);
+        Assert.Equal(expected, resolved);
+    }
+
+    [Fact]
+    public async Task CheckForUpdatesIfStaleAsync_EnforcesFourHourInterval_AutoCheckToggle_AndNoOverlap()
+    {
+        DateTimeOffset now = new(2026, 12, 30, 6, 0, 0, TimeSpan.Zero);
+        var store = new InMemoryPreferenceStore();
+        var transport = new CountingFakeTransport { ManifestJson = BuildManifestJson("stable", "0.2.0") };
+        var service = new AppUpdateService(
+            store,
+            transport,
+            new FakeInstaller(_tempDir),
+            currentVersion: "0.1.0",
+            nowProvider: () => now,
+            autoCheckInterval: TimeSpan.FromHours(4));
+
+        // First launch has no LastCheckedAtUtc -> runs check.
+        AppUpdateState first = await service.CheckForUpdatesIfStaleAsync(isVoiceActive: false);
+        Assert.Equal(UpdateStateKind.UpdateAvailable, first.Kind);
+        Assert.Equal(1, transport.FetchCount);
+
+        // 3h59m later -> still fresh, skipped.
+        now = now.AddHours(3).AddMinutes(59);
+        AppUpdateState fresh = await service.CheckForUpdatesIfStaleAsync(isVoiceActive: false);
+        Assert.Equal(1, transport.FetchCount);
+        Assert.Same(first, fresh);
+
+        // Disable auto-check -> skipped even past 4h.
+        now = now.AddMinutes(5);
+        service.UpdatePreferences(service.Preferences with { AutoCheckEnabled = false });
+        _ = await service.CheckForUpdatesIfStaleAsync(isVoiceActive: false);
+        Assert.Equal(1, transport.FetchCount);
+
+        // Re-enable auto-check past 4h -> runs again.
+        service.UpdatePreferences(service.Preferences with { AutoCheckEnabled = true });
+        _ = await service.CheckForUpdatesIfStaleAsync(isVoiceActive: false);
+        Assert.Equal(2, transport.FetchCount);
+
+        // Verify overlapping stale calls do not launch duplicate fetches.
+        now = now.AddHours(5);
+        var gate = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        transport.PendingFetch = gate.Task;
+        Task<AppUpdateState> inflightA = service.CheckForUpdatesIfStaleAsync(isVoiceActive: false);
+        Task<AppUpdateState> inflightB = service.CheckForUpdatesIfStaleAsync(isVoiceActive: false);
+        Assert.Equal(UpdateStateKind.Checking, (await inflightB).Kind);
+        Assert.Equal(3, transport.FetchCount);
+        gate.SetResult(BuildManifestJson("stable", "0.2.0"));
+        Assert.Equal(UpdateStateKind.UpdateAvailable, (await inflightA).Kind);
+    }
+
+    [Fact]
+    public async Task ShouldPresentUpdatePrompt_AndMandatorySkipGuard()
+    {
+        var store = new InMemoryPreferenceStore();
+        var transport = new FakeTransport { ManifestJson = BuildManifestJson("stable", "0.2.0") };
+        var service = CreateService(store, transport, new FakeInstaller(_tempDir));
+
+        // Non-mandatory update: silent during voice call, prompted when idle.
+        AppUpdateState optionalState = await service.CheckForUpdatesAsync(manual: false, isVoiceActive: true);
+        Assert.False(optionalState.IsMandatory);
+        Assert.False(AppUpdateService.ShouldPresentUpdatePrompt(optionalState, isVoiceActive: true));
+        Assert.True(AppUpdateService.ShouldPresentUpdatePrompt(optionalState, isVoiceActive: false));
+        Assert.Equal("update_available(0.2.0)", service.GetRedactedUpdateStateSummary());
+
+        // Mandatory update: prompted immediately even during voice call and cannot be skipped.
+        transport.ManifestJson = BuildManifestJson("stable", "0.3.0", minSupported: "0.2.0");
+        AppUpdateState mandatoryState = await service.CheckForUpdatesAsync(manual: false, isVoiceActive: true);
+        Assert.True(mandatoryState.IsMandatory);
+        Assert.True(AppUpdateService.ShouldPresentUpdatePrompt(mandatoryState, isVoiceActive: true));
+        Assert.Equal("update_available_mandatory(0.3.0)", service.GetRedactedUpdateStateSummary());
+
+        service.SkipVersion("0.3.0");
+        Assert.Null(service.Preferences.SkippedVersion);
+        Assert.Equal(UpdateStateKind.UpdateAvailable, service.State.Kind);
+    }
+
+    private sealed class CountingFakeTransport : IAppUpdateTransport
+    {
+        public string ManifestJson { get; set; } = "{}";
+
+        public int FetchCount { get; private set; }
+
+        public Task<string>? PendingFetch { get; set; }
+
+        public Task<string> FetchManifestAsync(Uri manifestUri, long maxBytes, CancellationToken cancellationToken = default)
+        {
+            FetchCount++;
+            if (PendingFetch is not null)
+            {
+                Task<string> task = PendingFetch;
+                PendingFetch = null;
+                return task;
+            }
+
+            return Task.FromResult(ManifestJson);
+        }
+
+        public Task DownloadArtifactAsync(
+            Uri artifactUri,
+            string destinationPath,
+            long expectedSizeBytes,
+            IProgress<UpdateDownloadProgress>? progress = null,
+            CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+    }
+
     private void AssertRejectsZip(AppUpdateErrorCode expectedCode, Action<ZipArchive> populate)
     {
         string zipPath = Path.Combine(_tempDir, $"bad-{Guid.NewGuid():N}.zip");

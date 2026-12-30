@@ -19,11 +19,19 @@
                         <SolidColorBrush x:Key="ConversationCanvas" Color="#FFFFFFFF" />
                         <SolidColorBrush x:Key="SidebarSurface" Color="#FFEDEDED" />
                         <SolidColorBrush x:Key="SidebarDivider" Color="#FFD3D3D3" />
+                        <SolidColorBrush x:Key="MandatoryBannerBg" Color="#1AFF3B30" />
+                        <SolidColorBrush x:Key="MandatoryBannerBorder" Color="#52FF3B30" />
+                        <SolidColorBrush x:Key="MandatoryBannerText" Color="#FFC70011" />
+                        <SolidColorBrush x:Key="MandatoryBannerButtonBg" Color="#FFFF3B30" />
                     </ResourceDictionary>
                     <ResourceDictionary x:Key="Default">
                         <SolidColorBrush x:Key="ConversationCanvas" Color="#FF1E1E1E" />
                         <SolidColorBrush x:Key="SidebarSurface" Color="#FF262627" />
                         <SolidColorBrush x:Key="SidebarDivider" Color="#FF000000" />
+                        <SolidColorBrush x:Key="MandatoryBannerBg" Color="#2EFF453A" />
+                        <SolidColorBrush x:Key="MandatoryBannerBorder" Color="#52FF453A" />
+                        <SolidColorBrush x:Key="MandatoryBannerText" Color="#FFFF6961" />
+                        <SolidColorBrush x:Key="MandatoryBannerButtonBg" Color="#FFFF453A" />
                     </ResourceDictionary>
                 </ResourceDictionary.ThemeDictionaries>
             </ResourceDictionary>
@@ -303,6 +311,46 @@
                         </StackPanel>
                     </Border>
                 </Grid>
+
+                <!-- Persistent Mandatory OTA Hotfix Banner (Apple benchmark: flat red tint, 1px bottom border) -->
+                <Border x:Name="MandatoryUpdateBanner"
+                        Visibility="Collapsed"
+                        Padding="14,9"
+                        Background="{ThemeResource MandatoryBannerBg}"
+                        BorderBrush="{ThemeResource MandatoryBannerBorder}"
+                        BorderThickness="0,0,0,1">
+                    <Grid ColumnSpacing="10">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <FontIcon Grid.Column="0"
+                                  Glyph="&#xEA18;"
+                                  FontSize="15"
+                                  Foreground="{ThemeResource MandatoryBannerText}"
+                                  VerticalAlignment="Center" />
+                        <TextBlock x:Name="MandatoryUpdateBannerText"
+                                   Grid.Column="1"
+                                   FontSize="12"
+                                   FontWeight="SemiBold"
+                                   Foreground="{ThemeResource MandatoryBannerText}"
+                                   TextWrapping="Wrap"
+                                   VerticalAlignment="Center" />
+                        <Button x:Name="MandatoryBannerViewUpdateButton"
+                                Grid.Column="2"
+                                Padding="10,4"
+                                CornerRadius="8"
+                                FontSize="11"
+                                FontWeight="SemiBold"
+                                Background="{ThemeResource MandatoryBannerButtonBg}"
+                                Foreground="White"
+                                BorderThickness="0"
+                                Content="View Update…"
+                                VerticalAlignment="Center"
+                                Click="MandatoryBannerViewUpdateButton_Click" />
+                    </Grid>
+                </Border>
             </StackPanel>
 
             <!-- Row 1: Global Audio Loopback Active Banner (Apple benchmark) -->

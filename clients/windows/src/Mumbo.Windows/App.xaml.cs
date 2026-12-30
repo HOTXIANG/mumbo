@@ -1,5 +1,4 @@
-using System.Globalization;
-using System.IO;
+using System.Threading;
 using Microsoft.UI.Xaml;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
@@ -12,14 +11,24 @@ namespace Mumbo.Windows;
 /// </summary>
 public partial class App : Application
 {
+    private static int _crashLoggingInProgress;
+    private static int _hadFatalUnhandledException;
     private readonly WindowsAudioDeviceService _audioDeviceService;
     private readonly SystemNotificationService _notifications = new();
+    private readonly StartupCrashGuard _crashGuard = new();
+    private StartupCrashGuardSnapshot _initialCrashGuardSnapshot;
+    private bool _globalCrashHooksRegistered;
     private MainWindow? _mainWindow;
 
     public App()
     {
         InitializeComponent();
         UnhandledException += OnAppUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
+        _globalCrashHooksRegistered = true;
+
+        _initialCrashGuardSnapshot = _crashGuard.RecordLaunch();
         _audioDeviceService = CreateAudioDeviceService();
         Session = new MumboSessionStore(
             transport: NativeVoiceTransport.CreateDefault(),
@@ -30,35 +39,78 @@ public partial class App : Application
             authCredentialStore: new WindowsAuthCredentialStore());
     }
 
+    public static bool HadFatalUnhandledException => Volatile.Read(ref _hadFatalUnhandledException) != 0;
+
+    public MumboSessionStore Session { get; }
+
+    public StartupCrashGuard CrashGuard => _crashGuard;
+
+    public StartupCrashGuardSnapshot InitialCrashGuardSnapshot => _initialCrashGuardSnapshot;
+
     private static void OnAppUnhandledException(object sender, Microsoft.UI.Xaml.UnhandledExceptionEventArgs e)
     {
+        Interlocked.Exchange(ref _hadFatalUnhandledException, 1);
+        LogCrashWithReentrancyGuard("XamlUnhandledException", e.Exception, e.Message);
+    }
+
+    private static void OnDomainUnhandledException(object sender, System.UnhandledExceptionEventArgs e)
+    {
+        if (e.IsTerminating)
+        {
+            Interlocked.Exchange(ref _hadFatalUnhandledException, 1);
+        }
+
+        LogCrashWithReentrancyGuard(
+            "AppDomainUnhandledException",
+            e.ExceptionObject as Exception,
+            e.ExceptionObject?.ToString());
+    }
+
+    private static void OnUnobservedTaskException(object? sender, UnobservedTaskExceptionEventArgs e)
+    {
+        LogCrashWithReentrancyGuard("UnobservedTaskException", e.Exception, e.Exception?.Message);
+    }
+
+    private static void LogCrashWithReentrancyGuard(string source, Exception? exception, string? fallbackMessage)
+    {
+        if (Interlocked.Exchange(ref _crashLoggingInProgress, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
-            string logDir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Mumbo",
-                "logs");
-            Directory.CreateDirectory(logDir);
-            string logPath = Path.Combine(logDir, "crash.log");
-            string entry = string.Create(
-                CultureInfo.InvariantCulture,
-                $"[{DateTimeOffset.UtcNow:O}] UnhandledException: {e.Message}{Environment.NewLine}{e.Exception}{Environment.NewLine}{Environment.NewLine}");
-            File.AppendAllText(logPath, entry);
+            CrashLogWriter.Shared.TryWriteException(source, exception, fallbackMessage);
         }
         catch
         {
             // Never throw while logging a crash.
         }
+        finally
+        {
+            Volatile.Write(ref _crashLoggingInProgress, 0);
+        }
     }
 
-    public MumboSessionStore Session { get; }
+    private void UnregisterGlobalCrashHooks()
+    {
+        if (!_globalCrashHooksRegistered)
+        {
+            return;
+        }
+
+        _globalCrashHooksRegistered = false;
+        UnhandledException -= OnAppUnhandledException;
+        AppDomain.CurrentDomain.UnhandledException -= OnDomainUnhandledException;
+        TaskScheduler.UnobservedTaskException -= OnUnobservedTaskException;
+    }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         _notifications.Clicked += Notifications_Clicked;
         _notifications.Register();
 
-        _mainWindow = new MainWindow(Session, _audioDeviceService);
+        _mainWindow = new MainWindow(Session, _audioDeviceService, audioRackStore: null, _crashGuard, _initialCrashGuardSnapshot);
         _mainWindow.Closed += MainWindow_Closed;
         Session.MessageAlertRaised += Session_MessageAlertRaised;
         _mainWindow.Activate();
@@ -79,9 +131,15 @@ public partial class App : Application
 
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
+        if (!HadFatalUnhandledException)
+        {
+            _crashGuard.RecordCleanTermination();
+        }
+
         Session.MessageAlertRaised -= Session_MessageAlertRaised;
         _notifications.Clicked -= Notifications_Clicked;
         _notifications.Dispose();
+        UnregisterGlobalCrashHooks();
         _mainWindow = null;
     }
 

@@ -273,12 +273,9 @@ public sealed class AppUpdateException : Exception
     };
 }
 
-/// <summary>Redacts query strings, fragments, and embedded URL userinfo from UI/error messages.</summary>
-public static partial class AppUpdateRedaction
+/// <summary>Redacts query strings, fragments, embedded URL userinfo, and secrets from UI/error messages.</summary>
+public static class AppUpdateRedaction
 {
-    [GeneratedRegex(@"https?://[^\s'""<>]+", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex UrlTokenRegex();
-
     public static string RedactUrl(string? rawUrl)
     {
         if (string.IsNullOrWhiteSpace(rawUrl))
@@ -316,7 +313,7 @@ public static partial class AppUpdateRedaction
             return "Update operation failed.";
         }
 
-        return UrlTokenRegex().Replace(message, static match => RedactUrl(match.Value));
+        return DiagnosticRedactor.Redact(message);
     }
 }
 

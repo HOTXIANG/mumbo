@@ -175,12 +175,13 @@ public sealed partial class PreferencesView : UserControl
         LogFolderPathText.Text = _logFolderPath;
         AdvancedLogPathText.Text = _logFolderPath;
 
-        string? informationalVersion = Assembly.GetExecutingAssembly()
+        Assembly executingAssembly = Assembly.GetExecutingAssembly();
+        string? informationalVersion = executingAssembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
             ?.InformationalVersion;
-        string defaultVersion = string.IsNullOrWhiteSpace(informationalVersion)
-            ? Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.1.0"
-            : informationalVersion.Split('+')[0];
+        string defaultVersion = AppUpdateService.ResolveAppVersion(
+            informationalVersion,
+            executingAssembly.GetName().Version);
         SetVersionInfo(defaultVersion);
 
         PopulateDefaultDevicePickers();
@@ -3027,6 +3028,9 @@ public sealed partial class PreferencesView : UserControl
 
     public event EventHandler? UpdateCheckRequested;
     public event EventHandler? UpdateDownloadRequested;
+    /// <summary>Optional callback invoked by About → Diagnostics to export a double-redacted bundle.</summary>
+    public Func<Task<DiagnosticExportResult>>? ExportDiagnosticsAsync { get; set; }
+
     public event EventHandler<bool>? UpdateApplyRequested;
     public event EventHandler<string>? UpdateSkipVersionRequested;
     public event EventHandler? UpdateClearSkippedVersionRequested;
@@ -3067,10 +3071,25 @@ public sealed partial class PreferencesView : UserControl
         RenderUpdateChannelBadge(badgeChannel);
 
         UpdateRequiredBadgeBorder.Visibility = state.IsMandatory ? Visibility.Visible : Visibility.Collapsed;
+        UpdateMandatoryHotfixBanner.Visibility =
+            state.IsMandatory && state.HasActionableUpdate
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+        if (state.IsMandatory && state.HasActionableUpdate)
+        {
+            string minVersion = state.Manifest?.MinSupportedVersion ?? state.Manifest?.Version ?? string.Empty;
+            UpdateMandatoryBannerBodyText.Text = string.IsNullOrWhiteSpace(minVersion)
+                ? AppUpdateLocalization.Get("UpdateMandatoryBodySuffix")
+                : $"{AppUpdateLocalization.Get("UpdateMandatoryBodyPrefix")} ({minVersion}). {AppUpdateLocalization.Get("UpdateMandatoryBodySuffix")}";
+        }
+
         UpdateActiveCallBanner.Visibility =
             state.IsDeferredForActiveCall && state.Kind is UpdateStateKind.UpdateAvailable or UpdateStateKind.Downloading or UpdateStateKind.ReadyToInstall
                 ? Visibility.Visible
                 : Visibility.Collapsed;
+        UpdateActiveCallBannerText.Text = state.IsMandatory
+            ? AppUpdateLocalization.Get("UpdateActiveCallMandatoryNote")
+            : AppUpdateLocalization.Get("UpdateActiveCallBanner");
 
         bool hasTransition = state.Manifest is not null
             && state.Kind is UpdateStateKind.UpdateAvailable
@@ -3163,7 +3182,11 @@ public sealed partial class PreferencesView : UserControl
         UpdateSectionTitleText.Text = AppUpdateLocalization.Get("UpdateSectionTitle");
         UpdateStatusLabelText.Text = AppUpdateLocalization.Get("UpdateStatusLabel");
         UpdateRequiredBadgeText.Text = AppUpdateLocalization.Get("UpdateRequiredBadge");
+        UpdateMandatoryBannerTitleText.Text = AppUpdateLocalization.Get("UpdateMandatoryTitle");
         UpdateActiveCallBannerText.Text = AppUpdateLocalization.Get("UpdateActiveCallBanner");
+        DiagnosticsSectionTitleText.Text = AppUpdateLocalization.Get("DiagnosticsSectionTitle");
+        DiagnosticsExportDescriptionText.Text = AppUpdateLocalization.Get("DiagnosticsExportDescription");
+        ExportDiagnosticsButtonText.Text = AppUpdateLocalization.Get("DiagnosticsExportButton");
         UpdateFallbackBannerText.Text = AppUpdateLocalization.Get("UpdateReadOnlyFallbackBanner");
         OpenUpdateDownloadFolderButton.Content = AppUpdateLocalization.Get("UpdateOpenDownloadFolderButton");
         OpenUpdateReleaseNotesButton.Content = AppUpdateLocalization.Get("UpdateOpenReleaseNotesButton");
@@ -3298,6 +3321,66 @@ public sealed partial class PreferencesView : UserControl
         if (!string.IsNullOrWhiteSpace(version))
         {
             UpdateSkipVersionRequested?.Invoke(this, version);
+        }
+    }
+
+    private async void ExportDiagnosticsButton_Click(object sender, RoutedEventArgs e)
+    {
+        ExportDiagnosticsButton.IsEnabled = false;
+        try
+        {
+            DiagnosticExportResult result;
+            if (ExportDiagnosticsAsync is not null)
+            {
+                result = await ExportDiagnosticsAsync();
+            }
+            else
+            {
+                Assembly executingAssembly = Assembly.GetExecutingAssembly();
+                string appVersion = AppUpdateService.ResolveAppVersion(
+                    executingAssembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion,
+                    executingAssembly.GetName().Version);
+                var request = new DiagnosticBundleRequest(
+                    AppVersion: appVersion,
+                    SafeModeActive: false,
+                    CrashLoopCount: 0,
+                    UpdateChannel: _updatePreferences.Channel.ToWireString(),
+                    LastUpdateCheckAtUtc: _updatePreferences.LastCheckedAtUtc,
+                    UpdateStateSummary: _lastUpdateState?.Kind.ToString().ToLowerInvariant() ?? "idle",
+                    CrashBreadcrumb: CrashLogWriter.Shared.TryReadLastCrashBreadcrumb(),
+                    CrashLogEntries: CrashLogWriter.Shared.ReadRedactedTailLines());
+                nint hwnd = WindowHandleProvider?.Invoke() ?? nint.Zero;
+                result = await DiagnosticExportHelper.ExportAsync(request, hwnd);
+            }
+
+            if (result.WasCanceled)
+            {
+                return;
+            }
+
+            if (result.Succeeded && !string.IsNullOrWhiteSpace(result.FilePath))
+            {
+                DiagnosticsExportStatusText.Text = result.UsedFallbackPath
+                    ? $"{AppUpdateLocalization.Get("DiagnosticsExportFallbackNotice")} ({result.FilePath})"
+                    : $"{AppUpdateLocalization.Get("DiagnosticsExportSucceededPrefix")}: {result.FilePath}";
+            }
+            else
+            {
+                DiagnosticsExportStatusText.Text = string.IsNullOrWhiteSpace(result.ErrorMessage)
+                    ? AppUpdateLocalization.Get("DiagnosticsExportFailed")
+                    : $"{AppUpdateLocalization.Get("DiagnosticsExportFailed")} {result.ErrorMessage}";
+            }
+
+            DiagnosticsExportStatusText.Visibility = Visibility.Visible;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsExportStatusText.Text = $"{AppUpdateLocalization.Get("DiagnosticsExportFailed")} {DiagnosticRedactor.DoubleRedact(ex.Message)}";
+            DiagnosticsExportStatusText.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            ExportDiagnosticsButton.IsEnabled = true;
         }
     }
 

@@ -143,6 +143,14 @@ public sealed partial class MainWindow : Window
     private string _coreVersionDisplay = "0.1.0";
     private readonly AppUpdateService _updateService;
     private readonly HttpAppUpdateTransport _updateTransport;
+    private readonly StartupCrashGuard _crashGuard;
+    private readonly StartupCrashGuardSnapshot _initialCrashGuardSnapshot;
+    private readonly Win32PowerResumeService _powerResumeService = new();
+    private DispatcherQueueTimer? _initialUpdateDelayTimer;
+    private DispatcherQueueTimer? _periodicUpdateTimer;
+    private DispatcherQueueTimer? _stabilityTimer;
+    private string? _lastPromptedMandatoryVersion;
+    private bool _startupRecoveryHandled;
 
     public MainWindow(MumboSessionStore session)
         : this(session, audioDeviceService: null)
@@ -158,12 +166,24 @@ public sealed partial class MainWindow : Window
         MumboSessionStore session,
         WindowsAudioDeviceService? audioDeviceService,
         IAudioPluginRackStore? audioRackStore)
+        : this(session, audioDeviceService, audioRackStore, crashGuard: null, initialCrashGuardSnapshot: null)
+    {
+    }
+
+    public MainWindow(
+        MumboSessionStore session,
+        WindowsAudioDeviceService? audioDeviceService,
+        IAudioPluginRackStore? audioRackStore,
+        StartupCrashGuard? crashGuard,
+        StartupCrashGuardSnapshot? initialCrashGuardSnapshot)
     {
         _session = session ?? throw new ArgumentNullException(nameof(session));
         _audioDeviceService = audioDeviceService;
         _audioRackStore = audioRackStore ?? new JsonAudioPluginRackStore();
         _audioRackState = _audioRackStore.LoadRack();
         _appearancePrefs = _audioRackStore.LoadAppearance();
+        _crashGuard = crashGuard ?? new StartupCrashGuard();
+        _initialCrashGuardSnapshot = initialCrashGuardSnapshot ?? _crashGuard.CurrentSnapshot;
 
         InitializeComponent();
 
@@ -188,10 +208,14 @@ public sealed partial class MainWindow : Window
         RegisterDefaultPttHotKey();
 
         Activated += MainWindow_Activated;
+        RootGrid.Loaded += RootGrid_Loaded;
         RootGrid.SizeChanged += RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged += RootGrid_ActualThemeChanged;
         _session.PropertyChanged += OnSessionPropertyChanged;
         Closed += MainWindow_Closed;
+
+        _powerResumeService.Resumed += PowerResumeService_Resumed;
+        _powerResumeService.Register(WindowNative.GetWindowHandle(this));
 
         if (DispatcherQueue is { } queue)
         {
@@ -209,14 +233,31 @@ public sealed partial class MainWindow : Window
             _quickConnectProbeTimer.Interval = QuickConnectProbeDebounce;
             _quickConnectProbeTimer.IsRepeating = false;
             _quickConnectProbeTimer.Tick += QuickConnectProbeTimer_Tick;
+
+            _initialUpdateDelayTimer = queue.CreateTimer();
+            _initialUpdateDelayTimer.Interval = TimeSpan.FromSeconds(3);
+            _initialUpdateDelayTimer.IsRepeating = false;
+            _initialUpdateDelayTimer.Tick += InitialUpdateDelayTimer_Tick;
+
+            _periodicUpdateTimer = queue.CreateTimer();
+            _periodicUpdateTimer.Interval = AppUpdateService.DefaultAutoCheckInterval;
+            _periodicUpdateTimer.IsRepeating = true;
+            _periodicUpdateTimer.Tick += PeriodicUpdateTimer_Tick;
+            _periodicUpdateTimer.Start();
+
+            _stabilityTimer = queue.CreateTimer();
+            _stabilityTimer.Interval = _crashGuard.StabilityWindow;
+            _stabilityTimer.IsRepeating = false;
+            _stabilityTimer.Tick += StabilityTimer_Tick;
         }
 
+        MandatoryBannerViewUpdateButton.Content = AppUpdateLocalization.Get("UpdateViewUpdateButton");
         UpdateCompactLayoutState(DefaultWindowWidth);
         UpdateUi();
         _ = RestoreAudioDevicePreferencesSafeAsync();
         if (_updateService.ShouldRunAutomaticCheck())
         {
-            _ = RunDeferredAutoUpdateCheckSafeAsync();
+            _initialUpdateDelayTimer?.Start();
         }
     }
 
@@ -265,13 +306,13 @@ public sealed partial class MainWindow : Window
 
     private void LoadCoreVersionBadge()
     {
-        string? informationalVersion = Assembly.GetExecutingAssembly()
+        Assembly executingAssembly = Assembly.GetExecutingAssembly();
+        string? informationalVersion = executingAssembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
             ?.InformationalVersion;
-        string rawAppVersion = string.IsNullOrWhiteSpace(informationalVersion)
-            ? Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.1.0"
-            : informationalVersion.Split('+')[0].TrimStart('v', 'V');
-        _appVersionDisplay = SemanticVersion.TryParse(rawAppVersion, out _) ? rawAppVersion : "0.1.0";
+        _appVersionDisplay = AppUpdateService.ResolveAppVersion(
+            informationalVersion,
+            executingAssembly.GetName().Version);
 
         try
         {
@@ -521,7 +562,10 @@ public sealed partial class MainWindow : Window
         _updateService.StateChanged -= UpdateService_StateChanged;
         _updateService.CancelActiveOperation();
         _updateTransport.Dispose();
+        _powerResumeService.Resumed -= PowerResumeService_Resumed;
+        _powerResumeService.Dispose();
         Activated -= MainWindow_Activated;
+        RootGrid.Loaded -= RootGrid_Loaded;
         RootGrid.SizeChanged -= RootGrid_SizeChanged;
         RootGrid.ActualThemeChanged -= RootGrid_ActualThemeChanged;
         _switchProgressStoryboard?.Stop();
@@ -606,6 +650,27 @@ public sealed partial class MainWindow : Window
             _quickConnectProbeTimer = null;
         }
 
+        if (_initialUpdateDelayTimer is not null)
+        {
+            _initialUpdateDelayTimer.Stop();
+            _initialUpdateDelayTimer.Tick -= InitialUpdateDelayTimer_Tick;
+            _initialUpdateDelayTimer = null;
+        }
+
+        if (_periodicUpdateTimer is not null)
+        {
+            _periodicUpdateTimer.Stop();
+            _periodicUpdateTimer.Tick -= PeriodicUpdateTimer_Tick;
+            _periodicUpdateTimer = null;
+        }
+
+        if (_stabilityTimer is not null)
+        {
+            _stabilityTimer.Stop();
+            _stabilityTimer.Tick -= StabilityTimer_Tick;
+            _stabilityTimer = null;
+        }
+
         StopWelcomeHealthLoop();
         CancelQuickConnectProbe();
         _session.SetForegroundActive(false);
@@ -655,6 +720,67 @@ public sealed partial class MainWindow : Window
         if (!wasActive && CanAutoRefreshWelcome)
         {
             ProbeWelcomeServers(refresh: true);
+        }
+
+        if (!wasActive)
+        {
+            _ = CheckForUpdatesIfStaleSafeAsync();
+        }
+    }
+
+    private void RootGrid_Loaded(object sender, RoutedEventArgs e)
+    {
+        RootGrid.Loaded -= RootGrid_Loaded;
+        if (_isClosed || _startupRecoveryHandled)
+        {
+            return;
+        }
+
+        _startupRecoveryHandled = true;
+        if (_initialCrashGuardSnapshot.ShouldEnterSafeMode)
+        {
+            _ = ShowSafeModeRecoveryDialogAsync();
+        }
+        else
+        {
+            _stabilityTimer?.Start();
+        }
+    }
+
+    private void StabilityTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        sender.Stop();
+        if (!_isClosed && !App.HadFatalUnhandledException)
+        {
+            _crashGuard.MarkLaunchStabilized();
+        }
+    }
+
+    private void PowerResumeService_Resumed(object? sender, EventArgs e)
+    {
+        DispatcherQueue?.TryEnqueue(() =>
+        {
+            if (!_isClosed)
+            {
+                _ = CheckForUpdatesIfStaleSafeAsync();
+            }
+        });
+    }
+
+    private void InitialUpdateDelayTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        sender.Stop();
+        if (!_isClosed)
+        {
+            _ = CheckForUpdatesIfStaleSafeAsync();
+        }
+    }
+
+    private void PeriodicUpdateTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        if (!_isClosed)
+        {
+            _ = CheckForUpdatesIfStaleSafeAsync();
         }
     }
 
@@ -4473,6 +4599,7 @@ public sealed partial class MainWindow : Window
         view.UpdateSkipVersionRequested += PreferencesView_UpdateSkipVersionRequested;
         view.UpdateClearSkippedVersionRequested += PreferencesView_UpdateClearSkippedVersionRequested;
         view.UpdatePreferencesChanged += PreferencesView_UpdatePreferencesChanged;
+        view.ExportDiagnosticsAsync = () => ExportRedactedDiagnosticsAsync(WindowNative.GetWindowHandle(window));
 
         window.Closed += (_, _) =>
         {
@@ -4514,6 +4641,7 @@ public sealed partial class MainWindow : Window
             view.UpdateSkipVersionRequested -= PreferencesView_UpdateSkipVersionRequested;
             view.UpdateClearSkippedVersionRequested -= PreferencesView_UpdateClearSkippedVersionRequested;
             view.UpdatePreferencesChanged -= PreferencesView_UpdatePreferencesChanged;
+            view.ExportDiagnosticsAsync = null;
 
             if (ReferenceEquals(_preferencesWindow, window))
             {
@@ -4684,44 +4812,269 @@ public sealed partial class MainWindow : Window
 
         DispatcherQueue?.TryEnqueue(() =>
         {
-            if (!_isClosed && _preferencesWindow is not null)
-            {
-                _preferencesWindow.View.SetUpdateState(state);
-            }
-        });
-    }
-
-    private async Task RunDeferredAutoUpdateCheckSafeAsync()
-    {
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(3));
             if (_isClosed)
             {
                 return;
             }
 
+            _preferencesWindow?.View.SetUpdateState(state);
+            SyncMandatoryUpdateBanner(state);
+        });
+    }
+
+    private void SyncMandatoryUpdateBanner(AppUpdateState state)
+    {
+        if (state.IsMandatory && state.HasActionableUpdate && state.Manifest is not null)
+        {
+            string minVersion = state.Manifest.MinSupportedVersion ?? state.Manifest.Version;
+            MandatoryUpdateBannerText.Text = string.Format(
+                CultureInfo.CurrentCulture,
+                "{0} — {1} ({2} {3}).",
+                AppUpdateLocalization.Get("UpdateMandatoryTitle"),
+                $"{state.CurrentVersion} → {state.Manifest.Version}",
+                AppUpdateLocalization.Get("UpdateMinSupportedLabel"),
+                minVersion);
+            MandatoryBannerViewUpdateButton.Content = AppUpdateLocalization.Get("UpdateViewUpdateButton");
+            MandatoryUpdateBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            MandatoryUpdateBanner.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void MandatoryBannerViewUpdateButton_Click(object sender, RoutedEventArgs e)
+    {
+        OpenPreferencesWindow(PreferencesTab.About);
+    }
+
+    private async Task CheckForUpdatesIfStaleSafeAsync()
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            AppUpdateState previousState = _updateService.State;
             bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
-            AppUpdateState result = await _updateService.CheckForUpdatesAsync(manual: false, isVoiceActive: voiceActive);
-            if (!_isClosed && result.Kind == UpdateStateKind.UpdateAvailable && result.Manifest is not null)
+            AppUpdateState updateState = await _updateService.CheckForUpdatesIfStaleAsync(voiceActive);
+            if (_isClosed || ReferenceEquals(previousState, updateState))
             {
-                DispatcherQueue?.TryEnqueue(() =>
-                {
-                    if (!_isClosed)
-                    {
-                        ToastBanner.Show(
-                            ToastKind.Info,
-                            AppUpdateLocalization.Get("UpdateAvailable"),
-                            $"{result.CurrentVersion} → {result.Manifest.Version}");
-                    }
-                });
+                return;
             }
+
+            if (!AppUpdateService.ShouldPresentUpdatePrompt(updateState, voiceActive) || updateState.Manifest is null)
+            {
+                return;
+            }
+
+            DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (_isClosed)
+                {
+                    return;
+                }
+
+                SyncMandatoryUpdateBanner(updateState);
+                if (updateState.IsMandatory)
+                {
+                    _ = ShowMandatoryUpdateDialogSafeAsync(updateState);
+                }
+                else
+                {
+                    ToastBanner.Show(
+                        ToastKind.Info,
+                        AppUpdateLocalization.Get("UpdateAvailable"),
+                        $"{updateState.CurrentVersion} → {updateState.Manifest.Version}");
+                }
+            });
         }
         catch
         {
-            // Never crash startup on background update check failures.
+            // Never crash startup or resume flows on background update check failures.
         }
     }
+
+    private async Task ShowMandatoryUpdateDialogSafeAsync(AppUpdateState state)
+    {
+        if (_isClosed
+            || _isDialogOpen
+            || RootGrid.XamlRoot is null
+            || !state.IsMandatory
+            || state.Manifest is null)
+        {
+            return;
+        }
+
+        if (string.Equals(_lastPromptedMandatoryVersion, state.Manifest.Version, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastPromptedMandatoryVersion = state.Manifest.Version;
+        _isDialogOpen = true;
+        try
+        {
+            bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+            string minVersion = state.Manifest.MinSupportedVersion ?? state.Manifest.Version;
+            var body = new StackPanel { Spacing = 10, MaxWidth = 420 };
+            body.Children.Add(new TextBlock
+            {
+                Text = $"{state.CurrentVersion} → {state.Manifest.Version}",
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 13,
+                FontWeight = FontWeights.SemiBold,
+            });
+            body.Children.Add(new TextBlock
+            {
+                Text = $"{AppUpdateLocalization.Get("UpdateMandatoryBodyPrefix")} ({minVersion}). {AppUpdateLocalization.Get("UpdateMandatoryBodySuffix")}",
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 12,
+            });
+
+            if (voiceActive)
+            {
+                body.Children.Add(new TextBlock
+                {
+                    Text = AppUpdateLocalization.Get("UpdateActiveCallMandatoryNote"),
+                    TextWrapping = TextWrapping.Wrap,
+                    FontSize = 12,
+                    Foreground = NeoMumbleThemeHelper.CreateBrush(NeoMumbleThemeHelper.GetSemanticOrange(RootGrid.ActualTheme)),
+                });
+            }
+
+            var mandatoryDialog = new ContentDialog
+            {
+                XamlRoot = RootGrid.XamlRoot,
+                Title = AppUpdateLocalization.Get("UpdateMandatoryTitle"),
+                Content = body,
+                PrimaryButtonText = AppUpdateLocalization.Get("UpdateDownloadButton"),
+                CloseButtonText = voiceActive
+                    ? AppUpdateLocalization.Get("UpdateRemindAfterCallButton")
+                    : AppUpdateLocalization.Get("UpdateCloseButton"),
+                DefaultButton = ContentDialogButton.Primary,
+            };
+
+            ContentDialogResult choice = await mandatoryDialog.ShowAsync();
+            if (choice == ContentDialogResult.Primary && !_isClosed)
+            {
+                OpenPreferencesWindow(PreferencesTab.About);
+                _ = _updateService.DownloadAndStageUpdateAsync(
+                    AppUpdateService.IsVoiceCallActive(_session.VoiceState));
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDiagnosticException("ShowMandatoryUpdateDialogSafeAsync", ex);
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
+    private async Task ShowSafeModeRecoveryDialogAsync()
+    {
+        if (_isClosed || _isDialogOpen || RootGrid.XamlRoot is null)
+        {
+            return;
+        }
+
+        _isDialogOpen = true;
+        try
+        {
+            var recoveryDialog = new SafeModeRecoveryDialog(
+                snapshot: _initialCrashGuardSnapshot,
+                crashLogWriter: CrashLogWriter.Shared,
+                audioRackActive: _audioRackState.ActiveSlotCount > 0,
+                exportDiagnosticsAsync: () => ExportRedactedDiagnosticsAsync(WindowNative.GetWindowHandle(this)),
+                checkForUpdatesAsync: async () =>
+                {
+                    bool voiceActive = AppUpdateService.IsVoiceCallActive(_session.VoiceState);
+                    AppUpdateState checkResult = await _updateService.CheckForUpdatesAsync(manual: true, isVoiceActive: voiceActive);
+                    if (checkResult.Manifest is not null && checkResult.Kind == UpdateStateKind.UpdateAvailable)
+                    {
+                        string label = checkResult.IsMandatory
+                            ? AppUpdateLocalization.Get("UpdateRequired")
+                            : AppUpdateLocalization.Get("UpdateAvailable");
+                        return $"{label}: {checkResult.CurrentVersion} → {checkResult.Manifest.Version}";
+                    }
+
+                    if (checkResult.Kind == UpdateStateKind.UpToDate)
+                    {
+                        return $"{AppUpdateLocalization.Get("UpdateUpToDate")} ({checkResult.CurrentVersion})";
+                    }
+
+                    return DiagnosticRedactor.DoubleRedact(checkResult.ErrorMessage ?? AppUpdateLocalization.Get("UpdateFailed"));
+                })
+            {
+                XamlRoot = RootGrid.XamlRoot,
+            };
+
+            await recoveryDialog.ShowAsync();
+            if (_isClosed)
+            {
+                return;
+            }
+
+            if (recoveryDialog.Choice == SafeModeRecoveryChoice.StartInSafeMode)
+            {
+                _crashGuard.MarkSafeModeEntered();
+                _audioRackState.SafeModeEnabled = true;
+                try
+                {
+                    _audioRackStore.SaveRack(_audioRackState);
+                }
+                catch (Exception saveEx)
+                {
+                    LogDiagnosticException("SafeModeSaveRack", saveEx);
+                }
+
+                _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+                ToastBanner.Show(
+                    ToastKind.Info,
+                    AppUpdateLocalization.Get("SafeModeBadge"),
+                    AppUpdateLocalization.Get("SafeModeExplanation"));
+            }
+            else
+            {
+                _crashGuard.AcknowledgeAndResetForNormalLaunch();
+                _stabilityTimer?.Start();
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDiagnosticException("ShowSafeModeRecoveryDialogAsync", ex);
+            _crashGuard.AcknowledgeAndResetForNormalLaunch();
+            _stabilityTimer?.Start();
+        }
+        finally
+        {
+            _isDialogOpen = false;
+        }
+    }
+
+    private DiagnosticBundleRequest BuildDiagnosticBundleRequest()
+    {
+        StartupCrashGuardSnapshot guard = _crashGuard.CurrentSnapshot;
+        DiagnosticClientStatusSnapshot clientStatus = DiagnosticClientStatusSnapshot.FromMcpSnapshot(
+            MumboClientMcpBridge.BuildSanitizedSnapshot(_session, platform: "windows"));
+        return new DiagnosticBundleRequest(
+            AppVersion: _appVersionDisplay,
+            SafeModeActive: guard.SafeModeActive || _audioRackState.SafeModeEnabled,
+            CrashLoopCount: guard.ConsecutiveUncleanExits,
+            UpdateChannel: _updateService.Preferences.Channel.ToWireString(),
+            LastUpdateCheckAtUtc: _updateService.Preferences.LastCheckedAtUtc,
+            UpdateStateSummary: _updateService.GetRedactedUpdateStateSummary(),
+            CrashBreadcrumb: CrashLogWriter.Shared.TryReadLastCrashBreadcrumb(),
+            CrashLogEntries: CrashLogWriter.Shared.ReadRedactedTailLines(),
+            ClientStatus: clientStatus);
+    }
+
+    private Task<DiagnosticExportResult> ExportRedactedDiagnosticsAsync(nint windowHandle) =>
+        DiagnosticExportHelper.ExportAsync(BuildDiagnosticBundleRequest(), windowHandle);
 
     private async void PreferencesView_UpdateCheckRequested(object? sender, EventArgs e)
     {
@@ -5397,23 +5750,7 @@ public sealed partial class MainWindow : Window
 
     private static void LogDiagnosticException(string context, Exception ex)
     {
-        try
-        {
-            string logDir = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Mumbo",
-                "logs");
-            System.IO.Directory.CreateDirectory(logDir);
-            string logPath = System.IO.Path.Combine(logDir, "crash.log");
-            string entry = string.Create(
-                CultureInfo.InvariantCulture,
-                $"[{DateTimeOffset.UtcNow:O}] {context}: {ex.GetType().FullName} (0x{ex.HResult:X8}): {ex.Message}{Environment.NewLine}{ex.StackTrace}{Environment.NewLine}{Environment.NewLine}");
-            System.IO.File.AppendAllText(logPath, entry);
-        }
-        catch
-        {
-            // Never throw while logging a diagnostic exception.
-        }
+        CrashLogWriter.Shared.TryWriteException(context, ex);
     }
 
     private static string FormatExceptionToastMessage(Exception ex)

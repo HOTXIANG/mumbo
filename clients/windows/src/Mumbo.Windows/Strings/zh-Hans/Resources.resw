@@ -126,4 +126,29 @@
   <data name="OperatorMenuUnavailable" xml:space="preserve"><value>运维登录（不可用）…</value></data>
   <data name="OperatorMenuDefault" xml:space="preserve"><value>管理控制台…</value></data>
   <data name="OperatorTokenPlaceholder" xml:space="preserve"><value>运维令牌（MUMBO_ADMIN_BOOTSTRAP_TOKEN，仅驻内存）</value></data>
+  <data name="SafeModeTitle" xml:space="preserve"><value>安全模式恢复</value></data>
+  <data name="SafeModeBadge" xml:space="preserve"><value>恢复</value></data>
+  <data name="SafeModeSubtitle" xml:space="preserve"><value>Mumbo 检测到启动过程发生意外中断。</value></data>
+  <data name="SafeModeCrashLoopReasonFormat" xml:space="preserve"><value>Mumbo 在启动后 {1} 秒内连续意外退出 {0} 次。</value></data>
+  <data name="SafeModeAudioRackReason" xml:space="preserve"><value>上次会话中音频插件机架处于启用状态。</value></data>
+  <data name="SafeModeExplanation" xml:space="preserve"><value>以安全模式启动将禁用可选音频插件，同时保留您已保存的音轨机架、预设与偏好设置。</value></data>
+  <data name="SafeModeCredentialsPreserved" xml:space="preserve"><value>您通过 Windows DPAPI 保护保存的账号凭据将被完整保留，不会被清除。</value></data>
+  <data name="SafeModeLastCrashHeader" xml:space="preserve"><value>上次崩溃摘要（已脱敏）</value></data>
+  <data name="SafeModeEnterButton" xml:space="preserve"><value>禁用可选插件 / 安全模式</value></data>
+  <data name="SafeModeContinueButton" xml:space="preserve"><value>正常继续</value></data>
+  <data name="UpdateMandatoryTitle" xml:space="preserve"><value>必需的安全或兼容性更新</value></data>
+  <data name="UpdateMandatoryBodyPrefix" xml:space="preserve"><value>您当前安装的版本低于最低支持版本</value></data>
+  <data name="UpdateMandatoryBodySuffix" xml:space="preserve"><value>请尽快更新。此更新为必需更新，无法跳过。</value></data>
+  <data name="UpdateMinSupportedLabel" xml:space="preserve"><value>最低支持版本</value></data>
+  <data name="UpdateRemindAfterCallButton" xml:space="preserve"><value>通话后提醒</value></data>
+  <data name="UpdateCloseButton" xml:space="preserve"><value>关闭</value></data>
+  <data name="UpdateActiveCallMandatoryNote" xml:space="preserve"><value>语音通话进行中 — 您可以立即下载；未经您确认，通话不会被中断。</value></data>
+  <data name="UpdateViewUpdateButton" xml:space="preserve"><value>查看更新…</value></data>
+  <data name="DiagnosticsSectionTitle" xml:space="preserve"><value>诊断</value></data>
+  <data name="DiagnosticsExportButton" xml:space="preserve"><value>导出脱敏诊断包…</value></data>
+  <data name="DiagnosticsExportDescription" xml:space="preserve"><value>导出双重脱敏诊断包，包含版本、安全模式状态、更新状态、可选崩溃摘要和近期日志。密钥、令牌、查询参数、私信正文与对端 ID 均已移除。</value></data>
+  <data name="DiagnosticsExportSucceededPrefix" xml:space="preserve"><value>已保存脱敏诊断包</value></data>
+  <data name="DiagnosticsExportFailed" xml:space="preserve"><value>无法导出脱敏诊断包。</value></data>
+  <data name="DiagnosticsExportFallbackNotice" xml:space="preserve"><value>文件选择器不可用 — 已将脱敏诊断包保存至日志目录。</value></data>
+  <data name="DiagnosticsBundleFileTypeLabel" xml:space="preserve"><value>Mumbo 脱敏诊断包</value></data>
 </root>
