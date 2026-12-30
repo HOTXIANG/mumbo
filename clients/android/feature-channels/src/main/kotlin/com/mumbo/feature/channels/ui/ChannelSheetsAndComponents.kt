@@ -23,6 +23,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -65,7 +66,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1059,14 +1059,44 @@ fun RoomChatPane(
 
     val hasTypingIndicator = typingEntries.isNotEmpty() || typingUsers.isNotEmpty()
     val hiddenMessageCount = historyWindow.hiddenCount(messages.size)
-    val visibleMessages = remember(messages, hiddenMessageCount) {
-        if (hiddenMessageCount == 0) messages else messages.subList(hiddenMessageCount, messages.size)
+    val groupingEntries = remember(messages) {
+        messages.map {
+            ChatGroupingEntry(
+                id = it.id,
+                senderId = it.senderId,
+                isSystem = it.isSystem,
+                timestampEpochMs = it.timestampEpochMs,
+                hasAttachments = it.attachmentIds.isNotEmpty(),
+                isLocal = it.isLocal,
+            )
+        }
+    }
+    val timelineSections = remember(groupingEntries, hiddenMessageCount, isDirectChat, messages) {
+        IMessageChatPresentation.buildTimelineSections(
+            groupingEntries = groupingEntries,
+            hiddenMessageCount = hiddenMessageCount,
+            isDirectChat = isDirectChat,
+            fallbackTimeLabel = { idx -> messages.getOrNull(idx)?.timestampLabel.orEmpty() },
+        )
+    }
+    val hasDmEmptyState = isDirectChat && messages.isEmpty()
+    val timelineSlotLayout = remember(
+        timelineSections,
+        groupingEntries,
+        hiddenMessageCount,
+        hasDmEmptyState,
+        hasTypingIndicator,
+    ) {
+        IMessageChatPresentation.resolveTimelineSlotLayout(
+            sections = timelineSections,
+            groupingEntries = groupingEntries,
+            hasShowEarlierBanner = hiddenMessageCount > 0,
+            hasDmEmptyState = hasDmEmptyState,
+            hasTypingIndicator = hasTypingIndicator,
+        )
     }
     // The IME spacer is always the last timeline row, so scrolling to it reaches the true bottom.
-    val timelineBottomIndex = (if (hiddenMessageCount > 0) 1 else 0) +
-        (if (isDirectChat && messages.isEmpty()) 1 else 0) +
-        visibleMessages.size +
-        (if (hasTypingIndicator) 1 else 0)
+    val timelineBottomIndex = timelineSlotLayout.bottomIndex
     val currentTimelineBottomIndex by rememberUpdatedState(timelineBottomIndex)
 
     LaunchedEffect(effectiveConversationKey) {
@@ -1341,15 +1371,37 @@ fun RoomChatPane(
         }
     }
     val showEarlierMessages: () -> Unit = {
-        val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index > 0 }
+        val anchor = listState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+            item.contentType != ChatTimelineContentType.SHOW_EARLIER &&
+                item.contentType != ChatTimelineContentType.SENDER_HEADER &&
+                item.key is String
+        }
+        val anchorKey = anchor?.key as? String
         historyWindow.showEarlier(messages.size)
         val stillHidden = historyWindow.hiddenCount(messages.size)
-        if (anchor != null) {
-            // Keep the rows the user is reading in place while older ones are inserted above.
-            listState.requestScrollToItem(
-                index = anchor.index + (hiddenMessageCount - stillHidden) - (if (stillHidden > 0) 0 else 1),
-                scrollOffset = -anchor.offset,
+        if (anchor != null && anchorKey != null) {
+            val postRevealSections = IMessageChatPresentation.buildTimelineSections(
+                groupingEntries = groupingEntries,
+                hiddenMessageCount = stillHidden,
+                isDirectChat = isDirectChat,
+                fallbackTimeLabel = { idx -> messages.getOrNull(idx)?.timestampLabel.orEmpty() },
             )
+            val postRevealLayout = IMessageChatPresentation.resolveTimelineSlotLayout(
+                sections = postRevealSections,
+                groupingEntries = groupingEntries,
+                hasShowEarlierBanner = stillHidden > 0,
+                hasDmEmptyState = hasDmEmptyState,
+                hasTypingIndicator = hasTypingIndicator,
+            )
+            val targetIndex = postRevealLayout.slotIndexForKey(anchorKey)
+                ?: postRevealLayout.slotIndexForMessageId(anchorKey)
+            if (targetIndex != null) {
+                // Keep the rows the user is reading in place even when header/separator counts change.
+                listState.requestScrollToItem(
+                    index = targetIndex,
+                    scrollOffset = -anchor.offset,
+                )
+            }
         }
     }
 
@@ -1413,14 +1465,33 @@ fun RoomChatPane(
             if (targetIndex >= 0) {
                 historyWindow.reveal(targetIndex, messages.size)
                 val stillHidden = historyWindow.hiddenCount(messages.size)
-                val targetRow = targetIndex - stillHidden + (if (stillHidden > 0) 1 else 0)
-                coroutineScope.launch {
-                    // Let newly revealed rows compose before scrolling to one of them.
-                    withFrameNanos { }
-                    if (reducedMotion) {
-                        listState.scrollToItem(targetRow)
-                    } else {
-                        listState.animateScrollToItem(targetRow)
+                val postRevealLayout = if (stillHidden == hiddenMessageCount) {
+                    timelineSlotLayout
+                } else {
+                    val postRevealSections = IMessageChatPresentation.buildTimelineSections(
+                        groupingEntries = groupingEntries,
+                        hiddenMessageCount = stillHidden,
+                        isDirectChat = isDirectChat,
+                        fallbackTimeLabel = { idx -> messages.getOrNull(idx)?.timestampLabel.orEmpty() },
+                    )
+                    IMessageChatPresentation.resolveTimelineSlotLayout(
+                        sections = postRevealSections,
+                        groupingEntries = groupingEntries,
+                        hasShowEarlierBanner = stillHidden > 0,
+                        hasDmEmptyState = hasDmEmptyState,
+                        hasTypingIndicator = hasTypingIndicator,
+                    )
+                }
+                val targetRow = postRevealLayout.slotIndexForMessageId(target.id)
+                if (targetRow != null) {
+                    coroutineScope.launch {
+                        // Let newly revealed rows compose before scrolling to one of them.
+                        withFrameNanos { }
+                        if (reducedMotion) {
+                            listState.scrollToItem(targetRow)
+                        } else {
+                            listState.animateScrollToItem(targetRow)
+                        }
                     }
                 }
             }
@@ -1500,17 +1571,6 @@ fun RoomChatPane(
         }
     }
 
-    val groupingEntries = remember(messages) {
-        messages.map {
-            ChatGroupingEntry(
-                id = it.id,
-                senderId = it.senderId,
-                isSystem = it.isSystem,
-                timestampEpochMs = it.timestampEpochMs,
-                hasAttachments = it.attachmentIds.isNotEmpty(),
-            )
-        }
-    }
     val latestSentOutgoingId = remember(messages) {
         messages.lastOrNull {
             it.isLocal && !it.isSystem && it.deliveryState == MessageDeliveryState.SENT
@@ -1664,7 +1724,7 @@ fun RoomChatPane(
             ) {
                 if (hiddenMessageCount > 0) {
                     item(
-                        key = "show-earlier-messages",
+                        key = IMessageChatPresentation.SHOW_EARLIER_SLOT_KEY,
                         contentType = ChatTimelineContentType.SHOW_EARLIER,
                     ) {
                         Box(
@@ -1684,9 +1744,9 @@ fun RoomChatPane(
                         }
                     }
                 }
-                if (isDirectChat && messages.isEmpty()) {
+                if (hasDmEmptyState) {
                     item(
-                        key = "dm-empty-state",
+                        key = IMessageChatPresentation.DM_EMPTY_SLOT_KEY,
                         contentType = ChatTimelineContentType.DM_EMPTY,
                     ) {
                         val peerIdVal = directPeerIdentity.orEmpty()
@@ -1701,152 +1761,227 @@ fun RoomChatPane(
                         )
                     }
                 }
-                itemsIndexed(
-                    items = visibleMessages,
-                    key = { _, msg -> msg.id },
-                    contentType = { _, msg -> chatMessageContentType(msg) },
-                ) { visibleIndex, msg ->
-                    val index = visibleIndex + hiddenMessageCount
-                    if (msg.isSystem) {
-                        SystemChatPill(message = msg)
-                    } else {
-                        val prevEntry = groupingEntries.getOrNull(index - 1)
-                        val currEntry = groupingEntries[index]
-                        val position = IMessageChatPresentation.computeBubblePosition(index, groupingEntries)
-                        val showTimeSeparator = IMessageChatPresentation.shouldShowTimeSeparator(prevEntry, currEntry)
-                        val showSenderHeader = !msg.isLocal &&
-                            (position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.FIRST)
-                        val showDeliverySubtitle = msg.isLocal && (
-                            msg.deliveryState == MessageDeliveryState.SENDING ||
-                                msg.deliveryState == MessageDeliveryState.FAILED ||
-                                msg.id == latestSentOutgoingId
-                            )
-                        val isNewArrival = msg.id !in initialMessageIds
-                        val isTimestampRevealed = revealedTimestampMsgId == msg.id
+                for (section in timelineSections) {
+                    when (section) {
+                        is ChatTimelineSection.SystemSection -> {
+                            val msg = messages[section.messageIndex]
+                            item(
+                                key = msg.id,
+                                contentType = ChatTimelineContentType.SYSTEM_PILL,
+                            ) {
+                                SystemChatPill(message = msg)
+                            }
+                        }
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(
-                                    top = when {
-                                        showTimeSeparator && index > 0 -> 10.dp
-                                        position == IMessageBubblePosition.SINGLE ||
-                                            position == IMessageBubblePosition.FIRST -> 6.dp
-                                        else -> 0.dp
+                        is ChatTimelineSection.MessageGroupSection -> {
+                            if (section.showTimeSeparator) {
+                                item(
+                                    key = IMessageChatPresentation.timeSeparatorSlotKey(section.id),
+                                    contentType = ChatTimelineContentType.TIME_SEPARATOR,
+                                ) {
+                                    TimeSeparatorHeader(
+                                        label = section.timeSeparatorLabel,
+                                        topPadding = if (section.headerMessageIndex > 0) 10.dp else 4.dp,
+                                        bottomPadding = 4.dp,
+                                    )
+                                }
+                            }
+                            if (section.showSenderHeader) {
+                                val headerMsg = messages[section.headerMessageIndex]
+                                val sectionMsgCount = section.messageIndices.size
+                                val headerPillAlignment = if (headerMsg.isLocal) Alignment.CenterEnd else Alignment.CenterStart
+                                stickyHeader(
+                                    key = IMessageChatPresentation.senderHeaderSlotKey(section.id),
+                                    contentType = ChatTimelineContentType.SENDER_HEADER,
+                                ) { headerIndex ->
+                                    val sectionEndIndex = headerIndex + sectionMsgCount
+                                    val isScrolledPastSection by remember(listState, sectionEndIndex) {
+                                        derivedStateOf { listState.firstVisibleItemIndex > sectionEndIndex }
+                                    }
+                                    val fontScale = density.fontScale.coerceAtLeast(1f)
+                                    val pillMetrics = remember(fontScale) {
+                                        ConcentricPillMetrics.compute(
+                                            contentHeightDp = ConcentricPillMetrics.DEFAULT_HEIGHT_DP * fontScale,
+                                            paddingDp = ConcentricPillMetrics.DEFAULT_PADDING_DP,
+                                        )
+                                    }
+                                    val headerSlotHeight = pillMetrics.heightDp.dp + 10.dp
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(headerSlotHeight),
+                                    ) {
+                                        if (!isScrolledPastSection) {
+                                            SenderHeaderPill(
+                                                message = headerMsg,
+                                                isElevated = true,
+                                                isChinese = isChinese,
+                                                localIdentity = localIdentity,
+                                                isPeerIgnored = headerMsg.senderId.trim() in ignoredIdentities,
+                                                onInspectSender = onInspectSender,
+                                                onOpenDirectMessage = onOpenDirectMessage,
+                                                onToggleIgnoreUser = onToggleIgnoreUser,
+                                                modifier = Modifier
+                                                    .align(headerPillAlignment)
+                                                    .graphicsLayer {
+                                                        val layoutInfo = listState.layoutInfo
+                                                        val visibleItems = layoutInfo.visibleItemsInfo
+                                                        val headerItem = visibleItems.firstOrNull { it.index == headerIndex }
+                                                        val lastGroupItem = visibleItems.firstOrNull { it.index == sectionEndIndex }
+                                                        translationY = IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                                                            headerOffsetPx = headerItem?.offset,
+                                                            headerSizePx = headerItem?.size ?: 0,
+                                                            viewportStartOffsetPx = layoutInfo.viewportStartOffset,
+                                                            lastGroupItemBottomPx = lastGroupItem?.let { it.offset + it.size },
+                                                            firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                                                            sectionEndIndex = sectionEndIndex,
+                                                        )
+                                                    }
+                                                    .padding(
+                                                        start = if (headerMsg.isLocal) {
+                                                            NeoMumbleTokens.ChatOppositeBubbleMinSpacer
+                                                        } else {
+                                                            NeoMumbleTokens.IMessageTailWidth
+                                                        },
+                                                        end = if (headerMsg.isLocal) {
+                                                            NeoMumbleTokens.IMessageTailWidth
+                                                        } else {
+                                                            NeoMumbleTokens.ChatOppositeBubbleMinSpacer
+                                                        },
+                                                        top = 8.dp,
+                                                        bottom = 2.dp,
+                                                    ),
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            items(
+                                items = section.messageIndices,
+                                key = { msgIndex -> messages[msgIndex].id },
+                                contentType = { msgIndex -> chatMessageContentType(messages[msgIndex]) },
+                            ) { msgIndex ->
+                                val msg = messages[msgIndex]
+                                val position = IMessageChatPresentation.computeBubblePosition(msgIndex, groupingEntries)
+                                val showDeliverySubtitle = msg.isLocal && (
+                                    msg.deliveryState == MessageDeliveryState.SENDING ||
+                                        msg.deliveryState == MessageDeliveryState.FAILED ||
+                                        msg.id == latestSentOutgoingId
+                                    )
+                                val isNewArrival = msg.id !in initialMessageIds
+                                val isTimestampRevealed = revealedTimestampMsgId == msg.id
+                                val isGroupTopWithoutHeader = !section.showSenderHeader &&
+                                    !section.showTimeSeparator &&
+                                    (position == IMessageBubblePosition.SINGLE || position == IMessageBubblePosition.FIRST)
+
+                                ChatBubbleGroupItem(
+                                    message = msg,
+                                    position = position,
+                                    showSenderHeader = false,
+                                    showDeliverySubtitle = showDeliverySubtitle,
+                                    isDirectChat = isDirectChat,
+                                    readByCount = readCountLookup(msg),
+                                    isReadByPeer = isDirectReadByPeerLookup(msg),
+                                    watermarkReaders = watermarkReadersLookup(msg),
+                                    outgoingReaders = outgoingReadersLookup(msg),
+                                    directPeerReadAt = directPeerReadAtLookup(msg),
+                                    directPeerIdentity = directPeerIdentity,
+                                    directPeerDisplayName = directPeerDisplayName,
+                                    directPeerHasAvatar = directPeerHasAvatar,
+                                    directPeerAvatarEtag = directPeerAvatarEtag,
+                                    onInspectReaders = onInspectReaders?.let { handler -> { handler(msg) } },
+                                    loadAvatar = loadAvatar,
+                                    localIdentity = localIdentity,
+                                    isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
+                                    isHighlighted = highlightedMessageId == msg.id,
+                                    canEdit = hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity),
+                                    onEdit = if (hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity)) {
+                                        { startEditingMessage(msg) }
+                                    } else {
+                                        null
                                     },
-                                ),
-                        ) {
-                            if (showTimeSeparator) {
-                                TimeSeparatorHeader(
-                                    label = IMessageChatPresentation.formatTimeSeparatorLabel(
-                                        timestampEpochMs = msg.timestampEpochMs,
-                                        fallbackTimeLabel = msg.timestampLabel,
-                                    ),
+                                    mentionDisplayNameLookup = mentionDisplayNameLookup,
+                                    onTapMentionUser = onTapMentionUser,
+                                    onInspectSender = onInspectSender,
+                                    onOpenDirectMessage = onOpenDirectMessage,
+                                    onToggleIgnoreUser = onToggleIgnoreUser,
+                                    swipeOffsetPxProvider = swipeOffsetProvider,
+                                    isTimestampRevealed = isTimestampRevealed,
+                                    animateEntrance = isNewArrival,
+                                    reducedMotion = reducedMotion,
+                                    attachmentMetadataById = attachmentMetadataById,
+                                    loadAttachmentBytes = loadAttachmentBytes,
+                                    onToggleTimestampReveal = {
+                                        revealedTimestampMsgId =
+                                            if (revealedTimestampMsgId == msg.id) null else msg.id
+                                    },
+                                    onPhotoStackDragActiveChange = { dragging ->
+                                        isPhotoStackDragging = dragging
+                                    },
+                                    onPhotoStackInteractionLockChange = { locked ->
+                                        isPhotoStackLocked = locked
+                                    },
+                                    onPhotoStackBoundsChanged = { bounds ->
+                                        if (bounds != null && !bounds.isEmpty) {
+                                            photoStackBoundsByMsgId[msg.id] = floatArrayOf(
+                                                bounds.left,
+                                                bounds.top,
+                                                bounds.right,
+                                                bounds.bottom,
+                                            )
+                                        } else {
+                                            photoStackBoundsByMsgId.remove(msg.id)
+                                        }
+                                    },
+                                    onBubbleBoundsChanged = { bounds ->
+                                        if (bounds != null && !bounds.isEmpty) {
+                                            bubbleBoundsByMsgId[msg.id] = floatArrayOf(
+                                                bounds.left,
+                                                bounds.top,
+                                                bounds.right,
+                                                bounds.bottom,
+                                            )
+                                        } else {
+                                            bubbleBoundsByMsgId.remove(msg.id)
+                                        }
+                                    },
+                                    onPrefetchOriginal = onPrefetchOriginal,
+                                    originalStatesById = originalStatesById,
+                                    onEnqueueOriginal = onEnqueueOriginal,
+                                    onRetryOriginal = onRetryOriginal,
+                                    loadLiveVideoFile = loadLiveVideoFile,
+                                    isInVoiceCall = isInVoiceChannel,
+                                    isDeafened = isDeafened,
+                                    attachmentRetentionSeconds = attachmentRetentionSeconds,
+                                    onAttachmentExpired = onAttachmentExpired,
+                                    boundsRegistry = galleryBoundsRegistry,
+                                    onOpenGallery = { ids, initialIndex, originBounds ->
+                                        if (loadAttachmentBytes != null && ids.isNotEmpty()) {
+                                            val safeIdx = IMessageChatPresentation.clampPagerIndex(initialIndex, ids.size)
+                                            val activeId = ids[safeIdx]
+                                            val liveEntry = galleryBoundsRegistry.resolveEntry(activeId)
+                                            gallerySelection = GallerySelection(
+                                                attachmentIds = ids,
+                                                initialIndex = safeIdx,
+                                                originBounds = liveEntry?.rect?.toComposeRect() ?: originBounds,
+                                                originFillsBounds = liveEntry?.fillsBounds ?: false,
+                                            )
+                                        }
+                                    },
+                                    modifier = if (isGroupTopWithoutHeader) {
+                                        Modifier.padding(top = 6.dp)
+                                    } else {
+                                        Modifier
+                                    },
                                 )
                             }
-
-                            ChatBubbleGroupItem(
-                                message = msg,
-                                position = position,
-                                showSenderHeader = showSenderHeader,
-                                showDeliverySubtitle = showDeliverySubtitle,
-                                isDirectChat = isDirectChat,
-                                readByCount = readCountLookup(msg),
-                                isReadByPeer = isDirectReadByPeerLookup(msg),
-                                watermarkReaders = watermarkReadersLookup(msg),
-                                outgoingReaders = outgoingReadersLookup(msg),
-                                directPeerReadAt = directPeerReadAtLookup(msg),
-                                directPeerIdentity = directPeerIdentity,
-                                directPeerDisplayName = directPeerDisplayName,
-                                directPeerHasAvatar = directPeerHasAvatar,
-                                directPeerAvatarEtag = directPeerAvatarEtag,
-                                onInspectReaders = onInspectReaders?.let { handler -> { handler(msg) } },
-                                loadAvatar = loadAvatar,
-                                localIdentity = localIdentity,
-                                isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
-                                isHighlighted = highlightedMessageId == msg.id,
-                                canEdit = hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity),
-                                onEdit = if (hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity)) {
-                                    { startEditingMessage(msg) }
-                                } else {
-                                    null
-                                },
-                                mentionDisplayNameLookup = mentionDisplayNameLookup,
-                                onTapMentionUser = onTapMentionUser,
-                                onInspectSender = onInspectSender,
-                                onOpenDirectMessage = onOpenDirectMessage,
-                                onToggleIgnoreUser = onToggleIgnoreUser,
-                                swipeOffsetPxProvider = swipeOffsetProvider,
-                                isTimestampRevealed = isTimestampRevealed,
-                                animateEntrance = isNewArrival,
-                                reducedMotion = reducedMotion,
-                                attachmentMetadataById = attachmentMetadataById,
-                                loadAttachmentBytes = loadAttachmentBytes,
-                                onToggleTimestampReveal = {
-                                    revealedTimestampMsgId =
-                                        if (revealedTimestampMsgId == msg.id) null else msg.id
-                                },
-                                onPhotoStackDragActiveChange = { dragging ->
-                                    isPhotoStackDragging = dragging
-                                },
-                                onPhotoStackInteractionLockChange = { locked ->
-                                    isPhotoStackLocked = locked
-                                },
-                                onPhotoStackBoundsChanged = { bounds ->
-                                    if (bounds != null && !bounds.isEmpty) {
-                                        photoStackBoundsByMsgId[msg.id] = floatArrayOf(
-                                            bounds.left,
-                                            bounds.top,
-                                            bounds.right,
-                                            bounds.bottom,
-                                        )
-                                    } else {
-                                        photoStackBoundsByMsgId.remove(msg.id)
-                                    }
-                                },
-                                onBubbleBoundsChanged = { bounds ->
-                                    if (bounds != null && !bounds.isEmpty) {
-                                        bubbleBoundsByMsgId[msg.id] = floatArrayOf(
-                                            bounds.left,
-                                            bounds.top,
-                                            bounds.right,
-                                            bounds.bottom,
-                                        )
-                                    } else {
-                                        bubbleBoundsByMsgId.remove(msg.id)
-                                    }
-                                },
-                                onPrefetchOriginal = onPrefetchOriginal,
-                                originalStatesById = originalStatesById,
-                                onEnqueueOriginal = onEnqueueOriginal,
-                                onRetryOriginal = onRetryOriginal,
-                                loadLiveVideoFile = loadLiveVideoFile,
-                                isInVoiceCall = isInVoiceChannel,
-                                isDeafened = isDeafened,
-                                attachmentRetentionSeconds = attachmentRetentionSeconds,
-                                onAttachmentExpired = onAttachmentExpired,
-                                boundsRegistry = galleryBoundsRegistry,
-                                onOpenGallery = { ids, initialIndex, originBounds ->
-                                    if (loadAttachmentBytes != null && ids.isNotEmpty()) {
-                                        val safeIdx = IMessageChatPresentation.clampPagerIndex(initialIndex, ids.size)
-                                        val activeId = ids[safeIdx]
-                                        val liveEntry = galleryBoundsRegistry.resolveEntry(activeId)
-                                        gallerySelection = GallerySelection(
-                                            attachmentIds = ids,
-                                            initialIndex = safeIdx,
-                                            originBounds = liveEntry?.rect?.toComposeRect() ?: originBounds,
-                                            originFillsBounds = liveEntry?.fillsBounds ?: false,
-                                        )
-                                    }
-                                },
-                            )
                         }
                     }
                 }
 
                 if (hasTypingIndicator) {
                     item(
-                        key = "imessage-typing-indicator",
+                        key = IMessageChatPresentation.TYPING_INDICATOR_SLOT_KEY,
                         contentType = ChatTimelineContentType.TYPING_INDICATOR,
                     ) {
                         if (typingEntries.isNotEmpty()) {
@@ -1870,7 +2005,7 @@ fun RoomChatPane(
 
                 // Keyboard bottom spacer avoids resizing the LazyColumn viewport on every IME frame.
                 item(
-                    key = "ime-bottom-spacer",
+                    key = IMessageChatPresentation.IME_SPACER_SLOT_KEY,
                     contentType = ChatTimelineContentType.IME_SPACER,
                 ) {
                     Spacer(modifier = Modifier.windowInsetsBottomHeight(WindowInsets.ime))
@@ -2502,12 +2637,16 @@ fun RoomChatPane(
 }
 
 @Composable
-private fun TimeSeparatorHeader(label: String) {
+private fun TimeSeparatorHeader(
+    label: String,
+    topPadding: Dp = 4.dp,
+    bottomPadding: Dp = 6.dp,
+) {
     val palette = rememberNeoMumblePalette()
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 6.dp),
+            .padding(top = topPadding, bottom = bottomPadding),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -3052,6 +3191,237 @@ private fun SystemChatPill(message: ChannelChatMessage) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
+private fun SenderHeaderPill(
+    message: ChannelChatMessage,
+    isElevated: Boolean,
+    isChinese: Boolean,
+    localIdentity: String?,
+    isPeerIgnored: Boolean,
+    onInspectSender: ((identity: String, displayName: String, anchorInWindow: Rect?) -> Unit)?,
+    onOpenDirectMessage: ((identity: String, displayName: String?) -> Unit)?,
+    onToggleIgnoreUser: ((identity: String) -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val density = LocalDensity.current
+    val fontScale = density.fontScale.coerceAtLeast(1f)
+    val pillMetrics = remember(fontScale) {
+        ConcentricPillMetrics.compute(
+            contentHeightDp = ConcentricPillMetrics.DEFAULT_HEIGHT_DP * fontScale,
+            paddingDp = ConcentricPillMetrics.DEFAULT_PADDING_DP,
+        )
+    }
+    val edgePad = pillMetrics.paddingDp.dp
+    val oppositePad = ConcentricPillMetrics.DEFAULT_TRAILING_PADDING_DP.dp
+    val avatarSize = pillMetrics.avatarDiameterDp.dp
+    val avatarGlyphSize = (pillMetrics.avatarDiameterDp * 0.66f).coerceAtLeast(10f).dp
+    val canInspectSender = message.senderId.isNotBlank() && onInspectSender != null
+    var senderPillBounds by remember(message.id) { mutableStateOf<Rect?>(null) }
+    var showSenderMenu by remember(message.id) { mutableStateOf(false) }
+    val canMessageSender = !message.isLocal &&
+        !message.isSystem &&
+        message.senderId.isNotBlank() &&
+        message.senderId.trim() != localIdentity?.trim() &&
+        onOpenDirectMessage != null
+    val pillBackground = if (isElevated) {
+        palette.stickySenderPillBackground
+    } else {
+        palette.chatGlassPillBackground
+    }
+    val pillBorder = if (isElevated) {
+        BorderStroke(
+            width = 1.dp,
+            brush = Brush.verticalGradient(
+                colors = listOf(
+                    palette.stickySenderPillBorder,
+                    palette.stickySenderPillBorderBottom,
+                ),
+            ),
+        )
+    } else {
+        palette.glassBorderStroke(palette.chatGlassPillBorder)
+    }
+    val pillShadowElevation = if (isElevated) 3.dp else 2.dp
+
+    Box(modifier = modifier) {
+        Box {
+            Surface(
+                shape = CircleShape,
+                color = pillBackground,
+                border = pillBorder,
+                modifier = Modifier
+                    .height(pillMetrics.heightDp.dp)
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) senderPillBounds = coords.boundsInWindow()
+                    }
+                    .neoGlassShadow(palette, CircleShape, elevation = pillShadowElevation)
+                    .clip(CircleShape)
+                    .then(
+                        if (canInspectSender || canMessageSender) {
+                            Modifier.combinedClickable(
+                                onClick = {
+                                    if (canInspectSender) {
+                                        onInspectSender?.invoke(
+                                            message.senderId,
+                                            message.senderName,
+                                            senderPillBounds,
+                                        )
+                                    }
+                                },
+                                onLongClick = {
+                                    if (canMessageSender) {
+                                        showSenderMenu = true
+                                    }
+                                },
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .semantics {
+                        if (canInspectSender) {
+                            contentDescription = if (isChinese) {
+                                "查看 ${message.senderName} 的资料"
+                            } else {
+                                "Inspect ${message.senderName} profile"
+                            }
+                        }
+                    },
+            ) {
+                Row(
+                    modifier = Modifier.padding(
+                        start = if (message.isLocal) oppositePad else edgePad,
+                        end = if (message.isLocal) edgePad else oppositePad,
+                        top = edgePad,
+                        bottom = edgePad,
+                    ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (!message.isLocal) {
+                        Box(
+                            modifier = Modifier
+                                .size(avatarSize)
+                                .clip(CircleShape)
+                                .background(palette.systemGray3),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(avatarGlyphSize),
+                            )
+                        }
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = message.timestampLabel,
+                            fontSize = 10.sp,
+                            color = palette.labelTertiary,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                    } else {
+                        Text(
+                            text = message.timestampLabel,
+                            fontSize = 10.sp,
+                            color = palette.labelTertiary,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                        Text(
+                            text = message.senderName,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.selfAccent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(avatarSize)
+                                .clip(CircleShape)
+                                .background(palette.selfAccent),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = if (palette.isDark) Color(0xFF001F2E) else Color.White,
+                                modifier = Modifier.size(avatarGlyphSize),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (canMessageSender) {
+                DropdownMenu(
+                    expanded = showSenderMenu,
+                    onDismissRequest = { showSenderMenu = false },
+                    containerColor = palette.secondaryBackground,
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = if (isChinese) "私聊" else "Direct Message",
+                                color = palette.labelPrimary,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Message,
+                                contentDescription = null,
+                                tint = palette.accentBlue,
+                            )
+                        },
+                        onClick = {
+                            showSenderMenu = false
+                            onOpenDirectMessage?.invoke(message.senderId, message.senderName)
+                        },
+                    )
+                    if (onToggleIgnoreUser != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (isPeerIgnored) {
+                                        if (isChinese) "取消忽略" else "Unignore"
+                                    } else {
+                                        if (isChinese) "忽略" else "Ignore"
+                                    },
+                                    color = if (isPeerIgnored) palette.warningOrange else palette.labelPrimary,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Default.Block,
+                                    contentDescription = null,
+                                    tint = if (isPeerIgnored) palette.warningOrange else palette.labelSecondary,
+                                )
+                            },
+                            onClick = {
+                                showSenderMenu = false
+                                onToggleIgnoreUser.invoke(message.senderId)
+                            },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
 private fun ChatBubbleGroupItem(
     message: ChannelChatMessage,
     position: IMessageBubblePosition,
@@ -3114,7 +3484,6 @@ private fun ChatBubbleGroupItem(
     val defaultTextToolbar = LocalTextToolbar.current
     val locale = remember { Locale.getDefault() }
     val isChinese = ReadReceiptPolicy.isChineseLocale(locale)
-    var showSenderMenu by remember(message.id) { mutableStateOf(false) }
     var showUnifiedMessageMenu by remember(message.id) { mutableStateOf(false) }
     var unifiedMenuOffset by remember(message.id) { mutableStateOf(DpOffset.Zero) }
     var bubbleRootOrigin by remember(message.id) { mutableStateOf<Offset?>(null) }
@@ -3364,199 +3733,22 @@ private fun ChatBubbleGroupItem(
             horizontalAlignment = alignment,
         ) {
             if (showSenderHeader) {
-                val fontScale = density.fontScale.coerceAtLeast(1f)
-                val pillMetrics = remember(fontScale) {
-                    ConcentricPillMetrics.compute(
-                        contentHeightDp = ConcentricPillMetrics.DEFAULT_HEIGHT_DP * fontScale,
-                        paddingDp = ConcentricPillMetrics.DEFAULT_PADDING_DP,
-                    )
-                }
-                val edgePad = pillMetrics.paddingDp.dp
-                val oppositePad = ConcentricPillMetrics.DEFAULT_TRAILING_PADDING_DP.dp
-                val avatarSize = pillMetrics.avatarDiameterDp.dp
-                val avatarGlyphSize = (pillMetrics.avatarDiameterDp * 0.66f).coerceAtLeast(10f).dp
-                val canInspectSender = message.senderId.isNotBlank() && onInspectSender != null
-                var senderPillBounds by remember(message.id) { mutableStateOf<Rect?>(null) }
-                val canMessageSender = !message.isLocal &&
-                    !message.isSystem &&
-                    message.senderId.isNotBlank() &&
-                    message.senderId.trim() != localIdentity?.trim() &&
-                    onOpenDirectMessage != null
-                Box {
-                    Surface(
-                        shape = CircleShape,
-                        color = palette.chatGlassPillBackground,
-                        border = palette.glassBorderStroke(palette.chatGlassPillBorder),
-                        modifier = Modifier
-                            .padding(
-                                start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
-                                end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
-                                bottom = 4.dp,
-                                top = 2.dp,
-                            )
-                            .height(pillMetrics.heightDp.dp)
-                            .onGloballyPositioned { coords ->
-                                if (coords.isAttached) senderPillBounds = coords.boundsInWindow()
-                            }
-                            .neoGlassShadow(palette, CircleShape, elevation = 2.dp)
-                            .clip(CircleShape)
-                            .then(
-                                if (canInspectSender || canMessageSender) {
-                                    Modifier.combinedClickable(
-                                        onClick = {
-                                            if (canInspectSender) {
-                                                onInspectSender?.invoke(message.senderId, message.senderName, senderPillBounds)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            if (canMessageSender) {
-                                                showSenderMenu = true
-                                            }
-                                        },
-                                    )
-                                } else {
-                                    Modifier
-                                },
-                            )
-                            .semantics {
-                                if (canInspectSender) {
-                                    contentDescription = if (isChinese) {
-                                        "查看 ${message.senderName} 的资料"
-                                    } else {
-                                        "Inspect ${message.senderName} profile"
-                                    }
-                                }
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(
-                                start = if (message.isLocal) oppositePad else edgePad,
-                                end = if (message.isLocal) edgePad else oppositePad,
-                                top = edgePad,
-                                bottom = edgePad,
-                            ),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (!message.isLocal) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(avatarSize)
-                                        .clip(CircleShape)
-                                        .background(palette.systemGray3),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Person,
-                                        contentDescription = null,
-                                        tint = Color.White,
-                                        modifier = Modifier.size(avatarGlyphSize),
-                                    )
-                                }
-                                Text(
-                                    text = message.senderName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.labelPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = message.timestampLabel,
-                                    fontSize = 10.sp,
-                                    color = palette.labelTertiary,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                )
-                            } else {
-                                Text(
-                                    text = message.timestampLabel,
-                                    fontSize = 10.sp,
-                                    color = palette.labelTertiary,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                )
-                                Text(
-                                    text = message.senderName,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = palette.selfAccent,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .size(avatarSize)
-                                        .clip(CircleShape)
-                                        .background(palette.selfAccent),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Person,
-                                        contentDescription = null,
-                                        tint = if (palette.isDark) Color(0xFF001F2E) else Color.White,
-                                        modifier = Modifier.size(avatarGlyphSize),
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (canMessageSender) {
-                        DropdownMenu(
-                            expanded = showSenderMenu,
-                            onDismissRequest = { showSenderMenu = false },
-                            containerColor = palette.secondaryBackground,
-                        ) {
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = if (isChinese) "私聊" else "Direct Message",
-                                        color = palette.labelPrimary,
-                                    )
-                                },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Message,
-                                        contentDescription = null,
-                                        tint = palette.accentBlue,
-                                    )
-                                },
-                                onClick = {
-                                    showSenderMenu = false
-                                    onOpenDirectMessage?.invoke(message.senderId, message.senderName)
-                                },
-                            )
-                            if (onToggleIgnoreUser != null) {
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = if (isPeerIgnored) {
-                                                if (isChinese) "取消忽略" else "Unignore"
-                                            } else {
-                                                if (isChinese) "忽略" else "Ignore"
-                                            },
-                                            color = if (isPeerIgnored) palette.warningOrange else palette.labelPrimary,
-                                        )
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Default.Block,
-                                            contentDescription = null,
-                                            tint = if (isPeerIgnored) palette.warningOrange else palette.labelSecondary,
-                                        )
-                                    },
-                                    onClick = {
-                                        showSenderMenu = false
-                                        onToggleIgnoreUser.invoke(message.senderId)
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
+                SenderHeaderPill(
+                    message = message,
+                    isElevated = false,
+                    isChinese = isChinese,
+                    localIdentity = localIdentity,
+                    isPeerIgnored = isPeerIgnored,
+                    onInspectSender = onInspectSender,
+                    onOpenDirectMessage = onOpenDirectMessage,
+                    onToggleIgnoreUser = onToggleIgnoreUser,
+                    modifier = Modifier.padding(
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                        bottom = 4.dp,
+                        top = 2.dp,
+                    ),
+                )
             }
 
             if (message.attachmentIds.isNotEmpty()) {

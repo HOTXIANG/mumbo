@@ -200,6 +200,8 @@ object ChatTimelineContentType {
     const val SHOW_EARLIER: String = "show_earlier"
     const val DM_EMPTY: String = "dm_empty"
     const val SYSTEM_PILL: String = "system_pill"
+    const val TIME_SEPARATOR: String = "time_separator"
+    const val SENDER_HEADER: String = "sender_header"
     const val TEXT_SELF: String = "text_self"
     const val TEXT_PEER: String = "text_peer"
     const val PHOTO_SINGLE: String = "photo_single"

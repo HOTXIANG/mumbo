@@ -52,7 +52,56 @@ data class ChatGroupingEntry(
     val isSystem: Boolean,
     val timestampEpochMs: Long,
     val hasAttachments: Boolean = false,
+    val isLocal: Boolean = false,
+    val variant: String = "",
+    val recipientId: String = "",
 )
+
+/**
+ * Pure, Compose-free grouped timeline section emitted inside chat `LazyColumn`.
+ * - [SystemSection]: standalone centered system event pill (never pins a sender header).
+ * - [MessageGroupSection]: consecutive non-system messages matching
+ *   `(senderId, isLocal, variant, recipientId)` within the same local calendar day and `< 15 min`.
+ */
+sealed interface ChatTimelineSection {
+    val id: String
+
+    data class SystemSection(
+        override val id: String,
+        val messageIndex: Int,
+    ) : ChatTimelineSection
+
+    data class MessageGroupSection(
+        override val id: String,
+        val showTimeSeparator: Boolean,
+        val timeSeparatorLabel: String,
+        val showSenderHeader: Boolean,
+        val headerMessageIndex: Int,
+        val messageIndices: List<Int>,
+    ) : ChatTimelineSection
+}
+
+/**
+ * Deterministic `LazyColumn` slot indices accounting for optional banners, centered time
+ * separators, sticky sender headers, message rows, typing indicator, and trailing IME spacer.
+ */
+data class ChatTimelineSlotLayout(
+    val totalSlots: Int,
+    val bottomIndex: Int,
+    val slotIndexByKey: Map<String, Int>,
+    val slotIndexByMessageId: Map<String, Int>,
+    val typingIndicatorIndex: Int?,
+    val imeSpacerIndex: Int,
+) {
+    fun slotIndexForKey(key: String): Int? = slotIndexByKey[key]
+
+    fun slotIndexForMessageId(messageId: String): Int? = slotIndexByMessageId[messageId]
+
+    fun anchorDelta(
+        anchorKey: String,
+        previousSlotIndex: Int,
+    ): Int? = slotIndexForKey(anchorKey)?.let { newSlot -> newSlot - previousSlotIndex }
+}
 
 /**
  * Classification result for rich-content paste/drop items into the chat composer.
@@ -163,6 +212,15 @@ object IMessageChatPresentation {
     )
     val STACK_LAYER_SCALES: List<Float> = listOf(1.0f, 0.96f, 0.92f, 0.88f)
 
+    const val SHOW_EARLIER_SLOT_KEY: String = "show-earlier-messages"
+    const val DM_EMPTY_SLOT_KEY: String = "dm-empty-state"
+    const val TYPING_INDICATOR_SLOT_KEY: String = "imessage-typing-indicator"
+    const val IME_SPACER_SLOT_KEY: String = "ime-bottom-spacer"
+
+    fun timeSeparatorSlotKey(groupId: String): String = "sep-$groupId"
+
+    fun senderHeaderSlotKey(groupId: String): String = "hdr-$groupId"
+
     fun dayKeyForEpochMs(epochMs: Long): Int? {
         if (epochMs <= 0L) return null
         val cal = Calendar.getInstance()
@@ -177,11 +235,14 @@ object IMessageChatPresentation {
     ): Boolean {
         if (prev == null || prev.isSystem || curr.isSystem) return true
         if (prev.senderId != curr.senderId) return true
+        if (prev.isLocal != curr.isLocal) return true
+        if (prev.variant != curr.variant) return true
+        if (prev.recipientId != curr.recipientId) return true
         if (prev.timestampEpochMs > 0L && curr.timestampEpochMs > 0L) {
             val prevDay = dayKeyForEpochMs(prev.timestampEpochMs)
             val currDay = dayKeyForEpochMs(curr.timestampEpochMs)
             if (prevDay != currDay) return true
-            if (curr.timestampEpochMs - prev.timestampEpochMs >= gapMs) return true
+            if (abs(curr.timestampEpochMs - prev.timestampEpochMs) >= gapMs) return true
         }
         return false
     }
@@ -197,9 +258,204 @@ object IMessageChatPresentation {
             val prevDay = dayKeyForEpochMs(prev.timestampEpochMs)
             val currDay = dayKeyForEpochMs(curr.timestampEpochMs)
             if (prevDay != currDay) return true
-            if (curr.timestampEpochMs - prev.timestampEpochMs >= gapMs) return true
+            if (abs(curr.timestampEpochMs - prev.timestampEpochMs) >= gapMs) return true
         }
         return false
+    }
+
+    /**
+     * Header visibility matching `docs/ui-reference/sticky-sender-headers/README.md` §2:
+     * incoming peer groups and legacy inline PM cards in channel view show/pin a sender pill;
+     * regular outgoing self bubbles never do.
+     */
+    fun shouldShowSenderHeader(
+        entry: ChatGroupingEntry,
+        isDirectChat: Boolean,
+    ): Boolean = !entry.isSystem && (!entry.isLocal || (entry.variant == "pm" && !isDirectChat))
+
+    /**
+     * Builds ordered [ChatTimelineSection] entries over the visible slice `[hiddenMessageCount, size)`.
+     * Preserves grouping continuity and separator detection against the hidden predecessor while
+     * ensuring the topmost visible eligible group keeps its sender ID pill.
+     */
+    fun buildTimelineSections(
+        groupingEntries: List<ChatGroupingEntry>,
+        hiddenMessageCount: Int = 0,
+        isDirectChat: Boolean = false,
+        gapMs: Long = TIMESTAMP_GAP_MS,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        locale: Locale = Locale.getDefault(),
+        fallbackTimeLabel: (messageIndex: Int) -> String = { "" },
+    ): List<ChatTimelineSection> {
+        if (groupingEntries.isEmpty()) return emptyList()
+        val startIndex = hiddenMessageCount.coerceIn(0, groupingEntries.size)
+        if (startIndex >= groupingEntries.size) return emptyList()
+
+        val sections = ArrayList<ChatTimelineSection>()
+        var currentGroupId: String? = null
+        var currentShowTimeSeparator = false
+        var currentTimeSeparatorLabel = ""
+        var currentShowSenderHeader = false
+        var currentHeaderIndex = -1
+        var currentIndices = ArrayList<Int>()
+        var currentPrevInGroup: ChatGroupingEntry? = null
+
+        fun flushCurrentGroup() {
+            val groupId = currentGroupId ?: return
+            if (currentIndices.isNotEmpty()) {
+                sections.add(
+                    ChatTimelineSection.MessageGroupSection(
+                        id = groupId,
+                        showTimeSeparator = currentShowTimeSeparator,
+                        timeSeparatorLabel = currentTimeSeparatorLabel,
+                        showSenderHeader = currentShowSenderHeader,
+                        headerMessageIndex = currentHeaderIndex,
+                        messageIndices = currentIndices,
+                    ),
+                )
+            }
+            currentGroupId = null
+            currentIndices = ArrayList()
+            currentPrevInGroup = null
+        }
+
+        for (index in startIndex until groupingEntries.size) {
+            val curr = groupingEntries[index]
+            if (curr.isSystem) {
+                flushCurrentGroup()
+                sections.add(
+                    ChatTimelineSection.SystemSection(
+                        id = curr.id,
+                        messageIndex = index,
+                    ),
+                )
+                continue
+            }
+
+            val prevGlobal = groupingEntries.getOrNull(index - 1)
+            val joinsCurrentGroup = currentGroupId != null &&
+                !shouldBreakGroup(currentPrevInGroup, curr, gapMs)
+
+            if (joinsCurrentGroup) {
+                currentIndices.add(index)
+                currentPrevInGroup = curr
+            } else {
+                flushCurrentGroup()
+                val showSeparator = shouldShowTimeSeparator(prevGlobal, curr, gapMs)
+                currentGroupId = "grp-${curr.id}-${curr.senderId}"
+                currentShowTimeSeparator = showSeparator
+                currentTimeSeparatorLabel = if (showSeparator) {
+                    formatTimeSeparatorLabel(
+                        timestampEpochMs = curr.timestampEpochMs,
+                        fallbackTimeLabel = fallbackTimeLabel(index),
+                        nowEpochMs = nowEpochMs,
+                        locale = locale,
+                    )
+                } else {
+                    ""
+                }
+                currentShowSenderHeader = shouldShowSenderHeader(curr, isDirectChat = isDirectChat)
+                currentHeaderIndex = index
+                currentIndices = arrayListOf(index)
+                currentPrevInGroup = curr
+            }
+        }
+        flushCurrentGroup()
+        return sections
+    }
+
+    /**
+     * Resolves deterministic `LazyColumn` slot indices matching the exact emission order in
+     * `RoomChatPane`.
+     */
+    fun resolveTimelineSlotLayout(
+        sections: List<ChatTimelineSection>,
+        groupingEntries: List<ChatGroupingEntry>,
+        hasShowEarlierBanner: Boolean,
+        hasDmEmptyState: Boolean,
+        hasTypingIndicator: Boolean,
+    ): ChatTimelineSlotLayout {
+        var slot = 0
+        val byKey = HashMap<String, Int>()
+        val byMessageId = HashMap<String, Int>()
+
+        if (hasShowEarlierBanner) {
+            byKey[SHOW_EARLIER_SLOT_KEY] = slot
+            slot += 1
+        }
+        if (hasDmEmptyState) {
+            byKey[DM_EMPTY_SLOT_KEY] = slot
+            slot += 1
+        }
+        for (section in sections) {
+            when (section) {
+                is ChatTimelineSection.SystemSection -> {
+                    val msgId = groupingEntries.getOrNull(section.messageIndex)?.id ?: section.id
+                    byKey[msgId] = slot
+                    byMessageId[msgId] = slot
+                    slot += 1
+                }
+                is ChatTimelineSection.MessageGroupSection -> {
+                    if (section.showTimeSeparator) {
+                        byKey[timeSeparatorSlotKey(section.id)] = slot
+                        slot += 1
+                    }
+                    if (section.showSenderHeader) {
+                        byKey[senderHeaderSlotKey(section.id)] = slot
+                        slot += 1
+                    }
+                    for (msgIndex in section.messageIndices) {
+                        val msgId = groupingEntries.getOrNull(msgIndex)?.id ?: continue
+                        byKey[msgId] = slot
+                        byMessageId[msgId] = slot
+                        slot += 1
+                    }
+                }
+            }
+        }
+        val typingIndex = if (hasTypingIndicator) {
+            byKey[TYPING_INDICATOR_SLOT_KEY] = slot
+            val idx = slot
+            slot += 1
+            idx
+        } else {
+            null
+        }
+        val imeIndex = slot
+        byKey[IME_SPACER_SLOT_KEY] = imeIndex
+        slot += 1
+        return ChatTimelineSlotLayout(
+            totalSlots = slot,
+            bottomIndex = imeIndex,
+            slotIndexByKey = byKey,
+            slotIndexByMessageId = byMessageId,
+            typingIndicatorIndex = typingIndex,
+            imeSpacerIndex = imeIndex,
+        )
+    }
+
+    /**
+     * Computes additional `translationY` (always `<= 0f`) for a pinned `LazyColumn` `stickyHeader`
+     * so it smoothly pushes out when its own group ends before a headerless self group or system
+     * pill, without double-applying push when the next `stickyHeader` already shifts it.
+     */
+    fun computeStickyHeaderPushOffsetPx(
+        headerOffsetPx: Int?,
+        headerSizePx: Int,
+        viewportStartOffsetPx: Int,
+        lastGroupItemBottomPx: Int?,
+        firstVisibleItemIndex: Int,
+        sectionEndIndex: Int,
+    ): Float {
+        if (headerSizePx <= 0) return 0f
+        if (firstVisibleItemIndex > sectionEndIndex) return -headerSizePx.toFloat()
+        val composePushedY = headerOffsetPx ?: return 0f
+        if (composePushedY > viewportStartOffsetPx) return 0f
+        val groupBottom = lastGroupItemBottomPx ?: return 0f
+        val sectionPushY = min(viewportStartOffsetPx, groupBottom - headerSizePx)
+        val desiredY = min(composePushedY, sectionPushY)
+        val delta = (desiredY - composePushedY).toFloat()
+        return if (delta == 0f) 0f else delta
     }
 
     fun computeBubblePosition(

@@ -273,6 +273,24 @@ class UiScrollPerfTest {
             ChatTimelineContentType.PHOTO_STACK,
             chatMessageContentType(base.copy(attachmentIds = listOf("a1", "a2"))),
         )
+
+        val allTimelineTypes = listOf(
+            ChatTimelineContentType.SHOW_EARLIER,
+            ChatTimelineContentType.DM_EMPTY,
+            ChatTimelineContentType.SYSTEM_PILL,
+            ChatTimelineContentType.TIME_SEPARATOR,
+            ChatTimelineContentType.SENDER_HEADER,
+            ChatTimelineContentType.TEXT_SELF,
+            ChatTimelineContentType.TEXT_PEER,
+            ChatTimelineContentType.PHOTO_SINGLE,
+            ChatTimelineContentType.PHOTO_STACK,
+            ChatTimelineContentType.PENDING_ATTACHMENT,
+            ChatTimelineContentType.TYPING_INDICATOR,
+            ChatTimelineContentType.IME_SPACER,
+        )
+        assertTrue(ChatTimelineContentType.SENDER_HEADER.isNotBlank())
+        assertTrue(ChatTimelineContentType.TIME_SEPARATOR.isNotBlank())
+        assertEquals(allTimelineTypes.size, allTimelineTypes.toSet().size)
     }
 
     @Test

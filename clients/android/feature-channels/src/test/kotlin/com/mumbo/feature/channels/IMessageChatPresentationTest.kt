@@ -4,11 +4,13 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.ui.BubbleCornerRadii
 import com.mumbo.feature.channels.ui.ChatGroupingEntry
+import com.mumbo.feature.channels.ui.ChatTimelineSection
 import com.mumbo.feature.channels.ui.GalleryOpenPayload
 import com.mumbo.feature.channels.ui.GalleryThumbnailBoundsRegistry
 import com.mumbo.feature.channels.ui.IMessageBubblePosition
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
 import com.mumbo.feature.channels.ui.LivePhotoAudioPolicy
+import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import com.mumbo.feature.channels.ui.OriginalActionDecision
 import com.mumbo.feature.channels.ui.OriginalBadgeKind
 import com.mumbo.feature.channels.ui.PasteClassification
@@ -818,6 +820,409 @@ class IMessageChatPresentationTest {
         assertEquals(1.00f, roundAndSnapUserVolume(0.975f), 0.0001f)
         assertEquals(1.00f, roundAndSnapUserVolume(1.024f), 0.0001f)
         assertEquals(1.03f, roundAndSnapUserVolume(1.026f), 0.0001f)
+    }
+
+    @Test
+    fun shouldBreakGroupEnforces15MinWindowLocalDayLocalFlagVariantRecipientAndSystem() {
+        val dayCal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 25, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val base = dayCal.timeInMillis
+        val first = ChatGroupingEntry(
+            id = "m1",
+            senderId = "maya",
+            isSystem = false,
+            timestampEpochMs = base,
+            isLocal = false,
+            variant = "",
+            recipientId = "",
+        )
+
+        // Strict < 900_000 ms on same local day merges; exact 900_000 ms splits.
+        assertFalse(
+            IMessageChatPresentation.shouldBreakGroup(
+                first,
+                first.copy(id = "m2", timestampEpochMs = base + 899_999L),
+            ),
+        )
+        assertTrue(
+            IMessageChatPresentation.shouldBreakGroup(
+                first,
+                first.copy(id = "m3", timestampEpochMs = base + 900_000L),
+            ),
+        )
+        // Out-of-order >= 900_000 ms also splits via abs().
+        assertTrue(
+            IMessageChatPresentation.shouldBreakGroup(
+                first,
+                first.copy(id = "m4", timestampEpochMs = base - 900_000L),
+            ),
+        )
+        assertFalse(
+            IMessageChatPresentation.shouldBreakGroup(
+                first,
+                first.copy(id = "m5", timestampEpochMs = base - 899_999L),
+            ),
+        )
+
+        // Sender, isLocal, variant, recipientId, and system boundaries always split.
+        assertTrue(IMessageChatPresentation.shouldBreakGroup(first, first.copy(id = "s", senderId = "alex")))
+        assertTrue(IMessageChatPresentation.shouldBreakGroup(first, first.copy(id = "l", isLocal = true)))
+        assertTrue(IMessageChatPresentation.shouldBreakGroup(first, first.copy(id = "v", variant = "pm")))
+        assertTrue(IMessageChatPresentation.shouldBreakGroup(first, first.copy(id = "r", recipientId = "bob")))
+        assertTrue(IMessageChatPresentation.shouldBreakGroup(first, first.copy(id = "sys", isSystem = true)))
+
+        // Local calendar-day crossing with gap < 15 min splits and shows a separator.
+        val beforeMidnight = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 25, 23, 59, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val afterMidnight = beforeMidnight + 120_000L
+        val e1 = first.copy(id = "pm1", timestampEpochMs = beforeMidnight)
+        val e2 = first.copy(id = "pm2", timestampEpochMs = afterMidnight)
+        assertTrue(IMessageChatPresentation.shouldBreakGroup(e1, e2))
+        assertTrue(IMessageChatPresentation.shouldShowTimeSeparator(e1, e2))
+    }
+
+    @Test
+    fun buildTimelineSectionsGroupsMergesSplitsAndEnforcesHeaderVisibilityMatrix() {
+        assertTrue(IMessageChatPresentation.buildTimelineSections(emptyList()).isEmpty())
+
+        val base = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 25, 10, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val entries = listOf(
+            // 0, 1: peer burst (< 15m) -> 1 group with header & separator.
+            ChatGroupingEntry("m0", "maya", isSystem = false, timestampEpochMs = base, isLocal = false),
+            ChatGroupingEntry("m1", "maya", isSystem = false, timestampEpochMs = base + 899_999L, isLocal = false),
+            // 2: same peer after >= 15m gap from m1 -> new group with separator & header.
+            ChatGroupingEntry("m2", "maya", isSystem = false, timestampEpochMs = base + 899_999L + 900_000L, isLocal = false),
+            // 3, 4: regular outgoing self burst -> 1 group, NO sender header.
+            ChatGroupingEntry("m3", "me", isSystem = false, timestampEpochMs = base + 1_850_000L, isLocal = true),
+            ChatGroupingEntry("m4", "me", isSystem = false, timestampEpochMs = base + 1_860_000L, isLocal = true),
+            // 5: inline PM from self in channel view -> new group WITH sender header.
+            ChatGroupingEntry("m5", "me", isSystem = false, timestampEpochMs = base + 1_870_000L, isLocal = true, variant = "pm", recipientId = "maya"),
+            // 6: inline PM to different peer -> splits on recipientId.
+            ChatGroupingEntry("m6", "me", isSystem = false, timestampEpochMs = base + 1_880_000L, isLocal = true, variant = "pm", recipientId = "alex"),
+            // 7: system event pill -> SystemSection breaking peer burst.
+            ChatGroupingEntry("m7", "sys", isSystem = true, timestampEpochMs = base + 1_890_000L),
+            // 8: peer message right after system pill -> separator + header.
+            ChatGroupingEntry("m8", "maya", isSystem = false, timestampEpochMs = base + 1_900_000L, isLocal = false),
+        )
+
+        val channelSections = IMessageChatPresentation.buildTimelineSections(
+            groupingEntries = entries,
+            isDirectChat = false,
+            nowEpochMs = base + 2_000_000L,
+            locale = Locale.US,
+        )
+        assertEquals(7, channelSections.size)
+
+        val g0 = channelSections[0] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(0, 1), g0.messageIndices)
+        assertTrue(g0.showTimeSeparator)
+        assertTrue(g0.showSenderHeader)
+        assertEquals(0, g0.headerMessageIndex)
+
+        val g1 = channelSections[1] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(2), g1.messageIndices)
+        assertTrue(g1.showTimeSeparator)
+        assertTrue(g1.showSenderHeader)
+
+        val gSelf = channelSections[2] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(3, 4), gSelf.messageIndices)
+        assertFalse(gSelf.showTimeSeparator)
+        assertFalse(gSelf.showSenderHeader)
+
+        val gPmMaya = channelSections[3] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(5), gPmMaya.messageIndices)
+        assertTrue(gPmMaya.showSenderHeader)
+
+        val gPmAlex = channelSections[4] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(6), gPmAlex.messageIndices)
+        assertTrue(gPmAlex.showSenderHeader)
+
+        val sys = channelSections[5] as ChatTimelineSection.SystemSection
+        assertEquals("m7", sys.id)
+        assertEquals(7, sys.messageIndex)
+
+        val gAfterSys = channelSections[6] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(8), gAfterSys.messageIndices)
+        assertTrue(gAfterSys.showTimeSeparator)
+        assertTrue(gAfterSys.showSenderHeader)
+
+        // In dedicated DM mode, outgoing self messages (even with variant = "pm") never show a header.
+        val dmSections = IMessageChatPresentation.buildTimelineSections(
+            groupingEntries = listOf(
+                ChatGroupingEntry("d0", "me", isSystem = false, timestampEpochMs = base, isLocal = true, variant = "pm", recipientId = "maya"),
+                ChatGroupingEntry("d1", "maya", isSystem = false, timestampEpochMs = base + 10_000L, isLocal = false, variant = "pm", recipientId = "me"),
+            ),
+            isDirectChat = true,
+            nowEpochMs = base + 20_000L,
+            locale = Locale.US,
+        )
+        assertFalse((dmSections[0] as ChatTimelineSection.MessageGroupSection).showSenderHeader)
+        assertTrue((dmSections[1] as ChatTimelineSection.MessageGroupSection).showSenderHeader)
+
+        // System pill splits consecutive same-sender messages cleanly.
+        val burstSplitBySystem = IMessageChatPresentation.buildTimelineSections(
+            groupingEntries = listOf(
+                ChatGroupingEntry("b0", "maya", isSystem = false, timestampEpochMs = base, isLocal = false),
+                ChatGroupingEntry("b1", "maya", isSystem = false, timestampEpochMs = base + 10_000L, isLocal = false),
+                ChatGroupingEntry("bs", "sys", isSystem = true, timestampEpochMs = base + 20_000L),
+                ChatGroupingEntry("b2", "maya", isSystem = false, timestampEpochMs = base + 30_000L, isLocal = false),
+            ),
+            isDirectChat = false,
+            nowEpochMs = base + 60_000L,
+            locale = Locale.US,
+        )
+        assertEquals(3, burstSplitBySystem.size)
+        assertEquals(listOf(0, 1), (burstSplitBySystem[0] as ChatTimelineSection.MessageGroupSection).messageIndices)
+        assertTrue(burstSplitBySystem[1] is ChatTimelineSection.SystemSection)
+        val afterBurstSys = burstSplitBySystem[2] as ChatTimelineSection.MessageGroupSection
+        assertEquals(listOf(3), afterBurstSys.messageIndices)
+        assertTrue(afterBurstSys.showTimeSeparator)
+        assertTrue(afterBurstSys.showSenderHeader)
+    }
+
+    @Test
+    fun resolveTimelineSlotLayoutCoversEmptyDmMixedRowsAndAnchorPreservation() {
+        // Empty DM state: [dm-empty-state(0), ime-bottom-spacer(1)].
+        val emptyLayout = IMessageChatPresentation.resolveTimelineSlotLayout(
+            sections = emptyList(),
+            groupingEntries = emptyList(),
+            hasShowEarlierBanner = false,
+            hasDmEmptyState = true,
+            hasTypingIndicator = false,
+        )
+        assertEquals(2, emptyLayout.totalSlots)
+        assertEquals(1, emptyLayout.bottomIndex)
+        assertEquals(0, emptyLayout.slotIndexForKey(IMessageChatPresentation.DM_EMPTY_SLOT_KEY))
+        assertEquals(1, emptyLayout.imeSpacerIndex)
+        assertNull(emptyLayout.typingIndicatorIndex)
+
+        val base = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 25, 11, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val entries = listOf(
+            // 0: hidden peer message in same burst as 1
+            ChatGroupingEntry("m0", "maya", isSystem = false, timestampEpochMs = base, isLocal = false),
+            // 1, 2: visible peer messages merging with hidden m0
+            ChatGroupingEntry("m1", "maya", isSystem = false, timestampEpochMs = base + 30_000L, isLocal = false),
+            ChatGroupingEntry("m2", "maya", isSystem = false, timestampEpochMs = base + 60_000L, isLocal = false),
+            // 3: self message (no header, no separator)
+            ChatGroupingEntry("m3", "me", isSystem = false, timestampEpochMs = base + 90_000L, isLocal = true),
+            // 4: system pill
+            ChatGroupingEntry("m4", "sys", isSystem = true, timestampEpochMs = base + 120_000L),
+            // 5: peer message after system pill (separator + header)
+            ChatGroupingEntry("m5", "alex", isSystem = false, timestampEpochMs = base + 150_000L, isLocal = false),
+        )
+
+        // Before showEarlier (hiddenMessageCount = 1):
+        // 0: show-earlier-messages
+        // 1: hdr-grp-m1-maya (no separator because m0 is same group!)
+        // 2: m1, 3: m2, 4: m3, 5: m4 (system), 6: sep-grp-m5-alex, 7: hdr-grp-m5-alex, 8: m5
+        // 9: typing, 10: ime-spacer
+        val hiddenSections = IMessageChatPresentation.buildTimelineSections(
+            groupingEntries = entries,
+            hiddenMessageCount = 1,
+            nowEpochMs = base + 200_000L,
+            locale = Locale.US,
+        )
+        assertFalse((hiddenSections[0] as ChatTimelineSection.MessageGroupSection).showTimeSeparator)
+        assertTrue((hiddenSections[0] as ChatTimelineSection.MessageGroupSection).showSenderHeader)
+        val hiddenLayout = IMessageChatPresentation.resolveTimelineSlotLayout(
+            sections = hiddenSections,
+            groupingEntries = entries,
+            hasShowEarlierBanner = true,
+            hasDmEmptyState = false,
+            hasTypingIndicator = true,
+        )
+        assertEquals(11, hiddenLayout.totalSlots)
+        assertEquals(10, hiddenLayout.bottomIndex)
+        assertEquals(9, hiddenLayout.typingIndicatorIndex)
+        assertEquals(2, hiddenLayout.slotIndexForMessageId("m1"))
+        assertEquals(3, hiddenLayout.slotIndexForMessageId("m2"))
+        assertEquals(4, hiddenLayout.slotIndexForMessageId("m3"))
+        assertEquals(5, hiddenLayout.slotIndexForMessageId("m4"))
+        assertEquals(6, hiddenLayout.slotIndexForKey(IMessageChatPresentation.timeSeparatorSlotKey("grp-m5-alex")))
+        assertEquals(7, hiddenLayout.slotIndexForKey(IMessageChatPresentation.senderHeaderSlotKey("grp-m5-alex")))
+        assertEquals(8, hiddenLayout.slotIndexForMessageId("m5"))
+
+        // After showEarlier (hiddenMessageCount = 0):
+        // 0: sep-grp-m0-maya, 1: hdr-grp-m0-maya, 2: m0, 3: m1, 4: m2, 5: m3, 6: m4, 7: sep-grp-m5-alex, 8: hdr-grp-m5-alex, 9: m5
+        // 10: typing, 11: ime-spacer
+        val fullSections = IMessageChatPresentation.buildTimelineSections(
+            groupingEntries = entries,
+            hiddenMessageCount = 0,
+            nowEpochMs = base + 200_000L,
+            locale = Locale.US,
+        )
+        val fullLayout = IMessageChatPresentation.resolveTimelineSlotLayout(
+            sections = fullSections,
+            groupingEntries = entries,
+            hasShowEarlierBanner = false,
+            hasDmEmptyState = false,
+            hasTypingIndicator = true,
+        )
+        assertEquals(12, fullLayout.totalSlots)
+        assertEquals(11, fullLayout.bottomIndex)
+        assertEquals(3, fullLayout.slotIndexForMessageId("m1"))
+        assertEquals(1, fullLayout.anchorDelta("m1", previousSlotIndex = 2))
+        assertEquals(1, fullLayout.anchorDelta(IMessageChatPresentation.timeSeparatorSlotKey("grp-m5-alex"), previousSlotIndex = 6))
+
+        // Boundary split case: revealing a hidden message >= 15 min earlier preserves separator key.
+        val splitEntries = listOf(
+            ChatGroupingEntry("s0", "maya", isSystem = false, timestampEpochMs = base, isLocal = false),
+            ChatGroupingEntry("s1", "maya", isSystem = false, timestampEpochMs = base + 900_000L, isLocal = false),
+        )
+        val splitBefore = IMessageChatPresentation.buildTimelineSections(splitEntries, hiddenMessageCount = 1, nowEpochMs = base + 1_000_000L, locale = Locale.US)
+        val splitAfter = IMessageChatPresentation.buildTimelineSections(splitEntries, hiddenMessageCount = 0, nowEpochMs = base + 1_000_000L, locale = Locale.US)
+        val splitBeforeLayout = IMessageChatPresentation.resolveTimelineSlotLayout(splitBefore, splitEntries, hasShowEarlierBanner = true, hasDmEmptyState = false, hasTypingIndicator = false)
+        val splitAfterLayout = IMessageChatPresentation.resolveTimelineSlotLayout(splitAfter, splitEntries, hasShowEarlierBanner = false, hasDmEmptyState = false, hasTypingIndicator = false)
+        val sepKey = IMessageChatPresentation.timeSeparatorSlotKey("grp-s1-maya")
+        assertEquals(1, splitBeforeLayout.slotIndexForKey(sepKey))
+        assertEquals(3, splitAfterLayout.slotIndexForKey(sepKey))
+        assertEquals(2, splitAfterLayout.anchorDelta(sepKey, previousSlotIndex = 1))
+    }
+
+    @Test
+    fun stickyHeaderPushOffsetHandlesInlinePinnedEndPushNextHeaderAndScrolledPast() {
+        // Inline header below viewport top stays at 0f.
+        assertEquals(
+            0f,
+            IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                headerOffsetPx = 40,
+                headerSizePx = 40,
+                viewportStartOffsetPx = -12,
+                lastGroupItemBottomPx = 120,
+                firstVisibleItemIndex = 0,
+                sectionEndIndex = 4,
+            ),
+            0f,
+        )
+        // Pinned mid-group with plenty of bubble below stays at 0f (no -0.0f).
+        assertEquals(
+            0f,
+            IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                headerOffsetPx = -12,
+                headerSizePx = 40,
+                viewportStartOffsetPx = -12,
+                lastGroupItemBottomPx = 120,
+                firstVisibleItemIndex = 2,
+                sectionEndIndex = 4,
+            ),
+            0f,
+        )
+        // Approaching end of group before headerless self section pushes upward cleanly.
+        assertEquals(
+            -5f,
+            IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                headerOffsetPx = -12,
+                headerSizePx = 40,
+                viewportStartOffsetPx = -12,
+                lastGroupItemBottomPx = 23,
+                firstVisibleItemIndex = 4,
+                sectionEndIndex = 4,
+            ),
+            0f,
+        )
+        // Next peer stickyHeader already pushed headerOffsetPx up: only remaining delta applies (no double-push).
+        assertEquals(
+            -2f,
+            IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                headerOffsetPx = -15,
+                headerSizePx = 40,
+                viewportStartOffsetPx = -12,
+                lastGroupItemBottomPx = 23,
+                firstVisibleItemIndex = 4,
+                sectionEndIndex = 4,
+            ),
+            0f,
+        )
+        // Scrolled completely past section hides header by -headerSizePx.
+        assertEquals(
+            -40f,
+            IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                headerOffsetPx = -12,
+                headerSizePx = 40,
+                viewportStartOffsetPx = -12,
+                lastGroupItemBottomPx = null,
+                firstVisibleItemIndex = 5,
+                sectionEndIndex = 4,
+            ),
+            0f,
+        )
+        // Guard invalid header size / missing header.
+        assertEquals(
+            0f,
+            IMessageChatPresentation.computeStickyHeaderPushOffsetPx(
+                headerOffsetPx = null,
+                headerSizePx = 40,
+                viewportStartOffsetPx = -12,
+                lastGroupItemBottomPx = null,
+                firstVisibleItemIndex = 2,
+                sectionEndIndex = 4,
+            ),
+            0f,
+        )
+    }
+
+    @Test
+    fun stickySenderPillTokensMaintainWcagAaContrastOverColoredBubbles() {
+        val light = NeoMumbleTokens.LightPalette
+        val dark = NeoMumbleTokens.DarkPalette
+
+        assertEquals(0.14f, light.stickySenderPillBorder.alpha, 0.005f)
+        assertEquals(0.14f, light.stickySenderPillBorderBottom.alpha, 0.005f)
+        assertEquals(0.28f, dark.stickySenderPillBorder.alpha, 0.005f)
+        assertEquals(0.16f, dark.stickySenderPillBorderBottom.alpha, 0.005f)
+        assertTrue(light.stickySenderPillBackground.alpha >= 0.90f)
+        assertTrue(dark.stickySenderPillBackground.alpha >= 0.90f)
+
+        val lightLabelLum = relativeLuminance(
+            light.labelPrimary.red * 255.0,
+            light.labelPrimary.green * 255.0,
+            light.labelPrimary.blue * 255.0,
+        )
+        val darkLabelLum = relativeLuminance(
+            dark.labelPrimary.red * 255.0,
+            dark.labelPrimary.green * 255.0,
+            dark.labelPrimary.blue * 255.0,
+        )
+        val backdrops = listOf(
+            Triple(0x14, 0x8A, 0xFF), // outgoing blue
+            Triple(0xAF, 0x52, 0xDE), // PM purple
+            Triple(0xFF, 0x2D, 0x55), // friend pink
+            Triple(0x00, 0x00, 0x00), // pure black
+            Triple(0xFF, 0xFF, 0xFF), // pure white
+        )
+        for ((r, g, b) in backdrops) {
+            val lightBgLum = compositeOver(
+                (light.stickySenderPillBackground.red * 255.0).toInt(),
+                (light.stickySenderPillBackground.green * 255.0).toInt(),
+                (light.stickySenderPillBackground.blue * 255.0).toInt(),
+                light.stickySenderPillBackground.alpha.toDouble(),
+                r,
+                g,
+                b,
+            )
+            assertTrue(contrastRatio(lightLabelLum, lightBgLum) >= 4.5)
+
+            val darkBgLum = compositeOver(
+                (dark.stickySenderPillBackground.red * 255.0).toInt(),
+                (dark.stickySenderPillBackground.green * 255.0).toInt(),
+                (dark.stickySenderPillBackground.blue * 255.0).toInt(),
+                dark.stickySenderPillBackground.alpha.toDouble(),
+                r,
+                g,
+                b,
+            )
+            assertTrue(contrastRatio(darkLabelLum, darkBgLum) >= 4.5)
+        }
     }
 
     private fun srgbChannelToLinear(channel: Double): Double {
