@@ -71,6 +71,7 @@ public sealed record SenderProfileRequestedEventArgs(
 public sealed partial class MessagesPane : UserControl
 {
     private const double SystemCaptionMaxWidth = 520.0;
+    private const double StickySenderHeaderTopInset = 8.0;
     private const double PendingThumbMaxWidth = 84.0;
     private const double PendingThumbMaxHeight = 58.0;
     private const double PendingThumbMinTapDimension = 44.0;
@@ -121,6 +122,7 @@ public sealed partial class MessagesPane : UserControl
     private SolidColorBrush _systemCapsuleBorder = null!;
     private SolidColorBrush _senderPillBg = null!;
     private SolidColorBrush _senderPillBorder = null!;
+    private Brush _stickySenderPillBorder = null!;
     private SolidColorBrush _avatarBg = null!;
     private SolidColorBrush _primaryTextBrush = null!;
     private SolidColorBrush _whiteBrush = null!;
@@ -231,11 +233,20 @@ public sealed partial class MessagesPane : UserControl
     private LiquidGlassBrush? _composerFlyoutGlassBrush;
     private LiquidGlassBrush? _jumpToLatestGlassBrush;
     private LiquidGlassBrush? _mentionPopoverGlassBrush;
+    private readonly RectangleGeometry _stickySenderHeaderClip = new();
+    private string? _activeStickyGroupId;
+    private string? _activeStickyHeaderSignature;
+    private double _activeStickyRoundedOffsetY = double.NaN;
+    private Button? _activeStickyHeaderButton;
+    private Button? _hiddenInlineHeaderElement;
 
     private sealed class RenderedMessageEntry
     {
         public required TimelineRowSnapshot Snapshot { get; set; }
         public List<UIElement> Elements { get; } = new(3);
+        public Button? SenderHeaderElement { get; set; }
+        public UIElement? RowElement { get; set; }
+        public string? GroupId { get; set; }
         public PhotoStackControl? PhotoStack { get; set; }
         public TranslateTransform? SwipeTimestampTransform { get; set; }
         public ContentControl? WatermarkHost { get; set; }
@@ -395,6 +406,8 @@ public sealed partial class MessagesPane : UserControl
         ApplyThemeBrushes();
         ActualThemeChanged += MessagesPane_ActualThemeChanged;
         MessagesListPanel.SizeChanged += MessagesListPanel_SizeChanged;
+        MessagesScrollViewer.SizeChanged += MessagesScrollViewer_SizeChanged;
+        StickySenderHeaderHost.Clip = _stickySenderHeaderClip;
 
         UpdateEmptyStateVisuals();
         UpdateComposerState();
@@ -450,6 +463,7 @@ public sealed partial class MessagesPane : UserControl
             _systemCapsuleBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
             _senderPillBg = BrushFromArgb(0xFF, 0xF8, 0xF8, 0xF8);
             _senderPillBorder = BrushFromArgb(0x14, 0x00, 0x00, 0x00);
+            _stickySenderPillBorder = BrushFromArgb(0x24, 0x00, 0x00, 0x00);
             _avatarBg = BrushFromArgb(0xFF, 0xD0, 0xD0, 0xD0);
             _primaryTextBrush = BrushFromArgb(0xFF, 0x1C, 0x1C, 0x1E);
             _mutedTextBrush = BrushFromArgb(0x99, 0x3C, 0x3C, 0x43);
@@ -482,6 +496,9 @@ public sealed partial class MessagesPane : UserControl
             _systemCapsuleBorder = BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF);
             _senderPillBg = BrushFromArgb(0xFF, 0x3B, 0x3B, 0x3B);
             _senderPillBorder = BrushFromArgb(0x24, 0xFF, 0xFF, 0xFF);
+            _stickySenderPillBorder = CreateVerticalBorderGradientBrush(
+                global::Windows.UI.Color.FromArgb(0x47, 0xFF, 0xFF, 0xFF),
+                global::Windows.UI.Color.FromArgb(0x29, 0xFF, 0xFF, 0xFF));
             _avatarBg = BrushFromArgb(0xFF, 0x61, 0x61, 0x61);
             _primaryTextBrush = BrushFromArgb(0xFF, 0xF5, 0xF5, 0xF7);
             _mutedTextBrush = BrushFromArgb(0xB3, 0xEB, 0xEB, 0xF5);
@@ -1229,6 +1246,7 @@ public sealed partial class MessagesPane : UserControl
         _renderedEntries.Clear();
         _lastRenderedSnapshots = [];
         _timelineSwipeOffsetX = 0.0;
+        ClearStickySenderHeader();
         MessagesListPanel.Children.Clear();
         if (hadFocus)
         {
@@ -1395,6 +1413,7 @@ public sealed partial class MessagesPane : UserControl
         {
             case TimelineDiffKind.NoOp:
                 SyncOpenInspectorIfPresent();
+                UpdateStickySenderHeader();
                 return;
 
             case TimelineDiffKind.Reset:
@@ -1411,6 +1430,7 @@ public sealed partial class MessagesPane : UserControl
                 _lastRenderedSnapshots = nextSnapshots;
                 _lastRenderedContext = nextContext;
                 SyncOpenInspectorIfPresent();
+                UpdateStickySenderHeader();
                 return;
             }
 
@@ -1435,6 +1455,7 @@ public sealed partial class MessagesPane : UserControl
                 _lastRenderedSnapshots = nextSnapshots;
                 _lastRenderedContext = nextContext;
                 SyncOpenInspectorIfPresent();
+                UpdateStickySenderHeader();
                 return;
             }
 
@@ -1459,6 +1480,7 @@ public sealed partial class MessagesPane : UserControl
                 _lastRenderedSnapshots = nextSnapshots;
                 _lastRenderedContext = nextContext;
                 SyncOpenInspectorIfPresent();
+                UpdateStickySenderHeader();
                 return;
             }
         }
@@ -1653,6 +1675,13 @@ public sealed partial class MessagesPane : UserControl
             _activeSelectionTextElement = null;
         }
 
+        if (entry.SenderHeaderElement is not null
+            && ReferenceEquals(_hiddenInlineHeaderElement, entry.SenderHeaderElement))
+        {
+            RestoreInlineHeaderVisibility(_hiddenInlineHeaderElement);
+            _hiddenInlineHeaderElement = null;
+        }
+
         if (entry.PhotoStack is PhotoStackControl stack)
         {
             bool hadFocus = _focusedPhotoStacks.Count > 0;
@@ -1707,6 +1736,7 @@ public sealed partial class MessagesPane : UserControl
 
         _lastRenderedSnapshots = snapshots;
         SyncOpenInspectorIfPresent();
+        UpdateStickySenderHeader();
     }
 
     private RenderedMessageEntry BuildRenderedEntry(
@@ -1738,7 +1768,10 @@ public sealed partial class MessagesPane : UserControl
 
         if (snapshot.ShowSenderHeader)
         {
-            entry.Elements.Add(CreateSenderHeader(message, isLocal: false));
+            Button senderHeader = CreateSenderHeader(message, snapshot.IsLocal);
+            entry.SenderHeaderElement = senderHeader;
+            entry.GroupId = BuildSenderGroupId(message);
+            entry.Elements.Add(senderHeader);
         }
 
         IReadOnlyList<MessageReader> watermarkReaders =
@@ -1754,6 +1787,7 @@ public sealed partial class MessagesPane : UserControl
             watermarkReaders,
             loadScope,
             entry);
+        entry.RowElement = rowElement;
         entry.Elements.Add(rowElement);
         return entry;
     }
@@ -3236,7 +3270,221 @@ public sealed partial class MessagesPane : UserControl
         };
     }
 
-    private Button CreateSenderHeader(ChatMessage message, bool isLocal)
+    private static LinearGradientBrush CreateVerticalBorderGradientBrush(
+        global::Windows.UI.Color topColor,
+        global::Windows.UI.Color bottomColor)
+    {
+        var brush = new LinearGradientBrush
+        {
+            StartPoint = new global::Windows.Foundation.Point(0, 0),
+            EndPoint = new global::Windows.Foundation.Point(0, 1),
+        };
+        brush.GradientStops.Add(new GradientStop { Color = topColor, Offset = 0.0 });
+        brush.GradientStops.Add(new GradientStop { Color = bottomColor, Offset = 1.0 });
+        return brush;
+    }
+
+    private static string BuildSenderGroupId(ChatMessage message)
+    {
+        string key = !string.IsNullOrEmpty(message.Id)
+            ? message.Id
+            : !string.IsNullOrEmpty(message.ClientMsgId)
+                ? message.ClientMsgId
+                : message.SentAt.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture);
+        return $"grp-{key}-{message.SenderIdentity}";
+    }
+
+    private string BuildStickyHeaderSignature(ChatMessage message, bool isLocal)
+    {
+        string displayName = string.IsNullOrWhiteSpace(message.SenderDisplayName)
+            ? message.SenderIdentity
+            : message.SenderDisplayName;
+        string timestamp = WorkspaceFormatting.FormatChatTimestamp(message.SentAt);
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"{(_isLightTheme ? 1 : 0)}|{(isLocal ? 1 : 0)}|{(message.IsDirectMessage ? 1 : 0)}|{message.ChannelId}|{message.SenderIdentity}|{displayName}|{timestamp}");
+    }
+
+    private static void RestoreInlineHeaderVisibility(Button header)
+    {
+        header.Opacity = 1.0;
+        header.IsHitTestVisible = true;
+        AutomationProperties.SetAccessibilityView(
+            header,
+            Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Control);
+    }
+
+    private void ClearStickySenderHeader()
+    {
+        if (_hiddenInlineHeaderElement is not null)
+        {
+            RestoreInlineHeaderVisibility(_hiddenInlineHeaderElement);
+            _hiddenInlineHeaderElement = null;
+        }
+
+        _activeStickyGroupId = null;
+        _activeStickyHeaderSignature = null;
+        _activeStickyRoundedOffsetY = double.NaN;
+        _activeStickyHeaderButton = null;
+        StickySenderHeaderContentHost.Children.Clear();
+        StickySenderHeaderTransform.Y = 0.0;
+        StickySenderHeaderHost.Visibility = Visibility.Collapsed;
+    }
+
+    private void StickySenderHeaderHost_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateStickySenderHeaderClip();
+    }
+
+    private void UpdateStickySenderHeaderClip()
+    {
+        double width = StickySenderHeaderHost.ActualWidth;
+        double height = StickySenderHeaderHost.ActualHeight;
+        if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0.0 || height <= 0.0)
+        {
+            _stickySenderHeaderClip.Rect = new global::Windows.Foundation.Rect(0, 0, 0, 0);
+            return;
+        }
+
+        _stickySenderHeaderClip.Rect = new global::Windows.Foundation.Rect(0, 0, width, height);
+    }
+
+    private void MessagesScrollViewer_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        UpdateStickySenderHeader();
+    }
+
+    private void UpdateStickySenderHeader()
+    {
+        if (_messages.Count == 0
+            || _renderedEntries.Count == 0
+            || MessagesListPanel.Visibility != Visibility.Visible
+            || MessagesListPanel.Opacity < 1.0
+            || MessagesScrollViewer.XamlRoot is null
+            || MessagesScrollViewer.ActualHeight <= 0.0)
+        {
+            ClearStickySenderHeader();
+            return;
+        }
+
+        var candidates = new List<StickySenderHeaderGroup>();
+        var groupEntries = new Dictionary<string, RenderedMessageEntry>(StringComparer.Ordinal);
+        for (int i = 0; i < _renderedEntries.Count; i++)
+        {
+            RenderedMessageEntry startEntry = _renderedEntries[i];
+            Button? headerElem = startEntry.SenderHeaderElement;
+            if (headerElem is null || headerElem.ActualHeight <= 0.0 || headerElem.XamlRoot is null)
+            {
+                continue;
+            }
+
+            string groupId = startEntry.GroupId ?? BuildSenderGroupId(startEntry.Snapshot.Message);
+            startEntry.GroupId = groupId;
+
+            int endIndex = i;
+            while (endIndex + 1 < _renderedEntries.Count)
+            {
+                RenderedMessageEntry nextEntry = _renderedEntries[endIndex + 1];
+                if (nextEntry.Snapshot.Message.IsSystem
+                    || nextEntry.Snapshot.Position is not (BubbleGroupPosition.Middle or BubbleGroupPosition.Last))
+                {
+                    break;
+                }
+
+                endIndex++;
+            }
+
+            try
+            {
+                GeneralTransform headerTransform = headerElem.TransformToVisual(MessagesScrollViewer);
+                double groupMinY = headerTransform.TransformPoint(new global::Windows.Foundation.Point(0, 0)).Y;
+                double headerHeight = headerElem.ActualHeight;
+                if (groupMinY > StickySenderHeaderTopInset)
+                {
+                    break;
+                }
+
+                double groupMaxY = groupMinY + headerHeight;
+                UIElement? lastRow = _renderedEntries[endIndex].RowElement;
+                if (lastRow is FrameworkElement lastRowFe && lastRowFe.ActualHeight > 0.0 && lastRowFe.XamlRoot is not null)
+                {
+                    GeneralTransform rowTransform = lastRowFe.TransformToVisual(MessagesScrollViewer);
+                    double rowBottomY = rowTransform.TransformPoint(new global::Windows.Foundation.Point(0, 0)).Y + lastRowFe.ActualHeight;
+                    if (double.IsFinite(rowBottomY) && rowBottomY > groupMaxY)
+                    {
+                        groupMaxY = rowBottomY;
+                    }
+                }
+
+                candidates.Add(new StickySenderHeaderGroup(groupId, groupMinY, groupMaxY, headerHeight));
+                groupEntries[groupId] = startEntry;
+            }
+            catch (Exception)
+            {
+                continue;
+            }
+
+            i = endIndex;
+        }
+
+        StickySenderHeaderState? resolved = StickySenderHeaderCalculator.Compute(candidates, StickySenderHeaderTopInset);
+        if (resolved is not StickySenderHeaderState state
+            || !groupEntries.TryGetValue(state.ActiveGroupId, out RenderedMessageEntry? activeEntry)
+            || activeEntry.SenderHeaderElement is null)
+        {
+            ClearStickySenderHeader();
+            return;
+        }
+
+        double roundedOffsetY = StickySenderHeaderCalculator.RoundOffsetPixels(state.OffsetY);
+        ChatMessage activeMessage = activeEntry.Snapshot.Message;
+        bool activeIsLocal = activeEntry.Snapshot.IsLocal;
+        string signature = BuildStickyHeaderSignature(activeMessage, activeIsLocal);
+
+        bool needsRebuild = _activeStickyHeaderButton is null
+            || !string.Equals(_activeStickyGroupId, state.ActiveGroupId, StringComparison.Ordinal)
+            || !string.Equals(_activeStickyHeaderSignature, signature, StringComparison.Ordinal);
+
+        if (needsRebuild)
+        {
+            Button floatingHeader = CreateSenderHeader(activeMessage, activeIsLocal, isElevated: true);
+            StickySenderHeaderContentHost.Children.Clear();
+            StickySenderHeaderContentHost.Children.Add(floatingHeader);
+            _activeStickyHeaderButton = floatingHeader;
+            _activeStickyGroupId = state.ActiveGroupId;
+            _activeStickyHeaderSignature = signature;
+            _activeStickyRoundedOffsetY = double.NaN;
+        }
+
+        if (!ReferenceEquals(_hiddenInlineHeaderElement, activeEntry.SenderHeaderElement))
+        {
+            if (_hiddenInlineHeaderElement is not null)
+            {
+                RestoreInlineHeaderVisibility(_hiddenInlineHeaderElement);
+            }
+
+            _hiddenInlineHeaderElement = activeEntry.SenderHeaderElement;
+            _hiddenInlineHeaderElement.Opacity = 0.0;
+            _hiddenInlineHeaderElement.IsHitTestVisible = false;
+            AutomationProperties.SetAccessibilityView(
+                _hiddenInlineHeaderElement,
+                Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        }
+
+        if (StickySenderHeaderHost.Visibility != Visibility.Visible)
+        {
+            StickySenderHeaderHost.Visibility = Visibility.Visible;
+            UpdateStickySenderHeaderClip();
+        }
+
+        if (!_activeStickyRoundedOffsetY.Equals(roundedOffsetY))
+        {
+            StickySenderHeaderTransform.Y = roundedOffsetY;
+            _activeStickyRoundedOffsetY = roundedOffsetY;
+        }
+    }
+
+    private Button CreateSenderHeader(ChatMessage message, bool isLocal, bool isElevated = false)
     {
         const double SenderPillHeight = 30.0; // 24 px avatar plus a 3 px inset, as on macOS.
         const double borderThickness = 1.0;
@@ -3314,7 +3562,7 @@ public sealed partial class MessagesPane : UserControl
             CornerRadius = new CornerRadius(metrics.CornerRadius),
             Padding = new Thickness(padLeft, padTop, padRight, padBottom),
             Background = _senderPillBg,
-            BorderBrush = _senderPillBorder,
+            BorderBrush = isElevated ? _stickySenderPillBorder : _senderPillBorder,
             BorderThickness = new Thickness(borderThickness),
             Child = headerContent,
         };
@@ -3363,7 +3611,7 @@ public sealed partial class MessagesPane : UserControl
         var headerButton = new Button
         {
             HorizontalAlignment = isLocal ? HorizontalAlignment.Right : HorizontalAlignment.Left,
-            Margin = new Thickness(0, 6, 0, 4),
+            Margin = isElevated ? new Thickness(0) : new Thickness(0, 6, 0, 4),
             Padding = new Thickness(0),
             MinWidth = 0,
             MinHeight = 0,
@@ -3888,6 +4136,10 @@ public sealed partial class MessagesPane : UserControl
         MessagesListPanel.Visibility = hasMessages ? Visibility.Visible : Visibility.Collapsed;
         MessagesEdgeOverlay.HasContent = hasMessages;
         MessagesEdgeOverlay.Refresh();
+        if (!hasMessages)
+        {
+            ClearStickySenderHeader();
+        }
 
         if (hasMessages)
         {
@@ -4061,6 +4313,7 @@ public sealed partial class MessagesPane : UserControl
         else
         {
             UpdateJumpToLatestVisual();
+            UpdateStickySenderHeader();
         }
     }
 
@@ -4118,6 +4371,7 @@ public sealed partial class MessagesPane : UserControl
         _unreadCount = 0;
         UpdateJumpToLatestVisual();
         MessagesEdgeOverlay.Refresh();
+        UpdateStickySenderHeader();
     }
 
     private void TrySubmitComposer()
@@ -5229,6 +5483,7 @@ public sealed partial class MessagesPane : UserControl
 
         UpdateJumpToLatestVisual();
         MessagesEdgeOverlay.Refresh();
+        UpdateStickySenderHeader();
         RestartAutoFoldTimer();
     }
 

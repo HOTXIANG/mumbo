@@ -15,17 +15,20 @@ public sealed class UiPerformanceTests
         string body = "hello",
         bool isSystem = false,
         IReadOnlyList<string>? attachmentIds = null,
-        long? seq = null) =>
+        long? seq = null,
+        string channelId = "ch-1",
+        bool isDirectMessage = false) =>
         new(
             Id: id,
-            ChannelId: "ch-1",
+            ChannelId: channelId,
             SenderIdentity: sender,
             SenderDisplayName: sender,
             Body: body,
             SentAt: BaseTime.AddSeconds(offsetSeconds),
             IsSystem: isSystem,
             Seq: seq,
-            AttachmentIds: attachmentIds);
+            AttachmentIds: attachmentIds,
+            IsDirectMessage: isDirectMessage);
 
     private static readonly TimelineRenderContext DefaultCtx = new(
         LocalIdentity: "me",
@@ -236,6 +239,64 @@ public sealed class UiPerformanceTests
             DefaultCtx);
 
         Assert.Equal(TimelineDiffKind.Reset, plan.Kind);
+    }
+
+    [Fact]
+    public void TimelineDiffPlanner_ShowSenderHeader_MatchesVisibilityMatrix()
+    {
+        List<ChatMessage> channelMessages =
+        [
+            Msg("m1", "alice", 0, "peer first"),
+            Msg("m2", "alice", 30, "peer second"),
+            Msg("m3", "me", 60, "self channel"),
+            Msg("m4", "me", 90, "inline pm outgoing", isDirectMessage: true),
+            Msg("m5", "alice", 120, "inline pm incoming", isDirectMessage: true),
+            Msg("sys", "system", 150, "joined", isSystem: true),
+        ];
+
+        var channelSnapshots = TimelineDiffPlanner.BuildSnapshots(channelMessages, DefaultCtx);
+        Assert.True(channelSnapshots[0].ShowSenderHeader);
+        Assert.False(channelSnapshots[1].ShowSenderHeader);
+        Assert.False(channelSnapshots[2].ShowSenderHeader);
+        Assert.True(channelSnapshots[3].ShowSenderHeader);
+        Assert.True(channelSnapshots[4].ShowSenderHeader);
+        Assert.False(channelSnapshots[5].ShowSenderHeader);
+
+        TimelineRenderContext dmCtx = DefaultCtx with { IsDirectConversation = true };
+        List<ChatMessage> dmMessages =
+        [
+            Msg("d1", "alice", 0, "dm peer first", channelId: "dm-alice", isDirectMessage: true),
+            Msg("d2", "alice", 30, "dm peer second", channelId: "dm-alice", isDirectMessage: true),
+            Msg("d3", "me", 60, "dm self outgoing", channelId: "dm-alice", isDirectMessage: true),
+        ];
+
+        var dmSnapshots = TimelineDiffPlanner.BuildSnapshots(dmMessages, dmCtx);
+        Assert.True(dmSnapshots[0].ShowSenderHeader);
+        Assert.False(dmSnapshots[1].ShowSenderHeader);
+        Assert.False(dmSnapshots[2].ShowSenderHeader);
+    }
+
+    [Fact]
+    public void TimelineDiffPlanner_ContentSignature_DifferentiatesDirectMessageAndChannelId()
+    {
+        ChatMessage baseMsg = Msg("m1", "alice", 0, "hi", channelId: "ch-1", isDirectMessage: false);
+        ChatMessage pmMsg = baseMsg with { IsDirectMessage = true };
+        ChatMessage otherChannelMsg = baseMsg with { ChannelId = "ch-2" };
+
+        var baseSnap = TimelineDiffPlanner.BuildSnapshots([baseMsg], DefaultCtx);
+        var pmSnap = TimelineDiffPlanner.BuildSnapshots([pmMsg], DefaultCtx);
+        var otherChannelSnap = TimelineDiffPlanner.BuildSnapshots([otherChannelMsg], DefaultCtx);
+
+        Assert.NotEqual(baseSnap[0].ContentSignature, pmSnap[0].ContentSignature);
+        Assert.NotEqual(baseSnap[0].ContentSignature, otherChannelSnap[0].ContentSignature);
+
+        TimelineDiffPlan pmPlan = TimelineDiffPlanner.Plan(baseSnap, DefaultCtx, pmSnap, DefaultCtx);
+        Assert.Equal(TimelineDiffKind.PatchInPlace, pmPlan.Kind);
+        Assert.Equal([0], pmPlan.RebuildIndices);
+
+        TimelineDiffPlan chPlan = TimelineDiffPlanner.Plan(baseSnap, DefaultCtx, otherChannelSnap, DefaultCtx);
+        Assert.Equal(TimelineDiffKind.PatchInPlace, chPlan.Kind);
+        Assert.Equal([0], chPlan.RebuildIndices);
     }
 
     // -------------------------------------------------------------------------

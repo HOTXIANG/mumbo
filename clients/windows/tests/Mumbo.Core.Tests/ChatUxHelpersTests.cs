@@ -13,16 +13,19 @@ public sealed class ChatUxHelpersTests
         string body,
         double minutesOffset,
         bool isSystem = false,
-        IReadOnlyList<string>? attachments = null) =>
+        IReadOnlyList<string>? attachments = null,
+        string channelId = "ch-1",
+        bool isDirectMessage = false) =>
         new(
             Id: id,
-            ChannelId: "ch-1",
+            ChannelId: channelId,
             SenderIdentity: sender,
             SenderDisplayName: sender,
             Body: body,
             SentAt: BaseTime.AddMinutes(minutesOffset),
             IsSystem: isSystem,
-            AttachmentIds: attachments);
+            AttachmentIds: attachments,
+            IsDirectMessage: isDirectMessage);
 
     // -------------------------------------------------------------------------
     // Bubble Grouping & Corner Radii Matrix
@@ -32,10 +35,40 @@ public sealed class ChatUxHelpersTests
     public void SenderGroupsBreakBeforeTheNextTimeSeparator()
     {
         var first = Msg("a", "guest", "First", 0);
-        var next = Msg("b", "guest", "Next", 7);
-        Assert.True(BubbleGroupingHelper.ShouldJoinGroup(first, Msg("c", "guest", "Boundary", 5)));
-        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, next));
-        Assert.False(BubbleGroupingHelper.ShouldShowTimeSeparator(first, next));
+        var justUnder15Min = first with { Id = "b", SentAt = first.SentAt.AddSeconds(899) };
+        var exact15Min = first with { Id = "c", SentAt = first.SentAt.AddSeconds(900) };
+        var over15Min = Msg("d", "guest", "Over", 16);
+
+        // Strictly < 900s on the same local calendar day joins with no extra separator.
+        Assert.True(BubbleGroupingHelper.ShouldJoinGroup(first, justUnder15Min));
+        Assert.False(BubbleGroupingHelper.ShouldShowTimeSeparator(first, justUnder15Min));
+
+        // Exactly 900s breaks identically to ShouldShowTimeSeparator.
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, exact15Min));
+        Assert.True(BubbleGroupingHelper.ShouldShowTimeSeparator(first, exact15Min));
+
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, over15Min));
+        Assert.True(BubbleGroupingHelper.ShouldShowTimeSeparator(first, over15Min));
+
+        // Local midnight crossing breaks even when elapsed gap < 900s.
+        TimeSpan localOffset = TimeZoneInfo.Local.GetUtcOffset(new DateTime(2026, 6, 15, 23, 59, 0));
+        DateTimeOffset beforeMidnight = new(2026, 6, 15, 23, 59, 0, localOffset);
+        var lateNight = first with { Id = "e", SentAt = beforeMidnight };
+        var earlyMorning = first with { Id = "f", SentAt = beforeMidnight.AddMinutes(2) };
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(lateNight, earlyMorning));
+        Assert.True(BubbleGroupingHelper.ShouldShowTimeSeparator(lateNight, earlyMorning));
+
+        // System messages break adjacent groups.
+        var systemMsg = Msg("sys", "guest", "Notice", 1, isSystem: true);
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, systemMsg));
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(systemMsg, Msg("g", "guest", "After", 2)));
+
+        // Direct-message flag and ChannelId mismatches break groups.
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, Msg("dm", "guest", "DM", 1, isDirectMessage: true)));
+        Assert.False(BubbleGroupingHelper.ShouldJoinGroup(first, Msg("other-ch", "guest", "Other", 1, channelId: "ch-2")));
+        Assert.True(BubbleGroupingHelper.ShouldJoinGroup(
+            Msg("dm1", "guest", "DM1", 1, channelId: "dm-alice", isDirectMessage: true),
+            Msg("dm2", "guest", "DM2", 2, channelId: "dm-alice", isDirectMessage: true)));
     }
 
     [Fact]
