@@ -80,6 +80,11 @@ data class NeoMumblePalette(
     val chatBubbleFailedBorder: Color,
     val chatGlassPillBackground: Color,
     val chatGlassPillBorder: Color,
+    // Elevated sticky sender pill tokens (`docs/ui-reference/sticky-sender-headers/README.md` §5):
+    // high-alpha solid-backed fill with zero scroll-row blur/refraction shaders.
+    val stickySenderPillBackground: Color = Color(0xFF36363A).copy(alpha = 0.94f),
+    val stickySenderPillBorder: Color = Color.White.copy(alpha = 0.28f),
+    val stickySenderPillBorderBottom: Color = Color.White.copy(alpha = 0.16f),
     val imessagePhotoBadgeBg: Color = Color.Black.copy(alpha = 0.48f),
     val imessagePhotoBadgeBorder: Color = Color.White.copy(alpha = 0.24f),
     // Eager `.original` download badges (`docs/ui-reference/imessage-chat/README.md` §6):
@@ -328,6 +333,9 @@ object NeoMumbleTokens {
         chatBubbleFailedBorder = Color(0xFFFF453A).copy(alpha = 0.48f),
         chatGlassPillBackground = Color(0xFF2C2C2E).copy(alpha = 0.82f),
         chatGlassPillBorder = Color.White.copy(alpha = 0.12f),
+        stickySenderPillBackground = Color(0xFF36363A).copy(alpha = 0.94f),
+        stickySenderPillBorder = Color.White.copy(alpha = 0.28f),
+        stickySenderPillBorderBottom = Color.White.copy(alpha = 0.16f),
         // White text on #000000 @ 0.56 over pure white photos = 4.94:1 (>= 4.5:1 WCAG AA).
         imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.56f),
         imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
@@ -409,6 +417,9 @@ object NeoMumbleTokens {
         chatBubbleFailedBorder = Color(0xFFFF3B30).copy(alpha = 0.48f),
         chatGlassPillBackground = Color.White.copy(alpha = 0.86f),
         chatGlassPillBorder = Color.Black.copy(alpha = 0.08f),
+        stickySenderPillBackground = Color.White.copy(alpha = 0.94f),
+        stickySenderPillBorder = Color.Black.copy(alpha = 0.14f),
+        stickySenderPillBorderBottom = Color.Black.copy(alpha = 0.14f),
         imessagePhotoBadgeBg = Color.Black.copy(alpha = 0.58f),
         imessagePhotoBadgeBorder = Color.White.copy(alpha = 0.24f),
         expiredMediaBg = Color(0xFFF0F2F5),
