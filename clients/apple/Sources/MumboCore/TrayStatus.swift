@@ -30,11 +30,39 @@ public enum MumboTrayIconColor: String, Equatable, Hashable, Sendable {
     case green
     case gray
     case translucent
+
+    /// Canonical sRGB hex value for non-template semantic states (`nil` for adaptive template states).
+    public var hexRGB: String? {
+        switch self {
+        case .red: return "#FF3B30"
+        case .orange: return "#FF9500"
+        case .green: return "#34C759"
+        case .gray, .translucent: return nil
+        }
+    }
+}
+
+/// Color-blind-safe bottom-right badge descriptor overlaid on the menu bar person silhouette.
+public enum MumboTrayIconBadge: String, Equatable, Hashable, Sendable {
+    case none
+    case muted
+    case deafened
+
+    public var symbolName: String? {
+        switch self {
+        case .none: return nil
+        case .muted: return "mic.slash.fill"
+        case .deafened: return "speaker.slash.fill"
+        }
+    }
 }
 
 /// 5-state menu bar icon precedence:
-/// `deafened` (red) > `muted` (orange) > `talking` (green) > `idle` (gray) > `disconnected` (translucent).
+/// `deafened` (red) > `muted` (orange) > `talking` (green glow) > `idle` (template) > `disconnected` (translucent template).
 public enum MumboTrayIconState: String, CaseIterable, Equatable, Hashable, Sendable {
+    public static let baseSymbolName = "person.fill"
+    public static let disconnectedAlpha: Double = 0.45
+
     case deafened
     case muted
     case talking
@@ -51,14 +79,40 @@ public enum MumboTrayIconState: String, CaseIterable, Equatable, Hashable, Senda
         }
     }
 
+    /// Canonical bare person silhouette shared across all 5 states (matching `MumboTalkingAvatarStyle`).
     public var symbolName: String {
+        Self.baseSymbolName
+    }
+
+    /// Adaptive Light/Dark menu bar template rendering is enabled only for neutral states.
+    public var usesTemplateRendering: Bool {
         switch self {
-        case .deafened: return "speaker.slash.fill"
-        case .muted: return "mic.slash.fill"
-        case .talking: return "mic.fill"
-        case .idle: return "mic.fill"
-        case .disconnected: return "mic.fill"
+        case .idle, .disconnected: return true
+        case .deafened, .muted, .talking: return false
         }
+    }
+
+    /// Soft green outer glow is enabled exclusively while the local user is actively speaking.
+    public var hasSpeakingGlow: Bool {
+        self == .talking
+    }
+
+    /// Base alpha applied to the status bar button (`0.45` for `.disconnected`, `1.0` otherwise).
+    public var baseAlpha: Double {
+        self == .disconnected ? Self.disconnectedAlpha : 1.0
+    }
+
+    /// Color-blind-safe bottom-right slash badge distinguishing muted and deafened states by shape.
+    public var badge: MumboTrayIconBadge {
+        switch self {
+        case .deafened: return .deafened
+        case .muted: return .muted
+        case .talking, .idle, .disconnected: return .none
+        }
+    }
+
+    public var badgeSymbolName: String? {
+        badge.symbolName
     }
 
     public var isTranslucent: Bool {
@@ -517,8 +571,37 @@ public struct MumboHardwareMuteSyncStateMachine: Equatable, Sendable {
 // MARK: - MumboSessionStore Convenience
 
 public extension MumboSessionStore {
+    /// Resolves the authoritative local participant ID for menu bar speaking telemetry.
+    /// Matches `MumboSessionStore` self-resolution precedence: trimmed `liveParticipants`
+    /// entry marked `isSelf`, falling back to `effectiveLocalIdentity`.
+    var localTrayParticipantID: String? {
+        if let selfParticipantID = liveParticipants
+            .first(where: { $0.isSelf })?
+            .id
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !selfParticipantID.isEmpty {
+            return selfParticipantID
+        }
+        if let fallbackID = effectiveLocalIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !fallbackID.isEmpty {
+            return fallbackID
+        }
+        return nil
+    }
+
+    /// True only when local voice state allows the tray silhouette to display `.talking`.
+    var canLocalTraySpeak: Bool {
+        isVoiceActive
+            && !isMuted
+            && !isDeafened
+            && !isServerMuted
+            && !isServerDeafened
+    }
+
     var trayInput: MumboTrayInput {
-        let localTalking = liveParticipants.first(where: { $0.isSelf })?.effectiveIsTalking ?? false
+        let localID = localTrayParticipantID
+        let localTalking = canLocalTraySpeak
+            && (localID.map { audioTelemetry.isSpeaking($0) } ?? false)
         return MumboTrayInput(
             isConnectedToServer: isConnectedToServer,
             isVoiceConnected: isVoiceActive,
