@@ -1,0 +1,529 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { LiveKitWebVoiceTransport } from "../src/index.ts";
+import type { LiveKitEventHandler, LiveKitRoomFactory, LiveKitRoomLike } from "../src/index.ts";
+import { MumboWebClientController } from "../src/app/client-controller.ts";
+import {
+  classifyGlobalErrorEvent,
+  classifyUnhandledRejection,
+  createFatalErrorState,
+} from "../src/app/error-boundary-state.ts";
+import {
+  DIAGNOSTIC_BUNDLE_FILENAME,
+  MAX_CRASH_STACK_FRAMES,
+  MAX_DIAGNOSTIC_BUNDLE_BYTES,
+  REDACTED_IP,
+  REDACTED_VALUE,
+  RESETTABLE_PREFERENCE_STORAGE_KEYS,
+  buildRedactedDiagnosticBundle,
+  coerceCoarsePlatform,
+  coerceUserAgentFamily,
+  doubleRedactText,
+  getDiagnosticUiLabels,
+  normalizeCrashBreadcrumb,
+  redactDiagnosticsMetadata,
+  redactDiagnosticsText,
+  resetLocalPreferences,
+  serializeRedactedDiagnosticBundle,
+} from "../src/diagnostics.ts";
+import type { DiagnosticsStorageLike } from "../src/diagnostics.ts";
+import {
+  DEFAULT_AUTO_CHECK_INTERVAL_MS,
+  shouldRenderFloatingUpdatePrompt,
+  shouldShowUpdatePrompt,
+} from "../src/update-checker.ts";
+import type { UpdateManifest, UpdateStorageLike } from "../src/update-checker.ts";
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const WEB_ROOT = join(TEST_DIR, "..");
+const REPO_ROOT = join(WEB_ROOT, "../..");
+const FIXTURES_DIR = join(REPO_ROOT, "protocol/fixtures/update-manifest");
+
+class MemoryStorage implements UpdateStorageLike, DiagnosticsStorageLike {
+  readonly data = new Map<string, string>();
+  getItem(key: string): string | null {
+    return this.data.get(key) ?? null;
+  }
+  setItem(key: string, value: string): void {
+    this.data.set(key, value);
+  }
+  removeItem(key: string): void {
+    this.data.delete(key);
+  }
+}
+
+class FakeRoom implements LiveKitRoomLike {
+  isRecording = false;
+  localParticipant = {
+    identity: "alice",
+    setMicrophoneEnabled: async () => undefined,
+  };
+  private readonly handlers = new Map<string, Set<LiveKitEventHandler>>();
+  async connect(): Promise<void> {}
+  async disconnect(): Promise<void> {}
+  on(event: string, handler: LiveKitEventHandler): unknown {
+    const set = this.handlers.get(event) ?? new Set<LiveKitEventHandler>();
+    set.add(handler);
+    this.handlers.set(event, set);
+    return this;
+  }
+  off(event: string, handler: LiveKitEventHandler): unknown {
+    this.handlers.get(event)?.delete(handler);
+    return this;
+  }
+}
+
+function makeRoomFactory(): LiveKitRoomFactory {
+  return { createRoom: () => new FakeRoom() };
+}
+
+function loadSampleManifest(): UpdateManifest {
+  return JSON.parse(readFileSync(join(FIXTURES_DIR, "manifest.sample.json"), "utf8")) as UpdateManifest;
+}
+
+function makeJsonResponse(body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+test("redacts auth headers, cookies, JWTs, secrets, DM bodies, and peer IDs while preserving safe keys", () => {
+  const sampleJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhIn0.c2lnbmF0dXJlMTIz";
+  const raw = [
+    `Authorization: Bearer super_secret_token`,
+    `Authorization: Basic dXNlcjpwYXNzMTIz`,
+    `Cookie: session_id=abc123; csrf=xyz789`,
+    `Set-Cookie: sid=s999; Expires=Wed, 01 Jan 2027 00:00:00 GMT; HttpOnly`,
+    `LIVEKIT_API_SECRET=lk_secret_value`,
+    `MUMBO_MCP_AUTH_TOKEN="mcp_tok_value"`,
+    `MUMBO_ADMIN_BOOTSTRAP_TOKEN=boot_secret`,
+    `peer_id=u_peer_secret`,
+    `"dm_body": "he said \\"private\\" message"`,
+    `message_body="top secret body"`,
+    `body=sensitive_inline_body`,
+    `content="sensitive content text"`,
+    `jwt=${sampleJwt}`,
+    `https://alice:pw123@example.invalid/ws?token=abc#frag`,
+    `wss://example.invalid/rtc?access_token=${sampleJwt}`,
+    `client=192.0.2.42 ipv6=2001:db8::1`,
+    `channel_id=ch-42 token_count=7 identity=alice`,
+  ].join("\n");
+
+  const redacted = redactDiagnosticsText(raw);
+  for (const forbidden of [
+    "super_secret_token",
+    "dXNlcjpwYXNzMTIz",
+    "abc123",
+    "xyz789",
+    "s999",
+    "lk_secret_value",
+    "mcp_tok_value",
+    "boot_secret",
+    "u_peer_secret",
+    "private",
+    "top secret body",
+    "sensitive_inline_body",
+    "sensitive content text",
+    sampleJwt,
+    "pw123",
+    "token=abc",
+    "#frag",
+    "192.0.2.42",
+    "2001:db8::1",
+  ]) {
+    assert.equal(redacted.includes(forbidden), false, `Expected "${forbidden}" to be redacted`);
+  }
+
+  assert.ok(redacted.includes(REDACTED_VALUE));
+  assert.ok(redacted.includes(REDACTED_IP));
+  assert.ok(redacted.includes("channel_id=ch-42"));
+  assert.ok(redacted.includes("token_count=7"));
+  assert.ok(redacted.includes("identity=alice"));
+
+  // Idempotency guarantee.
+  assert.equal(redactDiagnosticsText(redacted), redacted);
+  assert.equal(doubleRedactText(raw), doubleRedactText(doubleRedactText(raw)));
+
+  const meta = redactDiagnosticsMetadata({
+    channel_id: "ch-42",
+    token_count: "7",
+    identity: "alice",
+    peer_id: "u_999",
+    dm_body: "secret dm",
+    message_body: "secret msg",
+    body: "secret body",
+    content: "secret content",
+    cookie: "sid=abc",
+    set_cookie: "sid=xyz",
+    mumbo_admin_bootstrap_token: "boot123",
+    "mumbo.web.authSession.v1": '{"accessToken":"should_be_dropped"}',
+    note: `See https://example.invalid/feed?sig=TOPSECRET`,
+  });
+  assert.equal(meta.channel_id, "ch-42");
+  assert.equal(meta.token_count, "7");
+  assert.equal(meta.identity, "alice");
+  assert.equal(meta.peer_id, REDACTED_VALUE);
+  assert.equal(meta.dm_body, REDACTED_VALUE);
+  assert.equal(meta.message_body, REDACTED_VALUE);
+  assert.equal(meta.body, REDACTED_VALUE);
+  assert.equal(meta.content, REDACTED_VALUE);
+  assert.equal(meta.cookie, REDACTED_VALUE);
+  assert.equal(meta.set_cookie, REDACTED_VALUE);
+  assert.equal(meta.mumbo_admin_bootstrap_token, REDACTED_VALUE);
+  assert.equal("mumbo.web.authSession.v1" in meta, false);
+  assert.equal(meta.note.includes("TOPSECRET"), false);
+});
+
+test("buildRedactedDiagnosticBundle double-redacts, omits authSession/raw UA/custom URL, and bounds payload size", () => {
+  const sampleJwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.c2lnbmF0dXJlNDU2";
+  const oversizedFrames = Array.from(
+    { length: 40 },
+    (_, i) => `at frame${i} (https://example.invalid/app.js?token=leak${i}:10:${i})`,
+  );
+  const breadcrumb = normalizeCrashBreadcrumb({
+    source: "error_boundary",
+    name: "RenderError",
+    message: `Crash with peer_id=peer_secret dm_body="secret dm" jwt=${sampleJwt}`,
+    stack: oversizedFrames,
+    timestamp: "2026-12-30T10:00:00Z",
+    appVersion: "0.2.0",
+  });
+  assert.equal(breadcrumb.call_stack_symbols.length, MAX_CRASH_STACK_FRAMES);
+  assert.equal(breadcrumb.truncated, true);
+
+  const bundle = buildRedactedDiagnosticBundle({
+    appVersion: "0.2.0",
+    userAgent:
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    exportedAt: "2026-12-30T10:05:00Z",
+    safeModeActive: true,
+    update: {
+      channel: "preview",
+      autoCheckEnabled: true,
+      lastCheckedAt: "2026-12-30T09:00:00Z",
+      status: "error",
+      latestVersion: "0.3.0",
+      updateRequired: true,
+      customManifestUrl: "https://private-mirror.example.invalid/manifest.json?sig=PRIVATE_SIG",
+      errorMessage: "Failed https://private-mirror.example.invalid/manifest.json?sig=PRIVATE_SIG Bearer abc999",
+    },
+    preferences: {
+      theme: "dark",
+      transmitMode: "ptt",
+      notifyChatMention: false,
+      autoCheckEnabled: true,
+      updateChannel: "preview",
+      customManifestUrl: "https://private-mirror.example.invalid/manifest.json?sig=PRIVATE_SIG",
+    },
+    crashBreadcrumb: breadcrumb,
+    entries: Array.from({ length: 120 }, (_, i) => ({
+      timestamp: "2026-12-30T10:01:00Z",
+      level: "error",
+      category: "ui",
+      message: `entry-${i} ${"x".repeat(450)} dm_body="secret_${i}" peer_id=p_${i}`,
+      metadata: {
+        channel_id: "ch-1",
+        "mumbo.web.authSession.v1": `{"accessToken":"${sampleJwt}"}`,
+        authorization: `Bearer tok_${i}`,
+      },
+    })),
+  });
+
+  assert.equal(DIAGNOSTIC_BUNDLE_FILENAME, "mumbo-diagnostics-redacted.json");
+  assert.equal(bundle.schema_version, 1);
+  assert.equal(bundle.metadata.platform, "web");
+  assert.equal(bundle.metadata.user_agent_family, "chromium");
+  assert.equal(bundle.metadata.coarse_platform, "macos");
+  assert.equal(bundle.metadata.has_crash_breadcrumb, true);
+  assert.equal(bundle.preferences.has_custom_manifest_url, true);
+
+  const json = serializeRedactedDiagnosticBundle(bundle);
+  assert.ok(new TextEncoder().encode(json).length <= MAX_DIAGNOSTIC_BUNDLE_BYTES);
+  assert.doesNotThrow(() => JSON.parse(json));
+
+  for (const forbidden of [
+    sampleJwt,
+    "PRIVATE_SIG",
+    "private-mirror.example.invalid",
+    "abc999",
+    "peer_secret",
+    "secret dm",
+    "Chrome/131.0.0.0",
+    "mumbo.web.authSession.v1",
+    "tok_119",
+    "secret_119",
+    "p_119",
+  ]) {
+    assert.equal(json.includes(forbidden), false, `Bundle leaked forbidden string: ${forbidden}`);
+  }
+  assert.equal(doubleRedactText(json), json);
+  assert.equal(coerceUserAgentFamily("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1"), "safari");
+  assert.equal(coerceCoarsePlatform("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0) Safari/604.1"), "ios");
+  assert.equal(coerceCoarsePlatform("Mozilla/5.0 (Linux; Android 15; Pixel) Chrome/131.0"), "android");
+  assert.equal(coerceCoarsePlatform("Mozilla/5.0 (Windows NT 10.0; Win64; x64)"), "windows");
+});
+
+test("ErrorBoundary crash-state normalization and global error filtering handle edge cases safely", () => {
+  assert.equal(
+    classifyGlobalErrorEvent({
+      message: "",
+      target: { tagName: "IMG" },
+      error: null,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    classifyGlobalErrorEvent({
+      message: "ResizeObserver loop limit exceeded",
+    }),
+    "ignore",
+  );
+  assert.equal(
+    classifyGlobalErrorEvent({
+      message: "Script error.",
+      filename: "",
+      error: null,
+    }),
+    "ignore",
+  );
+  assert.equal(
+    classifyGlobalErrorEvent({
+      message: "TypeError: Cannot read properties of undefined",
+      filename: "app.js",
+      error: new TypeError("boom"),
+    }),
+    "fatal",
+  );
+
+  const abortErr = new Error("aborted");
+  abortErr.name = "AbortError";
+  assert.equal(classifyUnhandledRejection(abortErr), "ignore");
+  assert.equal(classifyUnhandledRejection(new Error("unhandled")), "fatal");
+
+  const hostile = Object.create(null) as Record<string, unknown>;
+  Object.defineProperty(hostile, "message", {
+    get() {
+      throw new Error("getter exploded");
+    },
+  });
+  const fatalFromHostile = createFatalErrorState("window_error", hostile, {
+    timestamp: "2026-12-30T11:00:00Z",
+    appVersion: "0.1.0",
+  });
+  assert.equal(fatalFromHostile.hasError, true);
+  assert.equal(fatalFromHostile.breadcrumb.source, "window_error");
+  assert.ok(fatalFromHostile.breadcrumb.message.length > 0);
+});
+
+test("resetLocalPreferences clears ONLY the 3 explicit preference keys and preserves authSession", () => {
+  assert.deepEqual([...RESETTABLE_PREFERENCE_STORAGE_KEYS], [
+    "mumbo.web.updatePrefs.v1",
+    "mumbo.web.audioPrefs.v1",
+    "mumbo.web.mention_prefs.v1",
+  ]);
+
+  const storage = new MemoryStorage();
+  storage.setItem("mumbo.web.updatePrefs.v1", "{}");
+  storage.setItem("mumbo.web.audioPrefs.v1", "{}");
+  storage.setItem("mumbo.web.mention_prefs.v1", "{}");
+  storage.setItem("mumbo.web.authSession.v1", '{"accessToken":"keep"}');
+  storage.setItem("other.key", "keep");
+
+  const removed = resetLocalPreferences(storage);
+  assert.deepEqual(removed, [...RESETTABLE_PREFERENCE_STORAGE_KEYS]);
+  assert.equal(storage.getItem("mumbo.web.updatePrefs.v1"), null);
+  assert.equal(storage.getItem("mumbo.web.audioPrefs.v1"), null);
+  assert.equal(storage.getItem("mumbo.web.mention_prefs.v1"), null);
+  assert.equal(storage.getItem("mumbo.web.authSession.v1"), '{"accessToken":"keep"}');
+  assert.equal(storage.getItem("other.key"), "keep");
+
+  const throwingStorage: DiagnosticsStorageLike = {
+    removeItem() {
+      throw new Error("denied");
+    },
+  };
+  assert.doesNotThrow(() => resetLocalPreferences(throwingStorage));
+});
+
+test("controller runs 4h periodic & visibility-resume staleness checks and protects mandatory prompts", async () => {
+  const sample = loadSampleManifest();
+  const mandatoryManifest: UpdateManifest = {
+    ...sample,
+    version: "0.3.0",
+    min_supported_version: "0.2.0",
+  };
+
+  let fetchCount = 0;
+  let currentNowMs = Date.parse("2026-12-30T00:00:00.000Z");
+  let hidden = false;
+  let resolveFetch: (() => void) | null = null;
+  let returnMandatory = false;
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const listeners = new Map<string, Set<() => void>>();
+  (globalThis as { document?: unknown }).document = {
+    get hidden() {
+      return hidden;
+    },
+    addEventListener(event: string, fn: () => void) {
+      const set = listeners.get(event) ?? new Set<() => void>();
+      set.add(fn);
+      listeners.set(event, set);
+    },
+    removeEventListener(event: string, fn: () => void) {
+      listeners.get(event)?.delete(fn);
+    },
+  };
+
+  const storage = new MemoryStorage();
+  const transport = new LiveKitWebVoiceTransport({
+    roomFactory: makeRoomFactory(),
+    qosPollIntervalMs: 0,
+  });
+
+  const controller = new MumboWebClientController({
+    transport,
+    storage,
+    currentWebVersion: "0.1.0",
+    updateNow: () => new Date(currentNowMs),
+    updateCheckIntervalMs: 60,
+    updateFetchImpl: async () => {
+      fetchCount += 1;
+      if (resolveFetch) {
+        await new Promise<void>((resolve) => {
+          const done = resolveFetch;
+          resolveFetch = null;
+          done?.();
+          resolve();
+        });
+      }
+      return makeJsonResponse(returnMandatory ? mandatoryManifest : sample);
+    },
+  });
+
+  try {
+    // 1. Initial check (stale) succeeds; unstarted scheduler ignores unsolicited visibilitychange.
+    await controller.checkForUpdates();
+    assert.equal(fetchCount, 1);
+
+    currentNowMs += DEFAULT_AUTO_CHECK_INTERVAL_MS;
+    hidden = false;
+    for (const fn of listeners.get("visibilitychange") ?? []) fn();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(fetchCount, 1);
+    currentNowMs -= DEFAULT_AUTO_CHECK_INTERVAL_MS;
+
+    // Enable scheduler (mirrors mount.tsx startup).
+    controller.scheduleDeferredUpdateCheck(60_000);
+
+    // 2. Non-mandatory update while in voice stays silent on floating pill.
+    const state1 = controller.getState();
+    (controller as unknown as { state: typeof state1 }).state = {
+      ...state1,
+      connectionState: { status: "connected", room_name: "r-1" },
+    };
+    assert.equal(shouldRenderFloatingUpdatePrompt(controller.getState().update, true), false);
+
+    // 3. Fresh visibility resume skips redundant fetch.
+    hidden = false;
+    for (const fn of listeners.get("visibilitychange") ?? []) fn();
+    await Promise.resolve();
+    assert.equal(fetchCount, 1);
+
+    // 4. Stale (>= 4 h) visibility resume triggers check and surfaces mandatory prompt immediately.
+    currentNowMs += DEFAULT_AUTO_CHECK_INTERVAL_MS;
+    returnMandatory = true;
+    for (const fn of listeners.get("visibilitychange") ?? []) fn();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(fetchCount, 2);
+    assert.equal(controller.getState().update.updateRequired, true);
+    assert.equal(shouldRenderFloatingUpdatePrompt(controller.getState().update, true), true);
+
+    // 5. dismissUpdatePrompt is ignored for mandatory updates.
+    controller.dismissUpdatePrompt("0.3.0");
+    assert.equal(controller.getState().update.dismissedVersion, null);
+    assert.equal(shouldShowUpdatePrompt(controller.getState().update), true);
+
+    // 6. Periodic timer fires when stale, skips when disabled, and stops on dispose.
+    currentNowMs += 60;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.ok(fetchCount >= 3, `Expected periodic check to fire, got fetchCount=${fetchCount}`);
+
+    controller.setAutoCheckForUpdates(false);
+    const countAfterDisable = fetchCount;
+    currentNowMs += 120;
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(fetchCount, countAfterDisable);
+
+    // 7. Re-enable does not overlap while checking.
+    controller.setAutoCheckForUpdates(true);
+    let releaseSlow!: () => void;
+    const slowPromise = new Promise<void>((r) => {
+      releaseSlow = r;
+    });
+    (controller as unknown as { updateFetchImpl: typeof fetch }).updateFetchImpl = async () => {
+      fetchCount += 1;
+      await slowPromise;
+      return makeJsonResponse(mandatoryManifest);
+    };
+    const inflight = controller.checkForUpdates();
+    const skipped = await controller.checkForUpdatesIfStale();
+    assert.equal(skipped, null);
+    releaseSlow();
+    await inflight;
+
+    controller.dispose();
+    const countAfterDispose = fetchCount;
+    currentNowMs += 200;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.equal(fetchCount, countAfterDispose);
+  } finally {
+    controller.dispose();
+    if (prevDoc === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  }
+});
+
+test("bilingual diagnostic labels and zero-CDN / static-glass invariants hold", () => {
+  const en = getDiagnosticUiLabels("en");
+  const zh = getDiagnosticUiLabels("zh-Hans");
+  assert.equal(en.downloadDiagnosticsButton, "Download Redacted Diagnostics");
+  assert.equal(en.resetPrefsButton, "Reset Local Preferences");
+  assert.equal(en.reloadAppButton, "Reload App");
+  assert.equal(zh.downloadDiagnosticsButton, "下载脱敏诊断包");
+  assert.equal(zh.resetPrefsButton, "重置本地偏好设置");
+  assert.equal(zh.reloadAppButton, "重新加载应用");
+
+  for (const rel of [
+    "src/diagnostics.ts",
+    "src/app/error-boundary-state.ts",
+    "src/app/ErrorBoundary.tsx",
+    "src/app/mount.tsx",
+    "src/app/UpdatePromptPill.tsx",
+    "src/app/PreferencesModal.tsx",
+  ]) {
+    const src = readFileSync(join(WEB_ROOT, rel), "utf8");
+    assert.equal(src.includes("dangerouslySetInnerHTML"), false, `${rel} must not use dangerouslySetInnerHTML`);
+    assert.equal(src.includes("innerHTML"), false, `${rel} must not use innerHTML`);
+    assert.equal(/https?:\/\//i.test(src), false, `${rel} must remain zero-CDN`);
+  }
+
+  const boundarySrc = readFileSync(join(WEB_ROOT, "src/app/ErrorBoundary.tsx"), "utf8");
+  assert.ok(boundarySrc.includes('data-glass-surface="static-chrome"'));
+  assert.ok(boundarySrc.includes('data-glass-role="modal"'));
+  assert.ok(boundarySrc.includes("getDerivedStateFromError"));
+  assert.ok(boundarySrc.includes("componentDidCatch"));
+
+  const cssSrc = readFileSync(join(WEB_ROOT, "src/styles/theme.css"), "utf8");
+  assert.ok(cssSrc.includes(".recovery-card"));
+  assert.ok(cssSrc.includes(".update-prompt-pill.mandatory"));
+  assert.ok(cssSrc.includes(".update-mandatory-banner"));
+});

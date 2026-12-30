@@ -7421,6 +7421,7 @@ textarea:focus-visible {
   .chat-scroll-to-bottom,
   .glass-modal,
   .prefs-modal,
+  .recovery-card,
   .mixer-header,
   .toolbar-more-menu,
   .toast-banner,
@@ -7603,7 +7604,8 @@ textarea:focus-visible {
 }
 
 :where(:root[data-liquid-glass="svg-refraction"]) .glass-modal,
-:where(:root[data-liquid-glass="svg-refraction"]) .prefs-modal {
+:where(:root[data-liquid-glass="svg-refraction"]) .prefs-modal,
+:where(:root[data-liquid-glass="svg-refraction"]) .recovery-card {
   -webkit-backdrop-filter: url(#mumbo-lg-modal) var(--glass-blur);
   backdrop-filter: url(#mumbo-lg-modal) var(--glass-blur);
   box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
@@ -7671,6 +7673,7 @@ textarea:focus-visible {
 :root[data-liquid-glass="solid-fallback"] .chat-scroll-to-bottom,
 :root[data-liquid-glass="solid-fallback"] .glass-modal,
 :root[data-liquid-glass="solid-fallback"] .prefs-modal,
+:root[data-liquid-glass="solid-fallback"] .recovery-card,
 :root[data-liquid-glass="solid-fallback"] .toolbar-more-menu,
 :root[data-liquid-glass="solid-fallback"] .channel-context-menu,
 :root[data-liquid-glass="solid-fallback"] .mention-popover,
@@ -7709,6 +7712,7 @@ textarea:focus-visible {
 :root[data-liquid-glass="solid-fallback"] .chat-scroll-to-bottom,
 :root[data-liquid-glass="solid-fallback"] .glass-modal,
 :root[data-liquid-glass="solid-fallback"] .prefs-modal,
+:root[data-liquid-glass="solid-fallback"] .recovery-card,
 :root[data-liquid-glass="solid-fallback"] .toolbar-more-menu,
 :root[data-liquid-glass="solid-fallback"] .channel-context-menu,
 :root[data-liquid-glass="solid-fallback"] .mention-popover,
@@ -7746,6 +7750,7 @@ textarea:focus-visible {
   :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
   :root[data-liquid-glass] .prefs-modal,
+  :root[data-liquid-glass] .recovery-card,
   :root[data-liquid-glass] .toolbar-more-menu,
   :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
@@ -7777,6 +7782,7 @@ textarea:focus-visible {
   .chat-scroll-to-bottom,
   .glass-modal,
   .prefs-modal,
+  .recovery-card,
   .toolbar-more-menu,
   .channel-context-menu,
   .mention-popover,
@@ -7825,6 +7831,7 @@ textarea:focus-visible {
   :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
   :root[data-liquid-glass] .prefs-modal,
+  :root[data-liquid-glass] .recovery-card,
   :root[data-liquid-glass] .toolbar-more-menu,
   :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
@@ -7838,6 +7845,7 @@ textarea:focus-visible {
   .chat-scroll-to-bottom,
   .glass-modal,
   .prefs-modal,
+  .recovery-card,
   .toolbar-more-menu,
   .channel-context-menu,
   .mention-popover,
@@ -7882,6 +7890,7 @@ textarea:focus-visible {
   :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
   :root[data-liquid-glass] .prefs-modal,
+  :root[data-liquid-glass] .recovery-card,
   :root[data-liquid-glass] .toolbar-more-menu,
   :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
@@ -7913,6 +7922,7 @@ textarea:focus-visible {
   .chat-scroll-to-bottom,
   .glass-modal,
   .prefs-modal,
+  .recovery-card,
   .toolbar-more-menu,
   .channel-context-menu,
   .mention-popover,
@@ -7961,6 +7971,7 @@ textarea:focus-visible {
   :root[data-liquid-glass] .chat-scroll-to-bottom,
   :root[data-liquid-glass] .glass-modal,
   :root[data-liquid-glass] .prefs-modal,
+  :root[data-liquid-glass] .recovery-card,
   :root[data-liquid-glass] .toolbar-more-menu,
   :root[data-liquid-glass] .channel-context-menu,
   :root[data-liquid-glass] .mention-popover,
@@ -7974,6 +7985,7 @@ textarea:focus-visible {
   .chat-scroll-to-bottom,
   .glass-modal,
   .prefs-modal,
+  .recovery-card,
   .toolbar-more-menu,
   .channel-context-menu,
   .mention-popover,
@@ -8305,6 +8317,277 @@ textarea:focus-visible {
     bottom: 84px;
     width: auto;
   }
+
+  .recovery-actions {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .recovery-action-btn {
+    justify-content: center;
+  }
+}
+
+/* Mandatory OTA hotfix prompt & banner (#994, Apple #990 benchmark) */
+.update-prompt-pill.mandatory {
+  background: rgba(255, 69, 58, 0.10);
+  border-color: rgba(255, 69, 58, 0.36);
+}
+
+.update-prompt-pill.mandatory .update-prompt-icon {
+  color: var(--status-red);
+}
+
+.update-mandatory-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-capsule);
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--status-red);
+  background: rgba(255, 69, 58, 0.14);
+  border: 1px solid rgba(255, 69, 58, 0.32);
+}
+
+.update-mandatory-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--status-red);
+}
+
+.update-prompt-call-note {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--status-orange);
+}
+
+.update-mandatory-banner {
+  border-radius: 10px;
+  padding: 10px;
+  background: rgba(255, 69, 58, 0.10);
+  border: 1px solid rgba(255, 69, 58, 0.36);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.update-mandatory-banner-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--status-red);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .update-prompt-pill.mandatory,
+  :root:not([data-theme="light"]) .update-mandatory-banner {
+    background: rgba(255, 69, 58, 0.18);
+  }
+}
+
+:root[data-theme="dark"] .update-prompt-pill.mandatory,
+:root[data-theme="dark"] .update-mandatory-banner {
+  background: rgba(255, 69, 58, 0.18);
+}
+
+/* Fatal ErrorBoundary & Safe Mode Recovery Screen (#994, Apple #990 benchmark) */
+.recovery-screen {
+  min-height: 100vh;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background:
+    radial-gradient(circle at 20% 20%, var(--bg-ambient-1), transparent 48%),
+    radial-gradient(circle at 80% 80%, var(--bg-ambient-2), transparent 52%),
+    var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  box-sizing: border-box;
+}
+
+.recovery-card {
+  width: min(580px, 100%);
+  min-height: 360px;
+  border-radius: 20px;
+  padding: 20px;
+  background: var(--glass-bg-elevated);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--glass-shadow-card), var(--glass-specular-edge);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.recovery-header {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.recovery-icon {
+  flex-shrink: 0;
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--status-orange);
+  background: rgba(255, 159, 10, 0.14);
+  border: 1px solid rgba(255, 159, 10, 0.30);
+}
+
+.recovery-title-block {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.recovery-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.recovery-title {
+  margin: 0;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.recovery-badge {
+  display: inline-flex;
+  align-items: center;
+  border-radius: var(--radius-capsule);
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--status-orange);
+  background: rgba(255, 159, 10, 0.14);
+  border: 1px solid rgba(255, 159, 10, 0.32);
+}
+
+.recovery-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.recovery-reason-card {
+  border-radius: 12px;
+  padding: 12px;
+  background: rgba(255, 159, 10, 0.09);
+  border: 1px solid rgba(255, 159, 10, 0.30);
+}
+
+.recovery-reason-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.recovery-safety-banner {
+  border-radius: 10px;
+  padding: 10px;
+  background: rgba(48, 209, 88, 0.09);
+  border: 1px solid rgba(48, 209, 88, 0.28);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.recovery-safety-icon {
+  flex-shrink: 0;
+  color: var(--status-green);
+  display: inline-flex;
+}
+
+.recovery-crash-card {
+  border-radius: 12px;
+  padding: 12px;
+  background: rgba(0, 0, 0, 0.035);
+  border: 1px solid rgba(0, 0, 0, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.recovery-crash-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.recovery-crash-summary {
+  margin: 0;
+  max-height: 140px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--text-primary);
+}
+
+.recovery-status-text {
+  margin: 0;
+  font-size: 12px;
+}
+
+.recovery-actions {
+  margin-top: auto;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.recovery-action-btn {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .recovery-reason-card {
+    background: rgba(255, 159, 10, 0.14);
+  }
+  :root:not([data-theme="light"]) .recovery-safety-banner {
+    background: rgba(48, 209, 88, 0.14);
+  }
+  :root:not([data-theme="light"]) .recovery-crash-card {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+}
+
+:root[data-theme="dark"] .recovery-reason-card {
+  background: rgba(255, 159, 10, 0.14);
+}
+
+:root[data-theme="dark"] .recovery-safety-banner {
+  background: rgba(48, 209, 88, 0.14);
+}
+
+:root[data-theme="dark"] .recovery-crash-card {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.08);
 }
 
 /* ==========================================================================
