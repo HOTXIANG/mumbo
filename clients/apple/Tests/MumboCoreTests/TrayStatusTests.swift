@@ -3,6 +3,363 @@ import XCTest
 
 final class TrayStatusTests: XCTestCase {
 
+    // MARK: - 5-State Person Silhouette Descriptors (#999)
+
+    func testTrayIconStatesUseCanonicalPersonSilhouetteDescriptors() {
+        for state in MumboTrayIconState.allCases {
+            XCTAssertEqual(state.symbolName, "person.fill")
+        }
+
+        XCTAssertEqual(MumboTrayIconState.deafened.color, .red)
+        XCTAssertEqual(MumboTrayIconState.deafened.color.hexRGB, "#FF3B30")
+        XCTAssertFalse(MumboTrayIconState.deafened.usesTemplateRendering)
+        XCTAssertFalse(MumboTrayIconState.deafened.hasSpeakingGlow)
+        XCTAssertEqual(MumboTrayIconState.deafened.baseAlpha, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(MumboTrayIconState.deafened.isTranslucent)
+        XCTAssertEqual(MumboTrayIconState.deafened.badge, .deafened)
+        XCTAssertEqual(MumboTrayIconState.deafened.badgeSymbolName, "speaker.slash.fill")
+
+        XCTAssertEqual(MumboTrayIconState.muted.color, .orange)
+        XCTAssertEqual(MumboTrayIconState.muted.color.hexRGB, "#FF9500")
+        XCTAssertFalse(MumboTrayIconState.muted.usesTemplateRendering)
+        XCTAssertFalse(MumboTrayIconState.muted.hasSpeakingGlow)
+        XCTAssertEqual(MumboTrayIconState.muted.baseAlpha, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(MumboTrayIconState.muted.isTranslucent)
+        XCTAssertEqual(MumboTrayIconState.muted.badge, .muted)
+        XCTAssertEqual(MumboTrayIconState.muted.badgeSymbolName, "mic.slash.fill")
+
+        XCTAssertEqual(MumboTrayIconState.talking.color, .green)
+        XCTAssertEqual(MumboTrayIconState.talking.color.hexRGB, "#34C759")
+        XCTAssertFalse(MumboTrayIconState.talking.usesTemplateRendering)
+        XCTAssertTrue(MumboTrayIconState.talking.hasSpeakingGlow)
+        XCTAssertEqual(MumboTrayIconState.talking.baseAlpha, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(MumboTrayIconState.talking.isTranslucent)
+        XCTAssertEqual(MumboTrayIconState.talking.badge, .none)
+        XCTAssertNil(MumboTrayIconState.talking.badgeSymbolName)
+
+        XCTAssertEqual(MumboTrayIconState.idle.color, .gray)
+        XCTAssertNil(MumboTrayIconState.idle.color.hexRGB)
+        XCTAssertTrue(MumboTrayIconState.idle.usesTemplateRendering)
+        XCTAssertFalse(MumboTrayIconState.idle.hasSpeakingGlow)
+        XCTAssertEqual(MumboTrayIconState.idle.baseAlpha, 1.0, accuracy: 0.0001)
+        XCTAssertFalse(MumboTrayIconState.idle.isTranslucent)
+        XCTAssertEqual(MumboTrayIconState.idle.badge, .none)
+        XCTAssertNil(MumboTrayIconState.idle.badgeSymbolName)
+
+        XCTAssertEqual(MumboTrayIconState.disconnected.color, .translucent)
+        XCTAssertNil(MumboTrayIconState.disconnected.color.hexRGB)
+        XCTAssertTrue(MumboTrayIconState.disconnected.usesTemplateRendering)
+        XCTAssertFalse(MumboTrayIconState.disconnected.hasSpeakingGlow)
+        XCTAssertEqual(MumboTrayIconState.disconnected.baseAlpha, 0.45, accuracy: 0.0001)
+        XCTAssertTrue(MumboTrayIconState.disconnected.isTranslucent)
+        XCTAssertEqual(MumboTrayIconState.disconnected.badge, .none)
+        XCTAssertNil(MumboTrayIconState.disconnected.badgeSymbolName)
+    }
+
+    func testIdleToTalkingPreservesMenuItemsWhileUpdatingIconAndStatusLine() {
+        let idleInput = MumboTrayInput(
+            isConnectedToServer: true,
+            isVoiceConnected: true,
+            isTalking: false,
+            serverName: "Studio",
+            activeChannelName: "Lobby"
+        )
+        let talkingInput = MumboTrayInput(
+            isConnectedToServer: true,
+            isVoiceConnected: true,
+            isTalking: true,
+            serverName: "Studio",
+            activeChannelName: "Lobby"
+        )
+
+        let idleSnapshot = MumboTrayStatusReducer.buildMenu(from: idleInput)
+        let talkingSnapshot = MumboTrayStatusReducer.buildMenu(from: talkingInput)
+
+        XCTAssertEqual(idleSnapshot.iconState, .idle)
+        XCTAssertEqual(talkingSnapshot.iconState, .talking)
+        XCTAssertEqual(idleSnapshot.statusLine, "Studio · #Lobby — Connected")
+        XCTAssertEqual(talkingSnapshot.statusLine, "Studio · #Lobby — Talking")
+        XCTAssertEqual(idleSnapshot.items, talkingSnapshot.items)
+    }
+
+    // MARK: - Live Telemetry Tray Input Regression Tests (#999)
+
+    private final class TrayStubProtocol: URLProtocol {
+        private let lock = NSLock()
+        private var finished = false
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            lock.lock()
+            guard !finished else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            lock.unlock()
+
+            let path = request.url?.path ?? ""
+            let body: String
+            switch path {
+            case "/api/v1/server":
+                body = #"{"name":"Studio","version":"1.0.0","protocol_version":"1","root_channel_id":"root","channel_count":1,"server_id":"srv-tray"}"#
+            case "/api/v1/channels":
+                body = #"{"channels":[{"id":"root","name":"Lobby","description":"","position":0,"max_users":0,"temporary":false,"room_name":"mumbo-root","created_at":"2026-12-30T00:00:00Z"}]}"#
+            case "/api/v1/presence":
+                body = #"{"participants":[]}"#
+            case "/api/v1/auth/logout":
+                body = #"{"status":"ok"}"#
+            case "/healthz":
+                body = #"{"status":"ok"}"#
+            default:
+                body = "{}"
+            }
+            let response = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(body.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+        }
+
+        override func stopLoading() {
+            lock.lock()
+            finished = true
+            lock.unlock()
+        }
+    }
+
+    private func makeDefaults() -> UserDefaults {
+        let suiteName = "mumbo.tray.status.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defaults.removePersistentDomain(forName: suiteName)
+        return defaults
+    }
+
+    private func makeStubSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TrayStubProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    private func makeJoinToken(identity: String = "alice") -> JoinTokenResponse {
+        JoinTokenResponse(
+            url: "ws://localhost:7880",
+            token: "jwt-tray-test",
+            channelID: "root",
+            roomName: "mumbo-root",
+            identity: identity,
+            displayName: "Alice",
+            expiresAt: "2026-12-30T00:00:00Z"
+        )
+    }
+
+    @MainActor
+    private func makeStore(transport: MockVoiceTransport) -> MumboSessionStore {
+        let defaults = makeDefaults()
+        let session = makeStubSession()
+        return MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            preferences: MumboPreferencesStore(userDefaults: defaults),
+            presencePollInterval: .seconds(3600),
+            serverLatencyPollInterval: .seconds(3600),
+            eventStreamFactory: { _, _ in
+                AsyncThrowingStream { continuation in
+                    continuation.onTermination = { _ in }
+                }
+            },
+            apiClientFactory: { MumboAPIClient(baseURL: $0, session: session) }
+        )
+    }
+
+    @MainActor
+    func testTrayInputUsesAudioTelemetryWhenLiveParticipantsAreStripped() async throws {
+        let transport = MockVoiceTransport()
+        let store = makeStore(transport: transport)
+        try await transport.connect(using: makeJoinToken(identity: "alice"))
+        transport.participants = [
+            MumboParticipant(
+                id: "alice",
+                displayName: "Alice",
+                channelID: "root",
+                talkingState: .talking,
+                isSelf: true,
+                audioLevel: 0.65
+            )
+        ]
+
+        // Confirm production isolation stripped liveParticipants while leaf telemetry kept speaking ID.
+        XCTAssertEqual(store.liveParticipants.first(where: { $0.isSelf })?.talkingState, .passive)
+        XCTAssertTrue(store.audioTelemetry.isSpeaking("alice"))
+
+        let talkingInput = store.trayInput
+        XCTAssertTrue(talkingInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: talkingInput), .talking)
+
+        // When only a remote participant speaks, local tray must stay .idle.
+        transport.participants = [
+            MumboParticipant(
+                id: "alice",
+                displayName: "Alice",
+                channelID: "root",
+                talkingState: .passive,
+                isSelf: true
+            ),
+            MumboParticipant(
+                id: "bob",
+                displayName: "Bob",
+                channelID: "root",
+                talkingState: .talking,
+                isSelf: false,
+                audioLevel: 0.7
+            )
+        ]
+        XCTAssertFalse(store.audioTelemetry.isSpeaking("alice"))
+        XCTAssertTrue(store.audioTelemetry.isSpeaking("bob"))
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .idle)
+    }
+
+    @MainActor
+    func testTrayInputFallsBackToEffectiveLocalIdentityWhenNoIsSelfParticipantExists() async throws {
+        let transport = MockVoiceTransport()
+        let store = makeStore(transport: transport)
+        let bookmark = MumboServerBookmark(
+            name: "Studio",
+            baseURLString: "https://studio.example.org",
+            identity: "alice-fallback",
+            displayName: "Alice"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        try await transport.connect(using: makeJoinToken(identity: "alice-fallback"))
+        transport.participants = [
+            MumboParticipant(
+                id: "alice-fallback",
+                displayName: "Alice",
+                channelID: "root",
+                talkingState: .talking,
+                isSelf: false,
+                audioLevel: 0.55
+            )
+        ]
+
+        XCTAssertNil(store.liveParticipants.first(where: { $0.isSelf }))
+        XCTAssertEqual(store.effectiveLocalIdentity, "alice-fallback")
+        XCTAssertEqual(store.localTrayParticipantID, "alice-fallback")
+        XCTAssertTrue(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .talking)
+
+        // Disconnect clears activeBookmark & liveParticipants; even with stale speaking ID, fail closed.
+        await store.disconnectFromServer()
+        XCTAssertNil(store.localTrayParticipantID)
+        store.audioTelemetry.updateParticipantLevels(["alice-fallback": 0.55], speakingIDs: ["alice-fallback"])
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .disconnected)
+
+        // Empty local ID while connected to voice (no bookmark, no isSelf) also fails closed to .idle.
+        let orphanStore = makeStore(transport: MockVoiceTransport())
+        try await orphanStore.voiceTransport.connect(using: makeJoinToken(identity: "orphan"))
+        orphanStore.audioTelemetry.updateParticipantLevels(["orphan": 0.5], speakingIDs: ["orphan"])
+        XCTAssertNil(orphanStore.localTrayParticipantID)
+        XCTAssertFalse(orphanStore.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: orphanStore.trayInput), .idle)
+    }
+
+    @MainActor
+    func testTrayInputSuppressesTalkingWhenMutedDeafenedServerModeratedOrNotInVoice() async throws {
+        let transport = MockVoiceTransport()
+        let store = makeStore(transport: transport)
+        let bookmark = MumboServerBookmark(
+            name: "Studio",
+            baseURLString: "https://studio.example.org",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: false)
+        try await transport.connect(using: makeJoinToken(identity: "alice"))
+        transport.participants = [
+            MumboParticipant(
+                id: "alice",
+                displayName: "Alice",
+                channelID: "root",
+                talkingState: .talking,
+                isSelf: true,
+                audioLevel: 0.8
+            )
+        ]
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .talking)
+
+        // Local mute
+        await store.toggleMute()
+        XCTAssertTrue(store.isMuted)
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .muted)
+        await store.toggleMute()
+        XCTAssertFalse(store.isMuted)
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .talking)
+
+        // Local deafen
+        await store.toggleDeafen()
+        XCTAssertTrue(store.isDeafened)
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .deafened)
+        await store.toggleDeafen()
+        XCTAssertFalse(store.isDeafened)
+        if store.isMuted {
+            await store.toggleMute()
+        }
+        XCTAssertFalse(store.isMuted)
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .talking)
+
+        // Server mute
+        transport.setServerModerationState(muted: true, deafened: false)
+        XCTAssertTrue(store.isServerMuted)
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .muted)
+
+        // Server deafen
+        transport.setServerModerationState(muted: false, deafened: true)
+        XCTAssertTrue(store.isServerDeafened)
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .deafened)
+
+        // Clear server moderation and unlock local deafen/mute.
+        transport.setServerModerationState(muted: false, deafened: false)
+        if store.isDeafened { await store.toggleDeafen() }
+        if store.isMuted { await store.toggleMute() }
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .talking)
+
+        // Connected to server but not in voice (even if speakingParticipantIDs still contains local ID).
+        await transport.disconnect()
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertTrue(store.isConnectedToServer)
+        XCTAssertFalse(store.isVoiceActive)
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .idle)
+
+        // Fully disconnected.
+        await store.disconnectFromServer()
+        store.audioTelemetry.updateParticipantLevels(["alice": 0.8], speakingIDs: ["alice"])
+        XCTAssertFalse(store.isConnectedToServer)
+        XCTAssertFalse(store.isVoiceActive)
+        XCTAssertFalse(store.trayInput.isTalking)
+        XCTAssertEqual(MumboTrayStatusReducer.resolveState(from: store.trayInput), .disconnected)
+    }
+
     // MARK: - 5-State Priority Reducer Tests
 
     func testTrayIconStatePrecedenceDeafenedBeatsAll() {

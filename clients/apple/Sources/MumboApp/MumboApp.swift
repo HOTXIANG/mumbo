@@ -654,6 +654,12 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     private var cancellables: Set<AnyCancellable> = []
     private var lastSnapshot: MumboTrayMenuSnapshot?
     private var isTerminating: Bool = false
+    private let trayIconRenderer = MumboTrayIconRenderer()
+    private var statusMenu: NSMenu?
+    private var statusHeaderMenuItem: NSMenuItem?
+    private var lastAppliedMenuItems: [MumboTrayMenuItem] = []
+    private var isStatusMenuOpen: Bool = false
+    private var hasPendingMenuRebuild: Bool = false
     #if DEBUG
     private var debugMCPBridge: MumboClientMCPHTTPBridge?
     #endif
@@ -756,6 +762,14 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
         isTerminating = true
         removeMainWindowObservers()
         cancellables.removeAll()
+        trayIconRenderer.stopObserving()
+        trayIconRenderer.invalidateCache()
+        statusMenu?.delegate = nil
+        statusMenu = nil
+        statusHeaderMenuItem = nil
+        lastAppliedMenuItems.removeAll()
+        isStatusMenuOpen = false
+        hasPendingMenuRebuild = false
         if let statusItem {
             NSStatusBar.system.removeStatusItem(statusItem)
             self.statusItem = nil
@@ -868,6 +882,18 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
                 self?.syncDockBadge()
             }
             .store(in: &cancellables)
+        store.audioTelemetry.$speakingParticipantIDs
+            .map { [weak store] speakingIDs -> Bool in
+                guard let localID = store?.localTrayParticipantID else { return false }
+                return speakingIDs.contains(localID)
+            }
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self, weak store] _ in
+                guard let store, store.canLocalTraySpeak else { return }
+                self?.refreshStatusItem()
+            }
+            .store(in: &cancellables)
         refreshStatusItem()
         syncDockBadge()
         refreshApplicationActiveState()
@@ -950,64 +976,77 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
 
     private func ensureStatusItem() {
         guard statusItem == nil else { return }
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.delegate = self
+        item.menu = menu
+        statusItem = item
+        statusMenu = menu
+
+        trayIconRenderer.onAccessibilityOptionsChanged = { [weak self] in
+            self?.refreshStatusItem(forceIconRedraw: true)
+        }
+        trayIconRenderer.startObserving()
     }
 
-    private func refreshStatusItem() {
+    private func refreshStatusItem(forceIconRedraw: Bool = false) {
         guard !isTerminating else { return }
         ensureStatusItem()
         guard let statusItem else { return }
         let input = boundStore?.trayInput ?? MumboTrayInput()
         let snapshot = MumboTrayStatusReducer.buildMenu(from: input)
-        guard snapshot != lastSnapshot else { return }
+
+        let previousSnapshot = lastSnapshot
+        let iconChanged = forceIconRedraw || previousSnapshot?.iconState != snapshot.iconState
+        let statusLineChanged = previousSnapshot?.statusLine != snapshot.statusLine
+        let itemsChanged = previousSnapshot == nil || lastAppliedMenuItems != snapshot.items
+
         lastSnapshot = snapshot
 
-        if let button = statusItem.button {
-            applyIcon(for: snapshot.iconState, tooltip: snapshot.statusLine, to: button)
+        if let button = statusItem.button, iconChanged || statusLineChanged {
+            applyIcon(
+                for: snapshot.iconState,
+                tooltip: snapshot.statusLine,
+                to: button,
+                updateImage: iconChanged
+            )
         }
-        statusItem.menu = buildNSMenu(from: snapshot)
+
+        guard let menu = statusMenu else { return }
+        if statusLineChanged, let headerItem = statusHeaderMenuItem {
+            headerItem.title = snapshot.statusLine
+        }
+        if itemsChanged {
+            if isStatusMenuOpen {
+                hasPendingMenuRebuild = true
+            } else {
+                updateMenuContents(menu, from: snapshot)
+            }
+        }
     }
 
     private func applyIcon(
         for state: MumboTrayIconState,
         tooltip: String,
-        to button: NSStatusBarButton
+        to button: NSStatusBarButton,
+        updateImage: Bool
     ) {
-        let tintColor: NSColor
-        switch state.color {
-        case .red:
-            tintColor = .systemRed
-        case .orange:
-            tintColor = .systemOrange
-        case .green:
-            tintColor = .systemGreen
-        case .gray:
-            tintColor = .systemGray
-        case .translucent:
-            tintColor = .secondaryLabelColor.withAlphaComponent(0.45)
+        if updateImage {
+            button.image = trayIconRenderer.image(for: state)
         }
-
-        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 14, weight: .medium)
-            .applying(NSImage.SymbolConfiguration(paletteColors: [tintColor]))
-        if let image = NSImage(
-            systemSymbolName: state.symbolName,
-            accessibilityDescription: state.accessibilityLabel
-        )?.withSymbolConfiguration(symbolConfig) {
-            image.isTemplate = false
-            button.image = image
-        }
-        button.alphaValue = state.isTranslucent ? 0.5 : 1.0
+        button.alphaValue = CGFloat(state.baseAlpha)
         button.toolTip = tooltip
     }
 
-    private func buildNSMenu(from snapshot: MumboTrayMenuSnapshot) -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+    private func updateMenuContents(_ menu: NSMenu, from snapshot: MumboTrayMenuSnapshot) {
+        menu.removeAllItems()
 
         let header = NSMenuItem(title: snapshot.statusLine, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(.separator())
+        statusHeaderMenuItem = header
 
         var previousWasConnectedOnly = false
         for (index, item) in snapshot.items.enumerated() {
@@ -1039,7 +1078,8 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
             previousWasConnectedOnly = item.isConnectedOnly
         }
 
-        return menu
+        lastAppliedMenuItems = snapshot.items
+        hasPendingMenuRebuild = false
     }
 
     private func keyEquivalent(for action: MumboTrayMenuAction) -> String {
@@ -1081,6 +1121,38 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.post(name: .mumboOpenPreferences, object: nil)
         case .quit:
             NSApp.terminate(nil)
+        }
+    }
+}
+
+extension MumboMacAppDelegate: NSMenuDelegate {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === statusMenu, !isTerminating else { return }
+        let input = boundStore?.trayInput ?? MumboTrayInput()
+        let snapshot = MumboTrayStatusReducer.buildMenu(from: input)
+        lastSnapshot = snapshot
+        if let headerItem = statusHeaderMenuItem {
+            headerItem.title = snapshot.statusLine
+        }
+        if !isStatusMenuOpen && (hasPendingMenuRebuild || lastAppliedMenuItems != snapshot.items) {
+            updateMenuContents(menu, from: snapshot)
+        }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        isStatusMenuOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        isStatusMenuOpen = false
+        guard !isTerminating else { return }
+        if hasPendingMenuRebuild {
+            let snapshot = lastSnapshot ?? MumboTrayStatusReducer.buildMenu(
+                from: boundStore?.trayInput ?? MumboTrayInput()
+            )
+            updateMenuContents(menu, from: snapshot)
         }
     }
 }
