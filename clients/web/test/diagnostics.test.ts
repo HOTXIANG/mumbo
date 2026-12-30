@@ -606,3 +606,92 @@ test("rev-1013 regressions: escaped JSON keys, header JSON boundaries, ReDoS lin
   });
   assert.equal(bundle.crash_breadcrumb?.truncated, true);
 });
+
+test("rev-1013r2 regressions: quoted/unclosed headers, embedded quotes/backslashes, Digest/Cookie commas, and JSON round-trip", () => {
+  const bareCases: Array<{ raw: string; forbidden: string[] }> = [
+    { raw: 'Set-Cookie: "sid=s999"', forbidden: ["s999"] },
+    { raw: "Set-Cookie: 'sid=s999'", forbidden: ["s999"] },
+    { raw: 'Set-Cookie: \\"sid=s999\\"', forbidden: ["s999"] },
+    { raw: 'Cookie: "sid=c999', forbidden: ["c999"] },
+    { raw: 'Set-Cookie: sid="s999"; HttpOnly', forbidden: ["s999"] },
+    { raw: "Set-Cookie: sid=abc\\def; HttpOnly", forbidden: ["abc", "def"] },
+    { raw: 'Authorization: Bearer "tok999"', forbidden: ["tok999"] },
+    {
+      raw: 'Authorization: Digest username="alice", response="secret123"',
+      forbidden: ["alice", "secret123"],
+    },
+    {
+      raw: "Cookie: session=abc,def; csrf=xyz789",
+      forbidden: ["abc", "def", "xyz789"],
+    },
+  ];
+  for (const { raw, forbidden } of bareCases) {
+    const once = redactDiagnosticsText(raw);
+    for (const secret of forbidden) {
+      assert.equal(once.includes(secret), false, `Header "${raw}" leaked "${secret}" -> "${once}"`);
+    }
+    assert.ok(once.includes(REDACTED_VALUE), `Expected <redacted> in "${once}"`);
+    assert.equal(doubleRedactText(once), once, `Not idempotent for "${raw}" -> "${once}"`);
+  }
+
+  // JSON-embedded Set-Cookie with quoted value must keep JSON valid and leak nothing.
+  const embeddedJson = '{"message":"Set-Cookie: \\"sid=s999\\"; HttpOnly","channel_id":"ch-1"}';
+  const redactedEmbedded = redactDiagnosticsText(embeddedJson);
+  assert.equal(redactedEmbedded.includes("s999"), false, `Leaked s999 in ${redactedEmbedded}`);
+  assert.equal(doubleRedactText(redactedEmbedded), redactedEmbedded);
+  assert.deepEqual(JSON.parse(redactedEmbedded), {
+    message: "Set-Cookie: <redacted>",
+    channel_id: "ch-1",
+  });
+
+  // Escaped-JSON-embedded header preserves outer escaped JSON quotes and subsequent fields.
+  const escapedEmbedded =
+    '{\\"message\\":\\"Set-Cookie: sid=s999; HttpOnly\\",\\"channel_id\\":\\"ch-2\\"}';
+  const redactedEscapedEmbedded = redactDiagnosticsText(escapedEmbedded);
+  assert.equal(
+    redactedEscapedEmbedded,
+    '{\\"message\\":\\"Set-Cookie: <redacted>\\",\\"channel_id\\":\\"ch-2\\"}',
+  );
+  assert.equal(doubleRedactText(redactedEscapedEmbedded), redactedEscapedEmbedded);
+
+  // Nested escaped JSON header inside outer JSON string preserves inner delimiters & channel_id.
+  const nestedJson = JSON.stringify({
+    message: '{"note":"Set-Cookie: sid=nested999; HttpOnly","channel_id":"ch-9"}',
+    channel_id: "ch-1",
+  });
+  const redactedNested = redactDiagnosticsText(nestedJson);
+  assert.equal(redactedNested.includes("nested999"), false, `Leaked nested999 in ${redactedNested}`);
+  assert.equal(doubleRedactText(redactedNested), redactedNested);
+  const parsedNested = JSON.parse(redactedNested) as { message: string; channel_id: string };
+  assert.equal(parsedNested.channel_id, "ch-1");
+  assert.deepEqual(JSON.parse(parsedNested.message), {
+    note: "Set-Cookie: <redacted>",
+    channel_id: "ch-9",
+  });
+
+  // Linear performance check on repeated bare headers.
+  const manyHeaders = Array.from({ length: 2_000 }, (_, i) => `Set-Cookie: sid=v${i}; HttpOnly`).join("\n");
+  const t0 = performance.now();
+  const manyRedacted = redactDiagnosticsText(manyHeaders);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(manyRedacted.includes("v1999"), false);
+  assert.ok(elapsedMs < 100, `Expected linear bare-header scan (< 100ms), took ${elapsedMs.toFixed(2)}ms`);
+
+  // Multiline header followed by non-secret diagnostic field preserves channel_id.
+  const multi = "Set-Cookie: sid=s999; Expires=Wed, 01 Jan 2027 00:00:00 GMT; HttpOnly\nchannel_id=ch-7";
+  assert.equal(redactDiagnosticsText(multi), "Set-Cookie: <redacted>\nchannel_id=ch-7");
+
+  // Escaped newline inside JSON string preserves following field.
+  const jsonMulti = JSON.stringify({
+    message: "Set-Cookie: sid=s999; HttpOnly\nchannel_id=ch-7",
+    channel_id: "ch-1",
+  });
+  const parsedMulti = JSON.parse(redactDiagnosticsText(jsonMulti)) as {
+    message: string;
+    channel_id: string;
+  };
+  assert.deepEqual(parsedMulti, {
+    message: "Set-Cookie: <redacted>\nchannel_id=ch-7",
+    channel_id: "ch-1",
+  });
+});

@@ -98,6 +98,10 @@ const ESCAPED_JSON_STRING_PATTERN = String.raw`\\"(?:\\\\\\\\|\\\\\\"|\\\\[^"\\]
 
 const INLINE_VALUE_PATTERN = `(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\\[[^\\]]*\\]|[^\\s&,;"'<>\\]\\)]+)`;
 
+function buildQuotedKeyPattern(keysPattern: string): string {
+  return `(\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})')`;
+}
+
 function buildHeaderOrColonKeyPattern(keysPattern: string): string {
   return `(\\\\"(?:${keysPattern})\\\\"|"(?:${keysPattern})"|'(?:${keysPattern})'|(?:${keysPattern}))`;
 }
@@ -108,8 +112,13 @@ export const BEARER_REGEX = /\b(Bearer)\s+([^\s,;"'<>\]\)]+)/gi;
 export const BASIC_AUTH_REGEX = /\b(Basic)\s+([A-Za-z0-9._~+/=-]{6,})(?=$|[\s,;"'<>\]\)])/gi;
 export const JWT_REGEX =
   /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}(?![A-Za-z0-9_=-])/g;
+/**
+ * Matches quoted/escaped-quoted `Authorization`, `Cookie`, and `Set-Cookie` keys.
+ * Bare header lines (including JSON-embedded `Set-Cookie: ...` messages) are
+ * handled by the linear single-pass scanner `redactBareHeaderSecrets`.
+ */
 export const HEADER_SECRET_REGEX = new RegExp(
-  `(?<![A-Za-z0-9_-])${buildHeaderOrColonKeyPattern(HEADER_KEYS_PATTERN)}(\\s*:\\s*)(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\r\\n,}"'\\\\]+)`,
+  `(?<![A-Za-z0-9_-])${buildQuotedKeyPattern(HEADER_KEYS_PATTERN)}([ \\t]*:[ \\t]*)(${ESCAPED_JSON_STRING_PATTERN}|"(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|[^\\s\\r\\n,}"'\\\\][^\\r\\n,}"'\\\\]*)`,
   "gi",
 );
 export const KEY_VALUE_SECRET_REGEX = new RegExp(
@@ -129,8 +138,8 @@ const URL_CREDENTIALS_REGEX = /((?:https?|wss?):\/\/)[^/\s@"'<>]+@/gi;
 const URL_QUERY_FRAGMENT_REGEX = /((?:https?|wss?):\/\/[^\s?#"'<>]+)[?#][^\s"'<>]*/gi;
 const RELATIVE_QUERY_FRAGMENT_REGEX =
   /(?<![A-Za-z0-9._~/%-])(\/[A-Za-z0-9._~/%-]*)[?#][^\s"'<>]*/g;
-const SET_COOKIE_UNQUOTED_REGEX =
-  /(?<![A-Za-z0-9_-])(set[_-]cookie)(\s*:\s*)([^\r\n}"'\\]+)/gi;
+const BARE_HEADER_KEY_REGEX =
+  /(?<![A-Za-z0-9_-])(authorization|set[_-]cookie|cookie)([ \t]*:[ \t]*)/gi;
 
 export type CrashSource = "error_boundary" | "window_error" | "unhandled_rejection";
 
@@ -285,21 +294,203 @@ export function stripUrlQueryAndFragment(input: string): string {
     .replace(RELATIVE_QUERY_FRAGMENT_REGEX, "$1");
 }
 
+interface LineScanContext {
+  quoteMode: "none" | "double" | "single" | "escaped_double";
+  inInnerEscapedDouble: boolean;
+  openBraces: number;
+}
+
+function advanceLineContext(input: string, from: number, to: number, ctx: LineScanContext): void {
+  let i = from;
+  while (i < to) {
+    const ch = input[i];
+    if (ch === "\n" || ch === "\r") {
+      ctx.quoteMode = "none";
+      ctx.inInnerEscapedDouble = false;
+      ctx.openBraces = 0;
+      i += 1;
+      continue;
+    }
+    if (ctx.quoteMode === "none") {
+      if (ch === "\\" && input[i + 1] === '"') {
+        ctx.quoteMode = "escaped_double";
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        ctx.quoteMode = "double";
+        ctx.inInnerEscapedDouble = false;
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        ctx.quoteMode = "single";
+        i += 1;
+        continue;
+      }
+      if (ch === "{") ctx.openBraces += 1;
+      else if (ch === "}" && ctx.openBraces > 0) ctx.openBraces -= 1;
+      i += 1;
+      continue;
+    }
+    if (ctx.quoteMode === "double") {
+      if (ch === "\\") {
+        if (input[i + 1] === '"') {
+          ctx.inInnerEscapedDouble = !ctx.inInnerEscapedDouble;
+        }
+        i += i + 1 < to ? 2 : 1;
+        continue;
+      }
+      if (ch === '"') {
+        ctx.quoteMode = "none";
+        ctx.inInnerEscapedDouble = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ctx.quoteMode === "single") {
+      if (ch === "\\") {
+        i += i + 1 < to ? 2 : 1;
+        continue;
+      }
+      if (ch === "'") {
+        ctx.quoteMode = "none";
+      }
+      i += 1;
+      continue;
+    }
+    // quoteMode === "escaped_double"
+    if (ch === "\\") {
+      if (input[i + 1] === "\\") {
+        if (input[i + 2] === "\\" && input[i + 3] === '"') {
+          i += 4;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (input[i + 1] === '"') {
+        ctx.quoteMode = "none";
+        i += 2;
+        continue;
+      }
+      i += i + 1 < to ? 2 : 1;
+      continue;
+    }
+    i += 1;
+  }
+}
+
+function findBareHeaderValueEnd(input: string, valueStart: number, ctx: LineScanContext): number {
+  const len = input.length;
+  let i = valueStart;
+  if (ctx.quoteMode === "none") {
+    while (i < len) {
+      const ch = input[i];
+      if (ch === "\n" || ch === "\r") break;
+      if (ch === "}" && ctx.openBraces > 0) break;
+      i += 1;
+    }
+    return i;
+  }
+  if (ctx.quoteMode === "double") {
+    while (i < len) {
+      const ch = input[i];
+      if (ch === "\n" || ch === "\r") break;
+      if (ch === '"') break;
+      if (ch === "\\") {
+        const next = input[i + 1];
+        if (next === "n" || next === "r") break;
+        if (next === '"' && ctx.inInnerEscapedDouble) break;
+        i += i + 1 < len ? 2 : 1;
+        continue;
+      }
+      i += 1;
+    }
+    return i;
+  }
+  if (ctx.quoteMode === "single") {
+    while (i < len) {
+      const ch = input[i];
+      if (ch === "\n" || ch === "\r" || ch === "'") break;
+      if (ch === "\\") {
+        const next = input[i + 1];
+        if (next === "n" || next === "r") break;
+        i += i + 1 < len ? 2 : 1;
+        continue;
+      }
+      i += 1;
+    }
+    return i;
+  }
+  // quoteMode === "escaped_double"
+  while (i < len) {
+    const ch = input[i];
+    if (ch === "\n" || ch === "\r") break;
+    if (ch === "\\") {
+      if (input[i + 1] === '"') break;
+      if (input[i + 1] === "\\") {
+        if (input[i + 2] === "n" || input[i + 2] === "r") break;
+        if (input[i + 2] === "\\" && input[i + 3] === '"') {
+          i += 4;
+          continue;
+        }
+        i += 2;
+        continue;
+      }
+      if (input[i + 1] === "n" || input[i + 1] === "r") break;
+      i += i + 1 < len ? 2 : 1;
+      continue;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+/**
+ * Single-pass O(N) redactor for unquoted `Authorization:`, `Cookie:`, and
+ * `Set-Cookie:` headers. Tracks whether the header appears on a bare line or
+ * inside a JSON / escaped-JSON string literal so header values containing quotes,
+ * backslashes, or commas are fully scrubbed without breaking JSON delimiters.
+ */
+function redactBareHeaderSecrets(input: string): string {
+  BARE_HEADER_KEY_REGEX.lastIndex = 0;
+  let match = BARE_HEADER_KEY_REGEX.exec(input);
+  if (!match) return input;
+
+  const ctx: LineScanContext = {
+    quoteMode: "none",
+    inInnerEscapedDouble: false,
+    openBraces: 0,
+  };
+  let cursor = 0;
+  let out = "";
+
+  while (match !== null) {
+    const matchStart = match.index;
+    if (matchStart < cursor) {
+      match = BARE_HEADER_KEY_REGEX.exec(input);
+      continue;
+    }
+    advanceLineContext(input, cursor, matchStart, ctx);
+    const valueStart = matchStart + match[0].length;
+    const valueEnd = findBareHeaderValueEnd(input, valueStart, ctx);
+    out += input.slice(cursor, valueStart);
+    out += valueEnd > valueStart ? REDACTED_VALUE : "";
+    cursor = valueEnd;
+    BARE_HEADER_KEY_REGEX.lastIndex = valueEnd;
+    match = BARE_HEADER_KEY_REGEX.exec(input);
+  }
+
+  out += input.slice(cursor);
+  return out;
+}
+
 export function redactDiagnosticsText(input: string): string {
   if (!input) return input;
   let out = stripUrlQueryAndFragment(input);
-  // Handle unquoted Set-Cookie headers first so Expires=Wed, ... commas are not left behind.
-  out = out.replace(SET_COOKIE_UNQUOTED_REGEX, (_match, prefix: string, sep: string, raw: string) => {
-    const trimmed = raw.trim();
-    if (
-      (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-      (trimmed.startsWith("'") && trimmed.endsWith("'"))
-    ) {
-      return `${prefix}${sep}${raw}`;
-    }
-    return `${prefix}${sep}${REDACTED_VALUE}`;
-  });
   out = out.replace(HEADER_SECRET_REGEX, replaceQuotedSecret);
+  out = redactBareHeaderSecrets(out);
   out = out.replace(BEARER_REGEX, `$1 ${REDACTED_VALUE}`);
   out = out.replace(BASIC_AUTH_REGEX, `$1 ${REDACTED_VALUE}`);
   out = out.replace(KEY_VALUE_SECRET_REGEX, replaceQuotedSecret);
