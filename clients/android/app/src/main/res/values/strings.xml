@@ -32,4 +32,27 @@
     <string name="auth_invalid_credentials">Invalid username or password.</string>
     <string name="auth_username_taken">That username is already taken.</string>
     <string name="auth_rate_limited">Too many attempts. Please wait and try again.</string>
+    <string name="safe_mode_title">Safe Mode Recovery</string>
+    <string name="safe_mode_badge">Recovery</string>
+    <string name="safe_mode_subtitle">Mumbo detected an unexpected startup interruption.</string>
+    <string name="safe_mode_crash_loop_reason">Mumbo exited unexpectedly %1$d times within %2$d seconds of launch.</string>
+    <string name="safe_mode_description">Starting in Safe Mode disables optional background features while preserving your saved preferences.</string>
+    <string name="safe_mode_keystore_preserved">Your saved account credentials in Android Keystore are preserved and will not be cleared.</string>
+    <string name="safe_mode_last_crash_title">Last Crash Summary (Redacted)</string>
+    <string name="safe_mode_clear">Clear</string>
+    <string name="safe_mode_start_action">Disable Optional Features / Safe Mode</string>
+    <string name="safe_mode_continue_action">Continue Normally</string>
+    <string name="update_required_badge">Required</string>
+    <string name="update_mandatory_title">Required Security or Compatibility Update</string>
+    <string name="update_mandatory_below_min">Your installed version (%1$s) is below the minimum supported version (%2$s). This update is required and cannot be skipped.</string>
+    <string name="update_remind_after_call">Remind After Call</string>
+    <string name="update_active_call_safe">Voice call in progress — you can download now. Your call will not be interrupted without your confirmation.</string>
+    <string name="update_view_action">View Update…</string>
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_export_action">Export Redacted Diagnostics…</string>
+    <string name="diagnostics_share_action">Share…</string>
+    <string name="diagnostics_share_title">Mumbo Redacted Diagnostics</string>
+    <string name="diagnostics_export_description">Export a double-redacted diagnostic bundle containing version, safe-mode state, update status, optional crash summary, and recent logs. Secrets, tokens, query strings, DM bodies, and peer IDs are removed.</string>
+    <string name="diagnostics_export_success">Redacted diagnostic bundle exported.</string>
+    <string name="diagnostics_export_failed">Unable to export diagnostic bundle.</string>
 </resources>

@@ -5023,6 +5023,7 @@ fun AudioSettingsSheet(
     onDismiss: () -> Unit,
     onOpenVoiceEnhancement: (() -> Unit)? = null,
     onOpenUpdates: (() -> Unit)? = null,
+    onExportDiagnostics: (() -> Unit)? = null,
     localInputMonitorLevel: Float = 0f,
     localInputMonitorDbfs: Float = -60f,
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
@@ -5312,6 +5313,29 @@ fun AudioSettingsSheet(
                         )
                         Text(
                             text = if (isChinese) "检查" else "Check",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.accentBlue,
+                        )
+                    }
+                }
+                if (onExportDiagnostics != null) {
+                    val isChinese = ReadReceiptPolicy.isChineseLocale()
+                    HorizontalDivider(color = palette.glassBorder)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onExportDiagnostics)
+                            .padding(vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = if (isChinese) "导出脱敏诊断包…" else "Export Redacted Diagnostics…",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = palette.labelPrimary,
+                        )
+                        Text(
+                            text = if (isChinese) "导出" else "Export",
                             style = MaterialTheme.typography.labelMedium,
                             color = palette.accentBlue,
                         )

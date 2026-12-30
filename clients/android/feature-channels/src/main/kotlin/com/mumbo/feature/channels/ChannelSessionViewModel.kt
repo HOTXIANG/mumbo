@@ -8,6 +8,7 @@ import com.mumbo.core.network.AccountAuthErrorMapper
 import com.mumbo.core.network.AccountAuthMode
 import com.mumbo.core.network.AccountAuthValidation
 import com.mumbo.core.network.AdminMoveRequest
+import com.mumbo.core.network.AppUpdateDefaults
 import com.mumbo.core.network.AppUpdateException
 import com.mumbo.core.network.AppUpdateManifestValidator
 import com.mumbo.core.network.AppUpdateService
@@ -139,6 +140,8 @@ class ChannelSessionViewModel(
     private val serverStatusRefreshIntervalMs: Long = SERVER_STATUS_REFRESH_INTERVAL_MS,
     private val sessionCredentialStore: SessionCredentialStore = InMemorySessionCredentialStore(),
     private val authWallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val updateAutoCheckIntervalMs: Long = AppUpdateDefaults.DEFAULT_AUTO_CHECK_INTERVAL_MS,
+    private val updateClockMs: () -> Long = { System.currentTimeMillis() },
 ) : ViewModel() {
 
     private sealed interface AuthRestoreOutcome {
@@ -276,6 +279,7 @@ class ChannelSessionViewModel(
     private var lastEventId: String? = null
     private var muteBeforePtt: Boolean = false
     private var updateCheckJob: Job? = null
+    private var updatePeriodicJob: Job? = null
     private var updateDownloadJob: Job? = null
     // Pre-connect server status & RTT probe coordinator state (isolated from voice/auth state).
     private val serverStatusGenerationByUrl = mutableMapOf<String, Long>()
@@ -4987,6 +4991,9 @@ class ChannelSessionViewModel(
 
     override fun onCleared() {
         isServerHubForeground = false
+        stopPeriodicUpdateChecks()
+        updateCheckJob?.cancel()
+        updateDownloadJob?.cancel()
         cancelServerStatusProbing()
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = false)
@@ -7876,6 +7883,53 @@ class ChannelSessionViewModel(
         }
     }
 
+    /**
+     * Checks for updates automatically only when auto-check is enabled, no check/download/verify
+     * is currently busy, and at least [updateAutoCheckIntervalMs] (`4 h` default) has elapsed
+     * since the previous check.
+     */
+    fun checkForUpdatesIfStale() {
+        if (appUpdateService == null) return
+        val snapshot = _uiState.value.updateState
+        if (snapshot.isBusy) return
+        if (!AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = snapshot.autoCheckEnabled,
+                lastCheckedAtMs = snapshot.lastCheckedAtMs,
+                nowMs = updateClockMs(),
+                intervalMs = updateAutoCheckIntervalMs,
+            )
+        ) {
+            return
+        }
+        checkForUpdates(manual = false)
+    }
+
+    /**
+     * Starts a foreground periodic update-check loop gated by `autoCheckEnabled` and non-overlapping
+     * busy checks. Cancelled automatically on `onPause()`/`onStop()` and `onCleared()`.
+     */
+    fun startPeriodicUpdateChecks(initialDelayMs: Long = 0L) {
+        stopPeriodicUpdateChecks()
+        if (appUpdateService == null || updateAutoCheckIntervalMs <= 0L) return
+        updatePeriodicJob = viewModelScope.launch {
+            if (initialDelayMs > 0L) {
+                delay(initialDelayMs)
+            }
+            while (isActive) {
+                checkForUpdatesIfStale()
+                delay(updateAutoCheckIntervalMs.coerceAtLeast(1L))
+            }
+        }
+    }
+
+    /**
+     * Stops the foreground periodic OTA check loop.
+     */
+    fun stopPeriodicUpdateChecks() {
+        updatePeriodicJob?.cancel()
+        updatePeriodicJob = null
+    }
+
     fun checkForUpdates(manual: Boolean = true) {
         val service = appUpdateService ?: return
         val snapshot = _uiState.value.updateState
@@ -7950,6 +8004,9 @@ class ChannelSessionViewModel(
                                     errorMessage = null,
                                 )
                             } else {
+                                // Keep background non-mandatory update checks silent during active voice calls;
+                                // mandatory updates (min_supported_version) surface immediately without killing audio.
+                                val shouldShowSheet = manual || result.isMandatory || !isVoiceActive
                                 u.copy(
                                     phase = UpdateInstallPhase.UPDATE_AVAILABLE,
                                     lastCheckedAtMs = result.checkedAtMs,
@@ -7962,7 +8019,7 @@ class ChannelSessionViewModel(
                                     verifiedApkPath = null,
                                     deferredForActiveCall = isVoiceActive,
                                     errorMessage = null,
-                                    isSheetVisible = true,
+                                    isSheetVisible = if (shouldShowSheet) true else u.isSheetVisible,
                                 )
                             }
                         }
@@ -7979,7 +8036,7 @@ class ChannelSessionViewModel(
                     current.copy(
                         updateState = current.updateState.copy(
                             phase = UpdateInstallPhase.FAILED,
-                            lastCheckedAtMs = typingClockMs(),
+                            lastCheckedAtMs = updateClockMs(),
                             errorMessage = redacted,
                         ),
                     )

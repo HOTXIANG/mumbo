@@ -74,6 +74,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.mumbo.core.network.AppUpdateException
 import com.mumbo.core.network.AppUpdateManifestValidator
 import com.mumbo.core.network.AppUpdateService
+import com.mumbo.core.network.DiagnosticsRedactor
 import com.mumbo.core.network.SemanticVersion
 import com.mumbo.core.network.UpdateArtifact
 import com.mumbo.core.network.UpdateChannel
@@ -144,6 +145,43 @@ data class UpdateUiState(
         get() = phase == UpdateInstallPhase.CHECKING ||
             phase == UpdateInstallPhase.DOWNLOADING ||
             phase == UpdateInstallPhase.VERIFYING
+
+    val mandatoryNoticeVersion: String?
+        get() = if (isMandatory && manifest != null && phase != UpdateInstallPhase.UP_TO_DATE) {
+            manifest.version.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+    val mandatoryMinSupportedVersion: String?
+        get() = if (mandatoryNoticeVersion != null) {
+            manifest?.minSupportedVersion?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+
+    /**
+     * Compact, redacted update state string for 1-click diagnostic bundle export.
+     */
+    fun redactedUpdateStateSummary(): String = when (phase) {
+        UpdateInstallPhase.IDLE -> "idle"
+        UpdateInstallPhase.CHECKING -> "checking"
+        UpdateInstallPhase.UP_TO_DATE -> "up_to_date"
+        UpdateInstallPhase.UPDATE_AVAILABLE -> {
+            val ver = manifest?.version?.let(DiagnosticsRedactor::doubleRedact).orEmpty()
+            if (isMandatory) "update_available_mandatory($ver)" else "update_available($ver)"
+        }
+        UpdateInstallPhase.DOWNLOADING -> "downloading"
+        UpdateInstallPhase.VERIFYING -> "verifying"
+        UpdateInstallPhase.READY_TO_INSTALL -> {
+            val ver = manifest?.version?.let(DiagnosticsRedactor::doubleRedact).orEmpty()
+            if (isMandatory) "ready_to_install_mandatory($ver)" else "ready_to_install($ver)"
+        }
+        UpdateInstallPhase.FAILED -> {
+            val reason = DiagnosticsRedactor.doubleRedact(errorMessage ?: "error").take(120)
+            "failed($reason)"
+        }
+    }
 }
 
 /**
@@ -429,6 +467,8 @@ fun UpdateSheet(
     onApplyCustomManifestUrl: (String) -> Unit,
     onResetCustomManifestUrl: () -> Unit,
     onOpenUnknownSourcesSettings: () -> Unit,
+    onExportDiagnostics: (() -> Unit)? = null,
+    onShareDiagnostics: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val isChinese = ReadReceiptPolicy.isChineseLocale()
@@ -468,6 +508,8 @@ fun UpdateSheet(
                 onApplyCustomManifestUrl = onApplyCustomManifestUrl,
                 onResetCustomManifestUrl = onResetCustomManifestUrl,
                 onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+                onExportDiagnostics = onExportDiagnostics,
+                onShareDiagnostics = onShareDiagnostics,
             )
         }
 
@@ -575,6 +617,8 @@ private fun UpdateSheetContent(
     onApplyCustomManifestUrl: (String) -> Unit,
     onResetCustomManifestUrl: () -> Unit,
     onOpenUnknownSourcesSettings: () -> Unit,
+    onExportDiagnostics: (() -> Unit)?,
+    onShareDiagnostics: (() -> Unit)?,
 ) {
     val palette = rememberNeoMumblePalette()
     val bodyScroll = rememberScrollState()
@@ -618,6 +662,23 @@ private fun UpdateSheetContent(
                         channel = state.activeChannelForHeader,
                         isChinese = isChinese,
                     )
+                    if (state.mandatoryNoticeVersion != null) {
+                        val reqLabel = if (isChinese) "必需" else "Required"
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(palette.dangerRed.copy(alpha = 0.14f))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                                .semantics { contentDescription = reqLabel },
+                        ) {
+                            Text(
+                                text = reqLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = palette.dangerRed,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                 }
                 Text(
                     text = UpdateSheetPolicy.headerSubtitle(state, isChinese),
@@ -679,6 +740,8 @@ private fun UpdateSheetContent(
                     onApplyCustomManifestUrl = onApplyCustomManifestUrl,
                     onResetCustomManifestUrl = onResetCustomManifestUrl,
                     onClearSkippedVersion = onClearSkippedVersion,
+                    onExportDiagnostics = onExportDiagnostics,
+                    onShareDiagnostics = onShareDiagnostics,
                 )
             }
         }
@@ -793,25 +856,35 @@ private fun UpdateStateSection(
             val manifest = state.manifest
             val artifact = state.artifact
             if (state.isMandatory) {
+                val minVer = manifest?.minSupportedVersion?.takeIf { it.isNotBlank() }
+                val mandatoryMessage = if (minVer != null) {
+                    if (isChinese) {
+                        "必需的安全或兼容性更新：您当前安装的版本（${state.currentVersion}）低于最低支持版本（$minVer）。此更新为必需更新，无法跳过。"
+                    } else {
+                        "Required security or compatibility update: your installed version (${state.currentVersion}) is below the minimum supported version ($minVer). This update is required and cannot be skipped."
+                    }
+                } else {
+                    if (isChinese) {
+                        "必需的安全或兼容性更新。此更新为必需更新，无法跳过。"
+                    } else {
+                        "Required security or compatibility update. This update is required and cannot be skipped."
+                    }
+                }
                 UpdateBanner(
                     icon = Icons.Default.Warning,
                     tint = palette.dangerRed,
                     backgroundAlphaLight = 0.10f,
-                    backgroundAlphaDark = 0.16f,
-                    text = if (isChinese) {
-                        "此版本为安全或兼容性必需更新，无法跳过。"
-                    } else {
-                        "This update is required for compatibility or security and cannot be skipped."
-                    },
+                    backgroundAlphaDark = 0.18f,
+                    text = mandatoryMessage,
                 )
             }
 
             if (UpdateSheetPolicy.shouldShowActiveCallBanner(state, isVoiceActive) || isVoiceActive) {
                 ActiveCallDeferralBanner(
                     text = if (isChinese) {
-                        "正在进行语音通话 — 下载将在后台进行，不会自动中断通话。"
+                        "语音通话进行中 — 您可以立即下载；未经您确认，通话不会被中断。"
                     } else {
-                        "Voice call in progress — download runs in background and will not interrupt automatically."
+                        "Voice call in progress — you can download now. Your call will not be interrupted without your confirmation."
                     },
                 )
             }
@@ -1244,6 +1317,8 @@ private fun AboutUpdatesSettingsSection(
     onApplyCustomManifestUrl: (String) -> Unit,
     onResetCustomManifestUrl: () -> Unit,
     onClearSkippedVersion: () -> Unit,
+    onExportDiagnostics: (() -> Unit)? = null,
+    onShareDiagnostics: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     var draftUrl by remember(state.customManifestUrl) { mutableStateOf(state.customManifestUrl) }
@@ -1432,6 +1507,56 @@ private fun AboutUpdatesSettingsSection(
             }
         }
     }
+
+    if (onExportDiagnostics != null || onShareDiagnostics != null) {
+        SettingsGlassGroup {
+            Text(
+                text = if (isChinese) "诊断" else "Diagnostics",
+                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                color = palette.labelPrimary,
+            )
+            Text(
+                text = if (isChinese) {
+                    "导出双重脱敏诊断包，包含版本、安全模式状态、更新状态、可选崩溃摘要和近期日志。密钥、令牌、查询参数、私信正文与对端 ID 均已移除。"
+                } else {
+                    "Export a double-redacted diagnostic bundle containing version, safe-mode state, update status, optional crash summary, and recent logs. Secrets, tokens, query strings, DM bodies, and peer IDs are removed."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.labelSecondary,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (onExportDiagnostics != null) {
+                    OutlinedButton(
+                        onClick = onExportDiagnostics,
+                        border = BorderStroke(1.dp, palette.glassBorder),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            text = if (isChinese) "导出脱敏诊断包…" else "Export Redacted Diagnostics…",
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                if (onShareDiagnostics != null) {
+                    OutlinedButton(
+                        onClick = onShareDiagnostics,
+                        border = BorderStroke(1.dp, palette.glassBorder),
+                    ) {
+                        Text(
+                            text = if (isChinese) "分享…" else "Share…",
+                            color = palette.labelPrimary,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1460,6 +1585,14 @@ private fun UpdateFooterActions(
                 TextButton(onClick = onSkipVersion) {
                     Text(
                         text = if (isChinese) "跳过此版本" else "Skip This Version",
+                        color = palette.labelSecondary,
+                    )
+                }
+            }
+            state.phase == UpdateInstallPhase.UPDATE_AVAILABLE && state.isMandatory && isVoiceActive -> {
+                TextButton(onClick = onDismiss) {
+                    Text(
+                        text = if (isChinese) "通话后提醒" else "Remind After Call",
                         color = palette.labelSecondary,
                     )
                 }
@@ -1575,5 +1708,87 @@ private fun UpdateFooterActions(
                 }
             }
         }
+    }
+}
+
+/**
+ * Persistent flat workspace banner displayed when a mandatory (`min_supported_version`)
+ * update has been detected and the modal sheet is dismissed.
+ * Matches Apple's `MandatoryUpdateBannerView` (`docs/ui-reference/reliability-and-ota-diagnostics/README.md` §3).
+ * Zero blur/refraction shaders (scroll-performance red line).
+ */
+@Composable
+fun MandatoryUpdateBanner(
+    version: String,
+    minSupportedVersion: String?,
+    isVoiceActive: Boolean,
+    onViewUpdate: () -> Unit,
+    isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val bgColor = palette.dangerRed.copy(alpha = if (palette.isDark) 0.18f else 0.10f)
+    val borderColor = palette.dangerRed.copy(alpha = 0.32f)
+    val summaryText = buildString {
+        if (isChinese) {
+            append("必需的安全或兼容性更新 ($version)")
+            if (!minSupportedVersion.isNullOrBlank()) {
+                append(" · 最低支持版本 $minSupportedVersion")
+            }
+            if (isVoiceActive) {
+                append(" · 当前语音通话在您确认前不会被中断。")
+            }
+        } else {
+            append("Required update ($version)")
+            if (!minSupportedVersion.isNullOrBlank()) {
+                append(" · Minimum supported version $minSupportedVersion")
+            }
+            if (isVoiceActive) {
+                append(" · Active call will not be interrupted without confirmation.")
+            }
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(bgColor),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = palette.dangerRed,
+                modifier = Modifier.size(18.dp),
+            )
+            Text(
+                text = summaryText,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                color = palette.labelPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Button(
+                onClick = onViewUpdate,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.dangerRed,
+                    contentColor = Color.White,
+                ),
+            ) {
+                Text(
+                    text = if (isChinese) "查看更新…" else "View Update…",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    maxLines = 1,
+                )
+            }
+        }
+        HorizontalDivider(thickness = 1.dp, color = borderColor)
     }
 }

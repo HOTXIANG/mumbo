@@ -534,4 +534,61 @@ class AppUpdateServiceTest {
         assertEquals("111111111111…", AppUpdateManifestValidator.shortSha256("1".repeat(64)))
         assertNull(AppUpdateManifestValidator.shortSha256("bad"))
     }
+
+    @Test
+    fun `default auto check interval is 4 hours and shouldRunAutoCheck enforces staleness`() {
+        assertEquals(14_400_000L, AppUpdateDefaults.DEFAULT_AUTO_CHECK_INTERVAL_MS)
+
+        val now = 1_700_000_000_000L
+        assertFalse(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = false,
+                lastCheckedAtMs = null,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = null,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = 0L,
+                nowMs = now,
+            ),
+        )
+        assertFalse(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = now - 14_399_999L,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = now - 14_400_000L,
+                nowMs = now,
+            ),
+        )
+        assertTrue(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = now + 60_000L,
+                nowMs = now,
+            ),
+        )
+        assertFalse(
+            AppUpdateService.shouldRunAutoCheck(
+                autoCheckEnabled = true,
+                lastCheckedAtMs = null,
+                nowMs = now,
+                intervalMs = 0L,
+            ),
+        )
+    }
 }
