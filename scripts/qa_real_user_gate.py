@@ -29,12 +29,14 @@ import hashlib
 import hmac
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 import pathlib
 import re
 import secrets
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -1194,16 +1196,102 @@ def _load_manifest_module():
     return mod
 
 
-def _check_manifest_url_reachable(url: str, timeout: float = 5.0) -> tuple[bool, str]:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+MANIFEST_URL_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    if "%" in raw_ip:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_global
+        and not ip.is_private
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_multicast
+        and not ip.is_unspecified
+        and not ip.is_reserved
+    )
+
+
+def _validate_public_https_manifest_url(url: str, *, resolver=None) -> str | None:
+    resolve_fn = socket.getaddrinfo if resolver is None else resolver
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError as exc:
+        return f"invalid URL ({exc})"
+    if parsed.scheme.lower() != "https":
+        return "non-https URL scheme forbidden"
+    if parsed.username is not None or parsed.password is not None:
+        return "embedded URL userinfo forbidden"
+    host = parsed.hostname
+    if not host:
+        return "missing hostname"
+    norm_host = host.rstrip(".").lower()
+    if not norm_host or norm_host == "localhost" or norm_host.endswith(".localhost"):
+        return f"localhost target forbidden ({norm_host or host})"
+    if "%" in norm_host:
+        return f"zone-scoped IP address forbidden ({norm_host})"
+    try:
+        ipaddress.ip_address(norm_host)
+    except ValueError:
+        try:
+            infos = resolve_fn(norm_host, port or 443, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            return f"DNS resolution failed for {norm_host}: {exc}"
+        if not infos:
+            return f"DNS resolution returned no addresses for {norm_host}"
+        for info in infos:
+            addr = (
+                info[4][0]
+                if isinstance(info, tuple) and len(info) >= 5 and isinstance(info[4], tuple) and info[4]
+                else ""
+            )
+            if not isinstance(addr, str) or not _is_public_ip(addr):
+                return f"resolved non-global IP forbidden ({norm_host} -> {addr or 'invalid'})"
+        return None
+    if not _is_public_ip(norm_host):
+        return f"non-global IP literal forbidden ({norm_host})"
+    return None
+
+
+def _check_manifest_url_reachable(
+    url: str,
+    timeout: float = 5.0,
+    *,
+    opener=None,
+    resolver=None,
+) -> tuple[bool, str]:
+    url_err = _validate_public_https_manifest_url(url, resolver=resolver)
+    if url_err is not None:
+        return False, f"{url}: {url_err}"
+    active_opener = MANIFEST_URL_OPENER if opener is None else opener
+
     def probe(method: str, extra_headers: dict[str, str] | None = None) -> tuple[int, str | None]:
         req = urllib.request.Request(url, headers=extra_headers or {}, method=method)
         try:
-            with OPENER.open(req, timeout=timeout) as resp:
+            with active_opener.open(req, timeout=timeout) as resp:
                 if method == "GET":
                     resp.read(1)
                 return resp.status, None
         except urllib.error.HTTPError as err:
-            return err.code, None
+            status = err.code
+            err.close()
+            return status, None
         except Exception as exc:
             return 0, str(exc)
 
@@ -1263,6 +1351,7 @@ def gate_ota_manifest(
         if missing_platforms:
             failures.append(f"missing required platforms: {', '.join(missing_platforms)}")
 
+    sha256sums_checked = 0
     if sha256sums_path:
         sums_path = pathlib.Path(sha256sums_path)
         try:
@@ -1277,6 +1366,7 @@ def gate_ota_manifest(
                 digest = art.get("sha256")
                 if not isinstance(fname, str) or not isinstance(digest, str):
                     continue
+                sha256sums_checked += 1
                 if fname not in expected_sums:
                     failures.append(f"missing SHA256SUMS entry for {fname}")
                 elif expected_sums[fname] != digest:
@@ -1298,7 +1388,10 @@ def gate_ota_manifest(
 
     details = [f"{len(artifacts)} artifact(s)", f"platforms={','.join(sorted(present_platforms))}"]
     if sha256sums_path:
-        details.append("SHA256SUMS verified")
+        if sha256sums_checked > 0:
+            details.append(f"SHA256SUMS verified ({sha256sums_checked})")
+        else:
+            details.append("SHA256SUMS skipped (no downloadable artifacts)")
     if check_urls:
         details.append("URLs reachable")
     return GateResult(_GATE_OTA_NAME, "Tier A", "PASS", "; ".join(details))

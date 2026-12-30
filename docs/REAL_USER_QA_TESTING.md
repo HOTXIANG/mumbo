@@ -28,7 +28,7 @@ Before sharing a rolling preview or release build with human testers, run the **
 - `--manifest <path>`: Path to `update-manifest.json` to enable Gate 7 (`OTA Manifest Completeness`).
 - `--sha256sums <path>`: Optional `SHA256SUMS` file cross-checked against downloadable manifest entries (`filename` + `sha256`).
 - `--require-platforms <csv>`: Optional comma-separated list of required platforms (for example, `macos,windows,linux,android,web`).
-- `--check-manifest-urls`: Optional flag enabling HTTP `HEAD` reachability checks on manifest artifact URLs (falling back to `GET` with `Range: bytes=0-0` only on HTTP `405`, expecting `2xx`/`3xx`).
+- `--check-manifest-urls`: Optional flag enabling public HTTPS `HEAD` reachability checks on manifest artifact URLs (proxy-bypassed, redirects not followed, rejects `localhost` and non-global literal/DNS-resolved IPs, falling back to `GET` with `Range: bytes=0-0` only on HTTP `405`, expecting `2xx`/`3xx`).
 
 ## Runnable Commands
 

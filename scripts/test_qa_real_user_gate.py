@@ -11,6 +11,7 @@ import io
 import json
 import pathlib
 import re
+import socket
 import struct
 import subprocess
 import sys
@@ -1134,7 +1135,15 @@ class RealUserGateTests(unittest.TestCase):
                 require_platforms="macos,linux,ios",
             )
             self.assertEqual(res_ok.status, "PASS", res_ok.detail)
-            self.assertIn("SHA256SUMS verified", res_ok.detail)
+            self.assertIn("SHA256SUMS verified (2)", res_ok.detail)
+
+            ios_only_manifest = root / "ios-only.json"
+            ios_only = self._sample_manifest()
+            ios_only["artifacts"] = [a for a in ios_only["artifacts"] if a["platform"] == "ios"]
+            ios_only_manifest.write_text(json.dumps(ios_only), encoding="utf-8")
+            res_ios_only = gate.gate_ota_manifest(str(ios_only_manifest), sha256sums_path=str(sums_file))
+            self.assertEqual(res_ios_only.status, "PASS", res_ios_only.detail)
+            self.assertIn("SHA256SUMS skipped (no downloadable artifacts)", res_ios_only.detail)
 
             res_missing_plat = gate.gate_ota_manifest(
                 str(manifest_file),
@@ -1167,22 +1176,38 @@ class RealUserGateTests(unittest.TestCase):
             "/ios-release": "head_200",
         }
         seen_ranges: list[str | None] = []
+        redirect_targets: list[str] = []
+        ssrf_trap_hits: list[str] = []
 
         class MockAssetHandler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format: str, *args) -> None:  # noqa: A002
                 pass
 
             def do_HEAD(self) -> None:  # noqa: N802
+                if self.path == "/ssrf-trap":
+                    ssrf_trap_hits.append("HEAD")
+                    self.send_response(200)
+                    self.end_headers()
+                    return
                 mode = url_modes.get(self.path, "404")
                 if mode == "head_200":
                     self.send_response(200)
                 elif mode == "head_405_get_206":
                     self.send_response(405)
+                elif mode == "head_302":
+                    target = redirect_targets[-1]
+                    self.send_response(302)
+                    self.send_header("Location", target)
                 else:
                     self.send_response(404)
                 self.end_headers()
 
             def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/ssrf-trap":
+                    ssrf_trap_hits.append("GET")
+                    self.send_response(200)
+                    self.end_headers()
+                    return
                 seen_ranges.append(self.headers.get("Range"))
                 mode = url_modes.get(self.path, "404")
                 if mode == "head_405_get_206" and self.headers.get("Range") == "bytes=0-0":
@@ -1197,7 +1222,12 @@ class RealUserGateTests(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockAssetHandler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         port = server.server_address[1]
-        real_opener = gate.OPENER
+        real_manifest_opener = gate.MANIFEST_URL_OPENER
+        real_getaddrinfo = gate.socket.getaddrinfo
+        no_redirect_local_opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            gate._NoRedirectHandler(),
+        )
 
         class LoopbackRedirectOpener:
             def open(self, req: urllib.request.Request, timeout: float = 5.0):
@@ -1207,17 +1237,35 @@ class RealUserGateTests(unittest.TestCase):
                     headers=dict(req.header_items()),
                     method=req.get_method(),
                 )
-                return real_opener.open(local_req, timeout=timeout)
+                return no_redirect_local_opener.open(local_req, timeout=timeout)
+
+        def fake_public_dns(host, port_num, family=0, type=0, proto=0, flags=0):  # noqa: A002
+            if host == "releases.example.com":
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port_num))]
+            return real_getaddrinfo(host, port_num, family, type, proto, flags)
 
         with tempfile.TemporaryDirectory() as tmp:
             manifest_file = pathlib.Path(tmp) / "update-manifest.json"
             manifest_file.write_text(json.dumps(self._sample_manifest()), encoding="utf-8")
             try:
-                gate.OPENER = LoopbackRedirectOpener()
+                gate.MANIFEST_URL_OPENER = LoopbackRedirectOpener()
+                gate.socket.getaddrinfo = fake_public_dns
                 res_ok = gate.gate_ota_manifest(str(manifest_file), check_urls=True)
                 self.assertEqual(res_ok.status, "PASS", res_ok.detail)
                 self.assertEqual(seen_ranges, ["bytes=0-0"])
 
+                # 302 redirect to loopback or link-local metadata must NOT be followed.
+                for target in (f"http://127.0.0.1:{port}/ssrf-trap", "http://169.254.169.254/latest/meta-data/"):
+                    redirect_targets.append(target)
+                    url_modes["/mumbo-macos-universal.dmg"] = "head_302"
+                    ok_302, msg_302 = gate._check_manifest_url_reachable(
+                        "https://releases.example.com/mumbo-macos-universal.dmg"
+                    )
+                    self.assertTrue(ok_302, msg_302)
+                    self.assertEqual(msg_302, "HTTP 302")
+                self.assertEqual(ssrf_trap_hits, [])
+
+                url_modes["/mumbo-macos-universal.dmg"] = "head_200"
                 url_modes["/mumbo-linux-x64.tar.gz"] = "404"
                 res_404 = gate.gate_ota_manifest(str(manifest_file), check_urls=True)
                 self.assertEqual(res_404.status, "FAIL", res_404.detail)
@@ -1225,9 +1273,77 @@ class RealUserGateTests(unittest.TestCase):
                 # Ensure HTTP 404 on HEAD did NOT trigger a GET fallback.
                 self.assertEqual(seen_ranges, ["bytes=0-0"])
             finally:
-                gate.OPENER = real_opener
+                gate.MANIFEST_URL_OPENER = real_manifest_opener
+                gate.socket.getaddrinfo = real_getaddrinfo
                 server.shutdown()
                 server.server_close()
+
+    def test_gate_ota_manifest_url_ssrf_blocks_non_public_targets(self) -> None:
+        self.assertIsNone(gate._NoRedirectHandler().redirect_request(None, None, 302, "Found", {}, "http://127.0.0.1/"))
+        self.assertTrue(any(type(h) is gate._NoRedirectHandler for h in gate.MANIFEST_URL_OPENER.handlers))
+        self.assertFalse(any(type(h) is urllib.request.HTTPRedirectHandler for h in gate.MANIFEST_URL_OPENER.handlers))
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in gate.MANIFEST_URL_OPENER.handlers))
+
+        opened_urls: list[str] = []
+
+        class FailingOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 5.0):
+                opened_urls.append(req.full_url)
+                raise AssertionError(f"SSRF target must not be opened: {req.full_url}")
+
+        blocked_urls = [
+            "http://releases.example.com/mumbo.dmg",
+            "https://localhost/mumbo.dmg",
+            "https://sub.localhost./mumbo.dmg",
+            "https://127.0.0.1/mumbo.dmg",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.1/mumbo.dmg",
+            "https://[::1]/mumbo.dmg",
+            "https://[::ffff:127.0.0.1]/mumbo.dmg",
+            "https://[fe80::1%25eth0]/mumbo.dmg",
+            "https://user:pass@releases.example.com/mumbo.dmg",
+        ]
+        for bad_url in blocked_urls:
+            ok, msg = gate._check_manifest_url_reachable(
+                bad_url,
+                opener=FailingOpener(),
+                resolver=lambda _h, p, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p))],
+            )
+            self.assertFalse(ok, f"Expected SSRF block for {bad_url}, got PASS: {msg}")
+
+        # DNS resolving to private IP or mixed public+private IPs or NXDOMAIN must fail closed.
+        dns_cases = [
+            lambda _h, p, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", p))],
+            lambda _h, p, type=0: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", p)),
+            ],
+            lambda _h, _p, type=0: (_ for _ in ()).throw(socket.gaierror("name not resolved")),
+        ]
+        for res_fn in dns_cases:
+            ok, msg = gate._check_manifest_url_reachable(
+                "https://releases.example.com/mumbo.dmg",
+                opener=FailingOpener(),
+                resolver=res_fn,
+            )
+            self.assertFalse(ok, msg)
+
+        # gate_ota_manifest with syntactically valid https://127.0.0.1 URL must fail before opening.
+        real_manifest_opener = gate.MANIFEST_URL_OPENER
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_manifest = self._sample_manifest()
+            bad_manifest["artifacts"][0]["url"] = "https://127.0.0.1/mumbo-macos-universal.dmg"
+            mf = pathlib.Path(tmp) / "bad-ssrf.json"
+            mf.write_text(json.dumps(bad_manifest), encoding="utf-8")
+            try:
+                gate.MANIFEST_URL_OPENER = FailingOpener()
+                res = gate.gate_ota_manifest(str(mf), check_urls=True)
+            finally:
+                gate.MANIFEST_URL_OPENER = real_manifest_opener
+            self.assertEqual(res.status, "FAIL", res.detail)
+            self.assertIn("non-global IP literal forbidden", res.detail)
+
+        self.assertEqual(opened_urls, [])
 
 
 if __name__ == "__main__":
