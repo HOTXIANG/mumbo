@@ -40,6 +40,8 @@ import {
 } from "./liquid-glass.ts";
 import type { LiquidGlassCapability } from "./liquid-glass.ts";
 import { shouldBlockQuickLookSpaceKey } from "./imessage.ts";
+import { createWebTabStatusBinder } from "./tab-status-indicator.ts";
+import type { WebTabIndicatorInput } from "./tab-status-indicator.ts";
 import {
   IconAlert,
   IconBroadcast,
@@ -309,8 +311,57 @@ export function App({ controller, onRefreshQoS }: AppProps) {
   const [searchRevealSignal, setSearchRevealSignal] = useState(0);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const moreTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const tabIndicatorInputRef = useRef<WebTabIndicatorInput | null>(null);
 
   useEffect(() => controller.subscribe(setState), [controller]);
+
+  useEffect(() => {
+    const binder = createWebTabStatusBinder();
+    const applyTabStatus = (
+      viewState: WebAppViewState,
+      isLocalSpeaking: boolean,
+    ) => {
+      const channelName =
+        viewState.connectionState.status === "connected"
+          ? (viewState.channels.find((c) => c.id === viewState.joinedChannelId)?.name ??
+            viewState.joinedRoomName ??
+            viewState.connectionState.room_name)
+          : null;
+      const input: WebTabIndicatorInput = {
+        connectionStatus: viewState.connectionState.status,
+        isMuted: viewState.isMuted,
+        isDeafened: viewState.isDeafened,
+        isLocalSpeaking,
+        channelName,
+        serverName: viewState.serverInfo?.name ?? null,
+      };
+      tabIndicatorInputRef.current = input;
+      binder.update(input);
+    };
+
+    let latestViewState = controller.getState();
+    let latestLocalSpeaking = controller.getSpeakingState().isLocalSpeaking;
+    applyTabStatus(latestViewState, latestLocalSpeaking);
+
+    const unsubscribeState = controller.subscribe((nextState) => {
+      latestViewState = nextState;
+      applyTabStatus(latestViewState, latestLocalSpeaking);
+    });
+    const unsubscribeSpeaking = controller.subscribeSpeakingState((speaking) => {
+      if (speaking.isLocalSpeaking === latestLocalSpeaking) {
+        return;
+      }
+      latestLocalSpeaking = speaking.isLocalSpeaking;
+      applyTabStatus(latestViewState, latestLocalSpeaking);
+    });
+
+    return () => {
+      unsubscribeState();
+      unsubscribeSpeaking();
+      tabIndicatorInputRef.current = null;
+      binder.dispose();
+    };
+  }, [controller]);
 
   useEffect(() => {
     if (state.serverConnected) {
