@@ -66,8 +66,38 @@ const MAX_SUBPROCESS_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum stdout bytes retained specifically for `curl --write-out %{url_effective}`.
 const MAX_CURL_WRITEOUT_BYTES: usize = 8 * 1024;
 
-/// Current Linux client package version compiled into the binary.
-pub const CURRENT_CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Current Linux client version stamped at build time via `MUMBO_BUILD_VERSION`,
+/// falling back to `CARGO_PKG_VERSION` when unset or empty.
+pub const CURRENT_CLIENT_VERSION: &str = match option_env!("MUMBO_BUILD_VERSION") {
+    Some(version) if !version.is_empty() => version,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
+/// Resolves a build-stamped version override into a valid SemVer 2.0.0 string
+/// (stripping a single optional leading `v`/`V`), falling back to `fallback`.
+pub fn resolve_client_version<'a>(build_version: Option<&'a str>, fallback: &'a str) -> &'a str {
+    let normalize = |raw: &'a str| -> Option<&'a str> {
+        let trimmed = raw.trim();
+        let stripped = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        if !stripped.is_empty() && parse_semver(stripped).is_ok() {
+            Some(stripped)
+        } else {
+            None
+        }
+    };
+    build_version
+        .and_then(normalize)
+        .or_else(|| normalize(fallback))
+        .unwrap_or(fallback)
+}
+
+/// Returns the validated runtime Linux client SemVer string.
+pub fn current_client_version() -> &'static str {
+    resolve_client_version(Some(CURRENT_CLIENT_VERSION), env!("CARGO_PKG_VERSION"))
+}
 
 /// Required main binary name inside `mumbo-linux-*.tar.gz`.
 pub const REQUIRED_MAIN_BINARY: &str = "mumbo-linux";
@@ -76,8 +106,8 @@ pub const REQUIRED_MAIN_BINARY: &str = "mumbo-linux";
 /// (`.github/workflows/rolling-preview.yml:449-460`).
 pub const REQUIRED_COMPANION_LIBS: &[&str] = &["libmumbo_core.so", "libmumbo_voice.so"];
 
-/// Default interval between automatic background update checks (24 hours).
-pub const DEFAULT_AUTO_CHECK_INTERVAL_SECS: u64 = 86_400;
+/// Default interval between automatic background update checks (4 hours).
+pub const DEFAULT_AUTO_CHECK_INTERVAL_SECS: u64 = 14_400;
 
 /// Monotonic counter for unique temp/probe filenames.
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1066,7 +1096,7 @@ impl CurlHttpTransport {
             "--max-filesize".to_string(),
             max_bytes.to_string(),
             "--user-agent".to_string(),
-            format!("mumbo-linux/{CURRENT_CLIENT_VERSION}"),
+            format!("mumbo-linux/{}", current_client_version()),
             "--output".to_string(),
             dest_str.to_string(),
             "--write-out".to_string(),
@@ -2227,6 +2257,123 @@ pub enum UpdateUiState {
     },
 }
 
+/// Returns `true` when an automatic background OTA check should execute.
+///
+/// Gated by `settings.auto_check`, runs immediately when never checked before,
+/// and uses `saturating_sub` so backward clock skew never triggers a check storm.
+pub fn should_auto_check(
+    settings: &UpdateSettings,
+    now_epoch_secs: u64,
+    interval_secs: u64,
+) -> bool {
+    if !settings.auto_check {
+        return false;
+    }
+    if interval_secs == 0 {
+        return true;
+    }
+    match settings.last_checked_epoch_secs {
+        None => true,
+        Some(last_checked) => now_epoch_secs.saturating_sub(last_checked) >= interval_secs,
+    }
+}
+
+/// Returns `true` when `current_version` is strictly below `manifest.min_supported_version`.
+pub fn is_manifest_mandatory(manifest: &UpdateManifest, current_version: &str) -> bool {
+    manifest
+        .min_supported_version
+        .as_deref()
+        .is_some_and(|min_v| {
+            compare_semver(current_version, min_v).is_ok_and(|o| o == Ordering::Less)
+        })
+}
+
+/// Persistent banner payload surfaced whenever a mandatory update is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MandatoryUpdateNotice {
+    pub version: String,
+    pub min_supported_version: Option<String>,
+    pub is_voice_active_deferred: bool,
+}
+
+/// Returns the active [`MandatoryUpdateNotice`] if `state` holds a mandatory update.
+pub fn mandatory_update_notice(
+    state: &UpdateUiState,
+    current_version: &str,
+    voice_active: bool,
+) -> Option<MandatoryUpdateNotice> {
+    match state {
+        UpdateUiState::UpdateAvailable {
+            manifest,
+            is_mandatory,
+            ..
+        } if *is_mandatory || is_manifest_mandatory(manifest, current_version) => {
+            Some(MandatoryUpdateNotice {
+                version: manifest.version.clone(),
+                min_supported_version: manifest.min_supported_version.clone(),
+                is_voice_active_deferred: voice_active,
+            })
+        }
+        UpdateUiState::Downloading { manifest, .. }
+        | UpdateUiState::Verifying { manifest }
+        | UpdateUiState::SavedToDownloads { manifest, .. }
+            if is_manifest_mandatory(manifest, current_version) =>
+        {
+            Some(MandatoryUpdateNotice {
+                version: manifest.version.clone(),
+                min_supported_version: manifest.min_supported_version.clone(),
+                is_voice_active_deferred: voice_active,
+            })
+        }
+        UpdateUiState::ReadyToInstall {
+            manifest,
+            deferred_for_voice_call,
+            ..
+        } if is_manifest_mandatory(manifest, current_version) => Some(MandatoryUpdateNotice {
+            version: manifest.version.clone(),
+            min_supported_version: manifest.min_supported_version.clone(),
+            is_voice_active_deferred: *deferred_for_voice_call || voice_active,
+        }),
+        _ => None,
+    }
+}
+
+/// Returns a redacted single-line summary of `state` safe for diagnostic exports.
+pub fn redacted_update_state_summary(state: &UpdateUiState, current_version: &str) -> String {
+    match state {
+        UpdateUiState::Idle => "idle".to_string(),
+        UpdateUiState::Checking => "checking".to_string(),
+        UpdateUiState::UpToDate { .. } => "up_to_date".to_string(),
+        UpdateUiState::UpdateAvailable {
+            manifest,
+            is_mandatory,
+            ..
+        } => {
+            if *is_mandatory || is_manifest_mandatory(manifest, current_version) {
+                format!("update_available_mandatory({})", manifest.version)
+            } else {
+                format!("update_available({})", manifest.version)
+            }
+        }
+        UpdateUiState::Downloading { manifest, .. } => {
+            format!("downloading({})", manifest.version)
+        }
+        UpdateUiState::Verifying { manifest } => format!("verifying({})", manifest.version),
+        UpdateUiState::ReadyToInstall { manifest, .. } => {
+            if is_manifest_mandatory(manifest, current_version) {
+                format!("ready_to_install_mandatory({})", manifest.version)
+            } else {
+                format!("ready_to_install({})", manifest.version)
+            }
+        }
+        UpdateUiState::SavedToDownloads { manifest, .. } => {
+            format!("saved_to_downloads({})", manifest.version)
+        }
+        UpdateUiState::Installing { version } => format!("installing({version})"),
+        UpdateUiState::Failed { .. } => "failed(<redacted>)".to_string(),
+    }
+}
+
 /// Shared cancellation token for active downloads.
 #[derive(Debug, Clone, Default)]
 pub struct DownloadCancelToken {
@@ -2897,5 +3044,120 @@ drwxr-xr-x  0 root   wheel       0 Dec 27 05:00 mumbo-linux-x64/
             reason: "network drop".to_string(),
         }));
         assert!(!is_reconnect_active(&ReconnectState::Idle));
+    }
+
+    #[test]
+    fn default_auto_check_interval_is_four_hours_and_staleness_gates_correctly() {
+        assert_eq!(DEFAULT_AUTO_CHECK_INTERVAL_SECS, 14_400);
+
+        let mut settings = UpdateSettings::default();
+        assert!(should_auto_check(
+            &settings,
+            10_000,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+
+        settings.last_checked_epoch_secs = Some(10_000);
+        assert!(!should_auto_check(
+            &settings,
+            10_000,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+        assert!(!should_auto_check(
+            &settings,
+            24_399,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+        assert!(should_auto_check(
+            &settings,
+            24_400,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+        assert!(should_auto_check(
+            &settings,
+            50_000,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+
+        // Backward clock skew never triggers a check storm.
+        assert!(!should_auto_check(
+            &settings,
+            9_000,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+
+        // Opt-out disables automatic checks even when stale or never checked.
+        settings.auto_check = false;
+        assert!(!should_auto_check(
+            &settings,
+            50_000,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+        settings.last_checked_epoch_secs = None;
+        assert!(!should_auto_check(
+            &settings,
+            50_000,
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS
+        ));
+    }
+
+    #[test]
+    fn resolve_client_version_handles_v_prefix_empty_and_invalid_overrides() {
+        assert_eq!(resolve_client_version(None, "0.1.0"), "0.1.0");
+        assert_eq!(resolve_client_version(Some(""), "0.1.0"), "0.1.0");
+        assert_eq!(resolve_client_version(Some("   "), "0.1.0"), "0.1.0");
+        assert_eq!(resolve_client_version(Some("not-semver"), "0.1.0"), "0.1.0");
+        assert_eq!(resolve_client_version(Some("0.2.0"), "0.1.0"), "0.2.0");
+        assert_eq!(resolve_client_version(Some("v0.2.0"), "0.1.0"), "0.2.0");
+        assert_eq!(
+            resolve_client_version(Some(" V1.2.3-rc.1 "), "0.1.0"),
+            "1.2.3-rc.1"
+        );
+        assert!(parse_semver(current_client_version()).is_ok());
+    }
+
+    #[test]
+    fn mandatory_update_notice_and_redacted_summary_behavior() {
+        let mut manifest = make_sample_manifest(UpdateChannel::Stable, "0.3.0", b"pkg");
+        manifest.min_supported_version = Some("0.2.0".to_string());
+        assert!(is_manifest_mandatory(&manifest, "0.1.0"));
+        assert!(!is_manifest_mandatory(&manifest, "0.2.0"));
+
+        let state = UpdateUiState::UpdateAvailable {
+            manifest: manifest.clone(),
+            artifact: None,
+            is_mandatory: true,
+            install_mode: InstallMode::WritablePortable,
+        };
+        let notice = mandatory_update_notice(&state, "0.1.0", true).expect("notice");
+        assert_eq!(notice.version, "0.3.0");
+        assert_eq!(notice.min_supported_version.as_deref(), Some("0.2.0"));
+        assert!(notice.is_voice_active_deferred);
+        assert_eq!(
+            redacted_update_state_summary(&state, "0.1.0"),
+            "update_available_mandatory(0.3.0)"
+        );
+
+        let failed = UpdateUiState::Failed {
+            message: "secret https://u:p@example.com?token=leak".to_string(),
+            recoverable_manifest: None,
+        };
+        assert_eq!(
+            redacted_update_state_summary(&failed, "0.1.0"),
+            "failed(<redacted>)"
+        );
+
+        // Mandatory update overrides skipped_version even on automatic checks.
+        let settings = UpdateSettings {
+            auto_check: true,
+            channel: UpdateChannel::Stable,
+            custom_mirror_url: None,
+            skipped_version: Some("0.3.0".to_string()),
+            last_checked_epoch_secs: None,
+        };
+        let report =
+            evaluate_manifest_for_client(manifest, "0.1.0", &settings, false).expect("eval ok");
+        assert!(report.is_mandatory);
+        assert!(!report.skipped_by_user);
     }
 }

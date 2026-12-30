@@ -25,16 +25,24 @@ use gtk4 as gtk;
 use gtk4::{gio, glib};
 use libadwaita as adw;
 
+use crate::diagnostics::{
+    clear_default_crash_breadcrumb, default_diagnostic_export_path,
+    export_redacted_diagnostic_bundle, load_default_redacted_crash_breadcrumb,
+    write_redacted_diagnostic_bundle, DiagnosticBundleInput, StartupCrashGuardSnapshot,
+    DIAGNOSTIC_BUNDLE_FILE_NAME,
+};
 use crate::read_receipts::ReaderLocale;
 use crate::updater::{
     apply_portable_swap, check_for_updates, copy_verified_archive_to_downloads,
-    detect_install_environment, extract_and_validate_tarball, format_bytes_human,
-    format_last_checked, format_version_transition, mumbo_core_version, now_epoch_secs,
-    plan_portable_swap, resolve_downloads_dir, sanitize_error_message, spawn_detached_relaunch,
-    stage_and_verify_artifact, updates_staging_root, validate_https_url_strict,
-    validated_release_notes_url, CurlHttpTransport, DownloadCancelToken, InstallEnvironment,
-    UpdateArtifact, UpdateChannel, UpdateCheckOutcome, UpdateError, UpdateManifest, UpdateSettings,
-    UpdateUiState, CURRENT_CLIENT_VERSION, DEFAULT_REPOSITORY_URL,
+    current_client_version, detect_install_environment, extract_and_validate_tarball,
+    format_bytes_human, format_last_checked, format_version_transition, is_manifest_mandatory,
+    mandatory_update_notice, mumbo_core_version, now_epoch_secs, plan_portable_swap,
+    redacted_update_state_summary, resolve_downloads_dir, sanitize_error_message,
+    should_auto_check, spawn_detached_relaunch, stage_and_verify_artifact, updates_staging_root,
+    validate_https_url_strict, validated_release_notes_url, CurlHttpTransport, DownloadCancelToken,
+    InstallEnvironment, UpdateArtifact, UpdateChannel, UpdateCheckOutcome, UpdateError,
+    UpdateManifest, UpdateSettings, UpdateUiState, DEFAULT_AUTO_CHECK_INTERVAL_SECS,
+    DEFAULT_REPOSITORY_URL,
 };
 
 /// Apple-aligned Light/Dark CSS tokens derived from
@@ -146,6 +154,87 @@ pub const UPDATE_VIEW_CSS: &str = r#"
 .mumbo-dark .mumbo-update-inline-error {
     color: #ff6961;
 }
+.mumbo-update-required-badge {
+    border-radius: 999px;
+    padding: 2px 7px;
+    font-size: 11px;
+    font-weight: 700;
+    background-color: rgba(215, 0, 21, 0.14);
+    border: 1px solid rgba(215, 0, 21, 0.30);
+    color: #d70015;
+}
+.mumbo-dark .mumbo-update-required-badge {
+    background-color: rgba(255, 69, 58, 0.22);
+    border: 1px solid rgba(255, 69, 58, 0.42);
+    color: #ff6961;
+}
+.mumbo-update-mandatory-banner {
+    border-radius: 10px;
+    padding: 10px 12px;
+    background-color: rgba(215, 0, 21, 0.10);
+    border: 1px solid rgba(215, 0, 21, 0.36);
+}
+.mumbo-dark .mumbo-update-mandatory-banner {
+    background-color: rgba(255, 69, 58, 0.18);
+    border: 1px solid rgba(255, 69, 58, 0.46);
+}
+.mumbo-mandatory-workspace-banner {
+    padding: 9px 14px;
+    background-color: rgba(215, 0, 21, 0.10);
+    border-bottom: 1px solid rgba(215, 0, 21, 0.32);
+}
+.mumbo-dark .mumbo-mandatory-workspace-banner {
+    background-color: rgba(255, 69, 58, 0.18);
+    border-bottom: 1px solid rgba(255, 69, 58, 0.42);
+}
+.mumbo-safe-mode-badge {
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    background-color: rgba(255, 149, 0, 0.14);
+    border: 1px solid rgba(255, 149, 0, 0.32);
+    color: #c96a00;
+}
+.mumbo-dark .mumbo-safe-mode-badge {
+    background-color: rgba(255, 159, 10, 0.20);
+    border: 1px solid rgba(255, 159, 10, 0.42);
+    color: #ffb340;
+}
+.mumbo-safe-mode-reason-card {
+    border-radius: 12px;
+    padding: 12px;
+    background-color: rgba(255, 149, 0, 0.09);
+    border: 1px solid rgba(255, 149, 0, 0.30);
+}
+.mumbo-dark .mumbo-safe-mode-reason-card {
+    background-color: rgba(255, 159, 10, 0.14);
+    border: 1px solid rgba(255, 159, 10, 0.38);
+}
+.mumbo-safe-mode-safe-banner {
+    border-radius: 10px;
+    padding: 10px 12px;
+    background-color: rgba(36, 138, 61, 0.09);
+    border: 1px solid rgba(36, 138, 61, 0.28);
+}
+.mumbo-dark .mumbo-safe-mode-safe-banner {
+    background-color: rgba(48, 209, 88, 0.14);
+    border: 1px solid rgba(48, 209, 88, 0.36);
+}
+.mumbo-safe-mode-crash-card {
+    border-radius: 12px;
+    padding: 12px;
+    background-color: rgba(0, 0, 0, 0.035);
+    border: 1px solid rgba(0, 0, 0, 0.08);
+}
+.mumbo-dark .mumbo-safe-mode-crash-card {
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+.mumbo-safe-mode-mono {
+    font-family: monospace;
+    font-size: 12px;
+}
 "#;
 
 /// Returns the localized title of the Preferences About tab.
@@ -225,9 +314,12 @@ struct AboutUiHandles {
 struct DialogUiHandles {
     window: adw::Window,
     subtitle_label: gtk::Label,
+    required_badge: gtk::Label,
     badge_label: gtk::Label,
     notes_view: gtk::TextView,
     notes_card: gtk::Box,
+    mandatory_banner: gtk::Box,
+    mandatory_label: gtk::Label,
     deferral_banner: gtk::Box,
     deferral_label: gtk::Label,
     fallback_box: gtk::Box,
@@ -240,9 +332,19 @@ struct DialogUiHandles {
     extra_button: gtk::Button,
 }
 
+#[derive(Clone)]
+struct MandatoryBannerHandles {
+    container: gtk::Box,
+    label: gtk::Label,
+}
+
+type SessionSnapshotProvider = Rc<dyn Fn() -> Option<serde_json::Value>>;
+type DiagnosticsToastCallback = Rc<dyn Fn(&str, bool)>;
+
 /// Shared GTK main-thread controller managing Linux update settings, state,
-/// background check/download workers, the About tab handles, and the modal
-/// Update Dialog.
+/// background check/download workers, periodic `4 h` OTA checks, the About tab
+/// handles, the persistent mandatory update banner, diagnostic bundle exports,
+/// and the modal Update Dialog.
 pub struct UpdaterController {
     locale: ReaderLocale,
     install_env: InstallEnvironment,
@@ -250,11 +352,18 @@ pub struct UpdaterController {
     state: RefCell<UpdateUiState>,
     voice_active: Cell<bool>,
     is_dark: Cell<bool>,
+    safe_mode_active: Cell<bool>,
+    crash_loop_count: Cell<u32>,
     cancel_token: RefCell<Option<DownloadCancelToken>>,
+    initial_check_timer: RefCell<Option<glib::SourceId>>,
+    periodic_timer: RefCell<Option<glib::SourceId>>,
     about_handles: RefCell<Option<AboutUiHandles>>,
     dialog_handles: RefCell<Option<DialogUiHandles>>,
-    parent_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
+    mandatory_banner: RefCell<Option<MandatoryBannerHandles>>,
+    parent_window: RefCell<Option<glib::WeakRef<gtk::Window>>>,
     on_quit_for_update: RefCell<Option<Rc<dyn Fn()>>>,
+    session_snapshot_provider: RefCell<Option<SessionSnapshotProvider>>,
+    on_diagnostics_toast: RefCell<Option<DiagnosticsToastCallback>>,
 }
 
 impl UpdaterController {
@@ -269,12 +378,168 @@ impl UpdaterController {
             state: RefCell::new(UpdateUiState::Idle),
             voice_active: Cell::new(false),
             is_dark: Cell::new(false),
+            safe_mode_active: Cell::new(false),
+            crash_loop_count: Cell::new(0),
             cancel_token: RefCell::new(None),
+            initial_check_timer: RefCell::new(None),
+            periodic_timer: RefCell::new(None),
             about_handles: RefCell::new(None),
             dialog_handles: RefCell::new(None),
+            mandatory_banner: RefCell::new(None),
             parent_window: RefCell::new(None),
             on_quit_for_update: RefCell::new(None),
+            session_snapshot_provider: RefCell::new(None),
+            on_diagnostics_toast: RefCell::new(None),
         })
+    }
+
+    /// Sets the default parent window used for transient update/export dialogs.
+    pub fn set_parent_window(&self, window: &gtk::Window) {
+        *self.parent_window.borrow_mut() = Some(window.downgrade());
+    }
+
+    /// Records Safe Mode and crash-loop metadata included in diagnostic exports.
+    pub fn set_crash_context(&self, safe_mode_active: bool, crash_loop_count: u32) {
+        self.safe_mode_active.set(safe_mode_active);
+        self.crash_loop_count.set(crash_loop_count);
+    }
+
+    /// Registers a provider returning sanitized MCP-aligned session metadata.
+    pub fn set_session_snapshot_provider<F: Fn() -> Option<serde_json::Value> + 'static>(
+        &self,
+        provider: F,
+    ) {
+        *self.session_snapshot_provider.borrow_mut() = Some(Rc::new(provider));
+    }
+
+    /// Registers a callback invoked after diagnostic export completes or fails.
+    pub fn set_diagnostics_toast_callback<F: Fn(&str, bool) + 'static>(&self, cb: F) {
+        *self.on_diagnostics_toast.borrow_mut() = Some(Rc::new(cb));
+    }
+
+    fn emit_diagnostics_toast(&self, message: &str, is_error: bool) {
+        if let Some(cb) = self.on_diagnostics_toast.borrow().clone() {
+            cb(message, is_error);
+        }
+    }
+
+    /// Builds a fresh double-redacted diagnostic bundle reading live crash state.
+    pub fn build_diagnostics_bundle(&self) -> crate::diagnostics::RedactedDiagnosticBundle {
+        let version = current_client_version();
+        let settings = self.settings.borrow().clone();
+        let state_summary = redacted_update_state_summary(&self.state.borrow(), version);
+        let session_snapshot = self
+            .session_snapshot_provider
+            .borrow()
+            .clone()
+            .and_then(|provider| provider());
+        export_redacted_diagnostic_bundle(DiagnosticBundleInput {
+            app_version: version.to_string(),
+            exported_at_epoch_secs: now_epoch_secs(),
+            safe_mode_active: self.safe_mode_active.get(),
+            crash_loop_count: self.crash_loop_count.get(),
+            update_channel: settings.channel,
+            last_update_check_epoch_secs: settings.last_checked_epoch_secs,
+            update_state_summary: state_summary,
+            crash_breadcrumb: load_default_redacted_crash_breadcrumb(),
+            session_snapshot,
+            entries: Vec::new(),
+        })
+    }
+
+    /// Starts deferred startup and repeating `4 h` automatic OTA staleness checks.
+    pub fn start_periodic_checks(self: &Rc<Self>) {
+        self.stop_periodic_checks();
+
+        let ctrl_init = Rc::downgrade(self);
+        let init_id = glib::timeout_add_local_once(Duration::from_secs(2), move || {
+            if let Some(ctrl) = ctrl_init.upgrade() {
+                ctrl.initial_check_timer.borrow_mut().take();
+                ctrl.check_for_updates_if_stale();
+            }
+        });
+        *self.initial_check_timer.borrow_mut() = Some(init_id);
+
+        let ctrl_repeat = Rc::downgrade(self);
+        let repeat_id = glib::timeout_add_local(
+            Duration::from_secs(DEFAULT_AUTO_CHECK_INTERVAL_SECS),
+            move || {
+                let Some(ctrl) = ctrl_repeat.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                ctrl.check_for_updates_if_stale();
+                glib::ControlFlow::Continue
+            },
+        );
+        *self.periodic_timer.borrow_mut() = Some(repeat_id);
+    }
+
+    /// Stops any scheduled startup or repeating periodic OTA checks.
+    pub fn stop_periodic_checks(&self) {
+        if let Some(id) = self.initial_check_timer.borrow_mut().take() {
+            id.remove();
+        }
+        if let Some(id) = self.periodic_timer.borrow_mut().take() {
+            id.remove();
+        }
+    }
+
+    /// Runs an automatic non-disruptive OTA check only when enabled, stale
+    /// (`>= 4 h` or never checked), and no check/download/install is in flight.
+    pub fn check_for_updates_if_stale(self: &Rc<Self>) {
+        let should_run = should_auto_check(
+            &self.settings.borrow(),
+            now_epoch_secs(),
+            DEFAULT_AUTO_CHECK_INTERVAL_SECS,
+        );
+        if should_run {
+            self.start_check(false);
+        }
+    }
+
+    /// Builds the persistent flat red workspace banner shown whenever a
+    /// mandatory (`min_supported_version`) update is active.
+    pub fn build_mandatory_banner(self: &Rc<Self>) -> gtk::Box {
+        let is_zh = matches!(self.locale, ReaderLocale::ZhHans);
+        let container = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        container.add_css_class("mumbo-mandatory-workspace-banner");
+        container.set_visible(false);
+
+        let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        icon.set_valign(gtk::Align::Center);
+        icon.add_css_class("mumbo-update-status-error");
+
+        let label = gtk::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_hexpand(true);
+        label.set_use_markup(false);
+
+        let view_btn = gtk::Button::with_label(if is_zh {
+            "查看更新…"
+        } else {
+            "View Update…"
+        });
+        view_btn.add_css_class("destructive-action");
+        view_btn.set_valign(gtk::Align::Center);
+        let ctrl_btn = Rc::downgrade(self);
+        view_btn.connect_clicked(move |_| {
+            if let Some(ctrl) = ctrl_btn.upgrade() {
+                ctrl.present_update_dialog();
+            }
+        });
+
+        container.append(&icon);
+        container.append(&label);
+        container.append(&view_btn);
+
+        let handles = MandatoryBannerHandles {
+            container: container.clone(),
+            label,
+        };
+        *self.mandatory_banner.borrow_mut() = Some(handles.clone());
+        self.refresh_mandatory_banner(&handles);
+        container
     }
 
     /// Registers a callback invoked after portable swap + detached relaunch
@@ -320,7 +585,7 @@ impl UpdaterController {
     ) -> adw::PreferencesPage {
         self.is_dark.set(dark);
         *self.parent_window.borrow_mut() =
-            Some(prefs_window.upcast_ref::<adw::Window>().downgrade());
+            Some(prefs_window.upcast_ref::<gtk::Window>().downgrade());
 
         let locale = self.locale;
         let is_zh = matches!(locale, ReaderLocale::ZhHans);
@@ -353,7 +618,7 @@ impl UpdaterController {
 
         let version_pill = gtk::Label::new(Some(&format!(
             "v{} · core {}",
-            CURRENT_CLIENT_VERSION,
+            current_client_version(),
             mumbo_core_version()
         )));
         version_pill.add_css_class("mumbo-update-version-pill");
@@ -573,6 +838,48 @@ impl UpdaterController {
 
         page.add(&updates_group);
 
+        // Group 3: 1-click double-redacted diagnostic bundle export.
+        let diagnostics_group = adw::PreferencesGroup::builder()
+            .title(if is_zh { "诊断" } else { "Diagnostics" })
+            .build();
+
+        let export_row = adw::ActionRow::builder()
+            .title(if is_zh {
+                "Mumbo 脱敏诊断包"
+            } else {
+                "Mumbo Redacted Diagnostics"
+            })
+            .subtitle(if is_zh {
+                "导出双重脱敏诊断包，包含版本、安全模式状态、更新状态、可选崩溃摘要和近期日志。密钥、令牌、查询参数、私信正文与对端 ID 均已移除。"
+            } else {
+                "Export a double-redacted diagnostic bundle containing version, safe-mode state, update status, optional crash summary, and recent logs. Secrets, tokens, query strings, DM bodies, and peer IDs are removed."
+            })
+            .build();
+        export_row.set_use_markup(false);
+        export_row.set_subtitle_lines(0);
+
+        let export_btn = gtk::Button::with_label(if is_zh {
+            "导出脱敏诊断包…"
+        } else {
+            "Export Redacted Diagnostics…"
+        });
+        export_btn.set_valign(gtk::Align::Center);
+        let ctrl_export = Rc::clone(self);
+        let win_weak_export = prefs_window.downgrade();
+        export_btn.connect_clicked(move |_| {
+            if let Some(win) = win_weak_export.upgrade() {
+                present_export_diagnostics_dialog(
+                    win.upcast_ref::<gtk::Window>(),
+                    &ctrl_export,
+                    None,
+                );
+            }
+        });
+        export_row.add_suffix(&export_btn);
+        diagnostics_group.add(&export_row);
+
+        page.add(&diagnostics_group);
+
         let syncing_controls = Rc::new(Cell::new(false));
         let handles = AboutUiHandles {
             status_label,
@@ -747,7 +1054,7 @@ impl UpdaterController {
         std::thread::spawn(move || {
             let transport = CurlHttpTransport::default();
             let checked_at = now_epoch_secs();
-            let result = check_for_updates(&transport, &settings, CURRENT_CLIENT_VERSION, manual)
+            let result = check_for_updates(&transport, &settings, current_client_version(), manual)
                 .map(|report| match report.evaluation.outcome {
                     UpdateCheckOutcome::UpdateAvailable | UpdateCheckOutcome::BelowMinSupported => {
                         if report.skipped_by_user {
@@ -806,7 +1113,7 @@ impl UpdaterController {
         match result {
             Ok(CheckSummary::UpToDate) => {
                 *self.state.borrow_mut() = UpdateUiState::UpToDate {
-                    current_version: CURRENT_CLIENT_VERSION.to_string(),
+                    current_version: current_client_version().to_string(),
                     checked_at_epoch_secs: Some(checked_at),
                 };
             }
@@ -1031,13 +1338,8 @@ impl UpdaterController {
                                 crate::updater::current_update_arch(),
                             )
                             .cloned();
-                            let is_mandatory = manifest
-                                .min_supported_version
-                                .as_deref()
-                                .is_some_and(|min_v| {
-                                    crate::updater::compare_semver(CURRENT_CLIENT_VERSION, min_v)
-                                        .is_ok_and(|o| o == std::cmp::Ordering::Less)
-                                });
+                            let is_mandatory =
+                                is_manifest_mandatory(&manifest, current_client_version());
                             *ctrl.state.borrow_mut() = UpdateUiState::UpdateAvailable {
                                 manifest,
                                 artifact,
@@ -1158,6 +1460,7 @@ impl UpdaterController {
         let hero_text = gtk::Box::new(gtk::Orientation::Vertical, 4);
         hero_text.set_hexpand(true);
         hero_text.set_valign(gtk::Align::Center);
+        let hero_title_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         let hero_title = gtk::Label::new(Some(if is_zh {
             "软件更新"
         } else {
@@ -1165,10 +1468,16 @@ impl UpdaterController {
         }));
         hero_title.set_xalign(0.0);
         hero_title.add_css_class("title-3");
+        let required_badge = gtk::Label::new(Some(if is_zh { "必需" } else { "Required" }));
+        required_badge.add_css_class("mumbo-update-required-badge");
+        required_badge.set_valign(gtk::Align::Center);
+        required_badge.set_visible(false);
+        hero_title_row.append(&hero_title);
+        hero_title_row.append(&required_badge);
         let subtitle_label = gtk::Label::new(None);
         subtitle_label.set_xalign(0.0);
         subtitle_label.add_css_class("mumbo-update-version-subtitle");
-        hero_text.append(&hero_title);
+        hero_text.append(&hero_title_row);
         hero_text.append(&subtitle_label);
         hero_row.append(&hero_text);
 
@@ -1204,6 +1513,22 @@ impl UpdaterController {
         notes_card.add_css_class("mumbo-update-notes-card");
         notes_card.append(&notes_scroller);
         body.append(&notes_card);
+
+        // Mandatory security / compatibility update banner (red).
+        let mandatory_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+        mandatory_banner.add_css_class("mumbo-update-mandatory-banner");
+        let mandatory_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        mandatory_icon.set_valign(gtk::Align::Center);
+        mandatory_icon.add_css_class("mumbo-update-status-error");
+        let mandatory_label = gtk::Label::new(None);
+        mandatory_label.set_xalign(0.0);
+        mandatory_label.set_wrap(true);
+        mandatory_label.set_hexpand(true);
+        mandatory_label.set_use_markup(false);
+        mandatory_banner.append(&mandatory_icon);
+        mandatory_banner.append(&mandatory_label);
+        mandatory_banner.set_visible(false);
+        body.append(&mandatory_banner);
 
         // Active voice call deferral banner (orange).
         let deferral_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
@@ -1302,9 +1627,12 @@ impl UpdaterController {
         let dh = DialogUiHandles {
             window: win.clone(),
             subtitle_label,
+            required_badge,
             badge_label,
             notes_view,
             notes_card,
+            mandatory_banner,
+            mandatory_label,
             deferral_banner,
             deferral_label,
             fallback_box,
@@ -1461,6 +1789,40 @@ impl UpdaterController {
         }
         if let Some(dh) = self.dialog_handles.borrow().clone() {
             self.refresh_dialog_ui(&dh);
+        }
+        if let Some(bh) = self.mandatory_banner.borrow().clone() {
+            self.refresh_mandatory_banner(&bh);
+        }
+    }
+
+    fn refresh_mandatory_banner(&self, bh: &MandatoryBannerHandles) {
+        let is_zh = matches!(self.locale, ReaderLocale::ZhHans);
+        let state = self.state.borrow().clone();
+        if let Some(notice) =
+            mandatory_update_notice(&state, current_client_version(), self.voice_active.get())
+        {
+            let text = match (notice.min_supported_version.as_deref(), is_zh) {
+                (Some(min_v), true) => format!(
+                    "必需的安全或兼容性更新 ({})：当前版本低于最低支持版本 {}。",
+                    notice.version, min_v
+                ),
+                (Some(min_v), false) => format!(
+                    "Required Security or Compatibility Update ({}): installed version is below minimum supported version {min_v}.",
+                    notice.version
+                ),
+                (None, true) => format!(
+                    "必需的安全或兼容性更新 ({})：此更新无法跳过。",
+                    notice.version
+                ),
+                (None, false) => format!(
+                    "Required Security or Compatibility Update ({}): this update cannot be skipped.",
+                    notice.version
+                ),
+            };
+            bh.label.set_text(&text);
+            bh.container.set_visible(true);
+        } else {
+            bh.container.set_visible(false);
         }
     }
 
@@ -1641,6 +2003,7 @@ impl UpdaterController {
         let voice_active = self.voice_active.get();
         let state = self.state.borrow().clone();
 
+        let client_version = current_client_version();
         dh.badge_label.remove_css_class("stable");
         dh.badge_label.remove_css_class("preview");
         dh.primary_button.remove_css_class("suggested-action");
@@ -1648,12 +2011,35 @@ impl UpdaterController {
         dh.extra_button.remove_css_class("destructive-action");
         dh.extra_button.set_visible(false);
         dh.skip_button.set_visible(false);
+        dh.required_badge.set_visible(false);
+        dh.mandatory_banner.set_visible(false);
         dh.progress_bar.set_visible(false);
         dh.deferral_banner.set_visible(false);
         dh.fallback_box.set_visible(false);
         dh.primary_button.set_sensitive(true);
         dh.secondary_button.set_sensitive(true);
         dh.secondary_button.set_visible(true);
+
+        let show_mandatory = |manifest: &UpdateManifest| {
+            dh.required_badge.set_visible(true);
+            let msg = match (manifest.min_supported_version.as_deref(), is_zh) {
+                (Some(min_v), true) => format!(
+                    "必需的安全或兼容性更新：您当前安装的版本 ({client_version}) 低于最低支持版本 ({min_v})。此更新为必需更新，无法跳过。"
+                ),
+                (Some(min_v), false) => format!(
+                    "Required Security or Compatibility Update: Your installed version ({client_version}) is below the minimum supported version ({min_v}). This update is required and cannot be skipped."
+                ),
+                (None, true) => {
+                    "必需的安全或兼容性更新：此更新为必需更新，无法跳过。".to_string()
+                }
+                (None, false) => {
+                    "Required Security or Compatibility Update: This update is required and cannot be skipped."
+                        .to_string()
+                }
+            };
+            dh.mandatory_label.set_text(&msg);
+            dh.mandatory_banner.set_visible(true);
+        };
 
         let set_badge = |channel: UpdateChannel| match channel {
             UpdateChannel::Stable => {
@@ -1687,12 +2073,17 @@ impl UpdaterController {
                 is_mandatory,
                 install_mode,
             } => {
+                let effective_mandatory =
+                    is_mandatory || is_manifest_mandatory(&manifest, client_version);
                 dh.subtitle_label.set_text(&format_version_transition(
-                    CURRENT_CLIENT_VERSION,
+                    client_version,
                     &manifest.version,
                 ));
                 set_badge(manifest.channel);
                 set_notes(&manifest);
+                if effective_mandatory {
+                    show_mandatory(&manifest);
+                }
                 if !install_mode.supports_in_app_replace() {
                     dh.fallback_label.set_text(
                         &install_mode.fallback_hint(locale, self.install_env.flatpak_id.as_deref()),
@@ -1700,6 +2091,11 @@ impl UpdaterController {
                     dh.fallback_box.set_visible(true);
                 }
                 if voice_active {
+                    dh.deferral_label.set_text(if is_zh {
+                        "语音通话进行中 — 您可以立即下载；未经您确认，通话不会被中断。"
+                    } else {
+                        "Voice call in progress — you can download now. Your call will not be interrupted without your confirmation."
+                    });
                     dh.deferral_banner.set_visible(true);
                 }
                 let size_text = artifact
@@ -1707,7 +2103,7 @@ impl UpdaterController {
                     .and_then(|a| a.size_bytes)
                     .map(|b| format!(" ({})", format_bytes_human(b)))
                     .unwrap_or_default();
-                dh.status_label.set_text(&if is_mandatory {
+                dh.status_label.set_text(&if effective_mandatory {
                     if is_zh {
                         format!("此更新为必选安全/兼容性更新{size_text}。")
                     } else {
@@ -1718,9 +2114,19 @@ impl UpdaterController {
                 } else {
                     format!("Archive SHA-256 will be verified before install{size_text}.")
                 });
-                dh.skip_button.set_visible(!is_mandatory);
+                dh.skip_button.set_visible(!effective_mandatory);
                 dh.secondary_button
-                    .set_label(if is_zh { "稍后" } else { "Later" });
+                    .set_label(if effective_mandatory && voice_active {
+                        if is_zh {
+                            "通话后提醒"
+                        } else {
+                            "Remind After Call"
+                        }
+                    } else if is_zh {
+                        "稍后"
+                    } else {
+                        "Later"
+                    });
                 dh.primary_button.set_label(if artifact.is_none() {
                     if is_zh {
                         "打开发行说明"
@@ -1753,11 +2159,14 @@ impl UpdaterController {
                 ..
             } => {
                 dh.subtitle_label.set_text(&format_version_transition(
-                    CURRENT_CLIENT_VERSION,
+                    client_version,
                     &manifest.version,
                 ));
                 set_badge(manifest.channel);
                 set_notes(&manifest);
+                if is_manifest_mandatory(&manifest, client_version) {
+                    show_mandatory(&manifest);
+                }
                 dh.status_label.set_text(if is_zh {
                     "正在通过 HTTPS 下载更新包…"
                 } else {
@@ -1791,11 +2200,14 @@ impl UpdaterController {
             }
             UpdateUiState::Verifying { manifest } => {
                 dh.subtitle_label.set_text(&format_version_transition(
-                    CURRENT_CLIENT_VERSION,
+                    client_version,
                     &manifest.version,
                 ));
                 set_badge(manifest.channel);
                 set_notes(&manifest);
+                if is_manifest_mandatory(&manifest, client_version) {
+                    show_mandatory(&manifest);
+                }
                 dh.status_label.set_text(if is_zh {
                     "正在校验 SHA-256 与压缩包安全性…"
                 } else {
@@ -1820,11 +2232,14 @@ impl UpdaterController {
                 ..
             } => {
                 dh.subtitle_label.set_text(&format_version_transition(
-                    CURRENT_CLIENT_VERSION,
+                    client_version,
                     &manifest.version,
                 ));
                 set_badge(manifest.channel);
                 set_notes(&manifest);
+                if is_manifest_mandatory(&manifest, client_version) {
+                    show_mandatory(&manifest);
+                }
                 if deferred_for_voice_call || voice_active {
                     dh.deferral_banner.set_visible(true);
                     dh.deferral_label.set_text(if is_zh {
@@ -1875,11 +2290,14 @@ impl UpdaterController {
                 ..
             } => {
                 dh.subtitle_label.set_text(&format_version_transition(
-                    CURRENT_CLIENT_VERSION,
+                    client_version,
                     &manifest.version,
                 ));
                 set_badge(manifest.channel);
                 set_notes(&manifest);
+                if is_manifest_mandatory(&manifest, client_version) {
+                    show_mandatory(&manifest);
+                }
                 dh.fallback_label.set_text(
                     &install_mode.fallback_hint(locale, self.install_env.flatpak_id.as_deref()),
                 );
@@ -1908,7 +2326,7 @@ impl UpdaterController {
             }
             UpdateUiState::Installing { version } => {
                 dh.subtitle_label
-                    .set_text(&format_version_transition(CURRENT_CLIENT_VERSION, &version));
+                    .set_text(&format_version_transition(client_version, &version));
                 dh.notes_card.set_visible(false);
                 dh.status_label.set_text(if is_zh {
                     "正在应用更新并重启…"
@@ -1930,9 +2348,9 @@ impl UpdaterController {
                 recoverable_manifest,
             } => {
                 dh.subtitle_label.set_text(&if is_zh {
-                    format!("当前版本：{CURRENT_CLIENT_VERSION}")
+                    format!("当前版本：{client_version}")
                 } else {
-                    format!("Current version: {CURRENT_CLIENT_VERSION}")
+                    format!("Current version: {client_version}")
                 });
                 set_badge(self.settings.borrow().channel);
                 if let Some(m) = recoverable_manifest {
@@ -1949,9 +2367,9 @@ impl UpdaterController {
             }
             UpdateUiState::Idle | UpdateUiState::Checking | UpdateUiState::UpToDate { .. } => {
                 dh.subtitle_label.set_text(&if is_zh {
-                    format!("当前版本：{CURRENT_CLIENT_VERSION}")
+                    format!("当前版本：{client_version}")
                 } else {
-                    format!("Current version: {CURRENT_CLIENT_VERSION}")
+                    format!("Current version: {client_version}")
                 });
                 set_badge(self.settings.borrow().channel);
                 dh.notes_card.set_visible(false);
@@ -1996,7 +2414,7 @@ fn open_local_folder(path: &Path) -> Result<(), UpdateError> {
         .map_err(|err| UpdateError::Io(format!("failed opening folder: {err}")))
 }
 
-fn show_simple_error_dialog(parent: &adw::Window, locale: ReaderLocale, message: &str) {
+fn show_simple_error_dialog(parent: &impl IsA<gtk::Window>, locale: ReaderLocale, message: &str) {
     let is_zh = matches!(locale, ReaderLocale::ZhHans);
     let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
     body.set_margin_start(20);
@@ -2099,4 +2517,365 @@ fn show_interrupt_call_confirmation<F: Fn() + 'static>(
     });
 
     dialog.present();
+}
+
+/// Opens a native `gtk::FileDialog` save picker for the 1-click double-redacted
+/// diagnostic bundle, falling back safely to `default_diagnostic_export_path()`
+/// when the file portal is unsupported.
+pub fn present_export_diagnostics_dialog(
+    parent: &gtk::Window,
+    updater: &Rc<UpdaterController>,
+    inline_status: Option<gtk::Label>,
+) {
+    let locale = updater.locale;
+    let is_zh = matches!(locale, ReaderLocale::ZhHans);
+    let filter = gtk::FileFilter::new();
+    filter.set_name(Some("JSON (*.json)"));
+    filter.add_mime_type("application/json");
+    filter.add_suffix("json");
+    let filters = gio::ListStore::new::<gtk::FileFilter>();
+    filters.append(&filter);
+
+    let dialog = gtk::FileDialog::new();
+    dialog.set_title(if is_zh {
+        "导出脱敏诊断包"
+    } else {
+        "Export Redacted Diagnostics"
+    });
+    dialog.set_initial_name(Some(DIAGNOSTIC_BUNDLE_FILE_NAME));
+    dialog.set_filters(Some(&filters));
+    dialog.set_default_filter(Some(&filter));
+
+    let ctrl = Rc::clone(updater);
+    let parent_weak = parent.downgrade();
+    let status_lbl = inline_status;
+    let report = move |message: String, is_error: bool| {
+        if let Some(lbl) = &status_lbl {
+            lbl.remove_css_class("mumbo-update-status-ok");
+            lbl.remove_css_class("mumbo-update-status-error");
+            lbl.add_css_class(if is_error {
+                "mumbo-update-status-error"
+            } else {
+                "mumbo-update-status-ok"
+            });
+            lbl.set_text(&message);
+            lbl.set_visible(true);
+        }
+        ctrl.emit_diagnostics_toast(&message, is_error);
+        if is_error {
+            if let Some(p) = parent_weak.upgrade() {
+                show_simple_error_dialog(&p, locale, &message);
+            }
+        }
+    };
+
+    let ctrl_save = Rc::clone(updater);
+    dialog.save(Some(parent), None::<&gio::Cancellable>, move |res| {
+        let bundle = ctrl_save.build_diagnostics_bundle();
+        let target_path = match res {
+            Ok(file) => file.path().unwrap_or_else(default_diagnostic_export_path),
+            Err(err) => {
+                if err.matches(gtk::DialogError::Dismissed)
+                    || err.matches(gtk::DialogError::Cancelled)
+                {
+                    let msg = if is_zh {
+                        "已取消导出脱敏诊断包。".to_string()
+                    } else {
+                        "Redacted diagnostic export cancelled.".to_string()
+                    };
+                    report(msg, false);
+                    return;
+                }
+                default_diagnostic_export_path()
+            }
+        };
+
+        match write_redacted_diagnostic_bundle(&target_path, &bundle) {
+            Ok(()) => {
+                let msg = if is_zh {
+                    format!("已保存脱敏诊断包至：{}", target_path.display())
+                } else {
+                    format!("Saved redacted diagnostics to: {}", target_path.display())
+                };
+                report(msg, false);
+            }
+            Err(err) => {
+                let msg = sanitize_error_message(&err);
+                report(msg, true);
+            }
+        }
+    });
+}
+
+/// Presents the native GTK4/libadwaita Safe Mode Recovery dialog faithfully
+/// replicating `docs/ui-reference/reliability-and-ota-diagnostics/README.md`.
+pub fn present_safe_mode_recovery_dialog<F1, F2>(
+    parent: &gtk::Window,
+    updater: &Rc<UpdaterController>,
+    snapshot: &StartupCrashGuardSnapshot,
+    locale: ReaderLocale,
+    dark: bool,
+    on_start_safe_mode: F1,
+    on_continue_normally: F2,
+) where
+    F1: Fn() + 'static,
+    F2: Fn() + 'static,
+{
+    let is_zh = matches!(locale, ReaderLocale::ZhHans);
+
+    let header = adw::HeaderBar::new();
+    header.set_title_widget(Some(&adw::WindowTitle::new(
+        if is_zh {
+            "安全模式恢复"
+        } else {
+            "Safe Mode Recovery"
+        },
+        "",
+    )));
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    body.set_margin_top(20);
+    body.set_margin_bottom(20);
+
+    // Header slot: 52px icon + title + Recovery badge.
+    let hero_row = gtk::Box::new(gtk::Orientation::Horizontal, 14);
+    let hero_icon = gtk::Image::from_icon_name("audio-headphones-symbolic");
+    hero_icon.set_pixel_size(52);
+    hero_row.append(&hero_icon);
+
+    let hero_text = gtk::Box::new(gtk::Orientation::Vertical, 4);
+    hero_text.set_hexpand(true);
+    hero_text.set_valign(gtk::Align::Center);
+    let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let title_lbl = gtk::Label::new(Some(if is_zh {
+        "安全模式恢复"
+    } else {
+        "Safe Mode Recovery"
+    }));
+    title_lbl.add_css_class("title-3");
+    title_lbl.set_xalign(0.0);
+    let recovery_badge = gtk::Label::new(Some(if is_zh { "恢复" } else { "Recovery" }));
+    recovery_badge.add_css_class("mumbo-safe-mode-badge");
+    recovery_badge.set_valign(gtk::Align::Center);
+    title_row.append(&title_lbl);
+    title_row.append(&recovery_badge);
+    let subtitle_lbl = gtk::Label::new(Some(if is_zh {
+        "Mumbo 检测到启动过程发生意外中断。"
+    } else {
+        "Mumbo detected an unexpected startup interruption."
+    }));
+    subtitle_lbl.set_xalign(0.0);
+    subtitle_lbl.set_wrap(true);
+    subtitle_lbl.add_css_class("mumbo-update-status-muted");
+    hero_text.append(&title_row);
+    hero_text.append(&subtitle_lbl);
+    hero_row.append(&hero_text);
+    body.append(&hero_row);
+
+    // Recovery reason card (orange).
+    let reason_card = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    reason_card.add_css_class("mumbo-safe-mode-reason-card");
+    let count = snapshot.unclean_exit_count;
+    let window_secs = snapshot.stability_window_secs;
+    let reason_title = gtk::Label::new(Some(&if is_zh {
+        format!("Mumbo 在启动后 {window_secs} 秒内连续意外退出 {count} 次。")
+    } else {
+        format!("Mumbo exited unexpectedly {count} times within {window_secs} seconds of launch.")
+    }));
+    reason_title.set_xalign(0.0);
+    reason_title.set_wrap(true);
+    reason_title.set_use_markup(false);
+    let reason_detail = gtk::Label::new(Some(if is_zh {
+        "以安全模式启动将禁用可选插件，同时保留您已保存的预设与偏好设置。"
+    } else {
+        "Starting in Safe Mode disables optional plugins while preserving your saved racks, presets, and preferences."
+    }));
+    reason_detail.set_xalign(0.0);
+    reason_detail.set_wrap(true);
+    reason_detail.set_use_markup(false);
+    reason_card.append(&reason_title);
+    reason_card.append(&reason_detail);
+    body.append(&reason_card);
+
+    // Secret Service keyring preservation banner (green).
+    let safe_banner = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    safe_banner.add_css_class("mumbo-safe-mode-safe-banner");
+    let safe_icon = gtk::Image::from_icon_name("security-high-symbolic");
+    safe_icon.set_valign(gtk::Align::Center);
+    safe_icon.add_css_class("mumbo-update-status-ok");
+    let safe_label = gtk::Label::new(Some(if is_zh {
+        "您在 Secret Service 密钥环中保存的账号凭据将被完整保留，不会被清除。"
+    } else {
+        "Your saved account credentials in Secret Service keyring are preserved and will not be cleared."
+    }));
+    safe_label.set_xalign(0.0);
+    safe_label.set_wrap(true);
+    safe_label.set_hexpand(true);
+    safe_label.set_use_markup(false);
+    safe_banner.append(&safe_icon);
+    safe_banner.append(&safe_label);
+    body.append(&safe_banner);
+
+    // Optional redacted last-crash summary card.
+    if let Some(breadcrumb) = load_default_redacted_crash_breadcrumb() {
+        let crash_card = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        crash_card.add_css_class("mumbo-safe-mode-crash-card");
+
+        let crash_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let crash_title = gtk::Label::new(Some(if is_zh {
+            "上次崩溃摘要（已脱敏）"
+        } else {
+            "Last Crash Summary (Redacted)"
+        }));
+        crash_title.add_css_class("heading");
+        crash_title.set_xalign(0.0);
+        crash_title.set_hexpand(true);
+        let clear_btn = gtk::Button::with_label(if is_zh { "清除" } else { "Clear" });
+        clear_btn.set_valign(gtk::Align::Center);
+        crash_header.append(&crash_title);
+        crash_header.append(&clear_btn);
+        crash_card.append(&crash_header);
+
+        let mut summary_lines = vec![breadcrumb.summary_line()];
+        for frame in breadcrumb.call_stack_symbols.iter().take(4) {
+            summary_lines.push(frame.clone());
+        }
+        let crash_text = gtk::Label::new(Some(&summary_lines.join("\n")));
+        crash_text.add_css_class("mumbo-safe-mode-mono");
+        crash_text.set_xalign(0.0);
+        crash_text.set_wrap(true);
+        crash_text.set_selectable(true);
+        crash_text.set_use_markup(false);
+        crash_card.append(&crash_text);
+
+        let card_weak = crash_card.downgrade();
+        clear_btn.connect_clicked(move |_| {
+            clear_default_crash_breadcrumb();
+            if let Some(card) = card_weak.upgrade() {
+                card.set_visible(false);
+            }
+        });
+        body.append(&crash_card);
+    }
+
+    let export_status_label = gtk::Label::new(None);
+    export_status_label.set_xalign(0.0);
+    export_status_label.set_wrap(true);
+    export_status_label.set_use_markup(false);
+    export_status_label.set_visible(false);
+    body.append(&export_status_label);
+
+    // Utility actions row (dialog stays open).
+    let utility_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let export_btn = gtk::Button::with_label(if is_zh {
+        "导出脱敏诊断包…"
+    } else {
+        "Export Redacted Diagnostics…"
+    });
+    let update_btn = gtk::Button::with_label(if is_zh {
+        "检查更新…"
+    } else {
+        "Check for Updates…"
+    });
+    utility_row.append(&export_btn);
+    utility_row.append(&update_btn);
+    body.append(&utility_row);
+
+    body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+    // Decision footer row.
+    let footer = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let continue_btn = gtk::Button::with_label(if is_zh {
+        "正常继续"
+    } else {
+        "Continue Normally"
+    });
+    let spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+    let safe_mode_btn = gtk::Button::with_label(if is_zh {
+        "禁用可选插件 / 安全模式"
+    } else {
+        "Disable Optional Plugins / Safe Mode"
+    });
+    safe_mode_btn.add_css_class("suggested-action");
+    footer.append(&continue_btn);
+    footer.append(&spacer);
+    footer.append(&safe_mode_btn);
+    body.append(&footer);
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .max_content_height(580)
+        .propagate_natural_height(true)
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .child(&body)
+        .build();
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&scroller));
+
+    let win = adw::Window::builder()
+        .title(if is_zh {
+            "安全模式恢复"
+        } else {
+            "Safe Mode Recovery"
+        })
+        .modal(true)
+        .default_width(560)
+        .content(&toolbar)
+        .build();
+    win.set_size_request(520, 390);
+    win.add_css_class("mumbo-glass-dialog");
+    apply_dark_class(&win, dark);
+    win.set_transient_for(Some(parent));
+
+    let decision_made = Rc::new(Cell::new(false));
+
+    let ctrl_export = Rc::clone(updater);
+    let win_export = win.clone();
+    let status_lbl = export_status_label;
+    export_btn.connect_clicked(move |_| {
+        present_export_diagnostics_dialog(
+            win_export.upcast_ref::<gtk::Window>(),
+            &ctrl_export,
+            Some(status_lbl.clone()),
+        );
+    });
+
+    let ctrl_update = Rc::clone(updater);
+    update_btn.connect_clicked(move |_| {
+        ctrl_update.start_check(true);
+    });
+
+    let dec_safe = Rc::clone(&decision_made);
+    let win_safe = win.clone();
+    let on_safe = Rc::new(on_start_safe_mode);
+    safe_mode_btn.connect_clicked(move |_| {
+        dec_safe.set(true);
+        win_safe.close();
+        on_safe();
+    });
+
+    let dec_cont = Rc::clone(&decision_made);
+    let win_cont = win.clone();
+    let on_cont = Rc::new(on_continue_normally);
+    continue_btn.connect_clicked(move |_| {
+        dec_cont.set(true);
+        win_cont.close();
+        on_cont();
+    });
+
+    let dec_close = Rc::clone(&decision_made);
+    win.connect_close_request(move |_| {
+        if dec_close.get() {
+            glib::Propagation::Proceed
+        } else {
+            glib::Propagation::Stop
+        }
+    });
+
+    win.present();
 }

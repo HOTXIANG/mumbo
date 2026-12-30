@@ -4875,7 +4875,9 @@ fn redact_bearer_fragments(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -4916,7 +4918,9 @@ fn redact_jwt_shaped_tokens(input: &str) -> String {
             i = j;
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -5019,11 +5023,10 @@ fn percent_encode_path_segment(segment: &str) -> String {
 }
 
 fn hex_upper(nibble: u8) -> char {
-    match nibble {
-        0..=9 => (b'0' + nibble) as char,
-        10..=15 => (b'A' + (nibble - 10)) as char,
-        _ => unreachable!(),
-    }
+    const HEX: [char; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+    ];
+    HEX[usize::from(nibble & 0x0f)]
 }
 
 #[derive(Debug, PartialEq, Eq)]
