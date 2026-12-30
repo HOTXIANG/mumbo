@@ -106,6 +106,9 @@ use crate::chat_presentation::{
     TYPING_DOT_DIAMETER, TYPING_DOT_SPACING, TYPING_MAX_VISIBLE_MINI_AVATARS,
     TYPING_MAX_VISIBLE_NAMES, TYPING_MINI_AVATAR_SIZE, TYPING_MINI_AVATAR_STEP,
 };
+use crate::diagnostics::{
+    StartupCrashGuard, StartupCrashGuardSnapshot, DEFAULT_STABILITY_WINDOW_SECS,
+};
 use crate::emoji_only::{classify_emoji_only, EmojiOnlyKind};
 use crate::hotkey::{PttReleaseReason, PttSource};
 use crate::image_gallery::{
@@ -161,7 +164,9 @@ use crate::state::{
     USER_VOLUME_MAX,
 };
 use crate::toast_banner::ToastBanner;
-use crate::update_view::{about_menu_label, UpdaterController, UPDATE_VIEW_CSS};
+use crate::update_view::{
+    about_menu_label, present_safe_mode_recovery_dialog, UpdaterController, UPDATE_VIEW_CSS,
+};
 use crate::voice::{
     default_voice_transport, ensure_linux_pre_adm_audio_role_env_once, sanitize_switch_error,
     AudioRole, ChannelSwitchPhase, LoopbackMode, ReconnectPolicy, TransmitMode,
@@ -2662,6 +2667,8 @@ struct UiContext {
     bookmark_editor_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
     account_pw_prompt_window: RefCell<Option<glib::WeakRef<adw::Window>>>,
     updater_controller: Rc<UpdaterController>,
+    startup_crash_guard: Rc<StartupCrashGuard>,
+    stability_timer: RefCell<Option<glib::SourceId>>,
     welcome_sidebar_mapped: Cell<bool>,
     welcome_connect_in_flight: Arc<AtomicBool>,
     welcome_connect_gen: Arc<AtomicU64>,
@@ -2920,6 +2927,17 @@ fn has_active_bubble_text_selection(messages_box: &gtk::Box) -> bool {
 /// Builds and presents the primary Mumbo GTK4 / libadwaita window with
 /// NeoMumble Apple-reference styling and optional StatusNotifierItem tray.
 pub fn build_main_window(app: &adw::Application) {
+    let guard = Rc::new(StartupCrashGuard::default_xdg());
+    build_main_window_with_startup_guard(app, guard, StartupCrashGuardSnapshot::default());
+}
+
+/// Builds and presents the primary window wired to an active [`StartupCrashGuard`],
+/// presenting Safe Mode recovery when crash-loop detection triggered on startup.
+pub fn build_main_window_with_startup_guard(
+    app: &adw::Application,
+    startup_crash_guard: Rc<StartupCrashGuard>,
+    launch_snapshot: StartupCrashGuardSnapshot,
+) {
     ensure_linux_pre_adm_audio_role_env_once(AudioRole::NonDuckingMedia);
     install_css_provider();
 
@@ -3836,7 +3854,9 @@ pub fn build_main_window(app: &adw::Application) {
         .max_sidebar_width(400.0)
         .build();
 
-    let toast_banner = ToastBanner::new(&split_view);
+    let workspace_shell = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    workspace_shell.append(&split_view);
+    let toast_banner = ToastBanner::new(&workspace_shell);
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
@@ -4057,6 +4077,8 @@ pub fn build_main_window(app: &adw::Application) {
         bookmark_editor_window: RefCell::new(None),
         account_pw_prompt_window: RefCell::new(None),
         updater_controller: UpdaterController::new(reader_locale),
+        startup_crash_guard,
+        stability_timer: RefCell::new(None),
         welcome_sidebar_mapped: Cell::new(false),
         welcome_connect_in_flight: Arc::new(AtomicBool::new(false)),
         welcome_connect_gen: Arc::new(AtomicU64::new(0)),
@@ -4240,6 +4262,9 @@ pub fn build_main_window(app: &adw::Application) {
         ctx_close.widgets.quick_password_entry.set_text("");
         cancel_welcome_probe_timers(&ctx_close);
         cancel_in_channel_health_timer(&ctx_close);
+        cancel_stability_timer(&ctx_close);
+        ctx_close.updater_controller.stop_periodic_checks();
+        ctx_close.startup_crash_guard.record_clean_shutdown();
         cancel_deferred_post_join_refreshes(&ctx_close);
         cancel_switch_progress_timer(&ctx_close);
         stop_active_sse(&ctx_close.sse_stop);
@@ -4303,6 +4328,41 @@ pub fn build_main_window(app: &adw::Application) {
         &plus_popover,
     );
 
+    // Mount persistent mandatory OTA hotfix banner above the workspace split view.
+    workspace_shell.prepend(&ctx.updater_controller.build_mandatory_banner());
+    ctx.updater_controller
+        .set_parent_window(window.upcast_ref::<gtk::Window>());
+    ctx.updater_controller.set_crash_context(
+        launch_snapshot.should_enter_safe_mode,
+        launch_snapshot.unclean_exit_count,
+    );
+    {
+        let session_weak = Arc::downgrade(&ctx.session);
+        ctx.updater_controller
+            .set_session_snapshot_provider(move || {
+                let session = session_weak.upgrade()?;
+                let guard = session.lock().ok()?;
+                let snap = guard.snapshot();
+                drop(guard);
+                let mcp_snap = crate::mcp_bridge::current_snapshot_from_session(&snap);
+                serde_json::to_value(&mcp_snap).ok()
+            });
+    }
+    {
+        let ctx_weak = Rc::downgrade(&ctx);
+        ctx.updater_controller
+            .set_diagnostics_toast_callback(move |msg, is_error| {
+                if let Some(ctx) = ctx_weak.upgrade() {
+                    let severity = if is_error {
+                        ToastSeverity::Error
+                    } else {
+                        ToastSeverity::Info
+                    };
+                    ctx.widgets.toast_banner.show(msg, severity);
+                }
+            });
+    }
+
     // Wire updater clean-quit callback using a Weak reference to avoid an Rc cycle.
     {
         let ctx_weak = Rc::downgrade(&ctx);
@@ -4310,6 +4370,9 @@ pub fn build_main_window(app: &adw::Application) {
         ctx.updater_controller.set_quit_callback(move || {
             if let Some(ctx) = ctx_weak.upgrade() {
                 ctx.quitting.set(true);
+                cancel_stability_timer(&ctx);
+                ctx.updater_controller.stop_periodic_checks();
+                ctx.startup_crash_guard.record_clean_shutdown();
             }
             app_quit.quit();
         });
@@ -4663,6 +4726,63 @@ pub fn build_main_window(app: &adw::Application) {
 
     wire_ptt_window_events(&window, &ctx);
     window.present();
+
+    if launch_snapshot.should_enter_safe_mode {
+        let ctx_safe = Rc::clone(&ctx);
+        let ctx_cont = Rc::clone(&ctx);
+        let count = launch_snapshot.unclean_exit_count;
+        present_safe_mode_recovery_dialog(
+            window.upcast_ref::<gtk::Window>(),
+            &ctx.updater_controller,
+            &launch_snapshot,
+            reader_locale,
+            window.has_css_class("mumbo-dark"),
+            move || {
+                ctx_safe.startup_crash_guard.mark_safe_mode_entered();
+                ctx_safe.updater_controller.set_crash_context(true, count);
+                let msg = match ctx_safe.reader_locale {
+                    ReaderLocale::ZhHans => "已进入安全模式；Secret Service 凭据已保留。",
+                    ReaderLocale::En => {
+                        "Safe Mode active; Secret Service credentials are preserved."
+                    }
+                };
+                ctx_safe.widgets.toast_banner.show(msg, ToastSeverity::Info);
+                ctx_safe.updater_controller.start_periodic_checks();
+            },
+            move || {
+                ctx_cont
+                    .startup_crash_guard
+                    .acknowledge_and_reset_for_normal_launch();
+                ctx_cont.updater_controller.set_crash_context(false, 0);
+                schedule_stability_timer(&ctx_cont);
+                ctx_cont.updater_controller.start_periodic_checks();
+            },
+        );
+    } else {
+        schedule_stability_timer(&ctx);
+        ctx.updater_controller.start_periodic_checks();
+    }
+}
+
+fn schedule_stability_timer(ctx: &Rc<UiContext>) {
+    cancel_stability_timer(ctx);
+    let ctx_weak = Rc::downgrade(ctx);
+    let id = glib::timeout_add_local_once(
+        Duration::from_secs(DEFAULT_STABILITY_WINDOW_SECS),
+        move || {
+            if let Some(ctx) = ctx_weak.upgrade() {
+                ctx.stability_timer.borrow_mut().take();
+                ctx.startup_crash_guard.mark_launch_stabilized();
+            }
+        },
+    );
+    *ctx.stability_timer.borrow_mut() = Some(id);
+}
+
+fn cancel_stability_timer(ctx: &UiContext) {
+    if let Some(id) = ctx.stability_timer.borrow_mut().take() {
+        id.remove();
+    }
 }
 
 fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) {
@@ -4730,6 +4850,7 @@ fn wire_ptt_window_events(window: &adw::ApplicationWindow, ctx: &Rc<UiContext>) 
         if win.is_active() {
             sync_welcome_probe_lifecycle(&ctx_focus);
             sync_in_channel_health_lifecycle(&ctx_focus);
+            ctx_focus.updater_controller.check_for_updates_if_stale();
             return;
         }
         cancel_welcome_probe_timers(&ctx_focus);
@@ -5115,6 +5236,9 @@ fn wire_app_actions(app: &adw::Application, ctx: &Rc<UiContext>) {
     let app_q = app.clone();
     quit_action.connect_activate(move |_, _| {
         ctx_q.quitting.set(true);
+        cancel_stability_timer(&ctx_q);
+        ctx_q.updater_controller.stop_periodic_checks();
+        ctx_q.startup_crash_guard.record_clean_shutdown();
         cancel_deferred_post_join_refreshes(&ctx_q);
         cancel_switch_progress_timer(&ctx_q);
         stop_active_sse(&ctx_q.sse_stop);
