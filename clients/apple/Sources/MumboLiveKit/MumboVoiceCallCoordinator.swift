@@ -1,5 +1,17 @@
 import Foundation
 
+/// Parses the `MumboCallKitEnabled` Info.plist flag.
+public enum MumboCallKitFlagParser {
+    public static func isEnabled(_ value: Any?) -> Bool {
+        if let flag = value as? Bool {
+            return flag
+        }
+        return (value as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased() == "YES"
+    }
+}
+
 /// The parts of a voice session that the system call screen shows.
 public struct MumboVoiceCallSnapshot: Equatable, Sendable {
     public static let idle = MumboVoiceCallSnapshot(isInCall: false, isConnected: false, channelName: "", isMuted: false)

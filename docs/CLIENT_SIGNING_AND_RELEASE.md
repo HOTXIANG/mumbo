@@ -93,7 +93,7 @@ bash -n scripts/package-macos-dmg.sh
 ### Distribution Model
 
 - Target: iOS 17+ (`clients/apple`), `CFBundleIdentifier = io.github.mumboorg.mumbo`, App Group `group.io.github.mumboorg.mumbo`.
-- Required Info.plist keys: `NSMicrophoneUsageDescription`, `UIBackgroundModes` (`audio` / `voip` as applicable), and Apple Privacy Manifest (`PrivacyInfo.xcprivacy`).
+- Required Info.plist keys: `NSMicrophoneUsageDescription`, `UIBackgroundModes` (`audio`), and Apple Privacy Manifest (`PrivacyInfo.xcprivacy`).
 
 ### App Project
 

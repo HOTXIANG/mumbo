@@ -392,4 +392,64 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
         XCTAssertFalse(audio.isAudioRunning)
         XCTAssertFalse(backend.isEngineAllowed)
     }
+
+    func testOutputPortOverridePolicy() {
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: true, currentOutputs: [.builtInReceiver]),
+            .speaker
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: false, currentOutputs: [.builtInSpeaker]),
+            .none
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: true, currentOutputs: [.builtInSpeaker]),
+            .speaker
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: false, currentOutputs: [.builtInReceiver]),
+            .none
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: true, currentOutputs: []),
+            .speaker
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: false, currentOutputs: []),
+            .none
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: true, currentOutputs: [.external]),
+            .none
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: false, currentOutputs: [.external]),
+            .none
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(
+                speakerPreferred: true,
+                currentOutputs: [.builtInSpeaker, .external]
+            ),
+            .none
+        )
+        XCTAssertEqual(
+            MumboCallAudioRoutePolicy.outputPortOverride(
+                speakerPreferred: true,
+                currentOutputs: [.external, .builtInReceiver]
+            ),
+            .none
+        )
+    }
+
+    func testCallKitFlagParser() {
+        XCTAssertTrue(MumboCallKitFlagParser.isEnabled(true))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled(false))
+        XCTAssertTrue(MumboCallKitFlagParser.isEnabled("YES"))
+        XCTAssertTrue(MumboCallKitFlagParser.isEnabled("yes"))
+        XCTAssertTrue(MumboCallKitFlagParser.isEnabled(" YES "))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled("NO"))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled(""))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled(nil))
+    }
 }
