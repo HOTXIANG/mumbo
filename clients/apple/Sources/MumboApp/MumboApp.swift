@@ -286,12 +286,18 @@ struct MumboApp: App {
                                 startupCrashGuard.markSafeModeEntered()
                                 stabilityTimerTask?.cancel()
                                 pendingRecoveryContext = nil
+                                if updateService.isCurrentUpdateMandatory {
+                                    showingUpdateSheet = true
+                                }
                                 Task { await rackManager.initializeOnStartup(useSafeMode: true) }
                             },
                             onContinueNormally: {
                                 startupCrashGuard.acknowledgeAndResetForNormalLaunch()
                                 pendingRecoveryContext = nil
                                 scheduleStartupStabilityTimer()
+                                if updateService.isCurrentUpdateMandatory {
+                                    showingUpdateSheet = true
+                                }
                                 Task { await rackManager.initializeOnStartup(useSafeMode: false) }
                             },
                             onClearCrashBreadcrumb: {
@@ -444,6 +450,8 @@ struct MumboApp: App {
     }
 
     private func handleAutomaticUpdateResult(_ result: UpdateCheckResult) {
+        // Defer automatic modal presentation while SafeModeRecoveryView is presented to avoid dual-sheet conflict.
+        guard pendingRecoveryContext == nil else { return }
         if AppUpdateService.shouldPresentUpdatePrompt(
             for: result,
             isVoiceActive: store.isVoiceActive

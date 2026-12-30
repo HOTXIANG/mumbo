@@ -275,7 +275,11 @@ public final class MumboStartupCrashGuard: @unchecked Sendable {
         if let number = raw as? NSNumber {
             let value = number.doubleValue
             guard value.isFinite, value >= 0 else { return nil }
-            return min(Int(value.rounded(.towardZero)), maxStoredCount)
+            let truncated = value.rounded(.towardZero)
+            if truncated >= Double(maxStoredCount) {
+                return maxStoredCount
+            }
+            return Int(truncated)
         }
         return nil
     }

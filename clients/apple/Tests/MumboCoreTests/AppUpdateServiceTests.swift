@@ -788,4 +788,58 @@ final class AppUpdateServiceTests: XCTestCase {
         XCTAssertTrue(sleeps.dropFirst().contains(14_400))
         XCTAssertFalse(scheduler.isRunning)
     }
+
+    @MainActor
+    func testPeriodicCheckSchedulerRestartDoesNotClobberIsRunning() async {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var firstGenRan = false
+            var secondGenRan = false
+            func markFirst() { lock.lock(); firstGenRan = true; lock.unlock() }
+            func markSecond() { lock.lock(); secondGenRan = true; lock.unlock() }
+            func snapshot() -> (Bool, Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (firstGenRan, secondGenRan)
+            }
+        }
+
+        let counter = Counter()
+        let secondRan = expectation(description: "Second scheduler generation executed check")
+        let scheduler = AppUpdateCheckScheduler()
+
+        // Start generation 1 with a cancellable sleep.
+        scheduler.start(
+            intervalSeconds: 14_400,
+            initialDelaySeconds: 10.0,
+            isEnabled: { true },
+            performCheck: { counter.markFirst() },
+            sleep: { _ in try await Task.sleep(nanoseconds: 500_000_000) }
+        )
+        XCTAssertTrue(scheduler.isRunning)
+
+        // Immediately restart generation 2; generation 1's cancellation defer must NOT clear isRunning.
+        scheduler.start(
+            intervalSeconds: 14_400,
+            initialDelaySeconds: 0.0,
+            isEnabled: { true },
+            performCheck: {
+                counter.markSecond()
+                secondRan.fulfill()
+            },
+            sleep: { _ in try await Task.sleep(nanoseconds: 500_000_000) }
+        )
+        XCTAssertTrue(scheduler.isRunning)
+
+        await fulfillment(of: [secondRan], timeout: 2.0)
+        // Wait briefly so generation 1's deferred cleanup has definitely executed.
+        try? await Task.sleep(nanoseconds: 40_000_000)
+        let (firstRan, didSecondRun) = counter.snapshot()
+        XCTAssertFalse(firstRan)
+        XCTAssertTrue(didSecondRun)
+        XCTAssertTrue(scheduler.isRunning, "Canceled generation 1 must not clobber generation 2 isRunning flag")
+
+        scheduler.stop()
+        XCTAssertFalse(scheduler.isRunning)
+    }
 }

@@ -1422,6 +1422,7 @@ public final class AppUpdateCheckScheduler {
     public typealias SleepOperation = @Sendable (TimeInterval) async throws -> Void
 
     private var loopTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
     public private(set) var isRunning: Bool = false
 
     public init() {}
@@ -1437,10 +1438,17 @@ public final class AppUpdateCheckScheduler {
         guard isEnabled() else { return }
         let safeInterval = max(0.01, intervalSeconds)
         let safeInitialDelay = max(0, initialDelaySeconds)
+        generation &+= 1
+        let myGeneration = generation
         isRunning = true
 
         loopTask = Task { @MainActor [weak self] in
-            defer { self?.isRunning = false }
+            defer {
+                if let self, self.generation == myGeneration {
+                    self.loopTask = nil
+                    self.isRunning = false
+                }
+            }
             if safeInitialDelay > 0 {
                 do {
                     try await sleep(safeInitialDelay)
@@ -1448,7 +1456,7 @@ public final class AppUpdateCheckScheduler {
                     return
                 }
             }
-            guard !Task.isCancelled, isEnabled() else { return }
+            guard !Task.isCancelled, let self, self.generation == myGeneration, isEnabled() else { return }
             await performCheck()
 
             while !Task.isCancelled {
@@ -1457,13 +1465,14 @@ public final class AppUpdateCheckScheduler {
                 } catch {
                     return
                 }
-                guard !Task.isCancelled, isEnabled() else { return }
+                guard !Task.isCancelled, self.generation == myGeneration, isEnabled() else { return }
                 await performCheck()
             }
         }
     }
 
     public func stop() {
+        generation &+= 1
         loopTask?.cancel()
         loopTask = nil
         isRunning = false

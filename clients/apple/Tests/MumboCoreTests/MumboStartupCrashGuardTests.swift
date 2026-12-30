@@ -1,5 +1,5 @@
 import Foundation
-import MumboCore
+@testable import MumboCore
 import XCTest
 
 final class MumboStartupCrashGuardTests: XCTestCase {
@@ -153,6 +153,18 @@ final class MumboStartupCrashGuardTests: XCTestCase {
         let snapshot2 = guardStore.recordLaunch()
         XCTAssertFalse(snapshot2.shouldEnterSafeMode)
         XCTAssertEqual(snapshot2.uncleanExitCount, 0)
+
+        // Finite Doubles exceeding Int.max must clamp safely without floating-point conversion trap.
+        for hugeValue in [1e20, Double.greatestFiniteMagnitude] {
+            defaults.set(hugeValue, forKey: MumboStartupCrashGuard.defaultUncleanExitCountKey)
+            XCTAssertEqual(guardStore.currentUncleanExitCount, 1_000)
+
+            defaults.set(true, forKey: MumboStartupCrashGuard.defaultPendingLaunchKey)
+            defaults.set(Date(timeIntervalSince1970: 1_699_999_995).timeIntervalSince1970, forKey: MumboStartupCrashGuard.defaultLaunchTimestampKey)
+            let snapshotHuge = guardStore.recordLaunch()
+            XCTAssertEqual(snapshotHuge.uncleanExitCount, 1_000)
+            XCTAssertTrue(snapshotHuge.shouldEnterSafeMode)
+        }
     }
 
     func testSafeModeRecoveryPreservesCredentialsAndCombinesWithAudioRack() throws {
@@ -325,5 +337,27 @@ final class MumboStartupCrashGuardTests: XCTestCase {
         XCTAssertTrue(outerChainInvoked)
         XCTAssertEqual(nestedResult, false)
         XCTAssertEqual(recorder.loadLatestRedacted()?.exceptionName, "OuterException")
+    }
+
+    func testAtomicReentrancyGuardHandlesConcurrentAccessWithoutExclusivityTrap() {
+        let guardFlag = MumboAtomicReentrancyGuard()
+        let activeCounter = MumboAtomicU32(0)
+        let maxObserved = MumboAtomicU32(0)
+
+        DispatchQueue.concurrentPerform(iterations: 200) { _ in
+            if guardFlag.tryEnter() {
+                let prev = activeCounter.exchangeAcqRel(1)
+                if prev > maxObserved.loadAcquire() {
+                    maxObserved.storeRelease(prev)
+                }
+                Thread.sleep(forTimeInterval: 0.000_1)
+                activeCounter.storeRelease(0)
+                guardFlag.leave()
+            }
+        }
+
+        XCTAssertEqual(maxObserved.loadAcquire(), 0, "Expected strictly exclusive entry")
+        XCTAssertTrue(guardFlag.tryEnter())
+        guardFlag.leave()
     }
 }

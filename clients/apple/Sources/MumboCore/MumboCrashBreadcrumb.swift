@@ -194,21 +194,20 @@ public struct MumboCrashBreadcrumb: Codable, Equatable, Sendable {
 }
 
 /// Lock-free C11 atomic re-entrancy guard safe for exception callbacks.
+/// Backed by heap-allocated `MumboAtomicU32` to avoid Swift class-property exclusivity checks.
 public final class MumboAtomicReentrancyGuard: @unchecked Sendable {
-    private var flag = mumbo_atomic_u32_t()
+    private let flag = MumboAtomicU32(0)
 
-    public init() {
-        mumbo_atomic_u32_init(&flag, 0)
-    }
+    public init() {}
 
     /// Atomically enters the guarded region. Returns `false` if already active.
     public func tryEnter() -> Bool {
-        mumbo_atomic_u32_exchange_acq_rel(&flag, 1) == 0
+        flag.exchangeAcqRel(1) == 0
     }
 
     /// Exits the guarded region.
     public func leave() {
-        mumbo_atomic_u32_store_release(&flag, 0)
+        flag.storeRelease(0)
     }
 }
 
@@ -416,8 +415,9 @@ public final class MumboCrashBreadcrumbRecorder: @unchecked Sendable {
 
         mkdir(dirPath, 0o700)
 
-        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        let fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { return false }
+        fchmod(fd, 0o600)
 
         let writeSucceeded: Bool = data.withUnsafeBytes { rawBuffer in
             guard let base = rawBuffer.baseAddress else { return true }
