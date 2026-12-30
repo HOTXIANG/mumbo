@@ -330,4 +330,134 @@ final class MumboDiagnosticsLogTests: XCTestCase {
             XCTAssertFalse(output.contains(Self.fakePassword))
         }
     }
+
+    func testBuiltInRedactorRegexesCompileAndInvalidPatternReturnsNilWithoutTrapping() {
+        XCTAssertTrue(MumboLogRedactor.allBuiltInPatternsCompiled)
+        XCTAssertNil(MumboLogRedactor.makeRegex("[unclosed"))
+    }
+
+    func testRedactorScrubsPeerIDAndMessageBodiesWhilePreservingAllowedKeys() {
+        let rawMessage = [
+            "peer_id=peer-abc-123",
+            "dm_body=\"hello secret dm\"",
+            "message_body='another secret body'",
+            "\"body\": \"json body text\"",
+            "content=\"inline content text\"",
+            "channel_id=lobby",
+            "token_count=7",
+            "identity=alice"
+        ].joined(separator: " ")
+
+        let redacted = MumboLogRedactor.redactMessage(rawMessage)
+        for forbidden in ["peer-abc-123", "hello secret dm", "another secret body", "json body text", "inline content text"] {
+            XCTAssertFalse(redacted.contains(forbidden), "Sensitive value leaked: \(forbidden)")
+        }
+        XCTAssertTrue(redacted.contains("channel_id=lobby"))
+        XCTAssertTrue(redacted.contains("token_count=7"))
+        XCTAssertTrue(redacted.contains("identity=alice"))
+        // Idempotent when applied twice.
+        XCTAssertEqual(MumboLogRedactor.redactMessage(redacted), redacted)
+
+        let metadata: [String: String] = [
+            "peer_id": "peer-xyz-999",
+            "dm_body": "private dm payload",
+            "message_body": "private chat payload",
+            "body": "private generic body",
+            "content": "private generic content",
+            "channel_id": "general",
+            "token_count": "12",
+            "identity": "alice"
+        ]
+        let safeMeta = MumboLogRedactor.redactMetadata(metadata)
+        for key in ["peer_id", "dm_body", "message_body", "body", "content"] {
+            XCTAssertEqual(safeMeta[key], "<redacted>", "Expected \(key) to be redacted")
+        }
+        XCTAssertEqual(safeMeta["channel_id"], "general")
+        XCTAssertEqual(safeMeta["token_count"], "12")
+        XCTAssertEqual(safeMeta["identity"], "alice")
+    }
+
+    func testExporterBundleJSONDoubleRedactsMetadataBreadcrumbAndEntries() throws {
+        let fixedDate = Date(timeIntervalSince1970: 1_766_595_600)
+        let exporter = MumboDiagnosticsExporter(
+            platform: "macos",
+            appVersion: "1.2.3",
+            timestampProvider: { fixedDate }
+        )
+
+        let rawEntry = MumboLogEntry(
+            sequenceID: 99,
+            timestampISO8601: "2026-12-30T05:00:00.000Z",
+            level: .error,
+            category: .session,
+            message: "Failed https://voice.example.invalid/join?token=\(Self.fakeBearer)&sig=raw#frag cookie=\(Self.fakeSecret) dm_body=\"secret dm\" peer_id=peer-55",
+            metadata: [
+                "cookie": "session=secret-cookie",
+                "peer_id": "peer-55",
+                "dm_body": "secret dm",
+                "channel_id": "voice-1",
+                "identity": "alice"
+            ]
+        )
+
+        let breadcrumb = MumboCrashBreadcrumb(
+            timestampISO8601: "2026-12-30T04:59:59.000Z",
+            appVersion: "1.2.3",
+            buildNumber: "456",
+            platform: "macos",
+            osVersion: "macOS 27.3.1",
+            exceptionName: "NSException",
+            reason: "jwt=\(Self.fakeJWT) peer_id=peer-crash",
+            callStackSymbols: ["0 MumboApp https://mirror.example.invalid/u?auth=leak#x"]
+        )
+
+        let input = MumboDiagnosticsBundleInput(
+            buildNumber: "456",
+            osVersion: "macOS 27.3.1",
+            safeModeActive: true,
+            crashLoopCount: 2,
+            updateChannel: "stable",
+            lastUpdateCheckAt: "2026-12-30T04:00:00.000Z",
+            updateStateSummary: "failed(https://mirror.example.invalid/update-manifest.json?token=manifest-leak#top)"
+        )
+
+        let json = try exporter.exportBundleJSON(
+            entries: [rawEntry],
+            metadata: input,
+            crashBreadcrumb: breadcrumb
+        )
+
+        for forbidden in [
+            Self.fakeBearer,
+            Self.fakeJWT,
+            Self.fakeSecret,
+            "secret-cookie",
+            "secret dm",
+            "peer-55",
+            "peer-crash",
+            "manifest-leak",
+            "auth=leak",
+            "sig=raw",
+            "#frag",
+            "#top"
+        ] {
+            XCTAssertFalse(json.contains(forbidden), "Bundle leaked forbidden value: \(forbidden)")
+        }
+
+        let bundle = try JSONDecoder().decode(MumboDiagnosticsBundle.self, from: Data(json.utf8))
+        XCTAssertEqual(bundle.schemaVersion, 1)
+        XCTAssertEqual(bundle.metadata.appVersion, "1.2.3")
+        XCTAssertEqual(bundle.metadata.buildNumber, "456")
+        XCTAssertTrue(bundle.metadata.safeModeActive)
+        XCTAssertEqual(bundle.metadata.crashLoopCount, 2)
+        XCTAssertEqual(bundle.metadata.updateChannel, "stable")
+        XCTAssertTrue(bundle.metadata.hasCrashBreadcrumb)
+        XCTAssertEqual(bundle.metadata.entryCount, 1)
+        XCTAssertEqual(bundle.entries[0].metadata["channel_id"], "voice-1")
+        XCTAssertEqual(bundle.entries[0].metadata["identity"], "alice")
+        XCTAssertEqual(bundle.entries[0].metadata["peer_id"], "<redacted>")
+        XCTAssertEqual(bundle.entries[0].metadata["cookie"], "<redacted>")
+        XCTAssertEqual(bundle.entries[0].metadata["dm_body"], "<redacted>")
+        XCTAssertTrue(bundle.metadata.updateStateSummary.contains("https://mirror.example.invalid/update-manifest.json"))
+    }
 }

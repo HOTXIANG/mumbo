@@ -37,6 +37,10 @@ static inline void mumbo_atomic_u32_store_release(mumbo_atomic_u32_t *a, uint32_
     atomic_store_explicit(&a->value, v, memory_order_release);
 }
 
+static inline uint32_t mumbo_atomic_u32_exchange_acq_rel(mumbo_atomic_u32_t *a, uint32_t desired) {
+    return atomic_exchange_explicit(&a->value, desired, memory_order_acq_rel);
+}
+
 static inline void mumbo_atomic_u64_init(mumbo_atomic_u64_t *a, uint64_t v) {
     atomic_init(&a->value, v);
 }

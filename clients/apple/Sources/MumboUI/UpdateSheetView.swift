@@ -7,6 +7,11 @@ private struct MumboUpdateServiceKey: EnvironmentKey {
     static let defaultValue: AppUpdateService? = nil
 }
 
+public extension Notification.Name {
+    /// Opens the Software Update sheet without forcing a redundant network check.
+    static let mumboPresentUpdateSheet = Notification.Name("com.mumbo.apple.presentUpdateSheet")
+}
+
 public extension EnvironmentValues {
     var mumboUpdateService: AppUpdateService? {
         get { self[MumboUpdateServiceKey.self] }
@@ -390,9 +395,15 @@ public struct UpdateSheetView: View {
                 }
             }
 
+            if isMandatory {
+                mandatoryHotfixBanner(minSupportedVersion: manifest.minSupportedVersion)
+            }
+
             if isVoiceActive {
                 activeCallNoticeBanner(
-                    text: l10n("Voice call in progress — you can download now and restart after your call.")
+                    text: isMandatory
+                        ? l10n("Voice call in progress — you can download now. Your call will not be interrupted without your confirmation.")
+                        : l10n("Voice call in progress — you can download now and restart after your call.")
                 )
             }
 
@@ -478,6 +489,45 @@ public struct UpdateSheetView: View {
         .padding(.vertical, 12)
     }
 
+    private func mandatoryHotfixBanner(minSupportedVersion: String?) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(l10n("Required Security or Compatibility Update"))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                if let minSupportedVersion, !minSupportedVersion.isEmpty {
+                    Text("\(l10n("Your installed version is below the minimum supported version")) (\(minSupportedVersion)). \(l10n("Please update as soon as possible."))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(l10n("This update is required and cannot be skipped."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.36), lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+    }
+
     private func activeCallNoticeBanner(text: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "waveform.circle.fill")
@@ -542,7 +592,7 @@ public struct UpdateSheetView: View {
 
                 Spacer()
 
-                Button(l10n("Later")) {
+                Button(isMandatory && isVoiceActive ? l10n("Remind After Call") : l10n("Later")) {
                     onDismiss()
                 }
                 .buttonStyle(.bordered)
@@ -639,6 +689,76 @@ public struct UpdateSheetView: View {
 
     private func l10n(_ key: String) -> String {
         UpdateUIFormatting.l10n(key)
+    }
+}
+
+/// Persistent static warning banner displayed in the main workspace when a
+/// mandatory update (`min_supported_version`) is active and the sheet is dismissed.
+/// Uses flat tinted chrome (zero per-item scrolling shaders).
+public struct MandatoryUpdateBannerView: View {
+    public let notice: MumboMandatoryUpdateNotice
+    public let isVoiceActive: Bool
+    public let onViewUpdate: () -> Void
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        notice: MumboMandatoryUpdateNotice,
+        isVoiceActive: Bool,
+        onViewUpdate: @escaping () -> Void
+    ) {
+        self.notice = notice
+        self.isVoiceActive = isVoiceActive
+        self.onViewUpdate = onViewUpdate
+    }
+
+    public var body: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("\(UpdateUIFormatting.l10n("Required update available")): \(notice.version)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Text(subtitleText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 8)
+
+            Button(UpdateUIFormatting.l10n("View Update…"), action: onViewUpdate)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(.red)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(colorScheme == .dark ? 0.18 : 0.10))
+        .overlay(alignment: .bottom) {
+            Rectangle()
+                .fill(Color.red.opacity(0.32))
+                .frame(height: 1)
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var subtitleText: String {
+        let base: String
+        if let minSupported = notice.minSupportedVersion, !minSupported.isEmpty {
+            base = "\(UpdateUIFormatting.l10n("Minimum supported version")): \(minSupported)."
+        } else {
+            base = UpdateUIFormatting.l10n("This update is required and cannot be skipped.")
+        }
+        if isVoiceActive {
+            return "\(base) \(UpdateUIFormatting.l10n("Active call will not be interrupted without confirmation."))"
+        }
+        return base
     }
 }
 

@@ -34,8 +34,8 @@ public enum AppUpdateDefaults {
     /// Maximum allowed `release_notes_markdown` character length (matching schema).
     public static let maxReleaseNotesLength: Int = 16_384
 
-    /// Default interval between automatic background update checks (24 hours).
-    public static let defaultAutoCheckIntervalSeconds: TimeInterval = 86_400
+    /// Default interval between automatic background update checks (4 hours).
+    public static let defaultAutoCheckIntervalSeconds: TimeInterval = 14_400
 
     /// Default fallback bundle identifier when running outside a `.app` bundle.
     public static let defaultMacOSBundleIdentifier = "com.mumbo.apple"
@@ -1398,6 +1398,93 @@ public struct DefaultMacOSUpdateInstaller: MacOSUpdateInstaller {
 
 // MARK: - App Update Service
 
+/// Summary of an active mandatory hotfix update surfaced in persistent UI chrome.
+public struct MumboMandatoryUpdateNotice: Equatable, Sendable {
+    public let version: String
+    public let minSupportedVersion: String?
+    public let isVoiceActiveDeferred: Bool
+
+    public init(
+        version: String,
+        minSupportedVersion: String?,
+        isVoiceActiveDeferred: Bool
+    ) {
+        self.version = version
+        self.minSupportedVersion = minSupportedVersion
+        self.isVoiceActiveDeferred = isVoiceActiveDeferred
+    }
+}
+
+/// Pure-Foundation coordinator driving periodic foreground/resume OTA update checks
+/// with injectable interval, enabled predicate, and sleep hooks for offline testing.
+@MainActor
+public final class AppUpdateCheckScheduler {
+    public typealias SleepOperation = @Sendable (TimeInterval) async throws -> Void
+
+    private var loopTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+    public private(set) var isRunning: Bool = false
+
+    public init() {}
+
+    public func start(
+        intervalSeconds: TimeInterval,
+        initialDelaySeconds: TimeInterval = 2.0,
+        isEnabled: @escaping @MainActor () -> Bool,
+        performCheck: @escaping @MainActor () async -> Void,
+        sleep: @escaping SleepOperation = AppUpdateCheckScheduler.defaultSleep
+    ) {
+        stop()
+        guard isEnabled() else { return }
+        let safeInterval = max(0.01, intervalSeconds)
+        let safeInitialDelay = max(0, initialDelaySeconds)
+        generation &+= 1
+        let myGeneration = generation
+        isRunning = true
+
+        loopTask = Task { @MainActor [weak self] in
+            defer {
+                if let self, self.generation == myGeneration {
+                    self.loopTask = nil
+                    self.isRunning = false
+                }
+            }
+            if safeInitialDelay > 0 {
+                do {
+                    try await sleep(safeInitialDelay)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.generation == myGeneration, isEnabled() else { return }
+            await performCheck()
+
+            while !Task.isCancelled {
+                do {
+                    try await sleep(safeInterval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, self.generation == myGeneration, isEnabled() else { return }
+                await performCheck()
+            }
+        }
+    }
+
+    public func stop() {
+        generation &+= 1
+        loopTask?.cancel()
+        loopTask = nil
+        isRunning = false
+    }
+
+    nonisolated public static let defaultSleep: SleepOperation = { seconds in
+        let clamped = min(max(0, seconds), 86_400 * 365)
+        let nanos = UInt64(clamped * 1_000_000_000)
+        try await Task.sleep(nanoseconds: nanos)
+    }
+}
+
 /// Zero-new-dependency update checker, SHA-256 verified macOS self-updater, and iOS release-link coordinator.
 @MainActor
 public final class AppUpdateService: ObservableObject {
@@ -1423,6 +1510,7 @@ public final class AppUpdateService: ObservableObject {
     private let openExternalURLHandler: @MainActor (URL) -> Bool
     private let requestTerminationHandler: @MainActor () -> Void
     private var activeDownloadTask: Task<Void, Never>?
+    private let periodicScheduler = AppUpdateCheckScheduler()
 
     public init(
         preferences: MumboPreferencesStore,
@@ -1477,6 +1565,107 @@ public final class AppUpdateService: ObservableObject {
         }
     }
 
+    /// Returns a notice descriptor when the current update state represents a mandatory
+    /// hotfix (`currentVersion < min_supported_version`), or `nil` otherwise.
+    public var mandatoryUpdateNotice: MumboMandatoryUpdateNotice? {
+        switch state {
+        case let .updateAvailable(manifest, _, _, isMandatory) where isMandatory:
+            return MumboMandatoryUpdateNotice(
+                version: manifest.version,
+                minSupportedVersion: manifest.minSupportedVersion,
+                isVoiceActiveDeferred: isDeferredForActiveCall
+            )
+        case let .downloading(manifest, _, _, _, _) where isUpdateMandatory(manifest):
+            return MumboMandatoryUpdateNotice(
+                version: manifest.version,
+                minSupportedVersion: manifest.minSupportedVersion,
+                isVoiceActiveDeferred: isDeferredForActiveCall
+            )
+        case let .verifying(manifest, _) where isUpdateMandatory(manifest):
+            return MumboMandatoryUpdateNotice(
+                version: manifest.version,
+                minSupportedVersion: manifest.minSupportedVersion,
+                isVoiceActiveDeferred: isDeferredForActiveCall
+            )
+        case let .readyToInstall(manifest, _, _, deferred) where isUpdateMandatory(manifest):
+            return MumboMandatoryUpdateNotice(
+                version: manifest.version,
+                minSupportedVersion: manifest.minSupportedVersion,
+                isVoiceActiveDeferred: deferred || isDeferredForActiveCall
+            )
+        case let .installing(manifest, version) where isUpdateMandatory(manifest):
+            return MumboMandatoryUpdateNotice(
+                version: version,
+                minSupportedVersion: manifest.minSupportedVersion,
+                isVoiceActiveDeferred: isDeferredForActiveCall
+            )
+        default:
+            return nil
+        }
+    }
+
+    public var isCurrentUpdateMandatory: Bool {
+        mandatoryUpdateNotice != nil
+    }
+
+    /// Returns whether an automatic update check result should immediately present UI.
+    /// Non-mandatory updates stay silent during active voice calls; mandatory hotfixes
+    /// (`min_supported_version`) surface immediately without killing active audio.
+    public static func shouldPresentUpdatePrompt(
+        for result: UpdateCheckResult,
+        isVoiceActive: Bool
+    ) -> Bool {
+        guard case let .updateAvailable(_, _, _, isMandatory) = result else {
+            return false
+        }
+        return isMandatory || !isVoiceActive
+    }
+
+    public var isPeriodicCheckRunning: Bool {
+        periodicScheduler.isRunning
+    }
+
+    /// Starts repeating foreground OTA staleness checks gated by `autoCheckForUpdatesEnabled`.
+    public func startPeriodicChecks(
+        initialDelaySeconds: TimeInterval = 2.0,
+        isVoiceActiveProvider: @escaping @MainActor () -> Bool,
+        onResult: (@MainActor (UpdateCheckResult) -> Void)? = nil,
+        sleep: @escaping AppUpdateCheckScheduler.SleepOperation = AppUpdateCheckScheduler.defaultSleep
+    ) {
+        periodicScheduler.start(
+            intervalSeconds: autoCheckIntervalSeconds,
+            initialDelaySeconds: initialDelaySeconds,
+            isEnabled: { [weak self] in
+                self?.preferences.autoCheckForUpdatesEnabled ?? false
+            },
+            performCheck: { [weak self] in
+                guard let self else { return }
+                if let result = await self.checkForUpdatesIfStale(isVoiceActive: isVoiceActiveProvider()) {
+                    onResult?(result)
+                }
+            },
+            sleep: sleep
+        )
+    }
+
+    /// Cancels any scheduled repeating OTA update checks.
+    public func stopPeriodicChecks() {
+        periodicScheduler.stop()
+    }
+
+    /// Runs an automatic check only when automatic checks are enabled, no request is
+    /// already in flight, and at least `autoCheckIntervalSeconds` has elapsed since `lastCheckedAt`.
+    @discardableResult
+    public func checkForUpdatesIfStale(
+        isVoiceActive: Bool = false,
+        now: Date? = nil
+    ) async -> UpdateCheckResult? {
+        guard shouldRunAutomaticCheck(now: now) else {
+            return nil
+        }
+        return await performCheck(manual: false, isVoiceActive: isVoiceActive, nowOverride: now)
+    }
+
     /// Returns `true` only when no voice session is active.
     public func canApplyImmediately(isVoiceActive: Bool) -> Bool {
         !isVoiceActive
@@ -1529,11 +1718,19 @@ public final class AppUpdateService: ObservableObject {
         manual: Bool = true,
         isVoiceActive: Bool = false
     ) async -> UpdateCheckResult? {
+        await performCheck(manual: manual, isVoiceActive: isVoiceActive, nowOverride: nil)
+    }
+
+    private func performCheck(
+        manual: Bool,
+        isVoiceActive: Bool,
+        nowOverride: Date?
+    ) async -> UpdateCheckResult? {
         if state.isBusy {
             return nil
         }
 
-        let now = nowProvider()
+        let now = nowOverride ?? nowProvider()
         if !manual && !shouldRunAutomaticCheck(now: now) {
             return nil
         }
@@ -1865,13 +2062,14 @@ public final class AppUpdateService: ObservableObject {
     }
 
     /// Persists the currently offered update version as skipped for automatic checks.
+    /// Mandatory hotfixes (`currentVersion < min_supported_version`) cannot be skipped.
     public func skipCurrentUpdate() {
         switch state {
         case let .updateAvailable(manifest, _, _, isMandatory) where !isMandatory:
             preferences.skippedUpdateVersion = manifest.version
             skippedVersion = manifest.version
             state = .idle
-        case let .readyToInstall(manifest, _, stagedBundleURL, _):
+        case let .readyToInstall(manifest, _, stagedBundleURL, _) where !isUpdateMandatory(manifest):
             try? fileManager.removeItem(at: stagedBundleURL)
             preferences.skippedUpdateVersion = manifest.version
             skippedVersion = manifest.version
@@ -1890,6 +2088,7 @@ public final class AppUpdateService: ObservableObject {
     public func resetState() {
         activeDownloadTask?.cancel()
         activeDownloadTask = nil
+        periodicScheduler.stop()
         isDeferredForActiveCall = false
         state = .idle
     }
@@ -1955,6 +2154,27 @@ public final class AppUpdateService: ObservableObject {
             return false
         }
         return currentSemver < minSemver
+    }
+
+    /// Concise redacted summary of update state suitable for diagnostic bundle exports
+    /// (strips query strings/fragments and secrets).
+    public func redactedDiagnosticsSummary() -> String {
+        let raw: String
+        switch state {
+        case .idle: raw = "idle"
+        case .checking: raw = "checking"
+        case let .upToDate(version, _): raw = "up_to_date(\(version))"
+        case let .updateAvailable(manifest, _, _, isMandatory):
+            raw = isMandatory ? "update_available_mandatory(\(manifest.version))" : "update_available(\(manifest.version))"
+        case let .downloading(manifest, _, progress, _, _):
+            raw = "downloading(\(manifest.version),\(Int((progress * 100).rounded()))%)"
+        case let .verifying(manifest, _): raw = "verifying(\(manifest.version))"
+        case let .readyToInstall(manifest, _, _, deferred):
+            raw = deferred ? "ready_to_install_deferred(\(manifest.version))" : "ready_to_install(\(manifest.version))"
+        case let .installing(_, version): raw = "installing(\(version))"
+        case let .failed(message, _): raw = "failed(\(message))"
+        }
+        return MumboDiagnosticsExporter.doubleRedactText(raw)
     }
 
     nonisolated public static func defaultTargetBundleURL() -> URL? {

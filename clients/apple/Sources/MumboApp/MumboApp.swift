@@ -30,10 +30,15 @@ struct MumboApp: App {
 
     @State private var didBootstrapRack = false
     @State private var didBindNotifications = false
-    @State private var didRunLaunchUpdateCheck = false
+    @State private var didStartPeriodicUpdateChecks = false
     @State private var showingUpdateSheet = false
     @State private var settingsTab: MumboPreferencesTab = .profile
-    @State private var pendingRecoveryContext: MumboAudioPluginStartupRecoveryContext?
+    @State private var pendingRecoveryContext: MumboSafeModeRecoveryContext?
+    @State private var presentMandatoryUpdateAfterRecoveryDismiss = false
+    @State private var stabilityTimerTask: Task<Void, Never>?
+    private let startupCrashGuard = MumboStartupCrashGuard.shared
+    private let crashBreadcrumbRecorder = MumboCrashBreadcrumbRecorder.shared
+    private let initialCrashGuardSnapshot: MumboStartupCrashGuardSnapshot
     #if DEBUG
     @State private var debugMCPBridge: MumboClientMCPHTTPBridge?
     #endif
@@ -68,12 +73,18 @@ struct MumboApp: App {
             self.videoViewProvider = context.videoViewProvider
             self.captureContext = context
             MumboReferenceCaptureContext.activeLaunchContext = context
+            self.initialCrashGuardSnapshot = MumboStartupCrashGuardSnapshot(
+                shouldEnterSafeMode: false,
+                uncleanExitCount: 0
+            )
             NSApplication.shared.setActivationPolicy(.regular)
             NSWindow.allowsAutomaticWindowTabbing = MumboWindowClosePolicy.allowsAutomaticWindowTabbing
             return
         }
         self.captureContext = nil
         #endif
+        MumboCrashBreadcrumbRecorder.shared.installUncaughtExceptionHandler()
+        self.initialCrashGuardSnapshot = MumboStartupCrashGuard.shared.recordLaunch()
         let transport = LiveKitVoiceTransport()
         let sessionStore = MumboSessionStore(
             voiceTransport: transport,
@@ -130,6 +141,16 @@ struct MumboApp: App {
                 .onChange(of: store.isVoiceActive) { _, isActive in
                     updateService.syncVoiceActiveState(isActive)
                 }
+                .onChange(of: preferences.autoCheckForUpdatesEnabled) { _, enabled in
+                    if enabled {
+                        startPeriodicUpdateChecksIfNeeded(forceRestart: true)
+                    } else {
+                        updateService.stopPeriodicChecks()
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .mumboPresentUpdateSheet)) { _ in
+                    showingUpdateSheet = true
+                }
                 .onReceive(NotificationCenter.default.publisher(for: .mumboCheckForUpdates)) { _ in
                     showingUpdateSheet = true
                     if !updateService.state.isBusy {
@@ -163,10 +184,27 @@ struct MumboApp: App {
                         return
                     }
                     #endif
-                    appDelegate.bind(store: store, notificationPresenter: notificationPresenter)
+                    appDelegate.bind(
+                        store: store,
+                        notificationPresenter: notificationPresenter,
+                        startupCrashGuard: startupCrashGuard,
+                        updateService: updateService
+                    )
                     NSApplication.shared.activate(ignoringOtherApps: true)
                     bindNotificationsIfNeeded()
                     bootstrapAudioRackIfNeeded()
+                }
+                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                    #if os(macOS) && DEBUG
+                    if captureContext != nil { return }
+                    #endif
+                    triggerStaleUpdateCheck()
+                }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    #if os(macOS) && DEBUG
+                    if captureContext != nil { return }
+                    #endif
+                    triggerStaleUpdateCheck()
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { notification in
                     if let tab = notification.object as? MumboPreferencesTab {
@@ -186,7 +224,13 @@ struct MumboApp: App {
                         await notificationPresenter.syncBadgeCount(count)
                     }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+                    triggerStaleUpdateCheck()
+                }
                 .onReceive(NotificationCenter.default.publisher(for: UIApplication.willTerminateNotification)) { _ in
+                    updateService.stopPeriodicChecks()
+                    stabilityTimerTask?.cancel()
+                    startupCrashGuard.recordCleanTermination()
                     Task { @MainActor in
                         await store.handleApplicationWillTerminate()
                     }
@@ -201,6 +245,13 @@ struct MumboApp: App {
                         #else
                         store.setApplicationActive(true)
                         #endif
+                        #if os(macOS) && DEBUG
+                        if captureContext == nil {
+                            triggerStaleUpdateCheck()
+                        }
+                        #else
+                        triggerStaleUpdateCheck()
+                        #endif
                     case .inactive:
                         rackManager.recordLifecycleState(.inactive)
                         store.setApplicationActive(false)
@@ -211,24 +262,57 @@ struct MumboApp: App {
                         break
                     }
                 }
-                .alert(
-                    "Start Audio Rack in Safe Mode?",
+                .sheet(
                     isPresented: Binding(
                         get: { pendingRecoveryContext != nil },
                         set: { if !$0 { pendingRecoveryContext = nil } }
                     ),
-                    presenting: pendingRecoveryContext
-                ) { _ in
-                    Button("Start in Safe Mode") {
-                        pendingRecoveryContext = nil
-                        Task { await rackManager.initializeOnStartup(useSafeMode: true) }
+                    onDismiss: {
+                        // Present mandatory update only after the recovery sheet dismissal finishes
+                        // to avoid sibling `.sheet` transition races on iOS 17+ / macOS.
+                        if presentMandatoryUpdateAfterRecoveryDismiss {
+                            presentMandatoryUpdateAfterRecoveryDismiss = false
+                            if updateService.isCurrentUpdateMandatory {
+                                showingUpdateSheet = true
+                            }
+                        }
                     }
-                    Button("Load Plugins Normally") {
-                        pendingRecoveryContext = nil
-                        Task { await rackManager.initializeOnStartup(useSafeMode: false) }
+                ) {
+                    if let recovery = pendingRecoveryContext {
+                        SafeModeRecoveryView(
+                            context: recovery,
+                            updateService: updateService,
+                            isVoiceActive: store.isVoiceActive,
+                            buildDiagnosticsJSON: {
+                                MumboDiagnosticsBundleBuilder.makeBundleJSON(
+                                    crashBreadcrumbRecorder: crashBreadcrumbRecorder,
+                                    startupCrashGuard: startupCrashGuard,
+                                    safeModeActive: rackManager.isSafeModeActive,
+                                    updateService: updateService,
+                                    appVersion: PreferencesView.appShortVersion,
+                                    buildNumber: PreferencesView.appBuildNumber
+                                )
+                            },
+                            onStartSafeMode: {
+                                startupCrashGuard.markSafeModeEntered()
+                                stabilityTimerTask?.cancel()
+                                presentMandatoryUpdateAfterRecoveryDismiss = updateService.isCurrentUpdateMandatory
+                                pendingRecoveryContext = nil
+                                Task { await rackManager.initializeOnStartup(useSafeMode: true) }
+                            },
+                            onContinueNormally: {
+                                startupCrashGuard.acknowledgeAndResetForNormalLaunch()
+                                presentMandatoryUpdateAfterRecoveryDismiss = updateService.isCurrentUpdateMandatory
+                                pendingRecoveryContext = nil
+                                scheduleStartupStabilityTimer()
+                                Task { await rackManager.initializeOnStartup(useSafeMode: false) }
+                            },
+                            onClearCrashBreadcrumb: {
+                                crashBreadcrumbRecorder.clear()
+                            }
+                        )
+                        .interactiveDismissDisabled(true)
                     }
-                } message: { context in
-                    Text("The previous session exited unexpectedly while Audio Units were active on: \(context.pendingTrackKeys.joined(separator: ", ")).")
                 }
         }
         #if os(macOS)
@@ -314,36 +398,72 @@ struct MumboApp: App {
             }
         }
 
-        let recovery = rackManager.startupRecoveryContext()
-        if recovery.shouldOfferSafeMode {
-            pendingRecoveryContext = recovery
+        let audioRecovery = rackManager.startupRecoveryContext()
+        let latestBreadcrumb = crashBreadcrumbRecorder.loadLatestRedacted()
+        let combinedRecovery = MumboSafeModeRecoveryContext(
+            crashGuard: initialCrashGuardSnapshot,
+            audioRack: audioRecovery,
+            lastCrashBreadcrumb: latestBreadcrumb
+        )
+        if combinedRecovery.shouldOfferSafeMode {
+            pendingRecoveryContext = combinedRecovery
         } else {
+            scheduleStartupStabilityTimer()
             Task { await rackManager.initializeOnStartup(useSafeMode: false) }
         }
 
         store.startNetworkPathMonitoring()
-        scheduleLaunchUpdateCheckIfNeeded()
+        startPeriodicUpdateChecksIfNeeded()
 
         #if DEBUG
         startDebugMCPBridgeIfEnabled()
         #endif
     }
 
-    private func scheduleLaunchUpdateCheckIfNeeded() {
-        guard !didRunLaunchUpdateCheck else { return }
-        didRunLaunchUpdateCheck = true
+    private func scheduleStartupStabilityTimer() {
+        stabilityTimerTask?.cancel()
+        let windowSeconds = startupCrashGuard.stabilityWindowSeconds
+        stabilityTimerTask = Task { @MainActor in
+            let nanos = UInt64(max(1.0, windowSeconds) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            startupCrashGuard.markLaunchStabilized()
+        }
+    }
+
+    private func startPeriodicUpdateChecksIfNeeded(forceRestart: Bool = false) {
+        guard forceRestart || !didStartPeriodicUpdateChecks else { return }
+        didStartPeriodicUpdateChecks = true
         guard preferences.autoCheckForUpdatesEnabled else { return }
 
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            guard preferences.autoCheckForUpdatesEnabled else { return }
-            let result = await updateService.checkForUpdates(
-                manual: false,
-                isVoiceActive: store.isVoiceActive
-            )
-            if case .updateAvailable = result {
-                showingUpdateSheet = !store.isVoiceActive
+        updateService.startPeriodicChecks(
+            initialDelaySeconds: 2.0,
+            isVoiceActiveProvider: { store.isVoiceActive },
+            onResult: { result in
+                handleAutomaticUpdateResult(result)
             }
+        )
+    }
+
+    private func triggerStaleUpdateCheck() {
+        guard preferences.autoCheckForUpdatesEnabled else { return }
+        Task { @MainActor in
+            if let result = await updateService.checkForUpdatesIfStale(
+                isVoiceActive: store.isVoiceActive
+            ) {
+                handleAutomaticUpdateResult(result)
+            }
+        }
+    }
+
+    private func handleAutomaticUpdateResult(_ result: UpdateCheckResult) {
+        // Defer automatic modal presentation while SafeModeRecoveryView is presented to avoid dual-sheet conflict.
+        guard pendingRecoveryContext == nil else { return }
+        if AppUpdateService.shouldPresentUpdatePrompt(
+            for: result,
+            isVoiceActive: store.isVoiceActive
+        ) {
+            showingUpdateSheet = true
         }
     }
 
@@ -526,6 +646,8 @@ private struct MumboAppCommands: Commands {
 private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     private weak var boundStore: MumboSessionStore?
     private weak var notificationPresenter: MumboNotificationPresenter?
+    private weak var boundUpdateService: AppUpdateService?
+    private var startupCrashGuard: MumboStartupCrashGuard?
     private weak var mainWindow: NSWindow?
     private var mainWindowObserverTokens: [NSObjectProtocol] = []
     private var statusItem: NSStatusItem?
@@ -611,6 +733,14 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
 
     private func performSyncTerminationCleanup() {
         cleanupUIAndDebugResources()
+        boundUpdateService?.stopPeriodicChecks()
+        #if DEBUG
+        if MumboReferenceCaptureContext.activeLaunchContext == nil {
+            startupCrashGuard?.recordCleanTermination()
+        }
+        #else
+        startupCrashGuard?.recordCleanTermination()
+        #endif
         boundStore?.stopNetworkPathMonitoring()
         boundStore?.ttsAnnouncer.stop()
         closeAuxiliaryWindows()
@@ -708,9 +838,20 @@ private final class MumboMacAppDelegate: NSObject, NSApplicationDelegate {
     }
     #endif
 
-    func bind(store: MumboSessionStore, notificationPresenter: MumboNotificationPresenter? = nil) {
+    func bind(
+        store: MumboSessionStore,
+        notificationPresenter: MumboNotificationPresenter? = nil,
+        startupCrashGuard: MumboStartupCrashGuard? = nil,
+        updateService: AppUpdateService? = nil
+    ) {
         if let notificationPresenter {
             self.notificationPresenter = notificationPresenter
+        }
+        if let startupCrashGuard {
+            self.startupCrashGuard = startupCrashGuard
+        }
+        if let updateService {
+            self.boundUpdateService = updateService
         }
         guard boundStore !== store else {
             refreshStatusItem()

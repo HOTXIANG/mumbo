@@ -691,7 +691,12 @@ public struct MumboInlineLiveVideoPlayerView: NSViewRepresentable {
 
         @available(*, unavailable)
         required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
+            MumboDiagnosticsLogBuffer.shared.log(
+                level: .warning,
+                category: .ui,
+                message: "LiveVideoHostNSView does not support NSCoder decoding."
+            )
+            return nil
         }
 
         deinit {
@@ -820,7 +825,12 @@ public struct MumboInlineLiveVideoPlayerView: UIViewRepresentable {
 
         @available(*, unavailable)
         required init?(coder: NSCoder) {
-            fatalError("init(coder:) has not been implemented")
+            MumboDiagnosticsLogBuffer.shared.log(
+                level: .warning,
+                category: .ui,
+                message: "LiveVideoHostUIView does not support NSCoder decoding."
+            )
+            return nil
         }
 
         deinit {
