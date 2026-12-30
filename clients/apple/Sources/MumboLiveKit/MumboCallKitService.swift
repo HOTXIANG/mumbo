@@ -73,11 +73,14 @@ public final class MumboCallKitService: NSObject, MumboSystemCallService {
     }
 
     public func endCall(id: UUID) {
-        let provider = provider
-        callController.request(CXTransaction(action: CXEndCallAction(call: id))) { error in
-            guard error != nil else { return }
-            // Never leave a finished call on the system screen.
-            provider.reportCall(with: id, endedAt: nil, reason: .remoteEnded)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.callController.request(CXTransaction(action: CXEndCallAction(call: id)))
+            } catch {
+                // Never leave a finished call on the system screen.
+                self.provider.reportCall(with: id, endedAt: nil, reason: .remoteEnded)
+            }
         }
     }
 
@@ -175,8 +178,7 @@ extension MumboCallKitService: CXCallObserverDelegate {
 public final class MumboVoiceCallController {
     /// Set by the `MUMBO_CALLKIT_ENABLED` build setting. China mainland App Store builds must turn it off.
     nonisolated public static var isCallKitEnabledInBundle: Bool {
-        let value = Bundle.main.object(forInfoDictionaryKey: "MumboCallKitEnabled")
-        return (value as? Bool) ?? ((value as? String)?.uppercased() == "YES")
+        MumboCallKitFlagParser.isEnabled(Bundle.main.object(forInfoDictionaryKey: "MumboCallKitEnabled"))
     }
 
     private let coordinator: MumboVoiceCallCoordinator
