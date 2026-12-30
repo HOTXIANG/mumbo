@@ -17,6 +17,7 @@ export const MAX_RELEASE_NOTES_LENGTH = 16_384;
 export const MAX_MANIFEST_URL_LENGTH = 2_048;
 export const MAX_MANIFEST_RESPONSE_BYTES = 1_048_576; // 1 MiB cap for JSON manifest
 export const DEFAULT_UPDATE_FETCH_TIMEOUT_MS = 15_000;
+export const DEFAULT_AUTO_CHECK_INTERVAL_MS = 14_400_000; // 4 h
 export const DEFAULT_WEB_VERSION = "0.1.0";
 export const UPDATE_PREFS_STORAGE_KEY = "mumbo.web.updatePrefs.v1";
 
@@ -285,9 +286,19 @@ function daysInMonth(year: number, month: number): number {
 }
 
 export function getRuntimeWebVersion(): string {
-  const injected =
-    typeof __MUMBO_WEB_VERSION__ === "string" ? __MUMBO_WEB_VERSION__.trim() : "";
-  return parseSemVer(injected) ? injected : DEFAULT_WEB_VERSION;
+  const candidates: unknown[] = [
+    (import.meta as { env?: Record<string, unknown> }).env?.VITE_MUMBO_VERSION,
+    typeof __MUMBO_APP_VERSION__ === "string" ? __MUMBO_APP_VERSION__ : undefined,
+    typeof __MUMBO_WEB_VERSION__ === "string" ? __MUMBO_WEB_VERSION__ : undefined,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const trimmed = candidate.trim();
+    if (trimmed.length > 0 && parseSemVer(trimmed)) {
+      return trimmed;
+    }
+  }
+  return DEFAULT_WEB_VERSION;
 }
 
 export function isValidUpdateChannel(value: unknown): value is UpdateChannel {
@@ -768,10 +779,46 @@ export function shouldShowUpdatePrompt(
   state: Pick<WebUpdateCheckState, "status" | "latestVersion" | "dismissedVersion" | "updateRequired">,
 ): boolean {
   if (state.status !== "available" || !state.latestVersion) return false;
+  if (state.updateRequired) return true;
   if (state.dismissedVersion && state.dismissedVersion === state.latestVersion) {
     return false;
   }
   return true;
+}
+
+/**
+ * Pure policy deciding whether the floating `UpdatePromptPill` should surface.
+ * Non-mandatory updates stay silent during active voice calls; mandatory updates
+ * (`updateRequired === true`) surface immediately even during active calls.
+ */
+export function shouldRenderFloatingUpdatePrompt(
+  state: Pick<WebUpdateCheckState, "status" | "latestVersion" | "dismissedVersion" | "updateRequired">,
+  inVoice: boolean,
+): boolean {
+  if (!shouldShowUpdatePrompt(state)) return false;
+  if (inVoice && !state.updateRequired) return false;
+  return true;
+}
+
+/**
+ * Pure staleness gate for periodic (`4 h`) and `visibilitychange` resume OTA checks.
+ */
+export function shouldRunAutoUpdateCheck(
+  state: Pick<WebUpdateCheckState, "autoCheckEnabled" | "lastCheckedAt" | "status">,
+  nowMs: number,
+  intervalMs: number = DEFAULT_AUTO_CHECK_INTERVAL_MS,
+): boolean {
+  if (!state.autoCheckEnabled) return false;
+  if (state.status === "checking") return false;
+  if (!Number.isFinite(nowMs)) return false;
+  const safeInterval =
+    typeof intervalMs === "number" && Number.isFinite(intervalMs) && intervalMs > 0
+      ? intervalMs
+      : DEFAULT_AUTO_CHECK_INTERVAL_MS;
+  if (!state.lastCheckedAt) return true;
+  const lastCheckedMs = Date.parse(state.lastCheckedAt);
+  if (!Number.isFinite(lastCheckedMs)) return true;
+  return nowMs - lastCheckedMs >= safeInterval;
 }
 
 export const DEFAULT_UPDATE_PREFERENCES: Readonly<UpdatePreferences> = Object.freeze({

@@ -37,8 +37,15 @@ import { AudioMeterBar } from "./AudioMeterBar.tsx";
 import { LoopbackPanel } from "./LoopbackPanel.tsx";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
+  buildRedactedDiagnosticBundle,
+  downloadRedactedDiagnosticBundle,
+  getDiagnosticUiLabels,
+  serializeRedactedDiagnosticBundle,
+} from "../diagnostics.ts";
+import {
   IconAlert,
   IconClose,
+  IconDownload,
   IconInfo,
   IconLock,
   IconMoon,
@@ -226,12 +233,17 @@ export function PreferencesModal({
   const locale = detectPreferredLocale();
   const mentionLabels = getMentionLabels(locale);
   const updateLabels = getUpdateUiLabels(locale);
+  const diagLabels = getDiagnosticUiLabels(locale);
   const update = state.update;
   const inVoice = state.connectionState.status === "connected";
   const [customUrlDraft, setCustomUrlDraft] = useState(update.customManifestUrl);
   const [customUrlError, setCustomUrlError] = useState<string | null>(null);
   const [confirmingVoiceReload, setConfirmingVoiceReload] = useState(false);
   const [confirmingSignOut, setConfirmingSignOut] = useState(false);
+  const [diagExportStatus, setDiagExportStatus] = useState<{
+    tone: "ok" | "error";
+    message: string;
+  } | null>(null);
   const signedInAccount = isSignedInToAccount(state.accountSummary) ? state.accountSummary : null;
 
   useEffect(() => {
@@ -302,6 +314,27 @@ export function PreferencesModal({
       return;
     }
     onReloadForUpdate?.(false);
+  };
+
+  const handleDownloadDiagnostics = () => {
+    const bundle = buildRedactedDiagnosticBundle({
+      appVersion: update.currentVersion,
+      safeModeActive: false,
+      update,
+      preferences: {
+        theme: state.theme,
+        transmitMode: state.transmitMode,
+        notifyChatMention: state.notifyChatMention,
+        autoCheckEnabled: update.autoCheckEnabled,
+        updateChannel: update.channel,
+        customManifestUrl: update.customManifestUrl,
+      },
+    });
+    const ok = downloadRedactedDiagnosticBundle(serializeRedactedDiagnosticBundle(bundle));
+    setDiagExportStatus({
+      tone: ok ? "ok" : "error",
+      message: ok ? diagLabels.downloadStartedStatus : diagLabels.downloadFailedStatus,
+    });
   };
 
   return (
@@ -1129,6 +1162,19 @@ export function PreferencesModal({
                   )}
                 </div>
 
+                {update.status === "available" && update.updateRequired && (
+                  <div class="update-mandatory-banner" role="alert">
+                    <span class="update-mandatory-banner-title">
+                      {diagLabels.mandatoryBannerTitle}
+                    </span>
+                    <span class="update-mandatory-note">
+                      {update.minSupportedVersion
+                        ? `${diagLabels.minSupportedVersionLabel}: ${update.minSupportedVersion} · ${diagLabels.mandatoryCannotSkip}`
+                        : diagLabels.mandatoryCannotSkip}
+                    </span>
+                  </div>
+                )}
+
                 {update.dismissedVersion && (
                   <div class="prefs-kv-row">
                     <span>
@@ -1143,6 +1189,29 @@ export function PreferencesModal({
                       {updateLabels.clearButton}
                     </button>
                   </div>
+                )}
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">{diagLabels.diagnosticsSectionTitle}</h3>
+                <p class="prefs-caption">{diagLabels.diagnosticsDescription}</p>
+                <div class="update-action-row">
+                  <button
+                    type="button"
+                    class="btn-glass-pill"
+                    onClick={handleDownloadDiagnostics}
+                  >
+                    <IconDownload size={13} />
+                    <span>{diagLabels.downloadDiagnosticsButton}</span>
+                  </button>
+                </div>
+                {diagExportStatus && (
+                  <p
+                    class={`prefs-caption${diagExportStatus.tone === "error" ? " tone-error" : " tone-good"}`}
+                    role={diagExportStatus.tone === "error" ? "alert" : "status"}
+                  >
+                    {diagExportStatus.message}
+                  </p>
                 )}
               </section>
             </div>

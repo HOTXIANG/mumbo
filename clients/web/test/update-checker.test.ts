@@ -8,6 +8,7 @@ import { LiveKitWebVoiceTransport } from "../src/index.ts";
 import type { LiveKitEventHandler, LiveKitRoomFactory, LiveKitRoomLike } from "../src/index.ts";
 import { MumboWebClientController } from "../src/app/client-controller.ts";
 import {
+  DEFAULT_AUTO_CHECK_INTERVAL_MS,
   DEFAULT_PREVIEW_MANIFEST_URL,
   DEFAULT_STABLE_MANIFEST_URL,
   DEFAULT_UPDATE_PREFERENCES,
@@ -16,12 +17,15 @@ import {
   checkForWebUpdate,
   compareSemVer,
   formatRelativeUpdateCheckTime,
+  getRuntimeWebVersion,
   getUpdateUiLabels,
   loadUpdatePreferences,
   parseSemVer,
   redactUpdateErrorMessage,
   saveUpdatePreferences,
   selectWebUpdateArtifact,
+  shouldRenderFloatingUpdatePrompt,
+  shouldRunAutoUpdateCheck,
   shouldShowUpdatePrompt,
   validateCustomManifestUrl,
   validateUpdateManifest,
@@ -512,4 +516,153 @@ test("zero-CDN, zero new runtime dependencies, and zero dangerouslySetInnerHTML 
   assert.ok(cssSrc.includes(".update-channel-badge.stable"));
   assert.ok(cssSrc.includes(".update-channel-badge.preview"));
   assert.ok(cssSrc.includes(".update-deferral-banner"));
+});
+
+test("DEFAULT_AUTO_CHECK_INTERVAL_MS is 4h and getRuntimeWebVersion falls back safely without Vite defines", () => {
+  assert.equal(DEFAULT_AUTO_CHECK_INTERVAL_MS, 14_400_000);
+
+  const g = globalThis as Record<string, unknown>;
+  const hadApp = "__MUMBO_APP_VERSION__" in g;
+  const prevApp = g.__MUMBO_APP_VERSION__;
+  const hadWeb = "__MUMBO_WEB_VERSION__" in g;
+  const prevWeb = g.__MUMBO_WEB_VERSION__;
+
+  try {
+    delete g.__MUMBO_APP_VERSION__;
+    delete g.__MUMBO_WEB_VERSION__;
+    assert.equal(getRuntimeWebVersion(), "0.1.0");
+
+    g.__MUMBO_APP_VERSION__ = "not-semver";
+    g.__MUMBO_WEB_VERSION__ = "v0.9.0";
+    assert.equal(getRuntimeWebVersion(), "0.1.0");
+
+    g.__MUMBO_WEB_VERSION__ = "0.2.5";
+    assert.equal(getRuntimeWebVersion(), "0.2.5");
+
+    g.__MUMBO_APP_VERSION__ = "0.3.1";
+    assert.equal(getRuntimeWebVersion(), "0.3.1");
+  } finally {
+    if (hadApp) g.__MUMBO_APP_VERSION__ = prevApp;
+    else delete g.__MUMBO_APP_VERSION__;
+    if (hadWeb) g.__MUMBO_WEB_VERSION__ = prevWeb;
+    else delete g.__MUMBO_WEB_VERSION__;
+  }
+});
+
+test("shouldShowUpdatePrompt, shouldRenderFloatingUpdatePrompt, and shouldRunAutoUpdateCheck enforce #994 policies", () => {
+  // Mandatory updates cannot be suppressed by dismissedVersion.
+  assert.equal(
+    shouldShowUpdatePrompt({
+      status: "available",
+      latestVersion: "0.3.0",
+      dismissedVersion: "0.3.0",
+      updateRequired: true,
+    }),
+    true,
+  );
+  // Non-mandatory updates respect dismissedVersion.
+  assert.equal(
+    shouldShowUpdatePrompt({
+      status: "available",
+      latestVersion: "0.2.0",
+      dismissedVersion: "0.2.0",
+      updateRequired: false,
+    }),
+    false,
+  );
+
+  // Floating pill is silent during active voice calls for non-mandatory updates.
+  assert.equal(
+    shouldRenderFloatingUpdatePrompt(
+      {
+        status: "available",
+        latestVersion: "0.2.0",
+        dismissedVersion: null,
+        updateRequired: false,
+      },
+      true,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldRenderFloatingUpdatePrompt(
+      {
+        status: "available",
+        latestVersion: "0.2.0",
+        dismissedVersion: null,
+        updateRequired: false,
+      },
+      false,
+    ),
+    true,
+  );
+  // Mandatory update surfaces immediately even during active voice calls and even if dismissed.
+  assert.equal(
+    shouldRenderFloatingUpdatePrompt(
+      {
+        status: "available",
+        latestVersion: "0.3.0",
+        dismissedVersion: "0.3.0",
+        updateRequired: true,
+      },
+      true,
+    ),
+    true,
+  );
+
+  const now = Date.parse("2026-12-30T12:00:00.000Z");
+  // Opt-out never auto-checks.
+  assert.equal(
+    shouldRunAutoUpdateCheck(
+      { autoCheckEnabled: false, lastCheckedAt: null, status: "idle" },
+      now,
+    ),
+    false,
+  );
+  // In-flight checking never overlaps.
+  assert.equal(
+    shouldRunAutoUpdateCheck(
+      { autoCheckEnabled: true, lastCheckedAt: null, status: "checking" },
+      now,
+    ),
+    false,
+  );
+  // Missing/invalid lastCheckedAt is stale.
+  assert.equal(
+    shouldRunAutoUpdateCheck(
+      { autoCheckEnabled: true, lastCheckedAt: null, status: "idle" },
+      now,
+    ),
+    true,
+  );
+  assert.equal(
+    shouldRunAutoUpdateCheck(
+      { autoCheckEnabled: true, lastCheckedAt: "invalid-date", status: "up_to_date" },
+      now,
+    ),
+    true,
+  );
+  // Fresh (< 4 h) skips; stale (>= 4 h) runs.
+  assert.equal(
+    shouldRunAutoUpdateCheck(
+      {
+        autoCheckEnabled: true,
+        lastCheckedAt: "2026-12-30T08:00:01.000Z",
+        status: "up_to_date",
+      },
+      now,
+    ),
+    false,
+  );
+  assert.equal(
+    shouldRunAutoUpdateCheck(
+      {
+        autoCheckEnabled: true,
+        lastCheckedAt: "2026-12-30T08:00:00.000Z",
+        status: "up_to_date",
+      },
+      now,
+    ),
+    true,
+  );
 });

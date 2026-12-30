@@ -170,6 +170,7 @@ import type {
 import { LocalMicPreviewController } from "./local-mic-preview.ts";
 import type { LocalMicPreviewDeps } from "./local-mic-preview.ts";
 import {
+  DEFAULT_AUTO_CHECK_INTERVAL_MS,
   checkForWebUpdate,
   createInitialWebUpdateState,
   getRuntimeWebVersion,
@@ -177,6 +178,7 @@ import {
   loadUpdatePreferences,
   parseSemVer,
   saveUpdatePreferences,
+  shouldRunAutoUpdateCheck,
   validateCustomManifestUrl,
 } from "../update-checker.ts";
 import type {
@@ -214,6 +216,7 @@ export interface MumboWebClientControllerOptions {
   currentWebVersion?: string;
   reloadPage?: () => void;
   updateNow?: () => Date;
+  updateCheckIntervalMs?: number;
 }
 
 export interface MoveParticipantResult {
@@ -307,6 +310,7 @@ export class MumboWebClientController {
   private readonly updateFetchImpl: typeof fetch;
   private readonly reloadPage: () => void;
   private readonly updateNow: () => Date;
+  private readonly updateCheckIntervalMs: number;
   private readonly mcpBridge: MumboWebClientMCPBridge;
   private readonly localLoopback: WebAudioLocalLoopbackEngine;
   private readonly serverLoopback: DualRoomServerLoopbackEngine | null;
@@ -431,6 +435,8 @@ export class MumboWebClientController {
   private updateCheckAbort: AbortController | null = null;
   private updateCheckGen = 0;
   private deferredUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+  private periodicUpdateTimer: ReturnType<typeof setInterval> | null = null;
+  private updateSchedulerStarted = false;
   private preconnectPollingActive = false;
   private preconnectProbeGen = 0;
   private preconnectHealthProbeGen = 0;
@@ -479,6 +485,12 @@ export class MumboWebClientController {
         }
       });
     this.updateNow = options.updateNow ?? (() => new Date());
+    this.updateCheckIntervalMs =
+      typeof options.updateCheckIntervalMs === "number" &&
+      Number.isFinite(options.updateCheckIntervalMs) &&
+      options.updateCheckIntervalMs > 0
+        ? options.updateCheckIntervalMs
+        : DEFAULT_AUTO_CHECK_INTERVAL_MS;
     this.readCursorDebounceMs = options.readCursorDebounceMs ?? DEFAULT_READ_CURSOR_DEBOUNCE_MS;
     this.serverRttPollIntervalMs =
       typeof options.serverRttPollIntervalMs === "number" &&
@@ -1597,8 +1609,30 @@ export class MumboWebClientController {
     return next;
   }
 
-  scheduleDeferredUpdateCheck(delayMs = 1500): void {
+  private startPeriodicUpdateChecks(): void {
+    this.stopPeriodicUpdateChecks();
     if (this.disposed || !this.state.update.autoCheckEnabled) return;
+    this.periodicUpdateTimer = setInterval(() => {
+      if (this.disposed || !this.state.update.autoCheckEnabled) {
+        this.stopPeriodicUpdateChecks();
+        return;
+      }
+      void this.checkForUpdatesIfStale();
+    }, this.updateCheckIntervalMs);
+  }
+
+  private stopPeriodicUpdateChecks(): void {
+    if (this.periodicUpdateTimer !== null) {
+      clearInterval(this.periodicUpdateTimer);
+      this.periodicUpdateTimer = null;
+    }
+  }
+
+  scheduleDeferredUpdateCheck(delayMs = 1500): void {
+    if (this.disposed) return;
+    this.updateSchedulerStarted = true;
+    if (!this.state.update.autoCheckEnabled) return;
+    this.startPeriodicUpdateChecks();
     if (this.deferredUpdateTimer !== null) {
       clearTimeout(this.deferredUpdateTimer);
     }
@@ -1608,6 +1642,20 @@ export class MumboWebClientController {
       if (this.disposed || !this.state.update.autoCheckEnabled) return;
       void this.checkForUpdates();
     }, safeDelay);
+  }
+
+  async checkForUpdatesIfStale(): Promise<WebUpdateCheckResult | null> {
+    if (this.disposed) return null;
+    if (
+      !shouldRunAutoUpdateCheck(
+        this.state.update,
+        this.updateNow().getTime(),
+        this.updateCheckIntervalMs,
+      )
+    ) {
+      return null;
+    }
+    return this.checkForUpdates();
   }
 
   async checkForUpdates(): Promise<WebUpdateCheckResult> {
@@ -1709,9 +1757,14 @@ export class MumboWebClientController {
   setAutoCheckForUpdates(enabled: boolean): void {
     const next = this.patchUpdate({ autoCheckEnabled: Boolean(enabled) });
     this.persistUpdatePreferences(next);
-    if (!next.autoCheckEnabled && this.deferredUpdateTimer !== null) {
-      clearTimeout(this.deferredUpdateTimer);
-      this.deferredUpdateTimer = null;
+    if (!next.autoCheckEnabled) {
+      if (this.deferredUpdateTimer !== null) {
+        clearTimeout(this.deferredUpdateTimer);
+        this.deferredUpdateTimer = null;
+      }
+      this.stopPeriodicUpdateChecks();
+    } else if (this.updateSchedulerStarted) {
+      this.startPeriodicUpdateChecks();
     }
   }
 
@@ -1743,6 +1796,7 @@ export class MumboWebClientController {
   }
 
   dismissUpdatePrompt(version?: string): void {
+    if (this.state.update.updateRequired) return;
     const target = version ?? this.state.update.latestVersion;
     if (!target || !parseSemVer(target)) return;
     const next = this.patchUpdate({ dismissedVersion: target });
@@ -2200,6 +2254,9 @@ export class MumboWebClientController {
       this.stopPreconnectStatusPolling();
       this.stopServerRttPolling();
       return;
+    }
+    if (this.updateSchedulerStarted) {
+      void this.checkForUpdatesIfStale();
     }
     if (this.state.serverConnected) {
       this.startServerRttPolling({ immediate: true });
@@ -7270,6 +7327,7 @@ export class MumboWebClientController {
       clearTimeout(this.deferredUpdateTimer);
       this.deferredUpdateTimer = null;
     }
+    this.stopPeriodicUpdateChecks();
     this.updateCheckAbort?.abort();
     this.updateCheckAbort = null;
     this.updateCheckGen += 1;
