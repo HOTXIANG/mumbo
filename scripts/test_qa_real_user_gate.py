@@ -1354,6 +1354,7 @@ def _decode_encoded_ps(cmd: str, input_text: str | None = None) -> str:
     if input_text is not None:
         loader = base64.b64decode(cmd[len(prefix) :]).decode("utf-16le")
         assert "FromBase64String([Console]::In.ReadToEnd())" in loader
+        assert "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)" in loader
         return base64.b64decode(input_text).decode("utf-16le")
     return base64.b64decode(cmd[len(prefix) :]).decode("utf-16le")
 
@@ -1364,6 +1365,11 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         self.assertEqual(
             win_gate.ps_single_quote(win_dir),
             "'C:\\Users\\O''Brien\\QA Builds\\Mumbo Preview; $(calc)'",
+        )
+        # PowerShell curly single quotes (\u2018-\u201b) must also be doubled.
+        self.assertEqual(
+            win_gate.ps_single_quote("a\u2018b\u2019c\u201ad\u201be"),
+            "'a\u2018\u2018b\u2019\u2019c\u201a\u201ad\u201b\u201be'",
         )
         probe_ps = win_gate.build_gui_probe_ps(
             win_dir,
@@ -1378,6 +1384,14 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         self.assertIn("Id = 1000, 1002, 1026", probe_ps)
         self.assertIn("Start-Sleep -Milliseconds 8000", probe_ps)
         self.assertIn("Start-Sleep -Milliseconds 2000", probe_ps)
+        # PowerShell-side finally must clean up even if the second SSH call drops.
+        self.assertIn("} finally {", probe_ps)
+        self.assertIn("Stop-ScheduledTask -TaskName $taskName", probe_ps)
+        self.assertIn("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false", probe_ps)
+        # t=0 sampling, WaitReason, and per-event parsing must be guarded individually.
+        self.assertIn("$sampleReady = $false", probe_ps)
+        self.assertIn("foreach ($ev in $rawEvents)", probe_ps)
+        self.assertIn("if ($tstate -eq 'Wait') { $wr = [string]$th.WaitReason }", probe_ps)
         # Ensure script never gates failure on MainWindowHandle == 0.
         self.assertNotIn("MainWindowHandle -eq 0", probe_ps)
 
@@ -1393,6 +1407,17 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         self.assertIn("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false", cleanup_ps)
         self.assertIn("$targetPid = 4242", cleanup_ps)
         self.assertIn("$excludePids = @(101)", cleanup_ps)
+
+        # When exclude_pids is None (unknown snapshot), fallback cleanup must NOT sweep by path.
+        cleanup_unknown = win_gate.build_gui_cleanup_ps(
+            win_dir,
+            "MumboQA-GUI-deadbeef",
+            pid=None,
+            exclude_pids=None,
+        )
+        self.assertNotIn("Get-CimInstance Win32_Process", cleanup_unknown)
+        self.assertIn("Stop-ScheduledTask -TaskName $taskName", cleanup_unknown)
+        self.assertIn("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false", cleanup_unknown)
 
         loader_cmd, payload = win_gate.encode_ps_stdin_call(probe_ps)
         self.assertLess(len(loader_cmd), 1000)
@@ -1533,6 +1558,20 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         missing_cpu = {"launched": True, "running": True, "pid": 999, "session_id": 1, "events": []}
         self.assertFalse(win_gate.evaluate_gui_startup_sample(missing_cpu, win_dir).passed)
 
+        for bad_cpu in (float("nan"), float("inf"), float("-inf"), "not-a-number"):
+            bad_sample = {
+                "launched": True,
+                "running": True,
+                "pid": 999,
+                "session_id": 1,
+                "main_window_handle": 0,
+                "cpu_delta_ms": bad_cpu,
+                "sample_window_ms": 2000.0,
+                "events": [],
+            }
+            bad_res = win_gate.evaluate_gui_startup_sample(bad_sample, win_dir)
+            self.assertFalse(bad_res.passed, f"Expected FAIL for cpu_delta_ms={bad_cpu!r}")
+
     def test_filter_app_events_scopes_ids_paths_and_timestamps(self) -> None:
         win_dir = r"C:\QA\Mumbo Preview"
         min_ts = datetime(2026, 12, 31, 6, 0, 0, tzinfo=timezone.utc)
@@ -1655,6 +1694,41 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         self.assertFalse(dotnet_res.passed)
         self.assertIn("Id=1026", dotnet_res.detail)
 
+        # properties joined with newlines must not let an earlier path property bleed into an unpathed 1026/1002.
+        prop_bleed_ev = [
+            {
+                "id": 1026,
+                "time_created": "2026-12-31T06:00:05Z",
+                "provider": ".NET Runtime",
+                "message": "Application: Mumbo.Windows.exe\nDescription: Unhandled exception.",
+                "properties": [r"C:\Temp\helper", r"Mumbo.Windows.exe"],
+            }
+        ]
+        self.assertEqual(len(win_gate.filter_app_events(prop_bleed_ev, win_dir, min_ts)), 1)
+
+        # UNC path must NOT falsely match a drive-letter path sharing the tail segment.
+        unc_dir = r"\\foo\Mumbo"
+        drive_ev = [
+            {
+                "id": 1000,
+                "time_created": "2026-12-31T06:00:05Z",
+                "provider": "Application Error",
+                "message": r"Faulting path: C:\foo\Mumbo\Mumbo.Windows.exe",
+                "properties": [],
+            }
+        ]
+        self.assertEqual(win_gate.filter_app_events(drive_ev, unc_dir, min_ts), [])
+        unc_ev = [
+            {
+                "id": 1000,
+                "time_created": "2026-12-31T06:00:05Z",
+                "provider": "Application Error",
+                "message": r"Faulting path: \\foo\Mumbo\Mumbo.Windows.exe",
+                "properties": [],
+            }
+        ]
+        self.assertEqual(len(win_gate.filter_app_events(unc_ev, unc_dir, min_ts)), 1)
+
     def test_run_gui_startup_probe_always_cleans_up(self) -> None:
         win_dir = r"C:\QA Builds\Mumbo Preview"
         run_tag = "abcd1234"
@@ -1710,7 +1784,7 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         self.assertIn("Stop-Process", calls_fail[1])
         self.assertIn("Unregister-ScheduledTask", calls_fail[1])
 
-        # Case 3: FAIL (missing JSON output)
+        # Case 3: FAIL (missing JSON output) — must NOT sweep by path when snapshot unknown.
         calls_bad: list[str] = []
 
         def runner_bad(_host, cmd, timeout=120, input_text=None):
@@ -1723,21 +1797,55 @@ class WindowsGuiStartupGateTests(unittest.TestCase):
         self.assertFalse(res_bad.passed)
         self.assertEqual(len(calls_bad), 2)
         self.assertIn(expected_task, calls_bad[1])
+        self.assertNotIn("Get-CimInstance Win32_Process", calls_bad[1])
 
-        # Case 4: Exception raised during probe
+        # Case 4: Malformed GUI_PROBE_JSON (JSONDecodeError) returns FAIL and skips blind path sweep.
+        calls_json: list[str] = []
+
+        def runner_json(_host, cmd, timeout=120, input_text=None):
+            calls_json.append(_decode_encoded_ps(cmd, input_text))
+            if len(calls_json) == 1:
+                return subprocess.CompletedProcess([], 0, stdout="GUI_PROBE_JSON:{bad-json\n", stderr="")
+            return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
+
+        res_json = win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_json)
+        self.assertFalse(res_json.passed)
+        self.assertIn("Malformed GUI_PROBE_JSON", res_json.detail)
+        self.assertEqual(len(calls_json), 2)
+        self.assertNotIn("Get-CimInstance Win32_Process", calls_json[1])
+        self.assertIn("Unregister-ScheduledTask", calls_json[1])
+
+        # Case 5: TimeoutExpired returns FAIL, still unregisters task, and skips blind path sweep.
+        calls_timeout: list[str] = []
+
+        def runner_timeout(_host, cmd, timeout=120, input_text=None):
+            calls_timeout.append(_decode_encoded_ps(cmd, input_text))
+            if len(calls_timeout) == 1:
+                raise subprocess.TimeoutExpired(cmd="ssh", timeout=timeout)
+            return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
+
+        res_timeout = win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_timeout)
+        self.assertFalse(res_timeout.passed)
+        self.assertIn("timed out", res_timeout.detail)
+        self.assertEqual(len(calls_timeout), 2)
+        self.assertIn(expected_task, calls_timeout[1])
+        self.assertNotIn("Get-CimInstance Win32_Process", calls_timeout[1])
+        self.assertIn("Unregister-ScheduledTask", calls_timeout[1])
+
+        # Case 6: Unexpected exception still triggers fallback cleanup (without blind path sweep) and propagates.
         calls_exc: list[str] = []
 
         def runner_exc(_host, cmd, timeout=120, input_text=None):
             calls_exc.append(_decode_encoded_ps(cmd, input_text))
             if len(calls_exc) == 1:
-                raise subprocess.TimeoutExpired(cmd="ssh", timeout=timeout)
+                raise RuntimeError("ssh transport exploded")
             return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
 
-        with self.assertRaises(subprocess.TimeoutExpired):
+        with self.assertRaises(RuntimeError):
             win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_exc)
         self.assertEqual(len(calls_exc), 2)
         self.assertIn(expected_task, calls_exc[1])
-        self.assertIn("Stop-Process", calls_exc[1])
+        self.assertNotIn("Get-CimInstance Win32_Process", calls_exc[1])
         self.assertIn("Unregister-ScheduledTask", calls_exc[1])
 
     def test_resolve_gui_cpu_spin_threshold_and_cli_flags(self) -> None:

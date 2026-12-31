@@ -45,6 +45,7 @@ DEFAULT_GUI_CPU_SPIN_THRESHOLD_MS = 1500.0
 DEFAULT_GUI_CPU_SPIN_RATIO = 0.75
 _EVENT_PATH_HEADER_RE = re.compile(r"(?:faulting\s+)?application\s+path:\s*([^\r\n]+)", re.IGNORECASE)
 _ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
+_PS_SINGLE_QUOTES_RE = re.compile(r"['\u2018\u2019\u201a\u201b]")
 
 
 @dataclass
@@ -626,11 +627,12 @@ def check_event_log_and_exe(
 
 def ps_single_quote(value: str) -> str:
     """Quote a string as a PowerShell single-quoted literal (safe against injection and spaces)."""
-    return "'" + value.replace("'", "''") + "'"
+    return "'" + _PS_SINGLE_QUOTES_RE.sub(lambda m: m.group(0) * 2, value) + "'"
 
 
 _PS_STDIN_LOADER = (
     "$ProgressPreference='SilentlyContinue';"
+    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
     "$s=[Text.Encoding]::Unicode.GetString("
     "[Convert]::FromBase64String([Console]::In.ReadToEnd()));"
     "&([scriptblock]::Create($s))"
@@ -719,6 +721,16 @@ def _extract_json_line(stdout: str, prefix: str) -> dict[str, Any] | None:
     return None
 
 
+def _normalize_text_for_path_match(text: str) -> str:
+    """Normalize slashes and casing while preserving UNC prefixes and collapsing internal duplicates."""
+    norm = text.replace("/", "\\").lower()
+    return re.sub(
+        r"(^|[\s\"'(=,;])(\\\\+)|(\\{2,})",
+        lambda m: (m.group(1) + r"\\") if m.group(2) else "\\",
+        norm,
+    )
+
+
 def _event_matches_target(
     event_id: int,
     combined_text: str,
@@ -729,9 +741,7 @@ def _event_matches_target(
     sep = "" if norm_dir.endswith("\\") else "\\"
     exe_lower = exe_name.lower()
     expected_exe = f"{norm_dir}{sep}{exe_lower}"
-    norm_text = combined_text.replace("/", "\\").lower()
-    norm_text_collapsed = re.sub(r"\\{2,}", r"\\", norm_text)
-    expected_cmp = re.sub(r"\\{2,}", r"\\", expected_exe)
+    norm_text = _normalize_text_for_path_match(combined_text)
 
     exe_boundary = rf"(?<![\w.-]){re.escape(exe_lower)}(?![\w.-])"
     if not re.search(exe_boundary, norm_text):
@@ -740,13 +750,12 @@ def _event_matches_target(
     header_paths = [m.group(1).strip() for m in _EVENT_PATH_HEADER_RE.finditer(combined_text)]
     if header_paths:
         for hp in header_paths:
-            hp_norm = re.sub(r"\\{2,}", r"\\", _normalize_win_path_preserve_unc(hp))
-            if hp_norm == expected_cmp:
+            if _normalize_win_path_preserve_unc(hp) == expected_exe:
                 return True
         return False
 
-    expected_re = rf"(?<![\w\\/-]){re.escape(expected_cmp)}(?![\w.-])"
-    if re.search(expected_re, norm_text_collapsed):
+    expected_re = rf"(?<![\w\\/:.-]){re.escape(expected_exe)}(?![\w.-])"
+    if re.search(expected_re, norm_text):
         return True
 
     # If the event references any other full path ending with the target exe, exclude it.
@@ -787,7 +796,7 @@ def filter_app_events(
                 continue
 
         message = str(raw.get("message") or "")
-        props = " ".join(str(p) for p in _as_list(raw.get("properties")) if p is not None)
+        props = "\n".join(str(p) for p in _as_list(raw.get("properties")) if p is not None)
         combined = f"{message}\n{props}" if props else message
         if not _event_matches_target(event_id, combined, win_dir, exe_name):
             continue
@@ -892,7 +901,15 @@ def evaluate_gui_startup_sample(
         cpu_start = sample.get("cpu_start_ms")
         cpu_end = sample.get("cpu_end_ms")
         if cpu_start is not None and cpu_end is not None:
-            cpu_delta_raw = float(cpu_end) - float(cpu_start)
+            try:
+                cpu_delta_raw = float(cpu_end) - float(cpu_start)
+            except (TypeError, ValueError):
+                return CheckResult(
+                    gate_code,
+                    gate_name,
+                    False,
+                    f"Invalid CPU sample delta values (PID={pid_int}, SessionId={session_int}, hwnd={hwnd}); app_events={events_summary}",
+                )
 
     if cpu_delta_raw is None:
         return CheckResult(
@@ -902,8 +919,29 @@ def evaluate_gui_startup_sample(
             f"Missing CPU sample delta (PID={pid_int}, SessionId={session_int}, hwnd={hwnd}); app_events={events_summary}",
         )
 
-    cpu_delta_ms = float(cpu_delta_raw)
-    window_ms = float(sample_window_ms or sample.get("sample_window_ms") or (DEFAULT_GUI_SAMPLE_SECONDS * 1000.0))
+    try:
+        cpu_delta_ms = float(cpu_delta_raw)
+    except (TypeError, ValueError):
+        return CheckResult(
+            gate_code,
+            gate_name,
+            False,
+            f"Invalid CPU sample delta {cpu_delta_raw!r} (PID={pid_int}, SessionId={session_int}, hwnd={hwnd}); app_events={events_summary}",
+        )
+    if not math.isfinite(cpu_delta_ms):
+        return CheckResult(
+            gate_code,
+            gate_name,
+            False,
+            f"Non-finite CPU sample delta {cpu_delta_raw!r} (PID={pid_int}, SessionId={session_int}, hwnd={hwnd}); app_events={events_summary}",
+        )
+    window_raw = sample_window_ms if sample_window_ms is not None else sample.get("sample_window_ms")
+    try:
+        window_ms = float(window_raw) if window_raw is not None else (DEFAULT_GUI_SAMPLE_SECONDS * 1000.0)
+    except (TypeError, ValueError):
+        window_ms = DEFAULT_GUI_SAMPLE_SECONDS * 1000.0
+    if not math.isfinite(window_ms) or window_ms <= 0:
+        window_ms = DEFAULT_GUI_SAMPLE_SECONDS * 1000.0
     top_threads_summary = _format_top_threads(_as_list(sample.get("top_threads")))
     cpu_spin = cpu_delta_ms >= cpu_spin_threshold_ms
 
@@ -969,6 +1007,7 @@ if (-not (Test-Path -LiteralPath $exePath)) {{
     return
 }}
 $result.binary_mtime_utc = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc.ToString('o')
+$targetPid = $null
 $beforePids = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
     Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) }} |
     ForEach-Object {{ [int]$_.ProcessId }})
@@ -976,78 +1015,52 @@ $result.before_pids = $beforePids
 $launchUtc = (Get-Date).ToUniversalTime()
 $result.launch_time_utc = $launchUtc.ToString('o')
 try {{
-    $userId = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
-    if ([string]::IsNullOrWhiteSpace($userId)) {{
-        $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue |
-            Where-Object {{ $_.SessionId -gt 0 }} |
-            Select-Object -First 1
-        if ($exp) {{
-            $owner = Invoke-CimMethod -InputObject $exp -MethodName GetOwner -ErrorAction SilentlyContinue
-            if ($owner -and $owner.User) {{
-                $userId = if ($owner.Domain) {{ "$($owner.Domain)\\$($owner.User)" }} else {{ $owner.User }}
+    try {{
+        $userId = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+        if ([string]::IsNullOrWhiteSpace($userId)) {{
+            $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue |
+                Where-Object {{ $_.SessionId -gt 0 }} |
+                Select-Object -First 1
+            if ($exp) {{
+                $owner = Invoke-CimMethod -InputObject $exp -MethodName GetOwner -ErrorAction SilentlyContinue
+                if ($owner -and $owner.User) {{
+                    $userId = if ($owner.Domain) {{ "$($owner.Domain)\\$($owner.User)" }} else {{ $owner.User }}
+                }}
             }}
         }}
-    }}
-    if ([string]::IsNullOrWhiteSpace($userId)) {{
-        $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    }}
-    $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $winDir
-    $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
-    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
-    Start-ScheduledTask -TaskName $taskName
-    $result.launched = $true
-    if ({settle_ms} -gt 0) {{
-        Start-Sleep -Milliseconds {settle_ms}
-    }}
-    $procs = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($beforePids -notcontains [int]$_.ProcessId) }} |
-        Sort-Object CreationDate -Descending)
-    if ($procs.Count -gt 0) {{
-        $targetPid = [int]$procs[0].ProcessId
-        $result.pid = $targetPid
-        $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
-        if ($p -and (-not $p.HasExited)) {{
-            $p.Refresh()
-            $result.running = $true
-            $result.session_id = [int]$p.SessionId
-            $result.main_window_handle = [int64]$p.MainWindowHandle
-            $thr0 = @{{}}
-            foreach ($th in $p.Threads) {{
-                try {{ $thr0[[int]$th.Id] = $th.TotalProcessorTime.TotalMilliseconds }} catch {{}}
-            }}
-            $cpu0 = $p.TotalProcessorTime.TotalMilliseconds
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            Start-Sleep -Milliseconds {sample_ms}
-            try {{ $p.Refresh() }} catch {{}}
-            if ($p.HasExited) {{
-                $result.running = $false
-                try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
-            }} else {{
-                $elapsed = $sw.Elapsed.TotalMilliseconds
+        if ([string]::IsNullOrWhiteSpace($userId)) {{
+            $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        }}
+        $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $winDir
+        $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+        Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+        Start-ScheduledTask -TaskName $taskName
+        $result.launched = $true
+        if ({settle_ms} -gt 0) {{
+            Start-Sleep -Milliseconds {settle_ms}
+        }}
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+            Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($beforePids -notcontains [int]$_.ProcessId) }} |
+            Sort-Object CreationDate -Descending)
+        if ($procs.Count -gt 0) {{
+            $targetPid = [int]$procs[0].ProcessId
+            $result.pid = $targetPid
+            $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+            if ($p -and (-not $p.HasExited)) {{
+                $sampleReady = $false
+                $thr0 = @{{}}
+                $cpu0 = 0.0
                 try {{
-                    $cpu1 = $p.TotalProcessorTime.TotalMilliseconds
-                    $result.cpu_start_ms = [Math]::Round($cpu0, 2)
-                    $result.cpu_end_ms = [Math]::Round($cpu1, 2)
-                    $result.cpu_delta_ms = [Math]::Round(($cpu1 - $cpu0), 2)
-                    $result.sample_window_ms = [Math]::Round($elapsed, 2)
-                    $tstats = @()
+                    $p.Refresh()
+                    $result.running = $true
+                    $result.session_id = [int]$p.SessionId
+                    $result.main_window_handle = [int64]$p.MainWindowHandle
                     foreach ($th in $p.Threads) {{
-                        try {{
-                            $tid = [int]$th.Id
-                            $tot = $th.TotalProcessorTime.TotalMilliseconds
-                            $prev = if ($thr0.ContainsKey($tid)) {{ [double]$thr0[$tid] }} else {{ 0.0 }}
-                            $wr = if ($th.ThreadState -eq 'Wait') {{ [string]$th.WaitReason }} else {{ '' }}
-                            $tstats += [pscustomobject]@{{
-                                id = $tid
-                                cpu_delta_ms = [Math]::Round(($tot - $prev), 2)
-                                total_cpu_ms = [Math]::Round($tot, 2)
-                                thread_state = [string]$th.ThreadState
-                                wait_reason = $wr
-                            }}
-                        }} catch {{}}
+                        try {{ $thr0[[int]$th.Id] = $th.TotalProcessorTime.TotalMilliseconds }} catch {{}}
                     }}
-                    $result.top_threads = @($tstats | Sort-Object -Property @{{Expression={{ $_.cpu_delta_ms }}; Descending=$true}}, @{{Expression={{ $_.total_cpu_ms }}; Descending=$true}} | Select-Object -First 5)
+                    $cpu0 = $p.TotalProcessorTime.TotalMilliseconds
+                    $sampleReady = $true
                 }} catch {{
                     if ($p.HasExited) {{
                         $result.running = $false
@@ -1056,28 +1069,92 @@ try {{
                         $result.launch_error = $_.Exception.Message
                     }}
                 }}
+                if ($sampleReady) {{
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    Start-Sleep -Milliseconds {sample_ms}
+                    try {{ $p.Refresh() }} catch {{}}
+                    if ($p.HasExited) {{
+                        $result.running = $false
+                        try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
+                    }} else {{
+                        $elapsed = $sw.Elapsed.TotalMilliseconds
+                        try {{
+                            $cpu1 = $p.TotalProcessorTime.TotalMilliseconds
+                            $result.cpu_start_ms = [Math]::Round($cpu0, 2)
+                            $result.cpu_end_ms = [Math]::Round($cpu1, 2)
+                            $result.cpu_delta_ms = [Math]::Round(($cpu1 - $cpu0), 2)
+                            $result.sample_window_ms = [Math]::Round($elapsed, 2)
+                            $tstats = @()
+                            foreach ($th in $p.Threads) {{
+                                try {{
+                                    $tid = [int]$th.Id
+                                    $tot = $th.TotalProcessorTime.TotalMilliseconds
+                                    $prev = if ($thr0.ContainsKey($tid)) {{ [double]$thr0[$tid] }} else {{ 0.0 }}
+                                    $tstate = ''
+                                    try {{ $tstate = [string]$th.ThreadState }} catch {{}}
+                                    $wr = ''
+                                    try {{
+                                        if ($tstate -eq 'Wait') {{ $wr = [string]$th.WaitReason }}
+                                    }} catch {{}}
+                                    $tstats += [pscustomobject]@{{
+                                        id = $tid
+                                        cpu_delta_ms = [Math]::Round(($tot - $prev), 2)
+                                        total_cpu_ms = [Math]::Round($tot, 2)
+                                        thread_state = $tstate
+                                        wait_reason = $wr
+                                    }}
+                                }} catch {{}}
+                            }}
+                            $result.top_threads = @($tstats | Sort-Object -Property @{{Expression={{ $_.cpu_delta_ms }}; Descending=$true}}, @{{Expression={{ $_.total_cpu_ms }}; Descending=$true}} | Select-Object -First 5)
+                        }} catch {{
+                            if ($p.HasExited) {{
+                                $result.running = $false
+                                try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
+                            }} else {{
+                                $result.launch_error = $_.Exception.Message
+                            }}
+                        }}
+                    }}
+                }}
+            }} elseif ($p) {{
+                try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
             }}
-        }} elseif ($p) {{
-            try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
         }}
+    }} catch {{
+        $result.launch_error = $_.Exception.Message
     }}
-}} catch {{
-    $result.launch_error = $_.Exception.Message
-}}
-try {{
-    $rawEvents = @(Get-WinEvent -FilterHashtable @{{ LogName = 'Application'; Id = 1000, 1002, 1026; StartTime = $launchUtc }} -MaxEvents 50 -ErrorAction SilentlyContinue)
-    $result.events = @($rawEvents | ForEach-Object {{
-        $msg = [string]$_.Message
-        if ($msg.Length -gt 4000) {{ $msg = $msg.Substring(0, 4000) }}
-        [ordered]@{{
-            id = [int]$_.Id
-            time_created = $_.TimeCreated.ToUniversalTime().ToString('o')
-            provider = [string]$_.ProviderName
-            message = $msg
-            properties = @($_.Properties | Select-Object -First 20 | ForEach-Object {{ [string]$_.Value }})
+    try {{
+        $rawEvents = @(Get-WinEvent -FilterHashtable @{{ LogName = 'Application'; Id = 1000, 1002, 1026; StartTime = $launchUtc }} -MaxEvents 50 -ErrorAction SilentlyContinue)
+        $collectedEvents = @()
+        foreach ($ev in $rawEvents) {{
+            if ($null -eq $ev) {{ continue }}
+            try {{
+                $msg = [string]$ev.Message
+                if ($msg.Length -gt 4000) {{ $msg = $msg.Substring(0, 4000) }}
+                $timeStr = if ($null -ne $ev.TimeCreated) {{ $ev.TimeCreated.ToUniversalTime().ToString('o') }} else {{ '' }}
+                $collectedEvents += [ordered]@{{
+                    id = [int]$ev.Id
+                    time_created = $timeStr
+                    provider = [string]$ev.ProviderName
+                    message = $msg
+                    properties = @($ev.Properties | Select-Object -First 20 | ForEach-Object {{ [string]$_.Value }})
+                }}
+            }} catch {{}}
         }}
-    }})
-}} catch {{}}
+        $result.events = $collectedEvents
+    }} catch {{}}
+}} finally {{
+    try {{ Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }} catch {{}}
+    if ($null -ne $targetPid -and $targetPid -gt 0) {{
+        try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
+    }}
+    try {{
+        Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+            Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($beforePids -notcontains [int]$_.ProcessId) }} |
+            ForEach-Object {{ Stop-Process -Id ([int]$_.ProcessId) -Force -ErrorAction SilentlyContinue }}
+    }} catch {{}}
+    try {{ Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+}}
 Write-Output ('GUI_PROBE_JSON:' + ($result | ConvertTo-Json -Depth 6 -Compress))
 """
 
@@ -1088,30 +1165,37 @@ def build_gui_cleanup_ps(
     pid: int | None = None,
     exclude_pids: list[int] | None = None,
 ) -> str:
-    """Build PowerShell script that unconditionally stops the test GUI process and unregisters the task."""
+    """Build PowerShell script that stops the test GUI process and unregisters the task.
+
+    When exclude_pids is None (no pre-launch before_pids snapshot was obtained), skips
+    the path-based process sweep so pre-existing same-directory processes are never killed.
+    """
     q_dir = ps_single_quote(clean_win_dir(win_dir))
     q_task = ps_single_quote(task_name)
     q_exe = ps_single_quote(GUI_TARGET_EXE)
     pid_expr = str(int(pid)) if pid is not None and int(pid) > 0 else "$null"
-    excluded = ", ".join(str(int(x)) for x in (exclude_pids or []) if int(x) > 0)
-    exclude_expr = f"@({excluded})" if excluded else "@()"
+    path_sweep_block = ""
+    if exclude_pids is not None:
+        excluded = ", ".join(str(int(x)) for x in exclude_pids if int(x) > 0)
+        exclude_expr = f"@({excluded})" if excluded else "@()"
+        path_sweep_block = f"""$excludePids = {exclude_expr}
+try {{
+    Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($excludePids -notcontains [int]$_.ProcessId) }} |
+        ForEach-Object {{ Stop-Process -Id ([int]$_.ProcessId) -Force -ErrorAction SilentlyContinue }}
+}} catch {{}}
+"""
     return f"""$ErrorActionPreference = 'SilentlyContinue'
 $winDir = {q_dir}
 $taskName = {q_task}
 $exeName = {q_exe}
 $exePath = Join-Path -Path $winDir -ChildPath $exeName
 $targetPid = {pid_expr}
-$excludePids = {exclude_expr}
 try {{ Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }} catch {{}}
 if ($null -ne $targetPid -and $targetPid -gt 0) {{
     try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
 }}
-try {{
-    Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
-        Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($excludePids -notcontains [int]$_.ProcessId) }} |
-        ForEach-Object {{ Stop-Process -Id ([int]$_.ProcessId) -Force -ErrorAction SilentlyContinue }}
-}} catch {{}}
-try {{ Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+{path_sweep_block}try {{ Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
 Write-Output 'GUI_CLEANUP_OK'
 """
 
@@ -1131,7 +1215,8 @@ def run_gui_startup_probe(
     threshold_ms = resolve_gui_cpu_spin_threshold_ms(sample_seconds, cpu_spin_threshold_ms)
     probe_timeout = max(45, int(round(settle_seconds + sample_seconds + 30)))
     target_pid: int | None = None
-    before_pids: list[int] = []
+    # None = pre-launch snapshot unknown (forbid path-based sweep in fallback cleanup).
+    before_pids: list[int] | None = None
 
     try:
         ps = build_gui_probe_ps(
@@ -1142,7 +1227,15 @@ def run_gui_startup_probe(
         )
         loader_cmd, payload = encode_ps_stdin_call(ps)
         res = runner(win_host, loader_cmd, timeout=probe_timeout, input_text=payload)
-        sample = _extract_json_line(res.stdout or "", "GUI_PROBE_JSON:")
+        try:
+            sample = _extract_json_line(res.stdout or "", "GUI_PROBE_JSON:")
+        except json.JSONDecodeError as exc:
+            return CheckResult(
+                "W-U0b",
+                "Windows GUI Startup Responsiveness",
+                False,
+                f"Malformed GUI_PROBE_JSON output (rc={res.returncode}): {exc}",
+            )
         if sample is None:
             return CheckResult(
                 "W-U0b",
@@ -1155,16 +1248,29 @@ def run_gui_startup_probe(
                 target_pid = int(sample["pid"])
             except (TypeError, ValueError):
                 target_pid = None
-        for bp in _as_list(sample.get("before_pids")):
-            try:
-                before_pids.append(int(bp))
-            except (TypeError, ValueError):
-                pass
+        if "before_pids" in sample and sample.get("before_pids") is not None:
+            parsed_before: list[int] = []
+            valid_before = True
+            for bp in _as_list(sample.get("before_pids")):
+                try:
+                    parsed_before.append(int(bp))
+                except (TypeError, ValueError):
+                    valid_before = False
+                    break
+            if valid_before:
+                before_pids = parsed_before
 
         return evaluate_gui_startup_sample(
             sample,
             win_dir,
             cpu_spin_threshold_ms=threshold_ms,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return CheckResult(
+            "W-U0b",
+            "Windows GUI Startup Responsiveness",
+            False,
+            f"GUI startup probe timed out after {exc.timeout}s",
         )
     finally:
         cleanup_ps = build_gui_cleanup_ps(
@@ -1175,9 +1281,17 @@ def run_gui_startup_probe(
         )
         try:
             cleanup_cmd, cleanup_payload = encode_ps_stdin_call(cleanup_ps)
-            runner(win_host, cleanup_cmd, timeout=20, input_text=cleanup_payload)
-        except Exception:
-            pass
+            cleanup_res = runner(win_host, cleanup_cmd, timeout=20, input_text=cleanup_payload)
+            if cleanup_res.returncode != 0:
+                print(
+                    f"WARN: GUI startup cleanup returned rc={cleanup_res.returncode} for task {task_name}",
+                    file=sys.stderr,
+                )
+        except Exception as exc:
+            print(
+                f"WARN: GUI startup cleanup failed for task {task_name}: {exc}",
+                file=sys.stderr,
+            )
 
 
 def inspect_sfu_audio(
