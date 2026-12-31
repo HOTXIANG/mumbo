@@ -400,25 +400,8 @@ public struct MumboWorkspaceView: View {
 
     @State private var selectedChannelID: String?
     @State private var activePage: MumboWorkspacePage
-    @State private var parentForNewChannel: MumboChannel?
-    @State private var channelToEdit: MumboChannel?
-    @State private var channelEditInitialTab: ChannelEditSheet.EditorTab = .general
-    @State private var showingE2EESettings = false
-    @State private var channelForInfo: MumboChannel?
-    @State private var channelPendingDelete: MumboChannel?
-    @State private var showingConnectionStats = false
-    @State private var showingPreferences = false
-    @State private var preferencesTab: MumboPreferencesTab = .profile
-    @State private var showingStreamsPanel = false
-    @State private var showingAdminAuth = false
-    @State private var showingAccountAuth = false
-    @State private var showingBanList = false
-    @State private var showingRegisteredUsers = false
-    @State private var moderationTarget: ParticipantModerationTarget?
-    @State private var participantPendingBioReset: MumboParticipant?
-    @State private var showingLogoutConfirmation = false
+    @StateObject private var modals = WorkspaceModalState()
     @State private var directMessageTarget: MessagesView.DirectMessageTarget?
-    @State private var movePickerParticipant: MumboParticipant?
     @State private var searchState = SidebarSearchState()
     @StateObject private var searchPullCooldown = SidebarSearchPullCooldown()
     @FocusState private var isSearchFocused: Bool
@@ -452,24 +435,329 @@ public struct MumboWorkspaceView: View {
     }
 
     private var rootChannelID: String {
-        store.serverInfo?.rootChannelID ?? "root"
+        MumboWorkspaceActions.rootChannelID(in: store)
     }
 
     private var selectedChannel: MumboChannel? {
+        MumboWorkspaceActions.selectedChannel(in: store, selectedChannelID: selectedChannelID)
+    }
+
+    private var isPTTActive: Bool {
+        MumboWorkspaceActions.isPTTActive(in: store)
+    }
+
+    public var body: some View {
+        #if os(macOS) && DEBUG
+        let captureGoLiveTab = captureGoLiveInitialTab
+        #endif
+        MumboWorkspaceStackHost(
+            store: store,
+            preferences: preferences,
+            rackManager: rackManager,
+            welcomeHubState: welcomeHubState,
+            searchPullCooldown: searchPullCooldown,
+            videoViewProvider: videoViewProvider,
+            selectedChannelID: $selectedChannelID,
+            activePage: $activePage,
+            directMessageTarget: $directMessageTarget,
+            searchState: $searchState,
+            isSearchFocused: $isSearchFocused,
+            modals: modals,
+            columnVisibility: {
+                #if os(iOS)
+                $columnVisibility
+                #else
+                nil
+                #endif
+            }(),
+            onSetCaptureGoLiveTab: {
+                #if os(macOS) && DEBUG
+                { captureGoLiveInitialTab = $0 }
+                #else
+                nil
+                #endif
+            }()
+        )
+        .modifier(
+            WorkspaceNotificationRoutingModifier(
+                store: store,
+                isSearchFocused: $isSearchFocused,
+                searchState: $searchState,
+                selectedChannelID: $selectedChannelID,
+                activePage: $activePage,
+                directMessageTarget: $directMessageTarget,
+                modals: modals,
+                onWindowReopened: onWindowReopened
+            )
+        )
+        .modifier(
+            WorkspacePrimarySheetsModifier(
+                store: store,
+                preferences: preferences,
+                rackManager: rackManager,
+                selectedChannelID: selectedChannelID,
+                activePage: $activePage,
+                modals: modals,
+                captureGoLiveInitialTab: {
+                    #if os(macOS) && DEBUG
+                    captureGoLiveTab
+                    #else
+                    .quickShare
+                    #endif
+                }()
+            )
+        )
+        .modifier(
+            WorkspaceChannelModalsModifier(
+                store: store,
+                selectedChannelID: $selectedChannelID,
+                modals: modals
+            )
+        )
+        .modifier(
+            WorkspaceConfirmationAlertsModifier(
+                store: store,
+                modals: modals
+            )
+        )
+    }
+}
+
+/// Heap-backed modal/sheet/alert state owned by `MumboWorkspaceView` via `@StateObject`
+/// so child hosts and modifiers pass a single reference instead of replicating 18 `Binding` values
+/// across `MumboWorkspaceView.Body` (keeping iOS stack frames compact).
+@MainActor
+private final class WorkspaceModalState: ObservableObject {
+    @Published var parentForNewChannel: MumboChannel?
+    @Published var channelToEdit: MumboChannel?
+    @Published var channelEditInitialTab: ChannelEditSheet.EditorTab = .general
+    @Published var showingE2EESettings = false
+    @Published var channelForInfo: MumboChannel?
+    @Published var channelPendingDelete: MumboChannel?
+    @Published var showingConnectionStats = false
+    @Published var showingPreferences = false
+    @Published var preferencesTab: MumboPreferencesTab = .profile
+    @Published var showingStreamsPanel = false
+    @Published var showingAdminAuth = false
+    @Published var showingAccountAuth = false
+    @Published var showingBanList = false
+    @Published var showingRegisteredUsers = false
+    @Published var moderationTarget: ParticipantModerationTarget?
+    @Published var participantPendingBioReset: MumboParticipant?
+    @Published var showingLogoutConfirmation = false
+    @Published var movePickerParticipant: MumboParticipant?
+}
+
+/// Pure, non-view workspace helpers shared by the decomposed child hosts and modifiers.
+@MainActor
+private enum MumboWorkspaceActions {
+    static func rootChannelID(in store: MumboSessionStore) -> String {
+        store.serverInfo?.rootChannelID ?? "root"
+    }
+
+    static func selectedChannel(in store: MumboSessionStore, selectedChannelID: String?) -> MumboChannel? {
         if let id = selectedChannelID, let match = store.channels.first(where: { $0.id == id }) {
             return match
         }
         if let activeID = store.activeChannelID, let match = store.channels.first(where: { $0.id == activeID }) {
             return match
         }
-        return store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first
+        let rootID = rootChannelID(in: store)
+        return store.channels.first(where: { $0.id == rootID }) ?? store.channels.first
     }
 
-    private var isPTTActive: Bool {
+    static func isPTTActive(in store: MumboSessionStore) -> Bool {
         store.transmitMode == .ptt && store.activeChannelID != nil
     }
 
-    private var workspaceStack: some View {
+    static func searchRevealAnimation(reduceMotion: Bool) -> Animation {
+        reduceMotion
+            ? .easeOut(duration: 0.12)
+            : .spring(response: 0.28, dampingFraction: 0.86)
+    }
+
+    static func handlePendingNotificationDestination(
+        store: MumboSessionStore,
+        selectedChannelID: Binding<String?>,
+        activePage: Binding<MumboWorkspacePage>,
+        directMessageTarget: Binding<MessagesView.DirectMessageTarget?>
+    ) {
+        guard store.isConnectedToServer,
+              let destination = store.consumePendingNotificationDestination() else {
+            return
+        }
+        switch destination {
+        case let .channel(channelID):
+            guard store.channels.contains(where: { $0.id == channelID }) else { return }
+            store.stopOutboundTyping()
+            directMessageTarget.wrappedValue = nil
+            store.setFocusedDirectPeer(nil)
+            selectedChannelID.wrappedValue = channelID
+            activePage.wrappedValue = .channels
+            store.setFocusedChannel(channelID)
+            Task {
+                await store.loadChannelHistory(channelID: channelID)
+                await store.refreshChannelReadCursors(channelID: channelID)
+            }
+        case let .directMessage(peerIdentity, displayName):
+            if selectedChannelID.wrappedValue == nil {
+                selectedChannelID.wrappedValue = store.activeChannelID ?? store.channels.first?.id
+            }
+            activePage.wrappedValue = .channels
+            openDirectMessage(
+                store: store,
+                identity: peerIdentity,
+                displayName: displayName,
+                directMessageTarget: directMessageTarget
+            )
+        }
+    }
+
+    static func resolveDirectPeerDisplayName(
+        store: MumboSessionStore,
+        peerIdentity: String,
+        fallback: String
+    ) -> String {
+        let trimmedID = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let participant = store.serverParticipants.first(where: { $0.identity == trimmedID }) {
+            let candidate = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !candidate.isEmpty && !candidate.hasPrefix("usr_") {
+                return candidate
+            }
+        }
+        for participants in store.participantsByChannel.values {
+            if let participant = participants.first(where: { $0.id == trimmedID }) {
+                let candidate = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty && !candidate.hasPrefix("usr_") {
+                    return candidate
+                }
+            }
+        }
+        return MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+            peerIdentity: trimmedID,
+            peerDisplayName: fallback
+        )
+    }
+
+    static func openDirectMessage(
+        store: MumboSessionStore,
+        identity: String,
+        displayName: String,
+        directMessageTarget: Binding<MessagesView.DirectMessageTarget?>
+    ) {
+        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty, trimmedID != store.effectiveLocalIdentity else { return }
+        if directMessageTarget.wrappedValue?.identity != trimmedID {
+            store.stopOutboundTyping()
+        }
+        let resolvedName = resolveDirectPeerDisplayName(
+            store: store,
+            peerIdentity: trimmedID,
+            fallback: displayName
+        )
+        directMessageTarget.wrappedValue = MessagesView.DirectMessageTarget(
+            identity: trimmedID,
+            displayName: resolvedName
+        )
+        store.setFocusedDirectPeer(trimmedID)
+        Task {
+            await store.loadDirectMessages(peerIdentity: trimmedID)
+            await store.refreshDirectReadCursor(peerIdentity: trimmedID)
+        }
+    }
+
+    static func copyChannelLink(for channel: MumboChannel, in store: MumboSessionStore) {
+        guard let baseURL = store.activeBookmark?.baseURLString else {
+            store.showToast("Cannot copy link: no active server.", type: .error)
+            return
+        }
+        do {
+            let link = try MumboDeepLink.makeJoinURL(serverURL: baseURL, channelID: channel.id)
+            copyToPasteboard(link.absoluteString)
+            store.showToast("Copied link for #\(channel.name)", type: .success)
+        } catch {
+            store.showToast("Failed to copy channel link: \(error.localizedDescription)", type: .error)
+        }
+    }
+
+    static func copyToPasteboard(_ text: String) {
+        #if canImport(AppKit)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        #elseif canImport(UIKit)
+        UIPasteboard.general.string = text
+        #endif
+    }
+
+    static func canDelete(_ channel: MumboChannel, in store: MumboSessionStore) -> Bool {
+        if channel.id == rootChannelID(in: store) { return false }
+        if store.childCount(of: channel.id) > 0 { return false }
+        if !(store.participantsByChannel[channel.id] ?? []).isEmpty { return false }
+        return true
+    }
+
+    static func handleSearchEscape(
+        store: MumboSessionStore,
+        isSearchFocused: FocusState<Bool>.Binding,
+        searchState: Binding<SidebarSearchState>,
+        reduceMotion: Bool
+    ) {
+        if store.channelFilterText.isEmpty {
+            isSearchFocused.wrappedValue = false
+            withAnimation(searchRevealAnimation(reduceMotion: reduceMotion)) {
+                searchState.wrappedValue.dismissIfEmpty()
+            }
+        } else {
+            store.channelFilterText = ""
+        }
+    }
+
+    static func dismissSidebarFocus(
+        isSearchFocused: FocusState<Bool>.Binding,
+        searchState: Binding<SidebarSearchState>,
+        reduceMotion: Bool
+    ) {
+        SidebarFocusCoordinator.dismissFocus(
+            isBlankArea: true,
+            isInteractiveControl: false,
+            isSearchField: false,
+            clearSearchFocus: {
+                isSearchFocused.wrappedValue = false
+                withAnimation(searchRevealAnimation(reduceMotion: reduceMotion)) {
+                    searchState.wrappedValue.dismissIfEmpty()
+                }
+            }
+        )
+    }
+}
+
+private struct MumboWorkspaceStackHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var rackManager: AudioPluginRackManager
+    @ObservedObject var welcomeHubState: WelcomeHubState
+    @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+    @Environment(\.mumboUpdateService) private var updateService
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
+
+    let videoViewProvider: any LiveVideoViewProviding
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    let modals: WorkspaceModalState
+    let columnVisibility: Binding<NavigationSplitViewVisibility>?
+    let onSetCaptureGoLiveTab: ((GoLiveTab) -> Void)?
+
+    private var isPTTActive: Bool {
+        MumboWorkspaceActions.isPTTActive(in: store)
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             if let updateService {
                 MandatoryUpdateBannerHost(
@@ -483,21 +771,51 @@ public struct MumboWorkspaceView: View {
 
             ZStack(alignment: .top) {
                 #if os(macOS)
-                macPersistentSplitView
+                MumboMacPersistentSplitHost(
+                    store: store,
+                    preferences: preferences,
+                    welcomeHubState: welcomeHubState,
+                    searchPullCooldown: searchPullCooldown,
+                    videoViewProvider: videoViewProvider,
+                    selectedChannelID: $selectedChannelID,
+                    activePage: $activePage,
+                    directMessageTarget: $directMessageTarget,
+                    searchState: $searchState,
+                    isSearchFocused: isSearchFocused,
+                    modals: modals
+                )
                 #else
-                Group {
-                    switch MumboAdaptiveWorkspaceLayout.root(
-                        isConnected: store.isConnectedToServer,
-                        isRegularWidth: isRegularWidth,
-                        activePage: activePage
-                    ) {
-                    case .splitView:
-                        adaptiveSplitView
-                    case .audioMixer:
-                        audioMixerPage
-                    case .compactWelcome:
-                        WelcomeView(store: store, preferences: preferences, hubState: welcomeHubState)
+                switch MumboAdaptiveWorkspaceLayout.root(
+                    isConnected: store.isConnectedToServer,
+                    isRegularWidth: horizontalSizeClass == .regular,
+                    activePage: activePage
+                ) {
+                case .splitView:
+                    if let columnVisibility {
+                        MumboAdaptiveSplitHost(
+                            store: store,
+                            preferences: preferences,
+                            rackManager: rackManager,
+                            welcomeHubState: welcomeHubState,
+                            searchPullCooldown: searchPullCooldown,
+                            videoViewProvider: videoViewProvider,
+                            selectedChannelID: $selectedChannelID,
+                            activePage: $activePage,
+                            directMessageTarget: $directMessageTarget,
+                            searchState: $searchState,
+                            isSearchFocused: isSearchFocused,
+                            modals: modals,
+                            columnVisibility: columnVisibility
+                        )
                     }
+                case .audioMixer:
+                    MumboAudioMixerPageHost(
+                        store: store,
+                        rackManager: rackManager,
+                        activePage: $activePage
+                    )
+                case .compactWelcome:
+                    WelcomeView(store: store, preferences: preferences, hubState: welcomeHubState)
                 }
                 #endif
 
@@ -522,7 +840,7 @@ public struct MumboWorkspaceView: View {
                     ToastView(toast: toast) { action in
                         store.toast = nil
                         if action == .openAccountAuth {
-                            showingAccountAuth = true
+                            modals.showingAccountAuth = true
                         }
                     }
                     .transition(.move(edge: .top).combined(with: .opacity))
@@ -541,17 +859,171 @@ public struct MumboWorkspaceView: View {
             NotificationDestinationModifier(
                 destination: store.pendingNotificationDestination,
                 isConnected: store.isConnectedToServer,
-                onHandle: handlePendingNotificationDestination
+                onHandle: {
+                    MumboWorkspaceActions.handlePendingNotificationDestination(
+                        store: store,
+                        selectedChannelID: $selectedChannelID,
+                        activePage: $activePage,
+                        directMessageTarget: $directMessageTarget
+                    )
+                }
             )
         )
         #if os(macOS) && DEBUG
         .modifier(
             MumboUIReferenceCaptureHookModifier(
-                onSetGoLiveTab: { captureGoLiveInitialTab = $0 },
+                onSetGoLiveTab: { tab in
+                    onSetCaptureGoLiveTab?(tab)
+                },
                 onSelectChannel: { selectedChannelID = $0 }
             )
         )
         #endif
+    }
+}
+
+private struct WorkspaceNotificationRoutingModifier: ViewModifier {
+    @ObservedObject var store: MumboSessionStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
+    #endif
+
+    var isSearchFocused: FocusState<Bool>.Binding
+    @Binding var searchState: SidebarSearchState
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    let modals: WorkspaceModalState
+    let onWindowReopened: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(
+                WorkspaceSearchLifecycleModifier(
+                    isConnected: store.isConnectedToServer,
+                    isSearchFocused: isSearchFocused,
+                    channelFilterText: store.channelFilterText,
+                    animation: MumboWorkspaceActions.searchRevealAnimation(reduceMotion: reduceMotion),
+                    searchState: $searchState,
+                    onDisconnect: {
+                        store.stopOutboundTyping()
+                        directMessageTarget = nil
+                        modals.movePickerParticipant = nil
+                        activePage = .channels
+                    }
+                )
+            )
+            .onReceive(NotificationCenter.default.publisher(for: .mumboFocusMainWindow)) { _ in
+                if selectedChannelID == nil, let activeID = store.activeChannelID {
+                    selectedChannelID = activeID
+                }
+                onWindowReopened?()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { notification in
+                if let tab = notification.object as? MumboPreferencesTab {
+                    modals.preferencesTab = tab
+                }
+                #if os(macOS)
+                openSettings()
+                #else
+                modals.showingPreferences = true
+                #endif
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioSettings)) { _ in
+                modals.preferencesTab = .audio
+                #if os(macOS)
+                openSettings()
+                #else
+                modals.showingPreferences = true
+                #endif
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioMixer)) { _ in
+                #if os(macOS)
+                openWindow(id: MumboWindowID.audioMixer)
+                #else
+                modals.showingPreferences = false
+                activePage = .audioMixer
+                onWindowReopened?()
+                #endif
+            }
+            .modifier(
+                MumboMenuBarActionModifier(
+                    onOpenConnectionStats: {
+                        guard store.isConnectedToServer else { return }
+                        modals.showingConnectionStats = true
+                    },
+                    onOpenAdminAuth: {
+                        guard store.isConnectedToServer else { return }
+                        modals.showingAdminAuth = true
+                    },
+                    onOpenBanList: {
+                        guard store.isConnectedToServer, store.isAdminAuthenticated else { return }
+                        modals.showingBanList = true
+                    },
+                    onOpenRegisteredUsers: {
+                        guard store.isConnectedToServer, store.isAdminAuthenticated else { return }
+                        modals.showingRegisteredUsers = true
+                    },
+                    onCreateChannel: {
+                        guard store.isConnectedToServer else { return }
+                        let rootID = MumboWorkspaceActions.rootChannelID(in: store)
+                        if let root = store.channels.first(where: { $0.id == rootID }) ?? store.channels.first {
+                            modals.parentForNewChannel = root
+                        }
+                    },
+                    onOpenGoLive: {
+                        guard store.isVoiceActive else { return }
+                        store.isGoLiveSheetPresented = true
+                    }
+                )
+            )
+    }
+}
+
+private struct WorkspacePrimarySheetsModifier: ViewModifier {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var rackManager: AudioPluginRackManager
+    let selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    let modals: WorkspaceModalState
+    let captureGoLiveInitialTab: GoLiveTab
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(
+                WorkspaceSessionSheetsModifier(
+                    store: store,
+                    preferences: preferences,
+                    rackManager: rackManager,
+                    selectedChannelID: selectedChannelID,
+                    activePage: $activePage,
+                    modals: modals,
+                    captureGoLiveInitialTab: captureGoLiveInitialTab
+                )
+            )
+            .modifier(
+                WorkspaceAdminSheetsModifier(
+                    store: store,
+                    modals: modals
+                )
+            )
+    }
+}
+
+private struct WorkspaceSessionSheetsModifier: ViewModifier {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var rackManager: AudioPluginRackManager
+    let selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @ObservedObject var modals: WorkspaceModalState
+    let captureGoLiveInitialTab: GoLiveTab
+
+    private var selectedChannel: MumboChannel? {
+        MumboWorkspaceActions.selectedChannel(in: store, selectedChannelID: selectedChannelID)
     }
 
     @ViewBuilder
@@ -572,349 +1044,340 @@ public struct MumboWorkspaceView: View {
         #endif
     }
 
-    public var body: some View {
-        workspaceStack
-        .modifier(
-            WorkspaceSearchLifecycleModifier(
-                isConnected: store.isConnectedToServer,
-                isSearchFocused: $isSearchFocused,
-                channelFilterText: store.channelFilterText,
-                animation: searchRevealAnimation,
-                searchState: $searchState,
-                onDisconnect: {
-                    store.stopOutboundTyping()
-                    directMessageTarget = nil
-                    movePickerParticipant = nil
-                    activePage = .channels
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $store.isGoLiveSheetPresented, onDismiss: {
+                store.dismissGoLiveSheet()
+            }) {
+                if let channel = store.channels.first(where: { $0.id == store.activeChannelID }) ?? selectedChannel {
+                    makeGoLiveSheet(for: channel)
                 }
-            )
-        )
-        .onReceive(NotificationCenter.default.publisher(for: .mumboFocusMainWindow)) { _ in
-            if selectedChannelID == nil, let activeID = store.activeChannelID {
-                selectedChannelID = activeID
             }
-            onWindowReopened?()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenPreferences)) { notification in
-            if let tab = notification.object as? MumboPreferencesTab {
-                preferencesTab = tab
+            .sheet(isPresented: $modals.showingConnectionStats) {
+                UserStatsView(store: store)
             }
-            #if os(macOS)
-            openSettings()
-            #else
-            showingPreferences = true
-            #endif
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioSettings)) { _ in
-            preferencesTab = .audio
-            #if os(macOS)
-            openSettings()
-            #else
-            showingPreferences = true
-            #endif
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .mumboOpenAudioMixer)) { _ in
-            #if os(macOS)
-            openWindow(id: MumboWindowID.audioMixer)
-            #else
-            showingPreferences = false
-            activePage = .audioMixer
-            onWindowReopened?()
-            #endif
-        }
-        .modifier(
-            MumboMenuBarActionModifier(
-                onOpenConnectionStats: {
-                    guard store.isConnectedToServer else { return }
-                    showingConnectionStats = true
-                },
-                onOpenAdminAuth: {
-                    guard store.isConnectedToServer else { return }
-                    showingAdminAuth = true
-                },
-                onOpenBanList: {
-                    guard store.isConnectedToServer, store.isAdminAuthenticated else { return }
-                    showingBanList = true
-                },
-                onOpenRegisteredUsers: {
-                    guard store.isConnectedToServer, store.isAdminAuthenticated else { return }
-                    showingRegisteredUsers = true
-                },
-                onCreateChannel: {
-                    guard store.isConnectedToServer else { return }
-                    if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
-                        parentForNewChannel = root
+            #if !os(macOS)
+            .sheet(isPresented: $modals.showingPreferences) {
+                PreferencesView(
+                    store: store,
+                    preferences: preferences,
+                    rackManager: rackManager,
+                    initialTab: modals.preferencesTab,
+                    selectedTab: $modals.preferencesTab,
+                    onOpenAudioMixer: {
+                        modals.showingPreferences = false
+                        activePage = .audioMixer
                     }
-                },
-                onOpenGoLive: {
-                    guard store.isVoiceActive else { return }
-                    store.isGoLiveSheetPresented = true
-                }
-            )
-        )
-        .sheet(isPresented: $store.isGoLiveSheetPresented, onDismiss: {
-            store.dismissGoLiveSheet()
-        }) {
-            if let channel = store.channels.first(where: { $0.id == store.activeChannelID }) ?? selectedChannel {
-                makeGoLiveSheet(for: channel)
-            }
-        }
-        .sheet(isPresented: $showingConnectionStats) {
-            UserStatsView(store: store)
-        }
-        #if !os(macOS)
-        .sheet(isPresented: $showingPreferences) {
-            PreferencesView(
-                store: store,
-                preferences: preferences,
-                rackManager: rackManager,
-                initialTab: preferencesTab,
-                selectedTab: $preferencesTab,
-                onOpenAudioMixer: {
-                    showingPreferences = false
-                    activePage = .audioMixer
-                }
-            )
-        }
-        #endif
-        .sheet(isPresented: $showingStreamsPanel) {
-            if let channel = selectedChannel {
-                StreamPanelView(store: store, channel: channel)
-            }
-        }
-        .sheet(isPresented: $showingE2EESettings) {
-            E2EESettingsSheet(store: store)
-        }
-        .sheet(isPresented: $showingAdminAuth) {
-            AdminAuthSheet(store: store)
-        }
-        .sheet(isPresented: $showingAccountAuth) {
-            AccountAuthSheet(store: store)
-        }
-        .sheet(isPresented: $showingBanList) {
-            BanListSheet(store: store)
-        }
-        .sheet(isPresented: $showingRegisteredUsers) {
-            RegisteredUsersSheet(store: store)
-        }
-        .sheet(item: $moderationTarget) { target in
-            ParticipantKickBanSheet(
-                target: target,
-                onKick: { participant, reason in
-                    await store.moderateKickParticipant(participant, reason: reason)
-                },
-                onBan: { participant, reason, expiresAt, disconnectActive in
-                    await store.moderateBanParticipant(
-                        participant,
-                        reason: reason,
-                        expiresAt: expiresAt,
-                        disconnectActive: disconnectActive
-                    )
-                }
-            )
-        }
-        .alert(
-            "Reset User Bio?",
-            isPresented: Binding(
-                get: { participantPendingBioReset != nil },
-                set: { if !$0 { participantPendingBioReset = nil } }
-            ),
-            presenting: participantPendingBioReset
-        ) { participant in
-            Button("Reset Bio", role: .destructive) {
-                let target = participant
-                participantPendingBioReset = nil
-                Task {
-                    await store.moderateResetUserBio(
-                        userID: target.id,
-                        displayName: target.displayName
-                    )
-                }
-            }
-            Button("Cancel", role: .cancel) {
-                participantPendingBioReset = nil
-            }
-        } message: { participant in
-            Text("Clear \"\(participant.displayName)\"'s bio on the server? Your own bio will not be affected.")
-        }
-        .alert(
-            "Switch Server?",
-            isPresented: Binding(
-                get: { store.pendingServerSwitch != nil },
-                set: { if !$0 { store.cancelPendingDeepLinkSwitch() } }
-            ),
-            presenting: store.pendingServerSwitch
-        ) { _ in
-            Button("Switch Server") {
-                Task { await store.confirmPendingDeepLinkSwitch() }
-            }
-            Button("Cancel", role: .cancel) {
-                store.cancelPendingDeepLinkSwitch()
-            }
-        } message: { pending in
-            if let channelTarget = pending.target.channelID ?? pending.target.channelPath {
-                Text("Disconnect from \(pending.currentServerURL) and connect to \(pending.target.canonicalServerURL) (channel: \(channelTarget))?")
-            } else {
-                Text("Disconnect from \(pending.currentServerURL) and connect to \(pending.target.canonicalServerURL)?")
-            }
-        }
-        .sheet(item: $parentForNewChannel) { parent in
-            ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers, temporary, password in
-                await store.createChannel(
-                    parentID: parentID,
-                    name: name,
-                    description: description,
-                    position: position,
-                    maxUsers: maxUsers,
-                    temporary: temporary,
-                    password: password
                 )
             }
-        }
-        .sheet(item: $channelToEdit) { channel in
-            ChannelEditSheet(
-                channel: channel,
-                allChannels: store.channels,
-                rootChannelID: rootChannelID,
-                initialTab: channelEditInitialTab,
-                availableRoles: store.rbacRoles,
-                canEditRoleACL: store.canManageChannelACL,
-                availableMediaNodes: store.adminMediaNodes,
-                canEditMediaNodes: store.isAdminAuthenticated,
-                onLoadRoleOverrides: store.isAdminAuthenticated ? { channelID in
-                    if store.rbacRoles.isEmpty {
-                        await store.refreshRoles()
+            #endif
+            .sheet(isPresented: $modals.showingStreamsPanel) {
+                if let channel = selectedChannel {
+                    StreamPanelView(store: store, channel: channel)
+                }
+            }
+            .sheet(isPresented: $modals.showingE2EESettings) {
+                E2EESettingsSheet(store: store)
+            }
+    }
+}
+
+private struct WorkspaceAdminSheetsModifier: ViewModifier {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var modals: WorkspaceModalState
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(isPresented: $modals.showingAdminAuth) {
+                AdminAuthSheet(store: store)
+            }
+            .sheet(isPresented: $modals.showingAccountAuth) {
+                AccountAuthSheet(store: store)
+            }
+            .sheet(isPresented: $modals.showingBanList) {
+                BanListSheet(store: store)
+            }
+            .sheet(isPresented: $modals.showingRegisteredUsers) {
+                RegisteredUsersSheet(store: store)
+            }
+            .sheet(item: $modals.moderationTarget) { target in
+                ParticipantKickBanSheet(
+                    target: target,
+                    onKick: { participant, reason in
+                        await store.moderateKickParticipant(participant, reason: reason)
+                    },
+                    onBan: { participant, reason, expiresAt, disconnectActive in
+                        await store.moderateBanParticipant(
+                            participant,
+                            reason: reason,
+                            expiresAt: expiresAt,
+                            disconnectActive: disconnectActive
+                        )
                     }
-                    return await store.fetchChannelRoleOverrides(channelID: channelID)
-                } : nil,
-                onSaveRoleOverrides: store.isAdminAuthenticated ? { channelID, draft in
-                    await store.saveChannelRoleOverrides(channelID: channelID, draft: draft)
-                } : nil
-            ) { id, request in
-                await store.updateChannel(id: id, request: request)
+                )
             }
-            .task {
-                if store.isAdminAuthenticated && store.adminMediaNodes.isEmpty {
-                    await store.refreshMediaNodes()
+    }
+}
+
+private struct WorkspaceChannelModalsModifier: ViewModifier {
+    @ObservedObject var store: MumboSessionStore
+    @Binding var selectedChannelID: String?
+    @ObservedObject var modals: WorkspaceModalState
+
+    private var rootChannelID: String {
+        MumboWorkspaceActions.rootChannelID(in: store)
+    }
+
+    private func makeChannelEditSheet(for channel: MumboChannel) -> some View {
+        ChannelEditSheet(
+            channel: channel,
+            allChannels: store.channels,
+            rootChannelID: rootChannelID,
+            initialTab: modals.channelEditInitialTab,
+            availableRoles: store.rbacRoles,
+            canEditRoleACL: store.canManageChannelACL,
+            availableMediaNodes: store.adminMediaNodes,
+            canEditMediaNodes: store.isAdminAuthenticated,
+            onLoadRoleOverrides: store.isAdminAuthenticated ? { channelID in
+                if store.rbacRoles.isEmpty {
+                    await store.refreshRoles()
                 }
+                return await store.fetchChannelRoleOverrides(channelID: channelID)
+            } : nil,
+            onSaveRoleOverrides: store.isAdminAuthenticated ? { channelID, draft in
+                await store.saveChannelRoleOverrides(channelID: channelID, draft: draft)
+            } : nil
+        ) { id, request in
+            await store.updateChannel(id: id, request: request)
+        }
+        .task {
+            if store.isAdminAuthenticated && store.adminMediaNodes.isEmpty {
+                await store.refreshMediaNodes()
             }
-        }
-        .sheet(item: $channelForInfo) { channel in
-            ChannelInfoSheet(
-                channel: channel,
-                channelPath: MumboChannelNode.channelPath(for: channel.id, in: store.channels),
-                participantCount: (store.participantsByChannel[channel.id] ?? []).count,
-                isActive: store.activeChannelID == channel.id,
-                isRoot: channel.id == rootChannelID,
-                isPinned: store.isChannelPinned(channel.id),
-                isHidden: store.isChannelHidden(channel.id),
-                onJoin: {
-                    selectedChannelID = channel.id
-                    Task { await store.joinChannel(channel, isUserInitiated: true) }
-                },
-                onEdit: {
-                    channelEditInitialTab = .general
-                    channelToEdit = channel
-                },
-                onTogglePin: {
-                    store.togglePinChannel(channel.id)
-                },
-                onToggleHide: {
-                    store.toggleHideChannel(channel.id)
-                }
-            )
-        }
-        .sheet(
-            item: Binding(
-                get: { store.pendingPasswordPrompt },
-                set: { if $0 == nil { store.cancelPendingChannelPassword() } }
-            )
-        ) { prompt in
-            ChannelPasswordPromptSheet(
-                prompt: prompt,
-                onSubmit: { password in
-                    await store.submitPendingChannelPassword(password)
-                },
-                onCancel: {
-                    store.cancelPendingChannelPassword()
-                }
-            )
-        }
-        .sheet(
-            item: Binding(
-                get: { store.pendingMovePasswordPrompt },
-                set: { if $0 == nil { store.cancelPendingMovePassword() } }
-            )
-        ) { prompt in
-            ChannelPasswordPromptSheet(
-                prompt: prompt.asChannelPasswordPrompt,
-                onSubmit: { password in
-                    await store.submitPendingMovePassword(password)
-                },
-                onCancel: {
-                    store.cancelPendingMovePassword()
-                }
-            )
-        }
-        .sheet(item: $movePickerParticipant) { participant in
-            MoveParticipantChannelPickerSheet(
-                participant: participant,
-                channels: store.channels,
-                rootChannelID: rootChannelID,
-                canMoveToChannel: { channel in
-                    store.canMoveParticipant(
-                        participant,
-                        sourceChannelID: participant.channelID,
-                        targetChannelID: channel.id
-                    )
-                },
-                onSelectDestination: { targetChannel in
-                    movePickerParticipant = nil
-                    Task {
-                        await store.moveParticipant(participant, to: targetChannel)
-                    }
-                }
-            )
-        }
-        .alert(
-            "Log Out & Clear Credentials?",
-            isPresented: $showingLogoutConfirmation
-        ) {
-            Button("Log Out", role: .destructive) {
-                Task { await store.logoutAndClearCredentials() }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This revokes your active refresh token on the server and removes all stored Keychain credentials for this server.")
-        }
-        .alert(
-            "Delete Channel?",
-            isPresented: Binding(
-                get: { channelPendingDelete != nil },
-                set: { if !$0 { channelPendingDelete = nil } }
-            ),
-            presenting: channelPendingDelete
-        ) { channel in
-            Button("Delete", role: .destructive) {
-                channelPendingDelete = nil
-                Task { await store.deleteChannel(id: channel.id) }
-            }
-            Button("Cancel", role: .cancel) {
-                channelPendingDelete = nil
-            }
-        } message: { channel in
-            Text("Delete \"\(channel.name)\" permanently? Its LiveKit room will also be removed.")
         }
     }
 
-    #if os(macOS)
-    /// Single persistent `NavigationSplitView` across connected and disconnected states so
-    /// logging out never destroys/recreates AppKit's `NSSplitViewController` or `NSToolbar`.
-    private var macPersistentSplitView: some View {
+    private func makeChannelInfoSheet(for channel: MumboChannel) -> some View {
+        ChannelInfoSheet(
+            channel: channel,
+            channelPath: MumboChannelNode.channelPath(for: channel.id, in: store.channels),
+            participantCount: (store.participantsByChannel[channel.id] ?? []).count,
+            isActive: store.activeChannelID == channel.id,
+            isRoot: channel.id == rootChannelID,
+            isPinned: store.isChannelPinned(channel.id),
+            isHidden: store.isChannelHidden(channel.id),
+            onJoin: {
+                selectedChannelID = channel.id
+                Task { await store.joinChannel(channel, isUserInitiated: true) }
+            },
+            onEdit: {
+                modals.channelEditInitialTab = .general
+                modals.channelToEdit = channel
+            },
+            onTogglePin: {
+                store.togglePinChannel(channel.id)
+            },
+            onToggleHide: {
+                store.toggleHideChannel(channel.id)
+            }
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: $modals.parentForNewChannel) { parent in
+                ChannelEditSheet(parentChannel: parent) { parentID, name, description, position, maxUsers, temporary, password in
+                    await store.createChannel(
+                        parentID: parentID,
+                        name: name,
+                        description: description,
+                        position: position,
+                        maxUsers: maxUsers,
+                        temporary: temporary,
+                        password: password
+                    )
+                }
+            }
+            .sheet(item: $modals.channelToEdit) { channel in
+                makeChannelEditSheet(for: channel)
+            }
+            .sheet(item: $modals.channelForInfo) { channel in
+                makeChannelInfoSheet(for: channel)
+            }
+            .sheet(
+                item: Binding(
+                    get: { store.pendingPasswordPrompt },
+                    set: { if $0 == nil { store.cancelPendingChannelPassword() } }
+                )
+            ) { prompt in
+                ChannelPasswordPromptSheet(
+                    prompt: prompt,
+                    onSubmit: { password in
+                        await store.submitPendingChannelPassword(password)
+                    },
+                    onCancel: {
+                        store.cancelPendingChannelPassword()
+                    }
+                )
+            }
+            .sheet(
+                item: Binding(
+                    get: { store.pendingMovePasswordPrompt },
+                    set: { if $0 == nil { store.cancelPendingMovePassword() } }
+                )
+            ) { prompt in
+                ChannelPasswordPromptSheet(
+                    prompt: prompt.asChannelPasswordPrompt,
+                    onSubmit: { password in
+                        await store.submitPendingMovePassword(password)
+                    },
+                    onCancel: {
+                        store.cancelPendingMovePassword()
+                    }
+                )
+            }
+            .sheet(item: $modals.movePickerParticipant) { participant in
+                MoveParticipantChannelPickerSheet(
+                    participant: participant,
+                    channels: store.channels,
+                    rootChannelID: rootChannelID,
+                    canMoveToChannel: { channel in
+                        store.canMoveParticipant(
+                            participant,
+                            sourceChannelID: participant.channelID,
+                            targetChannelID: channel.id
+                        )
+                    },
+                    onSelectDestination: { targetChannel in
+                        modals.movePickerParticipant = nil
+                        Task {
+                            await store.moveParticipant(participant, to: targetChannel)
+                        }
+                    }
+                )
+            }
+    }
+}
+
+private struct WorkspaceConfirmationAlertsModifier: ViewModifier {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var modals: WorkspaceModalState
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                "Reset User Bio?",
+                isPresented: Binding(
+                    get: { modals.participantPendingBioReset != nil },
+                    set: { if !$0 { modals.participantPendingBioReset = nil } }
+                ),
+                presenting: modals.participantPendingBioReset
+            ) { participant in
+                Button("Reset Bio", role: .destructive) {
+                    let target = participant
+                    modals.participantPendingBioReset = nil
+                    Task {
+                        await store.moderateResetUserBio(
+                            userID: target.id,
+                            displayName: target.displayName
+                        )
+                    }
+                }
+                Button("Cancel", role: .cancel) {
+                    modals.participantPendingBioReset = nil
+                }
+            } message: { participant in
+                Text("Clear \"\(participant.displayName)\"'s bio on the server? Your own bio will not be affected.")
+            }
+            .alert(
+                "Switch Server?",
+                isPresented: Binding(
+                    get: { store.pendingServerSwitch != nil },
+                    set: { if !$0 { store.cancelPendingDeepLinkSwitch() } }
+                ),
+                presenting: store.pendingServerSwitch
+            ) { _ in
+                Button("Switch Server") {
+                    Task { await store.confirmPendingDeepLinkSwitch() }
+                }
+                Button("Cancel", role: .cancel) {
+                    store.cancelPendingDeepLinkSwitch()
+                }
+            } message: { pending in
+                if let channelTarget = pending.target.channelID ?? pending.target.channelPath {
+                    Text("Disconnect from \(pending.currentServerURL) and connect to \(pending.target.canonicalServerURL) (channel: \(channelTarget))?")
+                } else {
+                    Text("Disconnect from \(pending.currentServerURL) and connect to \(pending.target.canonicalServerURL)?")
+                }
+            }
+            .alert(
+                "Log Out & Clear Credentials?",
+                isPresented: $modals.showingLogoutConfirmation
+            ) {
+                Button("Log Out", role: .destructive) {
+                    Task { await store.logoutAndClearCredentials() }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This revokes your active refresh token on the server and removes all stored Keychain credentials for this server.")
+            }
+            .alert(
+                "Delete Channel?",
+                isPresented: Binding(
+                    get: { modals.channelPendingDelete != nil },
+                    set: { if !$0 { modals.channelPendingDelete = nil } }
+                ),
+                presenting: modals.channelPendingDelete
+            ) { channel in
+                Button("Delete", role: .destructive) {
+                    modals.channelPendingDelete = nil
+                    Task { await store.deleteChannel(id: channel.id) }
+                }
+                Button("Cancel", role: .cancel) {
+                    modals.channelPendingDelete = nil
+                }
+            } message: { channel in
+                Text("Delete \"\(channel.name)\" permanently? Its LiveKit room will also be removed.")
+            }
+    }
+}
+
+#if os(macOS)
+/// Single persistent `NavigationSplitView` across connected and disconnected states so
+/// logging out never destroys/recreates AppKit's `NSSplitViewController` or `NSToolbar`.
+private struct MumboMacPersistentSplitHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var welcomeHubState: WelcomeHubState
+    @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+
+    let videoViewProvider: any LiveVideoViewProviding
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    let modals: WorkspaceModalState
+
+    private var selectedChannel: MumboChannel? {
+        MumboWorkspaceActions.selectedChannel(in: store, selectedChannelID: selectedChannelID)
+    }
+
+    var body: some View {
         NavigationSplitView {
             Group {
                 if store.isConnectedToServer {
-                    connectedSidebarContent
+                    MumboConnectedSidebarHost(
+                        store: store,
+                        preferences: preferences,
+                        searchPullCooldown: searchPullCooldown,
+                        selectedChannelID: $selectedChannelID,
+                        activePage: $activePage,
+                        directMessageTarget: $directMessageTarget,
+                        searchState: $searchState,
+                        isSearchFocused: isSearchFocused,
+                        modals: modals
+                    )
                 } else {
                     WelcomeSidebarContent(store: store, preferences: preferences, state: welcomeHubState)
                 }
@@ -924,7 +1387,20 @@ public struct MumboWorkspaceView: View {
         } detail: {
             Group {
                 if store.isConnectedToServer {
-                    detailView
+                    MumboWorkspaceDetailHost(
+                        store: store,
+                        videoViewProvider: videoViewProvider,
+                        selectedChannelID: selectedChannelID,
+                        directMessageTarget: $directMessageTarget,
+                        showingStreamsPanel: Binding(
+                            get: { modals.showingStreamsPanel },
+                            set: { modals.showingStreamsPanel = $0 }
+                        ),
+                        showingAccountAuth: Binding(
+                            get: { modals.showingAccountAuth },
+                            set: { modals.showingAccountAuth = $0 }
+                        )
+                    )
                 } else {
                     WelcomeDetailContent(store: store, preferences: preferences, state: welcomeHubState)
                 }
@@ -932,9 +1408,13 @@ public struct MumboWorkspaceView: View {
             .navigationTitle("")
             .toolbar {
                 if store.isConnectedToServer {
-                    macDetailTitleToolbarItem
-                    macFlexibleToolbarSpacer
-                    mainToolbarContent
+                    MumboMacDetailTitleToolbarItem(selectedChannel: selectedChannel)
+                    MumboMacFlexibleToolbarSpacer()
+                    MumboWorkspaceToolbarContent(
+                        store: store,
+                        activePage: $activePage,
+                        modals: modals
+                    )
                 } else {
                     WelcomeDetailToolbarContent(state: welcomeHubState, store: store)
                 }
@@ -943,9 +1423,10 @@ public struct MumboWorkspaceView: View {
         }
         .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: welcomeHubState))
     }
+}
 
-    @ToolbarContentBuilder
-    private var macFlexibleToolbarSpacer: some ToolbarContent {
+private struct MumboMacFlexibleToolbarSpacer: ToolbarContent {
+    var body: some ToolbarContent {
         #if compiler(>=6.2)
         if #available(macOS 26.0, *) {
             ToolbarSpacer(.flexible)
@@ -960,352 +1441,12 @@ public struct MumboWorkspaceView: View {
         }
         #endif
     }
-    #endif
+}
 
-    private var connectedSidebarContent: some View {
-        let sections = store.filteredOrderedChannelSections
-        return VStack(spacing: 0) {
-                if searchState.shouldShowBar {
-                    searchBar
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .move(edge: .top).combined(with: .opacity)
-                        )
-                }
-                if store.hiddenChannelCount > 0 || store.showHiddenChannels {
-                    hiddenChannelsBar
-                    Divider()
-                }
-                ChannelTreeView(
-                    nodes: sections.tree,
-                    pinnedChannels: sections.pinned,
-                    pinnedChannelIDs: store.pinnedChannelIDs,
-                    hiddenChannelIDs: store.hiddenChannelIDs,
-                    activeChannelID: store.activeChannelID,
-                    selectedChannelID: selectedChannelID,
-                    channelSwitchStore: store.channelSwitchStore,
-                    rootChannelID: rootChannelID,
-                    participantsByChannel: store.participantsByChannel,
-                    onSelectChannel: { channel in
-                        selectedChannelID = channel.id
-                        activePage = .channels
-                    },
-                    onJoinChannel: { channel in
-                        selectedChannelID = channel.id
-                        activePage = .channels
-                        Task { await store.joinChannel(channel, isUserInitiated: true) }
-                    },
-                    onCreateSubchannel: { parent in
-                        parentForNewChannel = parent
-                    },
-                    onCopyChannelLink: { channel in
-                        copyChannelLink(for: channel)
-                    },
-                    onEditChannel: { channel in
-                        channelEditInitialTab = .general
-                        channelToEdit = channel
-                    },
-                    onOpenACL: { channel in
-                        channelEditInitialTab = .roleACL
-                        channelToEdit = channel
-                    },
-                    onOpenE2EE: { _ in
-                        showingE2EESettings = true
-                    },
-                    canManageACL: store.canManageChannelACL,
-                    onShowChannelInfo: { channel in
-                        channelForInfo = channel
-                    },
-                    onTogglePinChannel: { channel in
-                        store.togglePinChannel(channel.id)
-                    },
-                    onToggleHideChannel: { channel in
-                        store.toggleHideChannel(channel.id)
-                    },
-                    onDeleteChannel: { channel in
-                        channelPendingDelete = channel
-                    },
-                    canDeleteChannel: { channel in
-                        canDelete(channel)
-                    },
-                    onSetParticipantVolume: { id, volume in
-                        Task { await store.setParticipantVolume(id: id, volume: volume) }
-                    },
-                    onSetParticipantLocalMuted: { id, muted in
-                        Task { await store.setParticipantLocalMuted(id: id, muted: muted) }
-                    },
-                    onResetParticipantAudio: { id in
-                        Task { await store.resetParticipantAudio(id: id) }
-                    },
-                    onOpenAudioMixer: { _ in
-                        openAudioMixer()
-                    },
-                    canModerate: store.canModerateParticipants,
-                    canMoveParticipant: { participant, sourceID, targetID in
-                        store.canMoveParticipant(
-                            participant,
-                            sourceChannelID: sourceID,
-                            targetChannelID: targetID
-                        )
-                    },
-                    movingParticipant: store.moveTargetParticipant,
-                    onBeginMoveParticipant: { participant in
-                        store.beginMoveParticipant(participant)
-                    },
-                    onPresentMovePicker: { participant in
-                        #if os(macOS)
-                        store.beginMoveParticipant(participant)
-                        #else
-                        movePickerParticipant = participant
-                        #endif
-                    },
-                    onCancelMoveParticipant: {
-                        store.cancelMoveParticipant()
-                    },
-                    onMoveParticipantToChannel: { participant, targetChannel in
-                        if store.moveTargetParticipant?.id == participant.id {
-                            Task { await store.confirmMoveParticipant(to: targetChannel) }
-                        } else {
-                            Task { await store.moveParticipant(participant, to: targetChannel) }
-                        }
-                    },
-                    onPullOffsetChanged: { offset in
-                        let wasShown = searchState.shouldShowBar
-                        var candidate = searchState
-                        candidate.handlePullOffset(offset)
-                        guard candidate.shouldShowBar != wasShown else { return }
-                        let now = ProcessInfo.processInfo.systemUptime
-                        guard SidebarSearchState.allowsTransition(
-                            now: now,
-                            lastTransition: searchPullCooldown.lastTransitionUptime
-                        ) else { return }
-                        searchPullCooldown.lastTransitionUptime = now
-                        withAnimation(searchRevealAnimation) {
-                            searchState = candidate
-                        }
-                        if !candidate.shouldShowBar {
-                            isSearchFocused = false
-                        }
-                    },
-                    onToggleServerMute: { participant in
-                        Task {
-                            await store.moderateSetServerMuted(
-                                participant,
-                                muted: !participant.isServerMuted
-                            )
-                        }
-                    },
-                    onToggleServerDeafen: { participant in
-                        Task {
-                            await store.moderateSetServerDeafened(
-                                participant,
-                                deafened: !participant.isServerDeafened
-                            )
-                        }
-                    },
-                    onTogglePrioritySpeaker: { participant in
-                        Task {
-                            await store.moderateSetPrioritySpeaker(
-                                participant,
-                                enabled: !participant.isPrioritySpeaker
-                            )
-                        }
-                    },
-                    onKickParticipant: { participant in
-                        moderationTarget = ParticipantModerationTarget(
-                            participant: participant,
-                            action: .kick
-                        )
-                    },
-                    onBanParticipant: { participant in
-                        moderationTarget = ParticipantModerationTarget(
-                            participant: participant,
-                            action: .ban
-                        )
-                    },
-                    onResetParticipantBio: { participant in
-                        participantPendingBioReset = participant
-                    },
-                    socialPreferences: store.participantSocialPreferences,
-                    onSetParticipantFriend: { id, isFriend in
-                        store.setParticipantFriend(id: id, isFriend: isFriend)
-                    },
-                    onSetParticipantIgnored: { id, isIgnored in
-                        Task { await store.setParticipantIgnored(id: id, isIgnored: isIgnored) }
-                    },
-                    onSetParticipantNote: { id, note in
-                        store.setParticipantNote(id: id, note: note)
-                    },
-                    unreadCountsByChannel: store.unreadCountsByChannel,
-                    unreadMentionCountsByChannel: store.unreadMentionCountsByChannel,
-                    directConversations: store.directConversations,
-                    onlineParticipantIDs: Set(store.serverParticipants.map(\.identity)),
-                    directMessageCandidates: MumboDirectMessageCandidate.buildList(
-                        presenceParticipants: store.serverParticipants,
-                        channelParticipants: store.participantsByChannel.values.flatMap { $0 },
-                        existingConversations: store.directConversations,
-                        localIdentity: store.effectiveLocalIdentity,
-                        ignoredIDs: store.ignoredParticipantIDs
-                    ),
-                    selectedDirectPeerIdentity: directMessageTarget?.identity,
-                    onSelectDirectConversation: { conversation in
-                        let resolved = resolveDirectPeerDisplayName(
-                            peerIdentity: conversation.peerIdentity,
-                            fallback: conversation.resolvedDisplayName
-                        )
-                        openDirectMessage(
-                            identity: conversation.peerIdentity,
-                            displayName: resolved
-                        )
-                    },
-                    onStartNewDirectMessage: { candidate in
-                        openDirectMessage(
-                            identity: candidate.identity,
-                            displayName: candidate.displayName
-                        )
-                    },
-                    onExpandDirectMessagesSection: {
-                        Task { await store.refreshDirectConversations() }
-                    },
-                    liveStreamCountByChannel: store.liveStreamCountByChannel,
-                    onGoLive: { channel in
-                        selectedChannelID = channel.id
-                        store.isGoLiveSheetPresented = true
-                    },
-                    onWatchLive: { channel in
-                        selectedChannelID = channel.id
-                        guard store.activeChannelID == channel.id else {
-                            Task { await store.joinChannel(channel, isUserInitiated: true) }
-                            return
-                        }
-                        if let firstStream = store.activeLiveStreams(for: channel.id).first,
-                           let trackSID = firstStream.trackSID {
-                            Task { await store.watchLiveTrack(trackID: trackSID) }
-                        } else if let firstTrack = store.remoteVideoTracks.first {
-                            Task { await store.watchLiveTrack(trackID: firstTrack.id) }
-                        }
-                    },
-                    onSendDirectMessage: { participant in
-                        openDirectMessage(
-                            identity: participant.id,
-                            displayName: participant.displayName
-                        )
-                    },
-                    onToggleIgnoreParticipant: { participant in
-                        let next = !store.isParticipantIgnored(participant.id)
-                        Task { await store.setParticipantIgnored(id: participant.id, isIgnored: next) }
-                    },
-                    isParticipantIgnored: { id in
-                        store.isParticipantIgnored(id)
-                    },
-                    isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
-                    audioTelemetry: store.audioTelemetry,
-                    avatarServerKey: store.currentServerKey ?? "",
-                    avatarIdentity: store.effectiveLocalIdentity ?? "",
-                    sessionScopeGeneration: store.sessionScopeGeneration,
-                    userProfilesByID: store.userProfilesByID,
-                    avatarVersionsByID: store.avatarVersionsByID,
-                    onLoadUserProfile: { userID in
-                        try await store.fetchUserProfile(userID: userID)
-                    },
-                    onLoadUserAvatar: { userID, knownETag in
-                        try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
-                    },
-                    onResetUserBio: { userID, reason, adminToken in
-                        try await store.resetUserBioAsModerator(
-                            userID: userID,
-                            reason: reason,
-                            adminBearerToken: adminToken
-                        )
-                    },
-                    onBlankAreaTap: {
-                        dismissSidebarFocus()
-                    }
-                )
-                .onChange(of: store.sessionScopeGeneration) { _, _ in
-                    AttachmentPrefetchCache.shared.clearAll()
-                    MumboAttachmentDimensionCache.shared.clearAll()
-                    MumboPhotoStackPresentationCache.shared.clearAll()
-                    MumboImageCornerColorSampler.shared.clearAll()
-                    MumboRestrictedMessageBodyCache.shared.clearAll()
-                    Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
-                }
-                Divider()
-                sidebarFooter
-            }
-            .background {
-                blankAreaDismissTarget
-            }
-    }
+private struct MumboMacDetailTitleToolbarItem: ToolbarContent {
+    let selectedChannel: MumboChannel?
 
-    #if !os(macOS)
-    private var isRegularWidth: Bool {
-        horizontalSizeClass == .regular
-    }
-
-    /// Split view shared by iPhone (collapsed) and iPad. In regular width it stays mounted
-    /// after logout and only swaps its column contents, so columns never collapse or jump.
-    private var adaptiveSplitView: some View {
-        NavigationSplitView(columnVisibility: $columnVisibility) {
-            Group {
-                if store.isConnectedToServer {
-                    connectedSidebarContent
-                } else {
-                    WelcomeSidebarContent(store: store, preferences: preferences, state: welcomeHubState)
-                }
-            }
-            .navigationTitle(store.isConnectedToServer ? (store.serverInfo?.name ?? "Mumbo") : "")
-            .navigationBarTitleDisplayMode(store.isConnectedToServer ? .automatic : .inline)
-            .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
-            .toolbar {
-                if store.isConnectedToServer,
-                   MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .sidebar {
-                    mainToolbarContent
-                }
-            }
-        } detail: {
-            Group {
-                switch MumboAdaptiveWorkspaceLayout.detail(
-                    isConnected: store.isConnectedToServer,
-                    activePage: activePage
-                ) {
-                case .audioMixer:
-                    audioMixerPage
-                        .navigationTitle("")
-                case .conversation:
-                    detailView
-                        .navigationTitle(selectedChannel.map { "# \($0.name)" } ?? "")
-                case .welcome:
-                    WelcomeDetailContent(store: store, preferences: preferences, state: welcomeHubState)
-                        .navigationTitle("")
-                }
-            }
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                let toolbarMode = MumboAdaptiveWorkspaceLayout.detailToolbar(
-                    isConnected: store.isConnectedToServer,
-                    isRegularWidth: isRegularWidth,
-                    activePage: activePage
-                )
-                if toolbarMode == .welcome {
-                    WelcomeDetailToolbarContent(state: welcomeHubState, store: store)
-                } else if toolbarMode == .audioControls {
-                    mainToolbarContent
-                }
-            }
-        }
-        .navigationSplitViewStyle(.balanced)
-        .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: welcomeHubState))
-        .onAppear {
-            welcomeHubState.seedInitialSectionIfNeeded(hasBookmarks: !store.bookmarks.isEmpty)
-        }
-    }
-    #endif
-
-    #if os(macOS)
-    @ToolbarContentBuilder
-    private var macDetailTitleToolbarItem: some ToolbarContent {
+    var body: some ToolbarContent {
         if let channel = selectedChannel {
             let titleContent = HStack(spacing: 4) {
                 Image(systemName: "number")
@@ -1330,88 +1471,639 @@ public struct MumboWorkspaceView: View {
             }
         }
     }
-    #endif
+}
+#endif
 
-    private func handlePendingNotificationDestination() {
-        guard store.isConnectedToServer,
-              let destination = store.consumePendingNotificationDestination() else {
-            return
+private struct MumboConnectedSidebarHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    let modals: WorkspaceModalState
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if searchState.shouldShowBar {
+                MumboSidebarSearchBar(
+                    store: store,
+                    searchState: $searchState,
+                    isSearchFocused: isSearchFocused
+                )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .move(edge: .top).combined(with: .opacity)
+                )
+            }
+            if store.hiddenChannelCount > 0 || store.showHiddenChannels {
+                MumboSidebarHiddenChannelsBar(
+                    store: store,
+                    searchState: $searchState,
+                    isSearchFocused: isSearchFocused
+                )
+                Divider()
+            }
+            MumboConnectedChannelTreeHost(
+                store: store,
+                preferences: preferences,
+                searchPullCooldown: searchPullCooldown,
+                selectedChannelID: $selectedChannelID,
+                activePage: $activePage,
+                directMessageTarget: $directMessageTarget,
+                searchState: $searchState,
+                isSearchFocused: isSearchFocused,
+                modals: modals
+            )
+            .onChange(of: store.sessionScopeGeneration) { _, _ in
+                AttachmentPrefetchCache.shared.clearAll()
+                MumboAttachmentDimensionCache.shared.clearAll()
+                MumboPhotoStackPresentationCache.shared.clearAll()
+                MumboImageCornerColorSampler.shared.clearAll()
+                MumboRestrictedMessageBodyCache.shared.clearAll()
+                Task { await MumboAvatarDecodeBatcher.shared.clearAll() }
+            }
+            Divider()
+            MumboSidebarFooterHost(
+                store: store,
+                searchState: $searchState,
+                isSearchFocused: isSearchFocused,
+                showingAccountAuth: Binding(
+                    get: { modals.showingAccountAuth },
+                    set: { modals.showingAccountAuth = $0 }
+                )
+            )
         }
-        switch destination {
-        case let .channel(channelID):
-            guard store.channels.contains(where: { $0.id == channelID }) else { return }
-            store.stopOutboundTyping()
-            directMessageTarget = nil
-            store.setFocusedDirectPeer(nil)
-            selectedChannelID = channelID
-            activePage = .channels
-            store.setFocusedChannel(channelID)
-            Task {
-                await store.loadChannelHistory(channelID: channelID)
-                await store.refreshChannelReadCursors(channelID: channelID)
-            }
-        case let .directMessage(peerIdentity, displayName):
-            if selectedChannelID == nil {
-                selectedChannelID = store.activeChannelID ?? store.channels.first?.id
-            }
-            activePage = .channels
-            openDirectMessage(identity: peerIdentity, displayName: displayName)
+        .background {
+            MumboSidebarBlankAreaDismissTarget(
+                searchState: $searchState,
+                isSearchFocused: isSearchFocused
+            )
         }
     }
+}
 
-    private func resolveDirectPeerDisplayName(peerIdentity: String, fallback: String) -> String {
-        let trimmedID = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let participant = store.serverParticipants.first(where: { $0.identity == trimmedID }) {
-            let candidate = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !candidate.isEmpty && !candidate.hasPrefix("usr_") {
-                return candidate
+private struct MumboConnectedChannelTreeHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
+
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    let modals: WorkspaceModalState
+
+    private struct ChannelActions {
+        let onSelectChannel: (MumboChannel) -> Void
+        let onJoinChannel: (MumboChannel) -> Void
+        let onCreateSubchannel: (MumboChannel) -> Void
+        let onCopyChannelLink: (MumboChannel) -> Void
+        let onEditChannel: (MumboChannel) -> Void
+        let onOpenACL: (MumboChannel) -> Void
+        let onOpenE2EE: (MumboChannel) -> Void
+        let onShowChannelInfo: (MumboChannel) -> Void
+        let onTogglePinChannel: (MumboChannel) -> Void
+        let onToggleHideChannel: (MumboChannel) -> Void
+        let onDeleteChannel: (MumboChannel) -> Void
+        let canDeleteChannel: (MumboChannel) -> Bool
+    }
+
+    private struct ParticipantAudioAndMoveActions {
+        let onSetParticipantVolume: (String, Double) -> Void
+        let onSetParticipantLocalMuted: (String, Bool) -> Void
+        let onResetParticipantAudio: (String) -> Void
+        let onOpenAudioMixer: (MumboParticipant) -> Void
+        let canMoveParticipant: (MumboParticipant, String, String?) -> Bool
+        let onBeginMoveParticipant: (MumboParticipant) -> Void
+        let onPresentMovePicker: (MumboParticipant) -> Void
+        let onCancelMoveParticipant: () -> Void
+        let onMoveParticipantToChannel: (MumboParticipant, MumboChannel) -> Void
+    }
+
+    private struct ModerationAndSocialActions {
+        let onToggleServerMute: (MumboParticipant) -> Void
+        let onToggleServerDeafen: (MumboParticipant) -> Void
+        let onTogglePrioritySpeaker: (MumboParticipant) -> Void
+        let onKickParticipant: (MumboParticipant) -> Void
+        let onBanParticipant: (MumboParticipant) -> Void
+        let onResetParticipantBio: (MumboParticipant) -> Void
+        let onSetParticipantFriend: (String, Bool) -> Void
+        let onSetParticipantIgnored: (String, Bool) -> Void
+        let onSetParticipantNote: (String, String?) -> Void
+        let onSendDirectMessage: (MumboParticipant) -> Void
+        let onToggleIgnoreParticipant: (MumboParticipant) -> Void
+        let isParticipantIgnored: (String) -> Bool
+    }
+
+    private struct DirectAndStreamActions {
+        let onSelectDirectConversation: (MumboDirectConversation) -> Void
+        let onStartNewDirectMessage: (MumboDirectMessageCandidate) -> Void
+        let onExpandDirectMessagesSection: () -> Void
+        let onGoLive: (MumboChannel) -> Void
+        let onWatchLive: (MumboChannel) -> Void
+        let onLoadUserProfile: (String) async throws -> MumboUserProfile
+        let onLoadUserAvatar: (String, String?) async throws -> Data?
+        let onResetUserBio: (String, String?, String) async throws -> MumboAdminResetUserBioResponse
+        let onPullOffsetChanged: (CGFloat) -> Void
+        let onBlankAreaTap: () -> Void
+    }
+
+    private func makeChannelActions() -> ChannelActions {
+        ChannelActions(
+            onSelectChannel: { channel in
+                selectedChannelID = channel.id
+                activePage = .channels
+            },
+            onJoinChannel: { channel in
+                selectedChannelID = channel.id
+                activePage = .channels
+                Task { await store.joinChannel(channel, isUserInitiated: true) }
+            },
+            onCreateSubchannel: { parent in
+                modals.parentForNewChannel = parent
+            },
+            onCopyChannelLink: { channel in
+                MumboWorkspaceActions.copyChannelLink(for: channel, in: store)
+            },
+            onEditChannel: { channel in
+                modals.channelEditInitialTab = .general
+                modals.channelToEdit = channel
+            },
+            onOpenACL: { channel in
+                modals.channelEditInitialTab = .roleACL
+                modals.channelToEdit = channel
+            },
+            onOpenE2EE: { _ in
+                modals.showingE2EESettings = true
+            },
+            onShowChannelInfo: { channel in
+                modals.channelForInfo = channel
+            },
+            onTogglePinChannel: { channel in
+                store.togglePinChannel(channel.id)
+            },
+            onToggleHideChannel: { channel in
+                store.toggleHideChannel(channel.id)
+            },
+            onDeleteChannel: { channel in
+                modals.channelPendingDelete = channel
+            },
+            canDeleteChannel: { channel in
+                MumboWorkspaceActions.canDelete(channel, in: store)
             }
-        }
-        for participants in store.participantsByChannel.values {
-            if let participant = participants.first(where: { $0.id == trimmedID }) {
-                let candidate = participant.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !candidate.isEmpty && !candidate.hasPrefix("usr_") {
-                    return candidate
+        )
+    }
+
+    private func makeParticipantAudioAndMoveActions() -> ParticipantAudioAndMoveActions {
+        ParticipantAudioAndMoveActions(
+            onSetParticipantVolume: { id, volume in
+                Task { await store.setParticipantVolume(id: id, volume: volume) }
+            },
+            onSetParticipantLocalMuted: { id, muted in
+                Task { await store.setParticipantLocalMuted(id: id, muted: muted) }
+            },
+            onResetParticipantAudio: { id in
+                Task { await store.resetParticipantAudio(id: id) }
+            },
+            onOpenAudioMixer: { _ in
+                #if os(macOS)
+                openWindow(id: MumboWindowID.audioMixer)
+                #else
+                activePage = .audioMixer
+                #endif
+            },
+            canMoveParticipant: { participant, sourceID, targetID in
+                store.canMoveParticipant(
+                    participant,
+                    sourceChannelID: sourceID,
+                    targetChannelID: targetID
+                )
+            },
+            onBeginMoveParticipant: { participant in
+                store.beginMoveParticipant(participant)
+            },
+            onPresentMovePicker: { participant in
+                #if os(macOS)
+                store.beginMoveParticipant(participant)
+                #else
+                modals.movePickerParticipant = participant
+                #endif
+            },
+            onCancelMoveParticipant: {
+                store.cancelMoveParticipant()
+            },
+            onMoveParticipantToChannel: { participant, targetChannel in
+                if store.moveTargetParticipant?.id == participant.id {
+                    Task { await store.confirmMoveParticipant(to: targetChannel) }
+                } else {
+                    Task { await store.moveParticipant(participant, to: targetChannel) }
+                }
+            }
+        )
+    }
+
+    private func makeModerationAndSocialActions() -> ModerationAndSocialActions {
+        ModerationAndSocialActions(
+            onToggleServerMute: { participant in
+                Task {
+                    await store.moderateSetServerMuted(
+                        participant,
+                        muted: !participant.isServerMuted
+                    )
+                }
+            },
+            onToggleServerDeafen: { participant in
+                Task {
+                    await store.moderateSetServerDeafened(
+                        participant,
+                        deafened: !participant.isServerDeafened
+                    )
+                }
+            },
+            onTogglePrioritySpeaker: { participant in
+                Task {
+                    await store.moderateSetPrioritySpeaker(
+                        participant,
+                        enabled: !participant.isPrioritySpeaker
+                    )
+                }
+            },
+            onKickParticipant: { participant in
+                modals.moderationTarget = ParticipantModerationTarget(
+                    participant: participant,
+                    action: .kick
+                )
+            },
+            onBanParticipant: { participant in
+                modals.moderationTarget = ParticipantModerationTarget(
+                    participant: participant,
+                    action: .ban
+                )
+            },
+            onResetParticipantBio: { participant in
+                modals.participantPendingBioReset = participant
+            },
+            onSetParticipantFriend: { id, isFriend in
+                store.setParticipantFriend(id: id, isFriend: isFriend)
+            },
+            onSetParticipantIgnored: { id, isIgnored in
+                Task { await store.setParticipantIgnored(id: id, isIgnored: isIgnored) }
+            },
+            onSetParticipantNote: { id, note in
+                store.setParticipantNote(id: id, note: note)
+            },
+            onSendDirectMessage: { participant in
+                MumboWorkspaceActions.openDirectMessage(
+                    store: store,
+                    identity: participant.id,
+                    displayName: participant.displayName,
+                    directMessageTarget: $directMessageTarget
+                )
+            },
+            onToggleIgnoreParticipant: { participant in
+                let next = !store.isParticipantIgnored(participant.id)
+                Task { await store.setParticipantIgnored(id: participant.id, isIgnored: next) }
+            },
+            isParticipantIgnored: { id in
+                store.isParticipantIgnored(id)
+            }
+        )
+    }
+
+    private func makeDirectAndStreamActions() -> DirectAndStreamActions {
+        DirectAndStreamActions(
+            onSelectDirectConversation: { conversation in
+                let resolved = MumboWorkspaceActions.resolveDirectPeerDisplayName(
+                    store: store,
+                    peerIdentity: conversation.peerIdentity,
+                    fallback: conversation.resolvedDisplayName
+                )
+                MumboWorkspaceActions.openDirectMessage(
+                    store: store,
+                    identity: conversation.peerIdentity,
+                    displayName: resolved,
+                    directMessageTarget: $directMessageTarget
+                )
+            },
+            onStartNewDirectMessage: { candidate in
+                MumboWorkspaceActions.openDirectMessage(
+                    store: store,
+                    identity: candidate.identity,
+                    displayName: candidate.displayName,
+                    directMessageTarget: $directMessageTarget
+                )
+            },
+            onExpandDirectMessagesSection: {
+                Task { await store.refreshDirectConversations() }
+            },
+            onGoLive: { channel in
+                selectedChannelID = channel.id
+                store.isGoLiveSheetPresented = true
+            },
+            onWatchLive: { channel in
+                selectedChannelID = channel.id
+                guard store.activeChannelID == channel.id else {
+                    Task { await store.joinChannel(channel, isUserInitiated: true) }
+                    return
+                }
+                if let firstStream = store.activeLiveStreams(for: channel.id).first,
+                   let trackSID = firstStream.trackSID {
+                    Task { await store.watchLiveTrack(trackID: trackSID) }
+                } else if let firstTrack = store.remoteVideoTracks.first {
+                    Task { await store.watchLiveTrack(trackID: firstTrack.id) }
+                }
+            },
+            onLoadUserProfile: { userID in
+                try await store.fetchUserProfile(userID: userID)
+            },
+            onLoadUserAvatar: { userID, knownETag in
+                try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
+            },
+            onResetUserBio: { userID, reason, adminToken in
+                try await store.resetUserBioAsModerator(
+                    userID: userID,
+                    reason: reason,
+                    adminBearerToken: adminToken
+                )
+            },
+            onPullOffsetChanged: { offset in
+                let wasShown = searchState.shouldShowBar
+                var candidate = searchState
+                candidate.handlePullOffset(offset)
+                guard candidate.shouldShowBar != wasShown else { return }
+                let now = ProcessInfo.processInfo.systemUptime
+                guard SidebarSearchState.allowsTransition(
+                    now: now,
+                    lastTransition: searchPullCooldown.lastTransitionUptime
+                ) else { return }
+                searchPullCooldown.lastTransitionUptime = now
+                withAnimation(MumboWorkspaceActions.searchRevealAnimation(reduceMotion: reduceMotion)) {
+                    searchState = candidate
+                }
+                if !candidate.shouldShowBar {
+                    isSearchFocused.wrappedValue = false
+                }
+            },
+            onBlankAreaTap: {
+                MumboWorkspaceActions.dismissSidebarFocus(
+                    isSearchFocused: isSearchFocused,
+                    searchState: $searchState,
+                    reduceMotion: reduceMotion
+                )
+            }
+        )
+    }
+
+    var body: some View {
+        let sections = store.filteredOrderedChannelSections
+        let channelActions = makeChannelActions()
+        let audioMove = makeParticipantAudioAndMoveActions()
+        let modSocial = makeModerationAndSocialActions()
+        let dmStream = makeDirectAndStreamActions()
+        let dmCandidates = MumboDirectMessageCandidate.buildList(
+            presenceParticipants: store.serverParticipants,
+            channelParticipants: store.participantsByChannel.values.flatMap { $0 },
+            existingConversations: store.directConversations,
+            localIdentity: store.effectiveLocalIdentity,
+            ignoredIDs: store.ignoredParticipantIDs
+        )
+        ChannelTreeView(
+            nodes: sections.tree,
+            pinnedChannels: sections.pinned,
+            pinnedChannelIDs: store.pinnedChannelIDs,
+            hiddenChannelIDs: store.hiddenChannelIDs,
+            activeChannelID: store.activeChannelID,
+            selectedChannelID: selectedChannelID,
+            channelSwitchStore: store.channelSwitchStore,
+            rootChannelID: MumboWorkspaceActions.rootChannelID(in: store),
+            participantsByChannel: store.participantsByChannel,
+            onSelectChannel: channelActions.onSelectChannel,
+            onJoinChannel: channelActions.onJoinChannel,
+            onCreateSubchannel: channelActions.onCreateSubchannel,
+            onCopyChannelLink: channelActions.onCopyChannelLink,
+            onEditChannel: channelActions.onEditChannel,
+            onOpenACL: channelActions.onOpenACL,
+            onOpenE2EE: channelActions.onOpenE2EE,
+            canManageACL: store.canManageChannelACL,
+            onShowChannelInfo: channelActions.onShowChannelInfo,
+            onTogglePinChannel: channelActions.onTogglePinChannel,
+            onToggleHideChannel: channelActions.onToggleHideChannel,
+            onDeleteChannel: channelActions.onDeleteChannel,
+            canDeleteChannel: channelActions.canDeleteChannel,
+            onSetParticipantVolume: audioMove.onSetParticipantVolume,
+            onSetParticipantLocalMuted: audioMove.onSetParticipantLocalMuted,
+            onResetParticipantAudio: audioMove.onResetParticipantAudio,
+            onOpenAudioMixer: audioMove.onOpenAudioMixer,
+            canModerate: store.canModerateParticipants,
+            canMoveParticipant: audioMove.canMoveParticipant,
+            movingParticipant: store.moveTargetParticipant,
+            onBeginMoveParticipant: audioMove.onBeginMoveParticipant,
+            onPresentMovePicker: audioMove.onPresentMovePicker,
+            onCancelMoveParticipant: audioMove.onCancelMoveParticipant,
+            onMoveParticipantToChannel: audioMove.onMoveParticipantToChannel,
+            onPullOffsetChanged: dmStream.onPullOffsetChanged,
+            onToggleServerMute: modSocial.onToggleServerMute,
+            onToggleServerDeafen: modSocial.onToggleServerDeafen,
+            onTogglePrioritySpeaker: modSocial.onTogglePrioritySpeaker,
+            onKickParticipant: modSocial.onKickParticipant,
+            onBanParticipant: modSocial.onBanParticipant,
+            onResetParticipantBio: modSocial.onResetParticipantBio,
+            socialPreferences: store.participantSocialPreferences,
+            onSetParticipantFriend: modSocial.onSetParticipantFriend,
+            onSetParticipantIgnored: modSocial.onSetParticipantIgnored,
+            onSetParticipantNote: modSocial.onSetParticipantNote,
+            unreadCountsByChannel: store.unreadCountsByChannel,
+            unreadMentionCountsByChannel: store.unreadMentionCountsByChannel,
+            directConversations: store.directConversations,
+            onlineParticipantIDs: Set(store.serverParticipants.map(\.identity)),
+            directMessageCandidates: dmCandidates,
+            selectedDirectPeerIdentity: directMessageTarget?.identity,
+            onSelectDirectConversation: dmStream.onSelectDirectConversation,
+            onStartNewDirectMessage: dmStream.onStartNewDirectMessage,
+            onExpandDirectMessagesSection: dmStream.onExpandDirectMessagesSection,
+            liveStreamCountByChannel: store.liveStreamCountByChannel,
+            onGoLive: dmStream.onGoLive,
+            onWatchLive: dmStream.onWatchLive,
+            onSendDirectMessage: modSocial.onSendDirectMessage,
+            onToggleIgnoreParticipant: modSocial.onToggleIgnoreParticipant,
+            isParticipantIgnored: modSocial.isParticipantIgnored,
+            isPriorityDuckingEnabled: preferences.prioritySpeakerDuckingEnabled,
+            audioTelemetry: store.audioTelemetry,
+            avatarServerKey: store.currentServerKey ?? "",
+            avatarIdentity: store.effectiveLocalIdentity ?? "",
+            sessionScopeGeneration: store.sessionScopeGeneration,
+            userProfilesByID: store.userProfilesByID,
+            avatarVersionsByID: store.avatarVersionsByID,
+            onLoadUserProfile: dmStream.onLoadUserProfile,
+            onLoadUserAvatar: dmStream.onLoadUserAvatar,
+            onResetUserBio: dmStream.onResetUserBio,
+            onBlankAreaTap: dmStream.onBlankAreaTap
+        )
+    }
+}
+
+#if !os(macOS)
+/// Split view shared by iPhone (collapsed) and iPad. In regular width it stays mounted
+/// after logout and only swaps its column contents, so columns never collapse or jump.
+private struct MumboAdaptiveSplitHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var rackManager: AudioPluginRackManager
+    @ObservedObject var welcomeHubState: WelcomeHubState
+    @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
+    let videoViewProvider: any LiveVideoViewProviding
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    let modals: WorkspaceModalState
+    @Binding var columnVisibility: NavigationSplitViewVisibility
+
+    private var isRegularWidth: Bool {
+        horizontalSizeClass == .regular
+    }
+
+    private var selectedChannel: MumboChannel? {
+        MumboWorkspaceActions.selectedChannel(in: store, selectedChannelID: selectedChannelID)
+    }
+
+    var body: some View {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
+            Group {
+                if store.isConnectedToServer {
+                    MumboConnectedSidebarHost(
+                        store: store,
+                        preferences: preferences,
+                        searchPullCooldown: searchPullCooldown,
+                        selectedChannelID: $selectedChannelID,
+                        activePage: $activePage,
+                        directMessageTarget: $directMessageTarget,
+                        searchState: $searchState,
+                        isSearchFocused: isSearchFocused,
+                        modals: modals
+                    )
+                } else {
+                    WelcomeSidebarContent(store: store, preferences: preferences, state: welcomeHubState)
+                }
+            }
+            .navigationTitle(store.isConnectedToServer ? (store.serverInfo?.name ?? "Mumbo") : "")
+            .navigationBarTitleDisplayMode(store.isConnectedToServer ? .automatic : .inline)
+            .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
+            .toolbar {
+                if store.isConnectedToServer,
+                   MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .sidebar {
+                    MumboWorkspaceToolbarContent(
+                        store: store,
+                        activePage: $activePage,
+                        modals: modals
+                    )
+                }
+            }
+        } detail: {
+            Group {
+                switch MumboAdaptiveWorkspaceLayout.detail(
+                    isConnected: store.isConnectedToServer,
+                    activePage: activePage
+                ) {
+                case .audioMixer:
+                    MumboAudioMixerPageHost(
+                        store: store,
+                        rackManager: rackManager,
+                        activePage: $activePage
+                    )
+                    .navigationTitle("")
+                case .conversation:
+                    MumboWorkspaceDetailHost(
+                        store: store,
+                        videoViewProvider: videoViewProvider,
+                        selectedChannelID: selectedChannelID,
+                        directMessageTarget: $directMessageTarget,
+                        showingStreamsPanel: Binding(
+                            get: { modals.showingStreamsPanel },
+                            set: { modals.showingStreamsPanel = $0 }
+                        ),
+                        showingAccountAuth: Binding(
+                            get: { modals.showingAccountAuth },
+                            set: { modals.showingAccountAuth = $0 }
+                        )
+                    )
+                    .navigationTitle(selectedChannel.map { "# \($0.name)" } ?? "")
+                case .welcome:
+                    WelcomeDetailContent(store: store, preferences: preferences, state: welcomeHubState)
+                        .navigationTitle("")
+                }
+            }
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                let toolbarMode = MumboAdaptiveWorkspaceLayout.detailToolbar(
+                    isConnected: store.isConnectedToServer,
+                    isRegularWidth: isRegularWidth,
+                    activePage: activePage
+                )
+                if toolbarMode == .welcome {
+                    WelcomeDetailToolbarContent(state: welcomeHubState, store: store)
+                } else if toolbarMode == .audioControls {
+                    MumboWorkspaceToolbarContent(
+                        store: store,
+                        activePage: $activePage,
+                        modals: modals
+                    )
                 }
             }
         }
-        return MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
-            peerIdentity: trimmedID,
-            peerDisplayName: fallback
-        )
-    }
-
-    private func openDirectMessage(identity: String, displayName: String) {
-        let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedID.isEmpty, trimmedID != store.effectiveLocalIdentity else { return }
-        if directMessageTarget?.identity != trimmedID {
-            store.stopOutboundTyping()
-        }
-        let resolvedName = resolveDirectPeerDisplayName(peerIdentity: trimmedID, fallback: displayName)
-        directMessageTarget = MessagesView.DirectMessageTarget(
-            identity: trimmedID,
-            displayName: resolvedName
-        )
-        store.setFocusedDirectPeer(trimmedID)
-        Task {
-            await store.loadDirectMessages(peerIdentity: trimmedID)
-            await store.refreshDirectReadCursor(peerIdentity: trimmedID)
+        .navigationSplitViewStyle(.balanced)
+        .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: welcomeHubState))
+        .onAppear {
+            welcomeHubState.seedInitialSectionIfNeeded(hasBookmarks: !store.bookmarks.isEmpty)
         }
     }
+}
+#endif
 
-    private func openAudioMixer() {
-        #if os(macOS)
-        openWindow(id: MumboWindowID.audioMixer)
-        #else
-        activePage = .audioMixer
-        #endif
+private struct MumboAudioMixerPageHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var rackManager: AudioPluginRackManager
+    @Binding var activePage: MumboWorkspacePage
+
+    var body: some View {
+        AudioPluginMixerView(
+            rackManager: rackManager,
+            store: store,
+            backTitle: store.isConnectedToServer ? "Channels" : "Back",
+            onBack: {
+                activePage = .channels
+            }
+        )
     }
+}
 
-    /// Concentric `[Deafen | Mute | Leave]` row shared by the macOS and iOS / iPadOS toolbars.
-    private var audioControlsRow: some View {
+private enum ToolbarAudioControl {
+    case deafen
+    case mute
+}
+
+/// Concentric `[Deafen | Mute | Leave]` row shared by the macOS and iOS / iPadOS toolbars.
+private struct MumboAudioControlsRow: View {
+    @ObservedObject var store: MumboSessionStore
+
+    var body: some View {
         HStack(spacing: 0) {
-            macAudioToolbarButton(control: .deafen)
-            macAudioToolbarButton(control: .mute)
+            audioButton(control: .deafen)
+            audioButton(control: .mute)
 
             if store.isVoiceActive {
                 Button(role: .destructive) {
@@ -1430,183 +2122,7 @@ public struct MumboWorkspaceView: View {
         .frame(height: MumboMacToolbarLayout.pillHeight)
     }
 
-    #if !os(macOS)
-    @ToolbarContentBuilder
-    private var compactAudioPillToolbarItem: some ToolbarContent {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            ToolbarItem(placement: .primaryAction) {
-                audioControlsRow
-                    .glassEffect(.regular.interactive(), in: Capsule())
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                audioControlsRow
-                    .modifier(ToolbarPillMaterialModifier())
-            }
-        }
-        #else
-        ToolbarItem(placement: .primaryAction) {
-            audioControlsRow
-                .modifier(ToolbarPillMaterialModifier())
-        }
-        #endif
-    }
-    #endif
-
-    @ToolbarContentBuilder
-    private var mainToolbarContent: some ToolbarContent {
-        #if os(macOS)
-        #if compiler(>=6.2)
-        if #available(macOS 26.0, *) {
-            ToolbarItem(placement: .primaryAction) {
-                audioControlsRow
-                    .glassEffect(.regular.interactive(), in: Capsule())
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .primaryAction) {
-                audioControlsRow
-            }
-        }
-        #else
-        ToolbarItem(placement: .primaryAction) {
-            audioControlsRow
-        }
-        #endif
-        #else
-        compactAudioPillToolbarItem
-
-        ToolbarItem(placement: .primaryAction) {
-            Menu {
-                if store.isVoiceActive {
-                    Button {
-                        InteractionFeedback.action()
-                        store.isGoLiveSheetPresented = true
-                    } label: {
-                        Label("Go Live…", systemImage: "dot.radiowaves.left.and.right")
-                    }
-                    Divider()
-                }
-
-                Button {
-                    InteractionFeedback.action()
-                    openAudioMixer()
-                } label: {
-                    Label("Audio Plugin Mixer", systemImage: "waveform.path.ecg")
-                }
-
-                Button {
-                    InteractionFeedback.action()
-                    showingPreferences = true
-                } label: {
-                    Label("Preferences", systemImage: "gearshape")
-                }
-
-                Divider()
-
-                Button {
-                    showingConnectionStats = true
-                } label: {
-                    Label("Connection Stats & Server Info", systemImage: "chart.bar.xaxis")
-                }
-
-                Menu {
-                    Button {
-                        showingAdminAuth = true
-                    } label: {
-                        Label(
-                            store.isAdminAuthenticated
-                                ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
-                                : (store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
-                                    ? "Operator Sign In (Unavailable)…"
-                                    : "Operator Sign In…"),
-                            systemImage: store.isAdminAuthenticated
-                                ? "person.badge.shield.checkmark"
-                                : (store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
-                                    ? "exclamationmark.shield"
-                                    : "key.fill")
-                        )
-                    }
-                    if store.isAdminAuthenticated {
-                        Divider()
-                        Button {
-                            showingBanList = true
-                        } label: {
-                            Label("Ban List…", systemImage: "hand.raised.slash")
-                        }
-                        Button {
-                            showingRegisteredUsers = true
-                        } label: {
-                            Label("Registered Users…", systemImage: "person.2.badge.gearshape")
-                        }
-                    }
-                } label: {
-                    Label(
-                        "Moderation Console",
-                        systemImage: store.isAdminAuthenticated ? "shield.lefthalf.filled" : "shield"
-                    )
-                }
-
-                Divider()
-
-                Button {
-                    store.toggleShowHiddenChannels()
-                } label: {
-                    Label(
-                        store.showHiddenChannels ? "Hide Hidden Channels" : "Show Hidden Channels",
-                        systemImage: store.showHiddenChannels ? "eye" : "eye.slash"
-                    )
-                }
-
-                Button {
-                    if let root = store.channels.first(where: { $0.id == rootChannelID }) ?? store.channels.first {
-                        parentForNewChannel = root
-                    }
-                } label: {
-                    Label("Create Channel", systemImage: "plus")
-                }
-
-                Button {
-                    Task { await store.refreshChannelsAndPresence() }
-                } label: {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                }
-
-                Divider()
-
-                Button(role: .destructive) {
-                    Task { await store.disconnectFromServer() }
-                } label: {
-                    Label("Disconnect from Server", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .help("More Actions")
-            .accessibilityLabel("More")
-        }
-        #endif
-    }
-
-    private var audioMixerPage: some View {
-        AudioPluginMixerView(
-            rackManager: rackManager,
-            store: store,
-            backTitle: store.isConnectedToServer ? "Channels" : "Back",
-            onBack: {
-                activePage = .channels
-            }
-        )
-    }
-
-    private enum ToolbarAudioControl {
-        case deafen
-        case mute
-    }
-
-    private func macAudioToolbarButton(control: ToolbarAudioControl) -> some View {
+    private func audioButton(control: ToolbarAudioControl) -> some View {
         let isLocked: Bool = {
             switch control {
             case .deafen: return store.isServerDeafened
@@ -1680,36 +2196,233 @@ public struct MumboWorkspaceView: View {
         .accessibilityLabel(title)
         .help(tooltip)
     }
+}
 
-    private var searchRevealAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.12)
-            : .spring(response: 0.28, dampingFraction: 0.86)
+private struct MumboWorkspaceToolbarContent: ToolbarContent {
+    @ObservedObject var store: MumboSessionStore
+    @Binding var activePage: MumboWorkspacePage
+    let modals: WorkspaceModalState
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #endif
+
+    private func openAudioMixer() {
+        #if os(macOS)
+        openWindow(id: MumboWindowID.audioMixer)
+        #else
+        activePage = .audioMixer
+        #endif
     }
 
-    private var searchBar: some View {
+    var body: some ToolbarContent {
+        #if os(macOS)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .primaryAction) {
+                MumboAudioControlsRow(store: store)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                MumboAudioControlsRow(store: store)
+            }
+        }
+        #else
+        ToolbarItem(placement: .primaryAction) {
+            MumboAudioControlsRow(store: store)
+        }
+        #endif
+        #else
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: .primaryAction) {
+                MumboAudioControlsRow(store: store)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) {
+                MumboAudioControlsRow(store: store)
+                    .modifier(ToolbarPillMaterialModifier())
+            }
+        }
+        #else
+        ToolbarItem(placement: .primaryAction) {
+            MumboAudioControlsRow(store: store)
+                .modifier(ToolbarPillMaterialModifier())
+        }
+        #endif
+
+        ToolbarItem(placement: .primaryAction) {
+            MumboCompactToolbarMoreMenu(
+                store: store,
+                modals: modals,
+                onOpenAudioMixer: openAudioMixer
+            )
+        }
+        #endif
+    }
+}
+
+#if !os(macOS)
+private struct MumboCompactToolbarMoreMenu: View {
+    @ObservedObject var store: MumboSessionStore
+    let modals: WorkspaceModalState
+    let onOpenAudioMixer: () -> Void
+
+    var body: some View {
+        Menu {
+            if store.isVoiceActive {
+                Button {
+                    InteractionFeedback.action()
+                    store.isGoLiveSheetPresented = true
+                } label: {
+                    Label("Go Live…", systemImage: "dot.radiowaves.left.and.right")
+                }
+                Divider()
+            }
+
+            Button {
+                InteractionFeedback.action()
+                onOpenAudioMixer()
+            } label: {
+                Label("Audio Plugin Mixer", systemImage: "waveform.path.ecg")
+            }
+
+            Button {
+                InteractionFeedback.action()
+                modals.showingPreferences = true
+            } label: {
+                Label("Preferences", systemImage: "gearshape")
+            }
+
+            Divider()
+
+            Button {
+                modals.showingConnectionStats = true
+            } label: {
+                Label("Connection Stats & Server Info", systemImage: "chart.bar.xaxis")
+            }
+
+            Menu {
+                Button {
+                    modals.showingAdminAuth = true
+                } label: {
+                    Label(
+                        store.isAdminAuthenticated
+                            ? "Operator Session (\(store.adminRole?.displayName ?? "Active"))"
+                            : (store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
+                                ? "Operator Sign In (Unavailable)…"
+                                : "Operator Sign In…"),
+                        systemImage: store.isAdminAuthenticated
+                            ? "person.badge.shield.checkmark"
+                            : (store.serverInfo?.isAdminAPIExplicitlyUnavailable == true
+                                ? "exclamationmark.shield"
+                                : "key.fill")
+                    )
+                }
+                if store.isAdminAuthenticated {
+                    Divider()
+                    Button {
+                        modals.showingBanList = true
+                    } label: {
+                        Label("Ban List…", systemImage: "hand.raised.slash")
+                    }
+                    Button {
+                        modals.showingRegisteredUsers = true
+                    } label: {
+                        Label("Registered Users…", systemImage: "person.2.badge.gearshape")
+                    }
+                }
+            } label: {
+                Label(
+                    "Moderation Console",
+                    systemImage: store.isAdminAuthenticated ? "shield.lefthalf.filled" : "shield"
+                )
+            }
+
+            Divider()
+
+            Button {
+                store.toggleShowHiddenChannels()
+            } label: {
+                Label(
+                    store.showHiddenChannels ? "Hide Hidden Channels" : "Show Hidden Channels",
+                    systemImage: store.showHiddenChannels ? "eye" : "eye.slash"
+                )
+            }
+
+            Button {
+                let rootID = MumboWorkspaceActions.rootChannelID(in: store)
+                if let root = store.channels.first(where: { $0.id == rootID }) ?? store.channels.first {
+                    modals.parentForNewChannel = root
+                }
+            } label: {
+                Label("Create Channel", systemImage: "plus")
+            }
+
+            Button {
+                Task { await store.refreshChannelsAndPresence() }
+            } label: {
+                Label("Refresh", systemImage: "arrow.clockwise")
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                Task { await store.disconnectFromServer() }
+            } label: {
+                Label("Disconnect from Server", systemImage: "rectangle.portrait.and.arrow.right")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .help("More Actions")
+        .accessibilityLabel("More")
+    }
+}
+#endif
+
+private struct MumboSidebarSearchBar: View {
+    @ObservedObject var store: MumboSessionStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+
+    var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
             TextField("Filter channels or users", text: $store.channelFilterText)
                 .textFieldStyle(.plain)
-                .focused($isSearchFocused)
+                .focused(isSearchFocused)
                 .accessibilityLabel("Filter channels or users")
                 #if os(macOS)
                 .onExitCommand {
-                    handleSearchEscape()
+                    MumboWorkspaceActions.handleSearchEscape(
+                        store: store,
+                        isSearchFocused: isSearchFocused,
+                        searchState: $searchState,
+                        reduceMotion: reduceMotion
+                    )
                 }
                 #else
                 .onKeyPress(.escape) {
-                    handleSearchEscape()
+                    MumboWorkspaceActions.handleSearchEscape(
+                        store: store,
+                        isSearchFocused: isSearchFocused,
+                        searchState: $searchState,
+                        reduceMotion: reduceMotion
+                    )
                     return .handled
                 }
                 #endif
             if !store.channelFilterText.isEmpty {
                 Button {
                     store.channelFilterText = ""
-                    if !isSearchFocused {
-                        withAnimation(searchRevealAnimation) {
+                    if !isSearchFocused.wrappedValue {
+                        withAnimation(MumboWorkspaceActions.searchRevealAnimation(reduceMotion: reduceMotion)) {
                             searchState.dismissIfEmpty()
                         }
                     }
@@ -1726,13 +2439,19 @@ public struct MumboWorkspaceView: View {
         .modifier(SidebarSearchCapsuleModifier())
         .contentShape(Capsule())
         .onTapGesture {
-            isSearchFocused = true
+            isSearchFocused.wrappedValue = true
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
     }
+}
 
-    private var hiddenChannelsBar: some View {
+private struct MumboSidebarHiddenChannelsBar: View {
+    @ObservedObject var store: MumboSessionStore
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+
+    var body: some View {
         HStack(spacing: 6) {
             Image(systemName: store.showHiddenChannels ? "eye" : "eye.slash")
                 .font(.caption2)
@@ -1759,57 +2478,43 @@ public struct MumboWorkspaceView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 6)
         .background {
-            blankAreaDismissTarget
+            MumboSidebarBlankAreaDismissTarget(
+                searchState: $searchState,
+                isSearchFocused: isSearchFocused
+            )
         }
     }
+}
 
-    @ViewBuilder
-    private var blankAreaDismissTarget: some View {
+private struct MumboSidebarBlankAreaDismissTarget: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+
+    var body: some View {
         #if os(macOS)
         Color.clear
             .contentShape(Rectangle())
             .onTapGesture {
-                dismissSidebarFocus()
+                MumboWorkspaceActions.dismissSidebarFocus(
+                    isSearchFocused: isSearchFocused,
+                    searchState: $searchState,
+                    reduceMotion: reduceMotion
+                )
             }
         #else
         Color.clear
         #endif
     }
+}
 
-    private func handleSearchEscape() {
-        if store.channelFilterText.isEmpty {
-            isSearchFocused = false
-            withAnimation(searchRevealAnimation) {
-                searchState.dismissIfEmpty()
-            }
-        } else {
-            store.channelFilterText = ""
-        }
-    }
+private struct MumboSidebarFooterHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    @Binding var showingAccountAuth: Bool
 
-    private func dismissSidebarFocus() {
-        SidebarFocusCoordinator.dismissFocus(
-            isBlankArea: true,
-            isInteractiveControl: false,
-            isSearchField: false,
-            clearSearchFocus: {
-                isSearchFocused = false
-                withAnimation(searchRevealAnimation) {
-                    searchState.dismissIfEmpty()
-                }
-            }
-        )
-    }
-
-    @ViewBuilder
-    private func sidebarLatencyBadge() -> some View {
-        LiveSidebarLatencyBadge(
-            latencyStore: store.latencyStore,
-            activeBookmarkID: store.activeBookmark?.id
-        )
-    }
-
-    private var sidebarFooter: some View {
+    var body: some View {
         let showSignIn = MumboSidebarFooterPolicy.showsSignInButton(
             isConnectedToServer: store.isConnectedToServer,
             isSignedInToServerAccount: store.isSignedInToServerAccount,
@@ -1818,7 +2523,7 @@ public struct MumboWorkspaceView: View {
         let showLeaveServer = MumboSidebarFooterPolicy.showsLeaveServerButton(
             isConnectedToServer: store.isConnectedToServer
         )
-        return VStack(spacing: 6) {
+        VStack(spacing: 6) {
             if let identity = store.resolvedIdentity {
                 HStack(spacing: 6) {
                     Image(systemName: store.isCredentialStoreLocked ? "lock.fill" : (identity.isGuest ? "person.crop.circle" : "checkmark.shield.fill"))
@@ -1881,7 +2586,10 @@ public struct MumboWorkspaceView: View {
 
                     Spacer(minLength: 4)
 
-                    sidebarLatencyBadge()
+                    LiveSidebarLatencyBadge(
+                        latencyStore: store.latencyStore,
+                        activeBookmarkID: store.activeBookmark?.id
+                    )
                 }
             } else {
                 HStack {
@@ -1889,14 +2597,20 @@ public struct MumboWorkspaceView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    sidebarLatencyBadge()
+                    LiveSidebarLatencyBadge(
+                        latencyStore: store.latencyStore,
+                        activeBookmarkID: store.activeBookmark?.id
+                    )
                 }
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background {
-            blankAreaDismissTarget
+            MumboSidebarBlankAreaDismissTarget(
+                searchState: $searchState,
+                isSearchFocused: isSearchFocused
+            )
         }
         .background(.ultraThinMaterial)
     }
@@ -1914,9 +2628,21 @@ public struct MumboWorkspaceView: View {
         .help("Disconnect from Server")
         .accessibilityLabel("Leave Server")
     }
+}
 
-    @ViewBuilder
-    private var detailView: some View {
+private struct MumboWorkspaceDetailHost: View {
+    @ObservedObject var store: MumboSessionStore
+    let videoViewProvider: any LiveVideoViewProviding
+    let selectedChannelID: String?
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var showingStreamsPanel: Bool
+    @Binding var showingAccountAuth: Bool
+
+    private var selectedChannel: MumboChannel? {
+        MumboWorkspaceActions.selectedChannel(in: store, selectedChannelID: selectedChannelID)
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             if store.isCredentialStoreLocked {
                 HStack(spacing: 8) {
@@ -1946,10 +2672,7 @@ public struct MumboWorkspaceView: View {
             if let channel = selectedChannel {
                 let isJoined = (store.activeChannelID == channel.id)
                 let channelLiveStreams = store.activeLiveStreams(for: channel.id)
-                let canShareScreen = isJoined && store.channelMediaACL.allowScreenShare
-                let canUseCamera = isJoined && store.channelMediaACL.allowVideo
-                let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
-                let isLiveActive = store.isScreenShareEnabled || store.activeWhipSession != nil
+                let splitError: String? = isJoined ? store.splitStreamError : nil
                 LiveChannelSwitchHeaderOverlay(
                     switchStore: store.channelSwitchStore,
                     onRetry: {
@@ -1962,316 +2685,23 @@ public struct MumboWorkspaceView: View {
                         store.dismissChannelSwitchFailure()
                     }
                 )
-                let splitBadgeLabel: String? = (isJoined ? store.splitStreamState.badgeLabel : nil)
-                    ?? store.channelLiveMetaByChannel[channel.id]?.splitBadgeLabel
-                let splitError: String? = isJoined ? store.splitStreamError : nil
                 if !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) || (splitError != nil) {
-                    LiveStageView(
-                        channelName: channel.name,
-                        liveStreams: channelLiveStreams,
-                        remoteVideoTracks: isJoined ? store.remoteVideoTracks : [],
-                        watchedTrackIDs: store.activeWatchedTrackIDs,
-                        focusedTrackID: store.focusedStageTrackID,
-                        layoutMode: store.stageLayoutMode,
-                        maxConcurrentStreams: store.channelLiveMetaByChannel[channel.id]?.maxConcurrentStreams ?? 2,
-                        streamVolumes: store.streamAudioVolumes,
-                        mutedTrackIDs: store.streamAudioMutedIDs,
-                        videoViewProvider: videoViewProvider,
-                        qosSnapshotProvider: { trackID in
-                            store.videoQoSSnapshot(for: trackID)
-                        },
-                        canGoLive: isJoined && (store.channelMediaACL.allowScreenShare || !channel.isE2EEEnabled),
-                        splitNodeBadgeLabel: splitBadgeLabel,
-                        splitStreamErrorMessage: splitError,
-                        onWatchTrack: { trackID in
-                            Task { await store.watchLiveTrack(trackID: trackID) }
-                        },
-                        onStopWatchingTrack: { trackID in
-                            Task { await store.stopWatchingLiveTrack(trackID: trackID) }
-                        },
-                        onFocusTrack: { trackID in
-                            store.focusStageTrack(trackID: trackID)
-                        },
-                        onSetStreamVolume: { trackID, volume in
-                            Task { await store.setStreamAudioVolume(trackID: trackID, volume: volume) }
-                        },
-                        onToggleStreamMute: { trackID in
-                            Task { await store.toggleStreamAudioMute(trackID: trackID) }
-                        },
-                        onChangeLayoutMode: { mode in
-                            store.setStageLayoutMode(mode)
-                        },
-                        onOpenGoLive: {
-                            store.isGoLiveSheetPresented = true
-                        },
-                        onRetrySplitStream: {
-                            Task { await store.retrySplitStreamConnection() }
-                        }
+                    MumboDetailLiveStageHost(
+                        store: store,
+                        channel: channel,
+                        isJoined: isJoined,
+                        channelLiveStreams: channelLiveStreams,
+                        splitError: splitError,
+                        videoViewProvider: videoViewProvider
                     )
                 }
-                MessagesView(
+                MumboDetailMessagesHost(
+                    store: store,
                     channel: channel,
-                    messages: directMessageTarget.map { store.directMessages(for: $0.identity) }
-                        ?? store.timelineMessages(for: channel.id),
                     isJoined: isJoined,
-                    localIdentity: store.effectiveLocalIdentity,
-                    socialPreferences: store.participantSocialPreferences,
-                    hasMoreHistory: store.chatHistoryHasMoreByChannel[channel.id] ?? false,
-                    isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
-                    attachmentsByID: store.attachmentsByID,
-                    directMessageTarget: directMessageTarget,
-                    typingParticipantItems: directMessageTarget.map {
-                        store.typingParticipants(forDirectPeer: $0.identity)
-                    } ?? store.typingParticipants(forChannel: channel.id),
-                    channelReadCursors: store.channelReadCursors(for: channel.id),
-                    directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
-                    channelParticipants: store.participantsByChannel[channel.id] ?? [],
-                    presenceParticipants: store.serverParticipants,
-                    mentionCandidates: store.mentionCandidates(
-                        for: channel.id,
-                        isDirectMessage: directMessageTarget != nil,
-                        allDisplayName: MumboMentionUIStyle.localizedAllTokenLabel
-                    ),
-                    avatarServerKey: store.currentServerKey ?? "",
-                    avatarIdentity: store.effectiveLocalIdentity ?? "",
-                    sessionScopeGeneration: store.sessionScopeGeneration,
-                    avatarVersionsByID: store.avatarVersionsByID,
-                    prefetchCache: AttachmentPrefetchCache.shared,
-                    participants: store.participantsByChannel.values.flatMap { $0 },
-                    userProfilesByID: store.userProfilesByID,
-                    canShareScreen: canShareScreen,
-                    canUseCamera: canUseCamera,
-                    isScreenShareEnabled: store.isScreenShareEnabled,
-                    isCameraEnabled: store.isCameraEnabled,
-                    isLiveActive: isLiveActive,
-                    streamCount: streamCount,
-                    onLoadUserProfile: { userID in
-                        try await store.fetchUserProfile(userID: userID)
-                    },
-                    onStartDirectMessageFromProfile: { participant in
-                        openDirectMessage(identity: participant.id, displayName: participant.displayName)
-                    },
-                    onResetUserBio: { userID, reason, adminToken in
-                        try await store.resetUserBioAsModerator(
-                            userID: userID,
-                            reason: reason,
-                            adminBearerToken: adminToken
-                        )
-                    },
-                    onOpenGoLive: {
-                        store.isGoLiveSheetPresented = true
-                    },
-                    onToggleScreenShare: {
-                        Task { await store.toggleScreenShare() }
-                    },
-                    onOpenWHIP: {
-                        store.isGoLiveSheetPresented = true
-                    },
-                    onToggleCamera: {
-                        Task { await store.toggleCamera() }
-                    },
-                    onOpenStreamsPanel: {
-                        showingStreamsPanel = true
-                    },
-                    isWindowActive: store.isApplicationActive,
-                    onMarkConversationRead: { messageID, seq in
-                        if let pmTarget = directMessageTarget {
-                            store.scheduleMarkDirectRead(
-                                peerIdentity: pmTarget.identity,
-                                messageID: messageID,
-                                seq: seq
-                            )
-                        } else {
-                            store.scheduleMarkChannelRead(
-                                channelID: channel.id,
-                                messageID: messageID,
-                                seq: seq
-                            )
-                        }
-                    },
-                    onBottomLockChanged: { isLocked in
-                        store.setFocusedConversationPinnedToBottom(isLocked)
-                    },
-                    onComposerTypingChanged: { isTyping in
-                        if let pmTarget = directMessageTarget {
-                            store.reportDirectComposerTyping(
-                                peerIdentity: pmTarget.identity,
-                                isTyping: isTyping
-                            )
-                        } else {
-                            store.reportChannelComposerTyping(
-                                channelID: channel.id,
-                                isTyping: isTyping
-                            )
-                        }
-                    },
-                    onClearDirectMessageTarget: {
-                        store.stopOutboundTyping()
-                        directMessageTarget = nil
-                        store.setFocusedDirectPeer(nil)
-                    },
-                    onLoadMoreHistory: {
-                        await store.loadChannelHistory(channelID: channel.id, loadMore: true)
-                    },
-                    onSendMessage: { text in
-                        await store.sendChatMessage(text, channelID: channel.id)
-                    },
-                    onSendMessageWithAttachments: { text, attachmentIDs in
-                        await store.sendChatMessage(text, channelID: channel.id, attachmentIDs: attachmentIDs)
-                    },
-                    onSendMessageWithMentions: { text, attachmentIDs, mentionIdentities, mentionAll in
-                        await store.sendChatMessage(
-                            text,
-                            channelID: channel.id,
-                            attachmentIDs: attachmentIDs,
-                            mentionIdentities: mentionIdentities,
-                            mentionAll: mentionAll
-                        )
-                    },
-                    onSendDirectMessage: { target, text, attachmentIDs in
-                        await store.sendDirectMessage(
-                            to: target.identity,
-                            displayName: target.displayName,
-                            body: text,
-                            attachmentIDs: attachmentIDs
-                        )
-                    },
-                    onSendDirectMessageWithMentions: { target, text, attachmentIDs, mentionIdentities in
-                        await store.sendDirectMessage(
-                            to: target.identity,
-                            displayName: target.displayName,
-                            body: text,
-                            attachmentIDs: attachmentIDs,
-                            mentionIdentities: mentionIdentities
-                        )
-                    },
-                    onStartDirectMessage: { target in
-                        openDirectMessage(identity: target.identity, displayName: target.displayName)
-                    },
-                    onRetryMessage: { failedMessage in
-                        if failedMessage.kind == .directMessage, let peer = failedMessage.recipientID {
-                            return await store.retryDirectMessage(clientMsgID: failedMessage.clientMsgID, peerIdentity: peer)
-                        }
-                        return await store.retryChatMessage(clientMsgID: failedMessage.clientMsgID, in: failedMessage.channelID)
-                    },
-                    onUploadImage: { data, mimeType, filename, recipientIdentity in
-                        try await store.uploadImageAttachment(
-                            data: data,
-                            mimeType: mimeType,
-                            filename: filename,
-                            channelID: recipientIdentity == nil ? channel.id : nil,
-                            recipientIdentity: recipientIdentity
-                        )
-                    },
-                    onUploadImageHDR: { data, mimeType, filename, recipientIdentity, isHDR in
-                        try await store.uploadImageAttachment(
-                            data: data,
-                            mimeType: mimeType,
-                            filename: filename,
-                            channelID: recipientIdentity == nil ? channel.id : nil,
-                            recipientIdentity: recipientIdentity,
-                            isHDR: isHDR
-                        )
-                    },
-                    onUploadLivePhotoVideo: { attachmentID, data, mimeType in
-                        try await store.uploadLivePhotoVideo(
-                            attachmentID: attachmentID,
-                            data: data,
-                            mimeType: mimeType,
-                            channelID: directMessageTarget == nil ? channel.id : nil,
-                            recipientIdentity: directMessageTarget?.identity
-                        )
-                    },
-                    onLoadAttachmentData: { id, variant in
-                        try await store.loadAttachmentData(id: id, variant: variant)
-                    },
-                    onLoadLivePhotoVideo: { id in
-                        try await store.loadAttachmentData(id: id, variant: .liveVideo)
-                    },
-                    isVoiceCallActive: store.isVoiceActive,
-                    isAudioOutputMuted: store.isLoopbackOutputMuted,
-                    isChannelE2EE: directMessageTarget == nil && store.isChannelE2EEEnabled(channelID: channel.id),
-                    retentionPolicy: store.serverInfo?.retentionPolicy,
-                    onLoadUserAvatar: { userID, knownETag in
-                        try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
-                    },
-                    onCleanupGalleryPreviews: {
-                        store.cleanupAttachmentPreviews()
-                    },
-                    canManageMessages: channel.myPermissions?.manageMessages ?? false,
-                    onEditMessage: { message, newBody, mentionIdentities, mentionAll in
-                        guard let messageID = message.serverMessageID else { return false }
-                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
-                            return await store.editDirectMessage(
-                                peerIdentity: pmTarget.identity,
-                                messageID: messageID,
-                                body: newBody,
-                                format: message.format,
-                                mentionIdentities: mentionIdentities
-                            )
-                        }
-                        return await store.editChannelMessage(
-                            messageID: messageID,
-                            channelID: message.channelID,
-                            body: newBody,
-                            format: message.format,
-                            mentionIdentities: mentionIdentities,
-                            mentionAll: mentionAll
-                        )
-                    },
-                    onDeleteMessage: { message in
-                        guard let messageID = message.serverMessageID else { return false }
-                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
-                            return await store.deleteDirectMessage(
-                                peerIdentity: pmTarget.identity,
-                                messageID: messageID
-                            )
-                        }
-                        return await store.deleteChannelMessage(
-                            messageID: messageID,
-                            channelID: message.channelID
-                        )
-                    },
-                    onToggleReaction: { message, emoji in
-                        guard let messageID = message.serverMessageID else { return false }
-                        if message.kind == .directMessage, let pmTarget = directMessageTarget {
-                            return await store.toggleDirectReaction(
-                                peerIdentity: pmTarget.identity,
-                                messageID: messageID,
-                                emoji: emoji
-                            )
-                        }
-                        return await store.toggleChannelReaction(
-                            messageID: messageID,
-                            channelID: message.channelID,
-                            emoji: emoji
-                        )
-                    },
-                    onSendMessageWithReply: { text, attachmentIDs, mentionIdentities, mentionAll, replyToID in
-                        await store.sendChatMessage(
-                            text,
-                            channelID: channel.id,
-                            attachmentIDs: attachmentIDs,
-                            mentionIdentities: mentionIdentities,
-                            mentionAll: mentionAll,
-                            replyToID: replyToID
-                        )
-                    },
-                    onSendDirectMessageWithReply: { target, text, attachmentIDs, mentionIdentities, replyToID in
-                        await store.sendDirectMessage(
-                            to: target.identity,
-                            displayName: target.displayName,
-                            body: text,
-                            attachmentIDs: attachmentIDs,
-                            mentionIdentities: mentionIdentities,
-                            replyToID: replyToID
-                        )
-                    },
-                    guestDirectMessagesAllowed: store.serverInfo?.guestDirectMessages,
-                    isSignedInAccount: store.isSignedInToServerAccount,
-                    onOpenAccountAuth: {
-                        showingAccountAuth = true
-                    }
+                    directMessageTarget: $directMessageTarget,
+                    showingStreamsPanel: $showingStreamsPanel,
+                    showingAccountAuth: $showingAccountAuth
                 )
                 .task(id: channel.id) {
                     store.setFocusedChannel(channel.id)
@@ -2294,36 +2724,447 @@ public struct MumboWorkspaceView: View {
         .background(Color.secondarySystemBackground)
         .mumboScrollEdgeEffect(edges: .top, style: .soft, hasContent: true)
     }
+}
 
-    private func copyChannelLink(for channel: MumboChannel) {
-        guard let baseURL = store.activeBookmark?.baseURLString else {
-            store.showToast("Cannot copy link: no active server.", type: .error)
-            return
-        }
-        do {
-            let link = try MumboDeepLink.makeJoinURL(serverURL: baseURL, channelID: channel.id)
-            Self.copyToPasteboard(link.absoluteString)
-            store.showToast("Copied link for #\(channel.name)", type: .success)
-        } catch {
-            store.showToast("Failed to copy channel link: \(error.localizedDescription)", type: .error)
-        }
+private struct MumboDetailLiveStageHost: View {
+    @ObservedObject var store: MumboSessionStore
+    let channel: MumboChannel
+    let isJoined: Bool
+    let channelLiveStreams: [LiveStream]
+    let splitError: String?
+    let videoViewProvider: any LiveVideoViewProviding
+
+    var body: some View {
+        let splitBadgeLabel: String? = (isJoined ? store.splitStreamState.badgeLabel : nil)
+            ?? store.channelLiveMetaByChannel[channel.id]?.splitBadgeLabel
+        LiveStageView(
+            channelName: channel.name,
+            liveStreams: channelLiveStreams,
+            remoteVideoTracks: isJoined ? store.remoteVideoTracks : [],
+            watchedTrackIDs: store.activeWatchedTrackIDs,
+            focusedTrackID: store.focusedStageTrackID,
+            layoutMode: store.stageLayoutMode,
+            maxConcurrentStreams: store.channelLiveMetaByChannel[channel.id]?.maxConcurrentStreams ?? 2,
+            streamVolumes: store.streamAudioVolumes,
+            mutedTrackIDs: store.streamAudioMutedIDs,
+            videoViewProvider: videoViewProvider,
+            qosSnapshotProvider: { trackID in
+                store.videoQoSSnapshot(for: trackID)
+            },
+            canGoLive: isJoined && (store.channelMediaACL.allowScreenShare || !channel.isE2EEEnabled),
+            splitNodeBadgeLabel: splitBadgeLabel,
+            splitStreamErrorMessage: splitError,
+            onWatchTrack: { trackID in
+                Task { await store.watchLiveTrack(trackID: trackID) }
+            },
+            onStopWatchingTrack: { trackID in
+                Task { await store.stopWatchingLiveTrack(trackID: trackID) }
+            },
+            onFocusTrack: { trackID in
+                store.focusStageTrack(trackID: trackID)
+            },
+            onSetStreamVolume: { trackID, volume in
+                Task { await store.setStreamAudioVolume(trackID: trackID, volume: volume) }
+            },
+            onToggleStreamMute: { trackID in
+                Task { await store.toggleStreamAudioMute(trackID: trackID) }
+            },
+            onChangeLayoutMode: { mode in
+                store.setStageLayoutMode(mode)
+            },
+            onOpenGoLive: {
+                store.isGoLiveSheetPresented = true
+            },
+            onRetrySplitStream: {
+                Task { await store.retrySplitStreamConnection() }
+            }
+        )
+    }
+}
+
+private struct MumboDetailMessagesHost: View {
+    @ObservedObject var store: MumboSessionStore
+    let channel: MumboChannel
+    let isJoined: Bool
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var showingStreamsPanel: Bool
+    @Binding var showingAccountAuth: Bool
+
+    private struct ProfileAndStageCallbacks {
+        let onLoadUserProfile: (String) async throws -> MumboUserProfile
+        let onStartDirectMessageFromProfile: (MumboParticipant) -> Void
+        let onResetUserBio: (String, String?, String) async throws -> MumboAdminResetUserBioResponse
+        let onOpenGoLive: () -> Void
+        let onToggleScreenShare: () -> Void
+        let onOpenWHIP: () -> Void
+        let onToggleCamera: () -> Void
+        let onOpenStreamsPanel: () -> Void
     }
 
-    private static func copyToPasteboard(_ text: String) {
-        #if canImport(AppKit)
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-        #elseif canImport(UIKit)
-        UIPasteboard.general.string = text
-        #endif
+    private struct ConversationAndSendCallbacks {
+        let onMarkConversationRead: (String, UInt64?) -> Void
+        let onBottomLockChanged: (Bool) -> Void
+        let onComposerTypingChanged: (Bool) -> Void
+        let onClearDirectMessageTarget: () -> Void
+        let onLoadMoreHistory: () async -> Void
+        let onSendMessage: (String) async -> Bool
+        let onSendMessageWithAttachments: (String, [String]) async -> Bool
+        let onSendMessageWithMentions: (String, [String], [String], Bool) async -> Bool
+        let onSendDirectMessage: (MessagesView.DirectMessageTarget, String, [String]) async -> Bool
+        let onSendDirectMessageWithMentions: (MessagesView.DirectMessageTarget, String, [String], [String]) async -> Bool
+        let onStartDirectMessage: (MessagesView.DirectMessageTarget) -> Void
+        let onRetryMessage: (MumboChatMessage) async -> Bool
     }
 
-    private func canDelete(_ channel: MumboChannel) -> Bool {
-        if channel.id == rootChannelID { return false }
-        if store.childCount(of: channel.id) > 0 { return false }
-        if !(store.participantsByChannel[channel.id] ?? []).isEmpty { return false }
-        return true
+    private struct AttachmentAndActionCallbacks {
+        let onUploadImage: (Data, String, String, String?) async throws -> MumboAttachment
+        let onUploadImageHDR: (Data, String, String, String?, Bool) async throws -> MumboAttachment
+        let onUploadLivePhotoVideo: (String, Data, String) async throws -> MumboAttachment
+        let onLoadAttachmentData: (String, MumboAttachmentVariant) async throws -> Data
+        let onLoadLivePhotoVideo: (String) async throws -> Data
+        let onLoadUserAvatar: (String, String?) async throws -> Data?
+        let onCleanupGalleryPreviews: () -> Void
+        let onEditMessage: (MumboChatMessage, String, [String], Bool) async -> Bool
+        let onDeleteMessage: (MumboChatMessage) async -> Bool
+        let onToggleReaction: (MumboChatMessage, String) async -> Bool
+        let onSendMessageWithReply: (String, [String], [String], Bool, String?) async -> Bool
+        let onSendDirectMessageWithReply: (MessagesView.DirectMessageTarget, String, [String], [String], String?) async -> Bool
+        let onOpenAccountAuth: () -> Void
+    }
+
+    private func makeProfileAndStageCallbacks() -> ProfileAndStageCallbacks {
+        ProfileAndStageCallbacks(
+            onLoadUserProfile: { userID in
+                try await store.fetchUserProfile(userID: userID)
+            },
+            onStartDirectMessageFromProfile: { participant in
+                MumboWorkspaceActions.openDirectMessage(
+                    store: store,
+                    identity: participant.id,
+                    displayName: participant.displayName,
+                    directMessageTarget: $directMessageTarget
+                )
+            },
+            onResetUserBio: { userID, reason, adminToken in
+                try await store.resetUserBioAsModerator(
+                    userID: userID,
+                    reason: reason,
+                    adminBearerToken: adminToken
+                )
+            },
+            onOpenGoLive: {
+                store.isGoLiveSheetPresented = true
+            },
+            onToggleScreenShare: {
+                Task { await store.toggleScreenShare() }
+            },
+            onOpenWHIP: {
+                store.isGoLiveSheetPresented = true
+            },
+            onToggleCamera: {
+                Task { await store.toggleCamera() }
+            },
+            onOpenStreamsPanel: {
+                showingStreamsPanel = true
+            }
+        )
+    }
+
+    private func makeConversationAndSendCallbacks() -> ConversationAndSendCallbacks {
+        ConversationAndSendCallbacks(
+            onMarkConversationRead: { messageID, seq in
+                if let pmTarget = directMessageTarget {
+                    store.scheduleMarkDirectRead(
+                        peerIdentity: pmTarget.identity,
+                        messageID: messageID,
+                        seq: seq
+                    )
+                } else {
+                    store.scheduleMarkChannelRead(
+                        channelID: channel.id,
+                        messageID: messageID,
+                        seq: seq
+                    )
+                }
+            },
+            onBottomLockChanged: { isLocked in
+                store.setFocusedConversationPinnedToBottom(isLocked)
+            },
+            onComposerTypingChanged: { isTyping in
+                if let pmTarget = directMessageTarget {
+                    store.reportDirectComposerTyping(
+                        peerIdentity: pmTarget.identity,
+                        isTyping: isTyping
+                    )
+                } else {
+                    store.reportChannelComposerTyping(
+                        channelID: channel.id,
+                        isTyping: isTyping
+                    )
+                }
+            },
+            onClearDirectMessageTarget: {
+                store.stopOutboundTyping()
+                directMessageTarget = nil
+                store.setFocusedDirectPeer(nil)
+            },
+            onLoadMoreHistory: {
+                await store.loadChannelHistory(channelID: channel.id, loadMore: true)
+            },
+            onSendMessage: { text in
+                await store.sendChatMessage(text, channelID: channel.id)
+            },
+            onSendMessageWithAttachments: { text, attachmentIDs in
+                await store.sendChatMessage(text, channelID: channel.id, attachmentIDs: attachmentIDs)
+            },
+            onSendMessageWithMentions: { text, attachmentIDs, mentionIdentities, mentionAll in
+                await store.sendChatMessage(
+                    text,
+                    channelID: channel.id,
+                    attachmentIDs: attachmentIDs,
+                    mentionIdentities: mentionIdentities,
+                    mentionAll: mentionAll
+                )
+            },
+            onSendDirectMessage: { target, text, attachmentIDs in
+                await store.sendDirectMessage(
+                    to: target.identity,
+                    displayName: target.displayName,
+                    body: text,
+                    attachmentIDs: attachmentIDs
+                )
+            },
+            onSendDirectMessageWithMentions: { target, text, attachmentIDs, mentionIdentities in
+                await store.sendDirectMessage(
+                    to: target.identity,
+                    displayName: target.displayName,
+                    body: text,
+                    attachmentIDs: attachmentIDs,
+                    mentionIdentities: mentionIdentities
+                )
+            },
+            onStartDirectMessage: { target in
+                MumboWorkspaceActions.openDirectMessage(
+                    store: store,
+                    identity: target.identity,
+                    displayName: target.displayName,
+                    directMessageTarget: $directMessageTarget
+                )
+            },
+            onRetryMessage: { failedMessage in
+                if failedMessage.kind == .directMessage, let peer = failedMessage.recipientID {
+                    return await store.retryDirectMessage(clientMsgID: failedMessage.clientMsgID, peerIdentity: peer)
+                }
+                return await store.retryChatMessage(clientMsgID: failedMessage.clientMsgID, in: failedMessage.channelID)
+            }
+        )
+    }
+
+    private func makeAttachmentAndActionCallbacks() -> AttachmentAndActionCallbacks {
+        AttachmentAndActionCallbacks(
+            onUploadImage: { data, mimeType, filename, recipientIdentity in
+                try await store.uploadImageAttachment(
+                    data: data,
+                    mimeType: mimeType,
+                    filename: filename,
+                    channelID: recipientIdentity == nil ? channel.id : nil,
+                    recipientIdentity: recipientIdentity
+                )
+            },
+            onUploadImageHDR: { data, mimeType, filename, recipientIdentity, isHDR in
+                try await store.uploadImageAttachment(
+                    data: data,
+                    mimeType: mimeType,
+                    filename: filename,
+                    channelID: recipientIdentity == nil ? channel.id : nil,
+                    recipientIdentity: recipientIdentity,
+                    isHDR: isHDR
+                )
+            },
+            onUploadLivePhotoVideo: { attachmentID, data, mimeType in
+                try await store.uploadLivePhotoVideo(
+                    attachmentID: attachmentID,
+                    data: data,
+                    mimeType: mimeType,
+                    channelID: directMessageTarget == nil ? channel.id : nil,
+                    recipientIdentity: directMessageTarget?.identity
+                )
+            },
+            onLoadAttachmentData: { id, variant in
+                try await store.loadAttachmentData(id: id, variant: variant)
+            },
+            onLoadLivePhotoVideo: { id in
+                try await store.loadAttachmentData(id: id, variant: .liveVideo)
+            },
+            onLoadUserAvatar: { userID, knownETag in
+                try await store.loadUserAvatarData(userID: userID, knownETag: knownETag)
+            },
+            onCleanupGalleryPreviews: {
+                store.cleanupAttachmentPreviews()
+            },
+            onEditMessage: { message, newBody, mentionIdentities, mentionAll in
+                guard let messageID = message.serverMessageID else { return false }
+                if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                    return await store.editDirectMessage(
+                        peerIdentity: pmTarget.identity,
+                        messageID: messageID,
+                        body: newBody,
+                        format: message.format,
+                        mentionIdentities: mentionIdentities
+                    )
+                }
+                return await store.editChannelMessage(
+                    messageID: messageID,
+                    channelID: message.channelID,
+                    body: newBody,
+                    format: message.format,
+                    mentionIdentities: mentionIdentities,
+                    mentionAll: mentionAll
+                )
+            },
+            onDeleteMessage: { message in
+                guard let messageID = message.serverMessageID else { return false }
+                if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                    return await store.deleteDirectMessage(
+                        peerIdentity: pmTarget.identity,
+                        messageID: messageID
+                    )
+                }
+                return await store.deleteChannelMessage(
+                    messageID: messageID,
+                    channelID: message.channelID
+                )
+            },
+            onToggleReaction: { message, emoji in
+                guard let messageID = message.serverMessageID else { return false }
+                if message.kind == .directMessage, let pmTarget = directMessageTarget {
+                    return await store.toggleDirectReaction(
+                        peerIdentity: pmTarget.identity,
+                        messageID: messageID,
+                        emoji: emoji
+                    )
+                }
+                return await store.toggleChannelReaction(
+                    messageID: messageID,
+                    channelID: message.channelID,
+                    emoji: emoji
+                )
+            },
+            onSendMessageWithReply: { text, attachmentIDs, mentionIdentities, mentionAll, replyToID in
+                await store.sendChatMessage(
+                    text,
+                    channelID: channel.id,
+                    attachmentIDs: attachmentIDs,
+                    mentionIdentities: mentionIdentities,
+                    mentionAll: mentionAll,
+                    replyToID: replyToID
+                )
+            },
+            onSendDirectMessageWithReply: { target, text, attachmentIDs, mentionIdentities, replyToID in
+                await store.sendDirectMessage(
+                    to: target.identity,
+                    displayName: target.displayName,
+                    body: text,
+                    attachmentIDs: attachmentIDs,
+                    mentionIdentities: mentionIdentities,
+                    replyToID: replyToID
+                )
+            },
+            onOpenAccountAuth: {
+                showingAccountAuth = true
+            }
+        )
+    }
+
+    var body: some View {
+        let canShareScreen = isJoined && store.channelMediaACL.allowScreenShare
+        let canUseCamera = isJoined && store.channelMediaACL.allowVideo
+        let streamCount = store.byteStreams(for: channel.id).count + store.byteTransferProgress.count
+        let isLiveActive = store.isScreenShareEnabled || store.activeWhipSession != nil
+        let profileStage = makeProfileAndStageCallbacks()
+        let conversationSend = makeConversationAndSendCallbacks()
+        let mediaActions = makeAttachmentAndActionCallbacks()
+        let messages = directMessageTarget.map { store.directMessages(for: $0.identity) }
+            ?? store.timelineMessages(for: channel.id)
+        let typingItems = directMessageTarget.map {
+            store.typingParticipants(forDirectPeer: $0.identity)
+        } ?? store.typingParticipants(forChannel: channel.id)
+        let mentionCandidates = store.mentionCandidates(
+            for: channel.id,
+            isDirectMessage: directMessageTarget != nil,
+            allDisplayName: MumboMentionUIStyle.localizedAllTokenLabel
+        )
+        MessagesView(
+            channel: channel,
+            messages: messages,
+            isJoined: isJoined,
+            localIdentity: store.effectiveLocalIdentity,
+            socialPreferences: store.participantSocialPreferences,
+            hasMoreHistory: store.chatHistoryHasMoreByChannel[channel.id] ?? false,
+            isLoadingHistory: store.isLoadingChatHistoryByChannel.contains(channel.id),
+            attachmentsByID: store.attachmentsByID,
+            directMessageTarget: directMessageTarget,
+            typingParticipantItems: typingItems,
+            channelReadCursors: store.channelReadCursors(for: channel.id),
+            directPeerReceipt: directMessageTarget.flatMap { store.directPeerReceipt(for: $0.identity) },
+            channelParticipants: store.participantsByChannel[channel.id] ?? [],
+            presenceParticipants: store.serverParticipants,
+            mentionCandidates: mentionCandidates,
+            avatarServerKey: store.currentServerKey ?? "",
+            avatarIdentity: store.effectiveLocalIdentity ?? "",
+            sessionScopeGeneration: store.sessionScopeGeneration,
+            avatarVersionsByID: store.avatarVersionsByID,
+            prefetchCache: AttachmentPrefetchCache.shared,
+            participants: store.participantsByChannel.values.flatMap { $0 },
+            userProfilesByID: store.userProfilesByID,
+            canShareScreen: canShareScreen,
+            canUseCamera: canUseCamera,
+            isScreenShareEnabled: store.isScreenShareEnabled,
+            isCameraEnabled: store.isCameraEnabled,
+            isLiveActive: isLiveActive,
+            streamCount: streamCount,
+            onLoadUserProfile: profileStage.onLoadUserProfile,
+            onStartDirectMessageFromProfile: profileStage.onStartDirectMessageFromProfile,
+            onResetUserBio: profileStage.onResetUserBio,
+            onOpenGoLive: profileStage.onOpenGoLive,
+            onToggleScreenShare: profileStage.onToggleScreenShare,
+            onOpenWHIP: profileStage.onOpenWHIP,
+            onToggleCamera: profileStage.onToggleCamera,
+            onOpenStreamsPanel: profileStage.onOpenStreamsPanel,
+            isWindowActive: store.isApplicationActive,
+            onMarkConversationRead: conversationSend.onMarkConversationRead,
+            onBottomLockChanged: conversationSend.onBottomLockChanged,
+            onComposerTypingChanged: conversationSend.onComposerTypingChanged,
+            onClearDirectMessageTarget: conversationSend.onClearDirectMessageTarget,
+            onLoadMoreHistory: conversationSend.onLoadMoreHistory,
+            onSendMessage: conversationSend.onSendMessage,
+            onSendMessageWithAttachments: conversationSend.onSendMessageWithAttachments,
+            onSendMessageWithMentions: conversationSend.onSendMessageWithMentions,
+            onSendDirectMessage: conversationSend.onSendDirectMessage,
+            onSendDirectMessageWithMentions: conversationSend.onSendDirectMessageWithMentions,
+            onStartDirectMessage: conversationSend.onStartDirectMessage,
+            onRetryMessage: conversationSend.onRetryMessage,
+            onUploadImage: mediaActions.onUploadImage,
+            onUploadImageHDR: mediaActions.onUploadImageHDR,
+            onUploadLivePhotoVideo: mediaActions.onUploadLivePhotoVideo,
+            onLoadAttachmentData: mediaActions.onLoadAttachmentData,
+            onLoadLivePhotoVideo: mediaActions.onLoadLivePhotoVideo,
+            isVoiceCallActive: store.isVoiceActive,
+            isAudioOutputMuted: store.isLoopbackOutputMuted,
+            isChannelE2EE: directMessageTarget == nil && store.isChannelE2EEEnabled(channelID: channel.id),
+            retentionPolicy: store.serverInfo?.retentionPolicy,
+            onLoadUserAvatar: mediaActions.onLoadUserAvatar,
+            onCleanupGalleryPreviews: mediaActions.onCleanupGalleryPreviews,
+            canManageMessages: channel.myPermissions?.manageMessages ?? false,
+            onEditMessage: mediaActions.onEditMessage,
+            onDeleteMessage: mediaActions.onDeleteMessage,
+            onToggleReaction: mediaActions.onToggleReaction,
+            onSendMessageWithReply: mediaActions.onSendMessageWithReply,
+            onSendDirectMessageWithReply: mediaActions.onSendDirectMessageWithReply,
+            guestDirectMessagesAllowed: store.serverInfo?.guestDirectMessages,
+            isSignedInAccount: store.isSignedInToServerAccount,
+            onOpenAccountAuth: mediaActions.onOpenAccountAuth
+        )
     }
 }
 
