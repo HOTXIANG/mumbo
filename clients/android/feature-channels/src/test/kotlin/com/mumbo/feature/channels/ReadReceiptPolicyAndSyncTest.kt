@@ -828,13 +828,12 @@ class ReadReceiptPolicyAndSyncTest {
         vm.joinChannel(lobby)
         advanceUntilIdle()
 
-        // Focus DM with alex, then switch back to CHANNELS tab so both currentChatChannelId
-        // and activeDirectPeer match while the Messages surface is hidden.
-        vm.openDirectConversation("alex", "Alex")
-        advanceUntilIdle()
-        vm.setActiveTab(ChannelTab.CHANNELS)
+        // Test channel SSE gating while activeDirectPeer is null so activeTab == CHANNELS alone gates it.
         fakeApi.putChannelCursorCalls.clear()
         fakeApi.putDirectCursorCalls.clear()
+        assertEquals(ChannelTab.CHANNELS, vm.uiState.value.activeTab)
+        assertNull(vm.uiState.value.activeDirectPeer)
+        assertEquals("lobby", vm.uiState.value.currentChatChannelId)
 
         // Incoming channel message while on CHANNELS increments unread without advancing read cursor.
         fakeApi.sseEvents.emit(
@@ -855,6 +854,18 @@ class ReadReceiptPolicyAndSyncTest {
                 ),
             ),
         )
+        advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 150L)
+        advanceUntilIdle()
+
+        assertEquals(1, vm.uiState.value.unreadCountForChannel("lobby"))
+        assertTrue(fakeApi.putChannelCursorCalls.isEmpty())
+
+        // Focus DM with alex, then switch back to CHANNELS tab so activeDirectPeer matches while hidden.
+        vm.openDirectConversation("alex", "Alex")
+        advanceUntilIdle()
+        vm.setActiveTab(ChannelTab.CHANNELS)
+        fakeApi.putDirectCursorCalls.clear()
+
         // Incoming DM message while on CHANNELS increments unread without advancing read cursor.
         fakeApi.sseEvents.emit(
             PublicEvent(
@@ -927,10 +938,15 @@ class ReadReceiptPolicyAndSyncTest {
                 ),
             ),
         )
+        testScheduler.runCurrent()
+        // SSE handler does not increment unread while the channel is visible on MESSAGES.
+        assertEquals(1, vm.uiState.value.unreadCountForChannel("lobby"))
+
         advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 150L)
         advanceUntilIdle()
 
-        assertEquals(1, vm.uiState.value.unreadCountForChannel("lobby"))
+        // Debounced putChannelReadCursor ACK returns unreadCount = 0, clearing the badge.
+        assertEquals(0, vm.uiState.value.unreadCountForChannel("lobby"))
         assertTrue(fakeApi.putChannelCursorCalls.any { it == ("lobby" to "msg_chan_visible") })
     }
 
