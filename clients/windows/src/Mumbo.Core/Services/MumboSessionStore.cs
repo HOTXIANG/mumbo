@@ -5897,36 +5897,145 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             }
         }
 
+        for (int i = 0; i < hydrated.Count; i++)
+        {
+            if (updatedLocked.Contains(hydrated[i].CanonicalServerUrl))
+            {
+                hydrated[i] = hydrated[i].WithCredentialStoreLocked(true);
+            }
+        }
+
+        bool changed = false;
         lock (_stateSync)
         {
-            _rememberedPasswordServerUrls.Clear();
-            foreach (string url in updatedRemembered)
+            if (!_rememberedPasswordServerUrls.SetEquals(updatedRemembered))
             {
-                _rememberedPasswordServerUrls.Add(url);
+                _rememberedPasswordServerUrls.Clear();
+                foreach (string url in updatedRemembered)
+                {
+                    _rememberedPasswordServerUrls.Add(url);
+                }
+
+                changed = true;
             }
 
-            _lockedServerUrls.Clear();
-            foreach (string url in updatedLocked)
+            List<string>? unlockedUrls = null;
+            foreach (string previouslyLocked in _lockedServerUrls)
             {
-                _lockedServerUrls.Add(url);
+                if (!updatedLocked.Contains(previouslyLocked))
+                {
+                    (unlockedUrls ??= []).Add(previouslyLocked);
+                }
+            }
+
+            if (!_lockedServerUrls.SetEquals(updatedLocked))
+            {
+                _lockedServerUrls.Clear();
+                foreach (string url in updatedLocked)
+                {
+                    _lockedServerUrls.Add(url);
+                }
+
+                changed = true;
             }
 
             foreach (ResolvedIdentitySummary summary in hydrated)
             {
-                _identityCache[summary.CanonicalServerUrl] = summary;
+                if (!_identityCache.TryGetValue(summary.CanonicalServerUrl, out ResolvedIdentitySummary? existing)
+                    || !AreIdentitySummariesEqual(existing, summary))
+                {
+                    _identityCache[summary.CanonicalServerUrl] = summary;
+                    changed = true;
+                }
+            }
+
+            if (unlockedUrls is not null)
+            {
+                foreach (string unlockedUrl in unlockedUrls)
+                {
+                    if (_identityCache.TryGetValue(unlockedUrl, out ResolvedIdentitySummary? existing)
+                        && existing.IsCredentialStoreLocked)
+                    {
+                        _identityCache[unlockedUrl] = existing.WithCredentialStoreLocked(false);
+                        changed = true;
+                    }
+                }
             }
 
             foreach (string lockedUrl in updatedLocked)
             {
-                if (_identityCache.TryGetValue(lockedUrl, out ResolvedIdentitySummary? existing))
+                if (_identityCache.TryGetValue(lockedUrl, out ResolvedIdentitySummary? existing)
+                    && !existing.IsCredentialStoreLocked)
                 {
                     _identityCache[lockedUrl] = existing.WithCredentialStoreLocked(true);
+                    changed = true;
                 }
             }
         }
 
-        RaiseAuthIdentityPropertiesChanged();
+        if (changed)
+        {
+            RaiseAuthIdentityPropertiesChanged();
+        }
+
         return hydrated;
+    }
+
+    /// <summary>
+    /// Compares two <see cref="ResolvedIdentitySummary"/> instances structurally, including
+    /// element-by-element ordinal comparison of <see cref="ResolvedIdentitySummary.Roles"/>
+    /// (treating <see langword="null"/> and empty role lists as equivalent).
+    /// </summary>
+    public static bool AreIdentitySummariesEqual(
+        ResolvedIdentitySummary? left,
+        ResolvedIdentitySummary? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        if (left is null || right is null)
+        {
+            return false;
+        }
+
+        return string.Equals(left.CanonicalServerUrl, right.CanonicalServerUrl, StringComparison.Ordinal)
+            && string.Equals(left.UserId, right.UserId, StringComparison.Ordinal)
+            && string.Equals(left.DisplayName, right.DisplayName, StringComparison.Ordinal)
+            && string.Equals(left.Username, right.Username, StringComparison.Ordinal)
+            && string.Equals(left.Provider, right.Provider, StringComparison.Ordinal)
+            && string.Equals(left.AuthMethod, right.AuthMethod, StringComparison.Ordinal)
+            && left.HasStoredCredentials == right.HasStoredCredentials
+            && left.IsCredentialStoreLocked == right.IsCredentialStoreLocked
+            && AreStringListsEqual(left.Roles, right.Roles);
+    }
+
+    private static bool AreStringListsEqual(
+        IReadOnlyList<string>? left,
+        IReadOnlyList<string>? right)
+    {
+        if (ReferenceEquals(left, right))
+        {
+            return true;
+        }
+
+        int leftCount = left?.Count ?? 0;
+        int rightCount = right?.Count ?? 0;
+        if (leftCount != rightCount)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < leftCount; i++)
+        {
+            if (!StringComparer.Ordinal.Equals(left![i], right![i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     /// <summary>

@@ -59,6 +59,13 @@ public sealed partial class MainWindow : Window
     private readonly ServerLatencyBoard _serverLatency = new();
     private IReadOnlyList<ServerBookmark> _cachedRecentBookmarks = [];
     private bool _welcomePingsFresh;
+    private bool _lastWelcomeConnectionState;
+    private int _hydratingWelcomeIdentitiesThreadId;
+    private bool _hasWelcomeServerSnapshot;
+    private List<WelcomeServerItem> _lastWelcomeSavedItems = [];
+    private List<WelcomeServerItem> _lastWelcomeRecentItems = [];
+    private List<ResolvedIdentitySummary> _lastWelcomeIdentitySummaries = [];
+    private HashSet<string> _lastWelcomeRememberedUrls = new(StringComparer.Ordinal);
     private bool _isWindowActive = true;
     private DispatcherQueueTimer? _welcomeRefreshTimer;
     private CancellationTokenSource? _welcomeHealthLoopCts;
@@ -359,7 +366,8 @@ public sealed partial class MainWindow : Window
         ServerBookmark bookmark = _session.Bookmarks.FirstOrDefault() ?? ServerBookmark.CreateDefault();
         WelcomeView.SetQuickConnectDefaults(bookmark.BaseUrl, bookmark.DisplayName);
         WelcomeView.SetMicrophoneCalibrated(_appearancePrefs.VadOnboardingCompleted);
-        SyncWelcomeServers();
+        _lastWelcomeConnectionState = _session.IsConnected;
+        SyncWelcomeServers(hydrateIdentities: true);
     }
 
     private void WireChildViewEvents()
@@ -1246,6 +1254,14 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (Volatile.Read(ref _hydratingWelcomeIdentitiesThreadId) == Environment.CurrentManagedThreadId
+            && !_session.IsConnected
+            && IsAuthIdentityHydrationProperty(e.PropertyName))
+        {
+            // SyncWelcomeServers consumes the hydration result immediately after HydrateSavedIdentities returns.
+            return;
+        }
+
         SessionPropertyRoute route = SessionPropertyRouter.Classify(e.PropertyName);
         switch (route)
         {
@@ -1440,6 +1456,8 @@ public sealed partial class MainWindow : Window
 
         if (!connected)
         {
+            bool transitionedFromConnected = _lastWelcomeConnectionState;
+            _lastWelcomeConnectionState = false;
             _hydratedDirectInboxScopeKey = null;
             _inFlightDirectInboxScopeKey = null;
             Interlocked.Increment(ref _directInboxHydrationGeneration);
@@ -1447,12 +1465,13 @@ public sealed partial class MainWindow : Window
             ChannelTreePane.ClearAvatarLoads();
             DecodedImageCache.ClearAll();
             MessagesPane.ClearAttachmentDimensionCache();
-            SyncWelcomeServers();
+            SyncWelcomeServers(hydrateIdentities: transitionedFromConnected);
             FloatingPtt.ForceRelease();
             FloatingPtt.Visibility = Visibility.Collapsed;
         }
         else
         {
+            _lastWelcomeConnectionState = true;
             _welcomePingsFresh = false;
             UpdateWelcomeRefreshTimerState();
             string? inboxScopeKey = _session.GetDirectInboxScopeKey();
@@ -2530,7 +2549,7 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SyncWelcomeServers()
+    private void SyncWelcomeServers(bool hydrateIdentities = true)
     {
         var savedItems = _session.Bookmarks
             .Select(b => (Bookmark: b, Ping: _serverLatency.GetResult(ToSavedProbeBookmark(b))))
@@ -2542,8 +2561,17 @@ public sealed partial class MainWindow : Window
                 PingFailed: x.Ping?.Failed == true))
             .ToList();
 
-        var recentBookmarks = _recentStore.Load();
-        _cachedRecentBookmarks = recentBookmarks;
+        IReadOnlyList<ServerBookmark> recentBookmarks;
+        if (hydrateIdentities || !_hasWelcomeServerSnapshot)
+        {
+            recentBookmarks = _recentStore.Load();
+            _cachedRecentBookmarks = recentBookmarks;
+        }
+        else
+        {
+            recentBookmarks = _cachedRecentBookmarks;
+        }
+
         var recentItems = recentBookmarks
             .Select(r => (Bookmark: r, Ping: _serverLatency.GetResult(ToRecentProbeBookmark(r))))
             .Select(x => new WelcomeServerItem(
@@ -2554,21 +2582,144 @@ public sealed partial class MainWindow : Window
                 PingFailed: x.Ping?.Failed == true))
             .ToList();
 
-        WelcomeView.SetFavouriteServers(savedItems);
-        WelcomeView.SetRecentServers(recentItems);
-
         // Passive startup hydration reads only secret-free identity metadata and boolean password flags.
         IEnumerable<string> knownUrls = _session.Bookmarks
             .Select(b => b.BaseUrl)
             .Concat(recentBookmarks.Select(r => r.BaseUrl));
-        IReadOnlyList<ResolvedIdentitySummary> hydratedIdentities = _session.HydrateSavedIdentities(knownUrls);
-        WelcomeView.SetSavedIdentities(hydratedIdentities, _session.RememberedPasswordServerUrls);
+        List<ResolvedIdentitySummary> identitySummaries;
+        if (hydrateIdentities)
+        {
+            Volatile.Write(ref _hydratingWelcomeIdentitiesThreadId, Environment.CurrentManagedThreadId);
+            try
+            {
+                identitySummaries = _session.HydrateSavedIdentities(knownUrls).ToList();
+            }
+            finally
+            {
+                Volatile.Write(ref _hydratingWelcomeIdentitiesThreadId, 0);
+            }
+        }
+        else
+        {
+            identitySummaries = CollectCachedIdentitySummaries(knownUrls);
+        }
+
+        HashSet<string> rememberedUrls = new(_session.RememberedPasswordServerUrls, StringComparer.Ordinal);
+        bool savedChanged = !_hasWelcomeServerSnapshot
+            || !AreWelcomeServerListsEqual(_lastWelcomeSavedItems, savedItems);
+        bool recentChanged = !_hasWelcomeServerSnapshot
+            || !AreWelcomeServerListsEqual(_lastWelcomeRecentItems, recentItems);
+        bool identitiesChanged = !_hasWelcomeServerSnapshot
+            || !AreIdentitySummaryListsEqual(_lastWelcomeIdentitySummaries, identitySummaries)
+            || !_lastWelcomeRememberedUrls.SetEquals(rememberedUrls);
+
+        if (savedChanged)
+        {
+            WelcomeView.SetFavouriteServers(savedItems);
+        }
+
+        if (recentChanged)
+        {
+            WelcomeView.SetRecentServers(recentItems);
+        }
+
+        if (identitiesChanged)
+        {
+            WelcomeView.SetSavedIdentities(identitySummaries, rememberedUrls);
+        }
+
+        if (savedChanged || recentChanged || identitiesChanged)
+        {
+            _lastWelcomeSavedItems = savedItems;
+            _lastWelcomeRecentItems = recentItems;
+            _lastWelcomeIdentitySummaries = identitySummaries;
+            _lastWelcomeRememberedUrls = rememberedUrls;
+            _hasWelcomeServerSnapshot = true;
+        }
+
+        if (hydrateIdentities && _preferencesWindow is not null)
+        {
+            SyncPreferencesAccountContext();
+        }
 
         // Measure once per visit to Welcome; later calls only probe servers that were added or moved.
         bool refresh = !_welcomePingsFresh;
         _welcomePingsFresh = true;
-        ProbeWelcomeServers(refresh);
+        if (refresh || hydrateIdentities || savedChanged || recentChanged)
+        {
+            ProbeWelcomeServers(refresh);
+        }
+
         UpdateWelcomeRefreshTimerState();
+    }
+
+    private static bool IsAuthIdentityHydrationProperty(string? propertyName) =>
+        propertyName is nameof(MumboSessionStore.ActiveJoinTokenIdentity)
+            or nameof(MumboSessionStore.ResolvedIdentity)
+            or nameof(MumboSessionStore.IsCredentialStoreLocked)
+            or nameof(MumboSessionStore.IsSignedInToServerAccount)
+            or nameof(MumboSessionStore.DirectMessageRequiresAccount)
+            or nameof(MumboSessionStore.IsDirectMessageGuestRestricted)
+            or nameof(MumboSessionStore.EffectiveLocalIdentity)
+            or nameof(MumboSessionStore.EffectiveLocalDisplayName)
+            or nameof(MumboSessionStore.HasRememberedPasswordForActiveServer)
+            or nameof(MumboSessionStore.RememberedPasswordServerUrls);
+
+    private List<ResolvedIdentitySummary> CollectCachedIdentitySummaries(IEnumerable<string> urls)
+    {
+        List<ResolvedIdentitySummary> summaries = [];
+        HashSet<string> seen = new(StringComparer.Ordinal);
+        foreach (string rawUrl in urls)
+        {
+            if (ServerUrlNormalizer.TryCredentialScopeKey(rawUrl, out string canonical)
+                && seen.Add(canonical)
+                && _session.GetIdentitySummary(canonical) is { } summary)
+            {
+                summaries.Add(summary);
+            }
+        }
+
+        return summaries;
+    }
+
+    private static bool AreWelcomeServerListsEqual(
+        IReadOnlyList<WelcomeServerItem> left,
+        IReadOnlyList<WelcomeServerItem> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (left[i] != right[i])
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool AreIdentitySummaryListsEqual(
+        IReadOnlyList<ResolvedIdentitySummary> left,
+        IReadOnlyList<ResolvedIdentitySummary> right)
+    {
+        if (left.Count != right.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.Count; i++)
+        {
+            if (!MumboSessionStore.AreIdentitySummariesEqual(left[i], right[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private bool CanAutoRefreshWelcome =>
