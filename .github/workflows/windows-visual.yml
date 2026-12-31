@@ -16,7 +16,7 @@ jobs:
         run: |
           dotnet tool install -g dotnet-stack | Out-Null
           $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
-          $runs=[ordered]@{'77c578e'=52716663346;'c8b5c68'=52712097438;'0bf9849'=52703505986;'826c6ea'=52695021537;'b4446b3'=52591433772}
+          $runs=[ordered]@{'805cbdb'=52515811219;'152bdd4'=52520774185}
           foreach ($k in $runs.Keys) {
             "=== $k"
             gh run download $runs[$k] -R mumbo-org/mumbo -n rolling-windows -D "dl-$k"
