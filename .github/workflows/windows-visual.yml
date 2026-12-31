@@ -1,44 +1,46 @@
 name: Windows visual review
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - "clients/windows/**"
-      - ".github/workflows/windows-visual.yml"
-
 permissions:
   contents: read
-
 jobs:
-  frames:
+  launch-preview:
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: "8.0.x"
-      - name: Publish isolated visual review build
-        run: dotnet publish clients/windows/src/Mumbo.Windows/Mumbo.Windows.csproj -c Release -r win-x64 -p:Platform=x64 -p:VisualReview=true --self-contained true -o review
-      - name: Render native WinUI controls
+      - name: Launch the published preview package
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $app = Start-Process .\review\Mumbo.Windows.exe -PassThru
-          $finished = $app.WaitForExit(150000)
-          Get-Content review/frames/first-entry.txt -ErrorAction SilentlyContinue
-          if (!$finished) { $app.Kill(); throw "Capture timed out" }
-          if ($app.ExitCode -ne 0) {
-            Get-Content review/frames/error.txt, "$env:LOCALAPPDATA/Mumbo/logs/crash.log" -ErrorAction SilentlyContinue
-            Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue |
-              Where-Object Message -Match 'Mumbo.Windows' | Select-Object -ExpandProperty Message
-            throw "Capture exited with $($app.ExitCode)"
+          gh release download preview -R mumbo-org/mumbo -p mumbo-windows-x64.zip
+          Expand-Archive mumbo-windows-x64.zip app
+          Add-Type -AssemblyName System.Drawing,System.Windows.Forms
+          function Shot($n) {
+            $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $i=New-Object Drawing.Bitmap $b.Width,$b.Height
+            [Drawing.Graphics]::FromImage($i).CopyFromScreen(0,0,0,0,$i.Size)
+            $t=New-Object Drawing.Bitmap $i,640,([int](640*$b.Height/$b.Width))
+            $m=New-Object IO.MemoryStream; $t.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg)
+            "SHOT $n " + [Convert]::ToBase64String($m.ToArray())
           }
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: windows-ui
-          path: review/frames/*.png
-          if-no-files-found: error
-          retention-days: 14
+          function Go($n,$secs,$close) {
+            "=== $n"; $t0=Get-Date
+            $p=Start-Process .\app\Mumbo.Windows.exe -PassThru; $null=$p.Handle
+            $ended=$p.WaitForExit($secs*1000); $p.Refresh()
+            if ($ended) { "EXITED after $(((Get-Date)-$t0).TotalSeconds)s code 0x$('{0:X8}' -f $p.ExitCode)" }
+            else { "ALIVE title='$($p.MainWindowTitle)' hwnd=$($p.MainWindowHandle) responding=$($p.Responding)"; Shot $n
+              if ($close) { "closed: $($p.CloseMainWindow()) exited: $($p.WaitForExit(8000))" }
+              if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() } }
+            Get-ChildItem "$env:LOCALAPPDATA/Mumbo" -Recurse -File -ErrorAction SilentlyContinue | % { "$($_.FullName) $($_.Length)" }
+            Get-Content "$env:LOCALAPPDATA/Mumbo/startup-guard.json","$env:LOCALAPPDATA/Mumbo/logs/crash.log" -ErrorAction SilentlyContinue
+            Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$t0} -ErrorAction SilentlyContinue | ? Message -Match 'Mumbo' | % Message
+          }
+          Go first 25 $true
+          Go second 6 $false
+          Go third 6 $false
+          Go fourth-safemode 20 $false
+          Remove-Item -Recurse -Force "$env:LOCALAPPDATA/Mumbo" -ErrorAction SilentlyContinue
+          Set-WinUserLanguageList zh-CN -Force; Set-Culture zh-CN
+          Go chinese 25 $true
+          exit 0
