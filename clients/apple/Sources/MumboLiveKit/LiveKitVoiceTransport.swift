@@ -3078,7 +3078,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     public func setSpeakerOutputPreferred(_ preferred: Bool) {
         isSpeakerOutputPreferred = preferred
         #if os(iOS)
-        AudioManager.shared.isSpeakerOutputPreferred = preferred
+        if mediaPlaneState != .disconnected {
+            AudioManager.shared.isSpeakerOutputPreferred = preferred
+        }
         callAudioSession.setSpeakerPreferred(preferred)
         #endif
         onStateChange?()
