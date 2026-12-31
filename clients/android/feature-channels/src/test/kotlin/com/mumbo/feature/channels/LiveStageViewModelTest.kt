@@ -584,6 +584,119 @@ class LiveStageViewModelTest {
         assertTrue("TR_SPLIT_1" in fakeVoice.subscribedVideoTrackSids)
     }
 
+    @Test
+    fun `watchStreamFromChannelRow switches to MESSAGES clears DM and handles non-active channel`() = runTest {
+        fakeApi.addChannel(
+            Channel(
+                id = "lobby",
+                parentId = "root",
+                name = "Lobby",
+                roomName = "mumbo-lobby",
+                createdAt = "2026-12-25T00:00:00Z",
+            ),
+        )
+        fakeApi.liveResponses["studio"] = ChannelLiveResponse(
+            channelId = "studio",
+            roomName = "mumbo-studio",
+            streams = listOf(stream("s_studio", "TR_STUDIO")),
+        )
+        joinStudioChannel()
+
+        val lobbyStream = stream("s_lobby", "TR_LOBBY").copy(
+            channelId = "lobby",
+            roomName = "mumbo-lobby",
+        )
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 200L,
+                timestamp = "2026-12-31T12:00:00Z",
+                type = PublicEvent.TYPE_LIVE_STREAM_STARTED,
+                channelId = "lobby",
+                liveStream = lobbyStream,
+            ),
+        )
+        advanceUntilIdle()
+
+        // Active DM + CHANNELS tab when user taps Watch Live on the joined channel row.
+        viewModel.openDirectConversation("maya", "Maya")
+        advanceUntilIdle()
+        viewModel.setActiveTab(ChannelTab.CHANNELS)
+        viewModel.watchStreamFromChannelRow(channelId = "studio", streamId = "s_studio")
+
+        val sameChannelState = viewModel.uiState.value
+        assertEquals(ChannelTab.MESSAGES, sameChannelState.activeTab)
+        assertNull(sameChannelState.activeDirectPeer)
+        assertNull(sameChannelState.activeDirectPeerDisplayName)
+        assertEquals("studio", sameChannelState.selectedChannelId)
+        assertEquals("studio", sameChannelState.activeChannelId)
+        assertEquals("s_studio", sameChannelState.watchedStreamId)
+        assertTrue("s_studio" in sameChannelState.subscribedStreamIds)
+        assertTrue("TR_STUDIO" in fakeVoice.subscribedVideoTrackSids)
+
+        // Active DM + CHANNELS tab when user taps Watch Live on a DIFFERENT channel row.
+        viewModel.openDirectConversation("alex", "Alex")
+        advanceUntilIdle()
+        viewModel.setActiveTab(ChannelTab.CHANNELS)
+        viewModel.watchStreamFromChannelRow(channelId = "lobby", streamId = "s_lobby")
+
+        val otherChannelState = viewModel.uiState.value
+        assertEquals(ChannelTab.MESSAGES, otherChannelState.activeTab)
+        assertNull(otherChannelState.activeDirectPeer)
+        assertNull(otherChannelState.activeDirectPeerDisplayName)
+        assertEquals("lobby", otherChannelState.selectedChannelId)
+        assertEquals("studio", otherChannelState.activeChannelId)
+        assertEquals("s_lobby", otherChannelState.watchedStreamId)
+        assertTrue("s_lobby" in otherChannelState.subscribedStreamIds)
+        assertTrue("TR_LOBBY" in fakeVoice.subscribedVideoTrackSids)
+    }
+
+    @Test
+    fun `autoWatchLive callers do not switch activeTab or dismiss active DM`() = runTest {
+        fakeApi.liveResponses["studio"] = ChannelLiveResponse(
+            channelId = "studio",
+            roomName = "mumbo-studio",
+            maxConcurrentStreams = 2,
+            streams = listOf(stream("s1", "TR_1")),
+        )
+        joinStudioChannel()
+
+        // 1. setAutoWatchLive(true) while viewing an active DM keeps DM open.
+        viewModel.openDirectConversation("maya", "Maya")
+        advanceUntilIdle()
+        viewModel.setAutoWatchLive(true)
+        assertEquals("s1", viewModel.uiState.value.watchedStreamId)
+        assertEquals(ChannelTab.MESSAGES, viewModel.uiState.value.activeTab)
+        assertEquals("maya", viewModel.uiState.value.activeDirectPeer)
+        assertEquals("Maya", viewModel.uiState.value.activeDirectPeerDisplayName)
+
+        // 2. SSE live_stream_started auto-watch while on CHANNELS keeps tab and DM intact.
+        viewModel.setActiveTab(ChannelTab.CHANNELS)
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 201L,
+                timestamp = "2026-12-31T12:01:00Z",
+                type = PublicEvent.TYPE_LIVE_STREAM_STARTED,
+                channelId = "studio",
+                liveStream = stream("s2", "TR_2"),
+            ),
+        )
+        advanceUntilIdle()
+        assertTrue("s2" in viewModel.uiState.value.subscribedStreamIds)
+        assertEquals(ChannelTab.CHANNELS, viewModel.uiState.value.activeTab)
+        assertEquals("maya", viewModel.uiState.value.activeDirectPeer)
+        assertEquals("Maya", viewModel.uiState.value.activeDirectPeerDisplayName)
+
+        // 3. refreshChannelLive auto-watch while on CHANNELS keeps tab and DM intact.
+        viewModel.stopWatchingStream("s1")
+        viewModel.stopWatchingStream("s2")
+        viewModel.refreshChannelLive("studio")
+        advanceUntilIdle()
+        assertTrue("s1" in viewModel.uiState.value.subscribedStreamIds)
+        assertEquals(ChannelTab.CHANNELS, viewModel.uiState.value.activeTab)
+        assertEquals("maya", viewModel.uiState.value.activeDirectPeer)
+        assertEquals("Maya", viewModel.uiState.value.activeDirectPeerDisplayName)
+    }
+
     private suspend fun joinStudioChannel() {
         viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
         testDispatcher.scheduler.advanceUntilIdle()

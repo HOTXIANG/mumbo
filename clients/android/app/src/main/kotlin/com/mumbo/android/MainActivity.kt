@@ -418,6 +418,7 @@ class MainActivity : ComponentActivity() {
                             onStopWhipIngress = viewModel::stopWhipIngress,
                             onWhipStreamKeyCopied = viewModel::markWhipStreamKeyCopied,
                             onWatchStream = viewModel::watchStream,
+                            onWatchChannelStream = viewModel::watchStreamFromChannelRow,
                             onStopWatchingStream = viewModel::stopWatchingStream,
                             onStreamVolumeChange = viewModel::setStreamAudioVolume,
                             onStreamMuteChange = viewModel::setStreamAudioMuted,

@@ -339,6 +339,76 @@ class ChannelSessionViewModelTest {
     }
 
     @Test
+    fun `disconnectFromServer resets activeTab from MESSAGES and clears channel and DM unreads`() = runTest {
+        viewModel.connectToServer(ServerBookmark.LOCAL_DEV_DEFAULT)
+        advanceUntilIdle()
+        viewModel.joinChannel(viewModel.uiState.value.channels.first { it.id == "general" })
+        advanceUntilIdle()
+
+        // Accumulate a channel unread while on CHANNELS.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 70L,
+                timestamp = "2026-12-31T12:00:00Z",
+                type = PublicEvent.TYPE_MESSAGE_CREATED,
+                channelId = "general",
+                message = MessageDto(
+                    id = "msg_disconnect_ch",
+                    seq = 70L,
+                    channelId = "general",
+                    senderIdentity = "alex",
+                    senderDisplayName = "Alex",
+                    body = "channel unread before disconnect",
+                    createdAt = "2026-12-31T12:00:00Z",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+
+        // Open DM and switch back to CHANNELS so an incoming DM builds unread count.
+        viewModel.openDirectConversation("alex", "Alex")
+        advanceUntilIdle()
+        viewModel.setActiveTab(ChannelTab.CHANNELS)
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 71L,
+                timestamp = "2026-12-31T12:00:05Z",
+                type = PublicEvent.TYPE_DIRECT_MESSAGE_CREATED,
+                message = MessageDto(
+                    id = "msg_disconnect_dm",
+                    seq = 71L,
+                    scope = "direct",
+                    senderIdentity = "alex",
+                    senderDisplayName = "Alex",
+                    recipientIdentity = viewModel.uiState.value.effectiveLocalIdentity,
+                    body = "dm unread before disconnect",
+                    createdAt = "2026-12-31T12:00:05Z",
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        viewModel.setActiveTab(ChannelTab.MESSAGES)
+
+        assertEquals(ChannelTab.MESSAGES, viewModel.uiState.value.activeTab)
+        assertEquals("alex", viewModel.uiState.value.activeDirectPeer)
+        assertEquals("Alex", viewModel.uiState.value.activeDirectPeerDisplayName)
+        assertTrue(viewModel.uiState.value.unreadCountForChannel("general") > 0)
+        assertTrue(viewModel.uiState.value.unreadCountForDirectPeer("alex") > 0)
+        assertTrue(viewModel.uiState.value.totalUnreadCount >= 2)
+
+        viewModel.disconnectFromServer()
+        advanceUntilIdle()
+
+        val afterDisconnect = viewModel.uiState.value
+        assertEquals(ChannelTab.CHANNELS, afterDisconnect.activeTab)
+        assertTrue(afterDisconnect.unreadCountsByChannel.isEmpty())
+        assertTrue(afterDisconnect.directUnreadCountsByPeer.isEmpty())
+        assertEquals(0, afterDisconnect.totalUnreadCount)
+        assertNull(afterDisconnect.activeDirectPeer)
+        assertNull(afterDisconnect.activeDirectPeerDisplayName)
+    }
+
+    @Test
     fun `VAD audio settings enforce threshold gap and clamp ranges`() = runTest {
         viewModel.updateVadDetectionMode(VadDetectionMode.SIGNAL_TO_NOISE)
         viewModel.updateVadThresholds(lower = 0.80f, upper = 0.81f)

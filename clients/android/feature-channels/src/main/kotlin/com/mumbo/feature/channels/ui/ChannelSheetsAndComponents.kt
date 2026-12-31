@@ -62,12 +62,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
+import androidx.compose.foundation.layout.wrapContentSize
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -230,6 +232,7 @@ import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.TextToolbar
 import androidx.compose.ui.platform.TextToolbarStatus
 import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
@@ -499,12 +502,14 @@ fun GlassToastBanner(
 
 /**
  * Bottom floating dual-tab glass capsule (`Channels` / `Messages`) replicated from
- * `iphone-channels-{light,dark}.png` and `iphone-messages-dark.png`.
+ * `iphone-channels-{light,dark}.png`, `iphone-messages-{light,dark}.png`, and
+ * `docs/ui-reference/mobile-compact-navigation/README.md`.
  */
 @Composable
 fun FloatingGlassTabCapsule(
     activeTab: ChannelTab,
     onSelectTab: (ChannelTab) -> Unit,
+    messagesUnreadCount: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
@@ -524,16 +529,23 @@ fun FloatingGlassTabCapsule(
                 label = "Channels",
                 icon = Icons.Default.Group,
                 selected = activeTab == ChannelTab.CHANNELS,
+                unreadCount = 0,
                 onClick = { onSelectTab(ChannelTab.CHANNELS) },
             )
             FloatingTabSegment(
                 label = "Messages",
                 icon = Icons.Default.ChatBubble,
                 selected = activeTab == ChannelTab.MESSAGES,
+                unreadCount = messagesUnreadCount,
                 onClick = { onSelectTab(ChannelTab.MESSAGES) },
             )
         }
     }
+}
+
+internal fun formatTabContentDescription(label: String, unreadCount: Int): String {
+    val badge = ReadReceiptPolicy.formatUnreadBadge(unreadCount) ?: return label
+    return "$label, $badge unread"
 }
 
 @Composable
@@ -541,10 +553,13 @@ private fun FloatingTabSegment(
     label: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     selected: Boolean,
+    unreadCount: Int = 0,
     onClick: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedMotion = rememberMochiReducedMotion()
+    val badgeText = ReadReceiptPolicy.formatUnreadBadge(unreadCount)
+    val segmentContentDescription = formatTabContentDescription(label, unreadCount)
     val targetContainerColor = if (selected) {
         if (palette.isDark) Color.White.copy(alpha = 0.14f) else Color.Black.copy(alpha = 0.08f)
     } else {
@@ -571,23 +586,80 @@ private fun FloatingTabSegment(
         modifier = Modifier
             .clip(g2CapsuleShape())
             .background(containerColor)
-            .clickable(onClick = onClick)
+            .selectable(
+                selected = selected,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = segmentContentDescription
+            }
             .padding(horizontal = 22.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = label,
-            tint = contentColor,
+        Box(
             modifier = Modifier.size(20.dp),
-        )
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = contentColor,
+                modifier = Modifier.size(20.dp),
+            )
+            if (badgeText != null) {
+                // Anchor to a 0dp corner box so wide badges ("99+") expand outward without
+                // shifting the 20dp icon off-center or getting clamped to 20dp.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(0.dp)
+                        .wrapContentSize(align = Alignment.TopStart, unbounded = true),
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = palette.unreadBadgeBackground,
+                        modifier = Modifier
+                            .offset(x = (-8).dp, y = (-4).dp)
+                            .defaultMinSize(
+                                minWidth = NeoMumbleTokens.UnreadBadgeMinSize,
+                                minHeight = NeoMumbleTokens.UnreadBadgeMinSize,
+                            )
+                            .clearAndSetSemantics {},
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(
+                                horizontal = if (unreadCount >= 10) {
+                                    NeoMumbleTokens.UnreadBadgeWideHorizontalPadding
+                                } else {
+                                    0.dp
+                                },
+                            ),
+                        ) {
+                            Text(
+                                text = badgeText,
+                                color = palette.unreadBadgeContent,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontFeatureSettings = "tnum",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
         Text(
             text = label,
             color = contentColor,
             fontSize = 11.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
+            modifier = Modifier.clearAndSetSemantics {},
         )
     }
 }

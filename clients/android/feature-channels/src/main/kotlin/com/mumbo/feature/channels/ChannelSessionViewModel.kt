@@ -4672,8 +4672,60 @@ class ChannelSessionViewModel(
     }
 
     fun watchStream(streamId: String) {
+        watchStreamInternal(streamId = streamId, targetChannelId = null)
+    }
+
+    /**
+     * User-initiated "Watch Live" from a channel row context menu (`mobile-compact-navigation`).
+     * Switches to [ChannelTab.MESSAGES], dismisses any active 1:1 DM, selects [channelId]
+     * (preserving [ChannelSessionUiState.activeChannelId] when already joined), and watches
+     * [streamId] (or the channel's first active stream) without silently failing when
+     * [channelId] differs from [ChannelSessionUiState.activeChannelId].
+     */
+    fun watchStreamFromChannelRow(
+        channelId: String,
+        streamId: String? = null,
+    ) {
+        val cleanChannelId = channelId.trim()
+        if (cleanChannelId.isEmpty()) return
+        val current = _uiState.value
+        val targetStreamId = streamId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: current.liveStreamsByChannel[cleanChannelId]
+                ?.firstOrNull { it.isActive }
+                ?.streamId
+        if (current.isViewingDirectMessage || cleanChannelId != current.selectedChannelId) {
+            typingComposerEmitter.stop()
+        }
+        _uiState.update { state ->
+            val visibleChatChannelId = state.activeChannelId ?: cleanChannelId
+            state.copy(
+                selectedChannelId = cleanChannelId,
+                activeTab = ChannelTab.MESSAGES,
+                activeDirectPeer = null,
+                activeDirectPeerDisplayName = null,
+                mentionUnreadCountsByChannel = if (visibleChatChannelId == cleanChannelId) {
+                    state.mentionUnreadCountsByChannel - cleanChannelId
+                } else {
+                    state.mentionUnreadCountsByChannel
+                },
+            )
+        }
+        if (targetStreamId != null) {
+            watchStreamInternal(streamId = targetStreamId, targetChannelId = cleanChannelId)
+        }
+    }
+
+    private fun watchStreamInternal(
+        streamId: String,
+        targetChannelId: String?,
+    ) {
         val state = _uiState.value
-        val stream = state.currentChannelLiveStreams.firstOrNull { it.streamId == streamId } ?: return
+        val stream = if (targetChannelId != null) {
+            state.liveStreamsByChannel[targetChannelId]?.firstOrNull { it.isActive && it.streamId == streamId }
+                ?: state.currentChannelLiveStreams.firstOrNull { it.streamId == streamId }
+        } else {
+            state.currentChannelLiveStreams.firstOrNull { it.streamId == streamId }
+        } ?: return
         val maxConcurrent = state.maxConcurrentLiveStreams
         val nextSubscribed = state.subscribedStreamIds.toMutableSet()
         var evictedStreamId: String? = null

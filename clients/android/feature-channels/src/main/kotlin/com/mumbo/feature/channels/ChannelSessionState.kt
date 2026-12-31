@@ -1091,6 +1091,14 @@ data class ChannelSessionUiState(
             (tracked ?: conv.unreadCount).coerceAtLeast(0)
         }
 
+    /**
+     * Combined non-negative unread count across all channels and direct messages, matching Apple
+     * `MumboSessionStore.totalUnreadCount` (`docs/ui-reference/mobile-compact-navigation/README.md` §5).
+     */
+    val totalUnreadCount: Int
+        get() = unreadCountsByChannel.values.sumOf { it.coerceAtLeast(0) } +
+            directUnreadCountsByPeer.values.sumOf { it.coerceAtLeast(0) }
+
     val isViewingDirectMessage: Boolean
         get() = !activeDirectPeer.isNullOrBlank()
 
