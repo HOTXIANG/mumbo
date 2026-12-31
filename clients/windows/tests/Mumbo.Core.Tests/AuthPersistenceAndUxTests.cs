@@ -704,6 +704,311 @@ public sealed class AuthPersistenceAndUxTests
         Assert.True(store.HasRememberedPassword(ServerAUrl));
     }
 
+    [Fact]
+    public void HydrateSavedIdentities_WhenEmptyOrSignedOut_RaisesZeroPropertyChangedOnRepeatedCalls()
+    {
+        var vault = new InMemoryAuthCredentialStore();
+        var bm = new ServerBookmark("b1", "Alpha", ServerAUrl, "alice", "Alice", BookmarkAuthModes.Guest);
+        using var store = new MumboSessionStore(
+            new StubVoiceTransport(),
+            bookmarkStore: new InMemoryBookmarkStore { Saved = [bm] },
+            clientFactory: _ => throw new InvalidOperationException("No network calls allowed during hydration."),
+            authCredentialStore: vault);
+
+        var changedProperties = new List<string?>();
+        store.PropertyChanged += (_, e) => changedProperties.Add(e.PropertyName);
+
+        Assert.Empty(store.HydrateSavedIdentities());
+        Assert.Empty(changedProperties);
+
+        Assert.Empty(store.HydrateSavedIdentities([ServerBUrl]));
+        Assert.Empty(store.HydrateSavedIdentities([ServerAUrl, ServerBUrl]));
+        Assert.Empty(changedProperties);
+    }
+
+    [Fact]
+    public void HydrateSavedIdentities_WhenSignedInWithFreshRolesInstances_IsIdempotentAndDetectsRealChanges()
+    {
+        var vault = new FreshInstanceAuthCredentialStore();
+        StoredAuthSession initialSession = StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Display", username: "alice"),
+            roles: ["member", "moderator"]);
+        vault.SaveAuthSession(initialSession);
+        var bm = new ServerBookmark("b1", "Alpha", ServerAUrl, "alice", "Alice", BookmarkAuthModes.Account, "alice", RememberPassword: true);
+
+        using var store = new MumboSessionStore(
+            new StubVoiceTransport(),
+            bookmarkStore: new InMemoryBookmarkStore { Saved = [bm] },
+            clientFactory: _ => throw new InvalidOperationException("No network calls allowed during hydration."),
+            authCredentialStore: vault);
+
+        var changedProperties = new List<string?>();
+        store.PropertyChanged += (_, e) => changedProperties.Add(e.PropertyName);
+
+        // Initial hydration populates the cache and notifies once (10 identity/auth properties).
+        IReadOnlyList<ResolvedIdentitySummary> first = store.HydrateSavedIdentities();
+        Assert.Single(first);
+        Assert.NotEmpty(changedProperties);
+        Assert.Contains(nameof(MumboSessionStore.ResolvedIdentity), changedProperties);
+        changedProperties.Clear();
+
+        // Repeated calls return fresh StoredAuthSession and Roles list instances with identical elements.
+        int loadsBefore = vault.LoadSessionCalls;
+        IReadOnlyList<ResolvedIdentitySummary> second = store.HydrateSavedIdentities();
+        IReadOnlyList<ResolvedIdentitySummary> third = store.HydrateSavedIdentities();
+        Assert.Equal(loadsBefore + 2, vault.LoadSessionCalls);
+        Assert.NotSame(first[0].Roles, second[0].Roles);
+        Assert.NotSame(second[0].Roles, third[0].Roles);
+        Assert.Empty(changedProperties);
+
+        // Remembered-password flag false -> true notifies; repeat stays silent; true -> false notifies.
+        vault.SaveAccountPasswordRecord(ServerAUrl, "alice", FakePassword);
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.RememberedPasswordServerUrls), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+
+        vault.DeleteAccountPassword(ServerAUrl);
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.RememberedPasswordServerUrls), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+
+        // Scalar identity field change notifies; repeat stays silent.
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Renamed", username: "alice"),
+            roles: ["member", "moderator"]));
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.ResolvedIdentity), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+
+        // Roles element value change notifies.
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Renamed", username: "alice"),
+            roles: ["member", "admin"]));
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.ResolvedIdentity), changedProperties);
+        changedProperties.Clear();
+
+        // Roles order change notifies.
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Renamed", username: "alice"),
+            roles: ["admin", "member"]));
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.ResolvedIdentity), changedProperties);
+        changedProperties.Clear();
+
+        // Roles count change notifies.
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Renamed", username: "alice"),
+            roles: ["admin"]));
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.ResolvedIdentity), changedProperties);
+        changedProperties.Clear();
+
+        // Roles casing change notifies (ordinal comparison).
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Renamed", username: "alice"),
+            roles: ["Admin"]));
+        store.HydrateSavedIdentities();
+        Assert.Contains(nameof(MumboSessionStore.ResolvedIdentity), changedProperties);
+        changedProperties.Clear();
+
+        // Repeat with unchanged state stays silent.
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+    }
+
+    [Fact]
+    public void HydrateSavedIdentities_DetectsLockAndUnlockTransitions_AndPartialLockIsIdempotent()
+    {
+        var vault = new FreshInstanceAuthCredentialStore();
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Display", username: "alice"),
+            roles: ["member"]));
+        var bm = new ServerBookmark("b1", "Alpha", ServerAUrl, "alice", "Alice", BookmarkAuthModes.Account, "alice");
+
+        using var store = new MumboSessionStore(
+            new StubVoiceTransport(),
+            bookmarkStore: new InMemoryBookmarkStore { Saved = [bm] },
+            clientFactory: _ => throw new InvalidOperationException("No network calls allowed during hydration."),
+            authCredentialStore: vault);
+
+        var changedProperties = new List<string?>();
+        store.PropertyChanged += (_, e) => changedProperties.Add(e.PropertyName);
+
+        store.HydrateSavedIdentities();
+        Assert.False(store.IsServerCredentialStoreLocked(ServerAUrl));
+        Assert.False(store.GetIdentitySummary(ServerAUrl)?.IsCredentialStoreLocked);
+        changedProperties.Clear();
+
+        // Unlocked -> locked notifies once and marks cached identity locked; repeat stays silent.
+        vault.LockAll = true;
+        store.HydrateSavedIdentities();
+        Assert.True(store.IsServerCredentialStoreLocked(ServerAUrl));
+        Assert.True(store.GetIdentitySummary(ServerAUrl)?.IsCredentialStoreLocked);
+        Assert.Contains(nameof(MumboSessionStore.IsCredentialStoreLocked), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+
+        // Locked -> unlocked with session still present notifies once and clears locked flag.
+        vault.LockAll = false;
+        store.HydrateSavedIdentities();
+        Assert.False(store.IsServerCredentialStoreLocked(ServerAUrl));
+        Assert.False(store.GetIdentitySummary(ServerAUrl)?.IsCredentialStoreLocked);
+        Assert.Contains(nameof(MumboSessionStore.IsCredentialStoreLocked), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+
+        // Locked -> unlocked when session disappeared while locked also clears cached locked flag.
+        vault.LockAll = true;
+        store.HydrateSavedIdentities();
+        Assert.True(store.GetIdentitySummary(ServerAUrl)?.IsCredentialStoreLocked);
+        changedProperties.Clear();
+
+        vault.DeleteAuthSessionDirect(ServerAUrl);
+        vault.LockAll = false;
+        store.HydrateSavedIdentities();
+        Assert.False(store.IsServerCredentialStoreLocked(ServerAUrl));
+        Assert.False(store.GetIdentitySummary(ServerAUrl)?.IsCredentialStoreLocked);
+        Assert.Contains(nameof(MumboSessionStore.IsCredentialStoreLocked), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+
+        // Partial lock (HasAccountPassword throws transient lock while LoadAuthSession succeeds) stays idempotent.
+        vault.SaveAuthSession(StoredAuthSession.FromResponse(
+            ServerAUrl,
+            MakeSessionResponse(displayName: "Alice Display", username: "alice"),
+            roles: ["member"]));
+        vault.LockHasAccountPasswordOnly = true;
+        IReadOnlyList<ResolvedIdentitySummary> partialFirst = store.HydrateSavedIdentities();
+        Assert.Single(partialFirst);
+        Assert.True(partialFirst[0].IsCredentialStoreLocked);
+        Assert.True(store.GetIdentitySummary(ServerAUrl)?.IsCredentialStoreLocked);
+        Assert.Contains(nameof(MumboSessionStore.IsCredentialStoreLocked), changedProperties);
+        changedProperties.Clear();
+        store.HydrateSavedIdentities();
+        Assert.Empty(changedProperties);
+    }
+
+    [Fact]
+    public void AreIdentitySummariesEqual_HandlesNullAndEmptyRolesSafely()
+    {
+        var baseSummary = new ResolvedIdentitySummary(
+            CanonicalServerUrl: ServerAUrl,
+            UserId: "usr_alice_962",
+            DisplayName: "Alice",
+            Username: "alice",
+            Provider: "local",
+            AuthMethod: "local_login",
+            Roles: [],
+            HasStoredCredentials: true,
+            IsCredentialStoreLocked: false);
+        var nullRolesSummary = baseSummary with { Roles = null! };
+        var freshEmptyRolesSummary = baseSummary with { Roles = new List<string>() };
+        var differentRolesSummary = baseSummary with { Roles = ["member"] };
+
+        Assert.True(MumboSessionStore.AreIdentitySummariesEqual(baseSummary, baseSummary));
+        Assert.True(MumboSessionStore.AreIdentitySummariesEqual(null, null));
+        Assert.False(MumboSessionStore.AreIdentitySummariesEqual(baseSummary, null));
+        Assert.True(MumboSessionStore.AreIdentitySummariesEqual(baseSummary, nullRolesSummary));
+        Assert.True(MumboSessionStore.AreIdentitySummariesEqual(baseSummary, freshEmptyRolesSummary));
+        Assert.False(MumboSessionStore.AreIdentitySummariesEqual(baseSummary, differentRolesSummary));
+    }
+
+    private sealed class FreshInstanceAuthCredentialStore : IAuthCredentialStore
+    {
+        private readonly InMemoryAuthCredentialStore _inner = new();
+
+        public bool LockAll
+        {
+            get => _inner.IsLocked;
+            set => _inner.IsLocked = value;
+        }
+
+        public bool LockHasAccountPasswordOnly { get; set; }
+
+        public int LoadSessionCalls { get; private set; }
+
+        public StoredAuthSession? LoadAuthSession(string serverUrl)
+        {
+            LoadSessionCalls++;
+            StoredAuthSession? loaded = _inner.LoadAuthSession(serverUrl);
+            if (loaded is null)
+            {
+                return null;
+            }
+
+            // Always return a fresh StoredAuthSession and fresh Roles list instance to mimic DPAPI deserialization.
+            return loaded with
+            {
+                User = loaded.User with { },
+                Roles = new List<string>(loaded.Roles),
+            };
+        }
+
+        public void SaveAuthSession(StoredAuthSession session) => _inner.SaveAuthSession(session);
+
+        public void DeleteAuthSession(string serverUrl) => _inner.DeleteAuthSession(serverUrl);
+
+        public void DeleteAuthSessionDirect(string serverUrl)
+        {
+            bool wasLocked = _inner.IsLocked;
+            _inner.IsLocked = false;
+            try
+            {
+                _inner.DeleteAuthSession(serverUrl);
+            }
+            finally
+            {
+                _inner.IsLocked = wasLocked;
+            }
+        }
+
+        public string? LoadServerPassphrase(string serverUrl) => _inner.LoadServerPassphrase(serverUrl);
+
+        public void SaveServerPassphrase(string serverUrl, string passphrase) => _inner.SaveServerPassphrase(serverUrl, passphrase);
+
+        public void DeleteServerPassphrase(string serverUrl) => _inner.DeleteServerPassphrase(serverUrl);
+
+        public string? LoadAccountPassword(string serverUrl) => _inner.LoadAccountPassword(serverUrl);
+
+        public void SaveAccountPassword(string serverUrl, string password) => _inner.SaveAccountPassword(serverUrl, password);
+
+        public void DeleteAccountPassword(string serverUrl) => _inner.DeleteAccountPassword(serverUrl);
+
+        public bool HasAccountPassword(string serverUrl)
+        {
+            if (LockHasAccountPasswordOnly)
+            {
+                throw new AuthCredentialStoreException(
+                    "Simulated transient vault lock.",
+                    isTransientLock: true);
+            }
+
+            return _inner.HasAccountPassword(serverUrl);
+        }
+
+        public StoredAccountPassword? LoadAccountPasswordRecord(string serverUrl) => _inner.LoadAccountPasswordRecord(serverUrl);
+
+        public void SaveAccountPasswordRecord(string serverUrl, string normalizedUsername, string password) =>
+            _inner.SaveAccountPasswordRecord(serverUrl, normalizedUsername, password);
+    }
+
     // -----------------------------------------------------------------------
     // 6. Pre-Connect Account Mode (Zero Guest Flash), Rollback & Stale Guard
     // -----------------------------------------------------------------------
