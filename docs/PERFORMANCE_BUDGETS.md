@@ -123,7 +123,7 @@ Measured directly using `scripts/perf_budget.py` against the published rolling `
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `windows-x64` | `mumbo-windows-x64.zip` | 279 | `77,292,732 B` (73.71 MiB / 77.29 MB) | `89,128,960 B` (85 MiB) | +15.31% | `201,784,271 B` (192.44 MiB / 201.78 MB) | `232,783,872 B` (222 MiB) | +15.36% |
 | `macos-arm64` | `mumbo-macos-arm64.zip` | 134 | `27,492,207 B` (26.22 MiB / 27.49 MB) | `32,505,856 B` (31 MiB) | +18.24% | `82,516,684 B` (78.69 MiB / 82.52 MB) | `95,420,416 B` (91 MiB) | +15.64% |
-| `linux-x64` | `mumbo-linux-x64.tar.gz` | 5 | `17,184,525 B` (16.39 MiB / 17.18 MB) | `19,922,944 B` (19 MiB) | +15.94% | `49,222,627 B` (46.94 MiB / 49.22 MB) | `56,623,104 B` (54 MiB) | +15.03% |
+| `linux-x64` | `mumbo-linux-x64.tar.gz` | 6 | `28,061,881 B` (26.76 MiB / 28.06 MB) | `32,505,856 B` (31 MiB) | +15.84% | `66,468,041 B` (63.39 MiB / 66.47 MB) | `76,546,048 B` (73 MiB) | +15.16% |
 
 ### 3.1 Largest Unpacked Entries (Baseline Reference)
 
@@ -131,7 +131,8 @@ Measured directly using `scripts/perf_budget.py` against the published rolling `
   - *Issue `#699` safe reductions (vs. `preview` `81,883,296 B` / 449 entries, updated `2026-12-27T02:39:25Z`):* pruned 2 `.pdb` files, pruned 84 unused locale dirs (168 `.mui` files, keeping `en-US` and `zh-CN`/`zh-Hans`), added `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, preserving `panic = "unwind"` for C-ABI `catch_unwind`), and switched zip packaging to DEFLATE level 9. Total savings: **`-4,590,564 B` (`-4.59 MB` / `-5.61%`) compressed**, **`-4,798,004 B` (`-4.80 MB` / `-2.32%`) unpacked**, **-170 entries**.
   - *Why `<= 50 MB` was not forced here:* See Section 3.2 below for the exact component-level before/after breakdown and remaining requirements for a safe follow-up `PublishTrimmed` + `JsonSerializerContext` PR.
 - **`macos-arm64`** (top 5 of 134): `Mumbo.app/Contents/MacOS/MumboApp` (`46,144,528 B`), `LiveKitWebRTC` (`30,277,552 B`), `RustLiveKitFFI` (`4,357,280 B`), `TransparentLogoPurpleGlass.png` (`517,790 B`), `TransparentLogoDarkGlass.png` (`368,903 B`).
-- **`linux-x64`** (all 5): `libmumbo_voice.so` (`41,518,400 B`), `mumbo-linux` (`6,151,424 B`), `libmumbo_core.so` (`1,519,952 B`), `mumbo_voice.h` (`20,997 B`), `mumbo_core.h` (`11,854 B`).
+- **`linux-x64`** (top 5 of 6, local build with the packaging steps of `rolling-preview.yml`): `mumbo-linux` (`34,889,880 B`), `libmumbo_voice.so` (`30,037,536 B`), `libmumbo_core.so` (`1,501,288 B`), `mumbo_voice.h` (`24,761 B`), `mumbo_core.h` (`14,392 B`).
+  - *Why the budget went up from 19 / 54 MiB:* the earlier package held a `mumbo-linux` built without `livekit-voice` (mock transport, no audio). The real backend links `libwebrtc` statically, which adds about 27 MB unpacked to `mumbo-linux`. `libmumbo_voice.so` contains a second copy that the GTK client does not load.
 
 ### 3.2 Windows x64 Before / After Component Breakdown (Issue `#699`)
 

@@ -18,7 +18,7 @@ required-features = ["gui"]
 [features]
 default = ["gui"]
 gui = ["dep:gtk4", "dep:libadwaita"]
-livekit-voice = ["mumbo-voice/livekit"]
+livekit-voice = ["mumbo-voice/livekit", "mumbo-voice/neural-ns-rnnoise"]
 
 [dependencies]
 mumbo-core = { path = "../../core/crates/mumbo-core" }
@@ -27,3 +27,15 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 gtk4 = { version = "0.9", features = ["v4_12", "v4_14"], optional = true }
 libadwaita = { version = "0.7", features = ["v1_4"], optional = true }
+
+# Shrink the packaged client, which links libwebrtc statically. Same settings
+# as core/Cargo.toml, whose profile does not apply to this standalone crate.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Patches do not carry over from core/Cargo.toml either. `livekit-voice` needs
+# the same webrtc-sys. See core/vendor/webrtc-sys/MUMBO_PATCH.md.
+[patch.crates-io]
+webrtc-sys = { path = "../../core/vendor/webrtc-sys" }
