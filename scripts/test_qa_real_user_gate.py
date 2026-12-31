@@ -21,6 +21,7 @@ import threading
 import unittest
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -1344,6 +1345,435 @@ class RealUserGateTests(unittest.TestCase):
             self.assertIn("non-global IP literal forbidden", res.detail)
 
         self.assertEqual(opened_urls, [])
+
+
+def _decode_encoded_ps(cmd: str, input_text: str | None = None) -> str:
+    prefix = "powershell -NoProfile -NonInteractive -EncodedCommand "
+    assert cmd.startswith(prefix), f"Unexpected PowerShell command wrapper: {cmd!r}"
+    assert len(cmd) < 8000, f"SSH PowerShell command exceeds cmd.exe limit: {len(cmd)}"
+    if input_text is not None:
+        loader = base64.b64decode(cmd[len(prefix) :]).decode("utf-16le")
+        assert "FromBase64String([Console]::In.ReadToEnd())" in loader
+        return base64.b64decode(input_text).decode("utf-16le")
+    return base64.b64decode(cmd[len(prefix) :]).decode("utf-16le")
+
+
+class WindowsGuiStartupGateTests(unittest.TestCase):
+    def test_ps_escaping_and_paths_with_spaces_and_quotes(self) -> None:
+        win_dir = r"C:\Users\O'Brien\QA Builds\Mumbo Preview; $(calc)"
+        self.assertEqual(
+            win_gate.ps_single_quote(win_dir),
+            "'C:\\Users\\O''Brien\\QA Builds\\Mumbo Preview; $(calc)'",
+        )
+        probe_ps = win_gate.build_gui_probe_ps(
+            win_dir,
+            "MumboQA-GUI-deadbeef",
+            settle_seconds=8.0,
+            sample_seconds=2.0,
+        )
+        self.assertIn("$winDir = 'C:\\Users\\O''Brien\\QA Builds\\Mumbo Preview; $(calc)'", probe_ps)
+        self.assertIn("-LogonType Interactive", probe_ps)
+        self.assertIn("-RunLevel Limited", probe_ps)
+        self.assertIn("Test-Path -LiteralPath $exePath", probe_ps)
+        self.assertIn("Id = 1000, 1002, 1026", probe_ps)
+        self.assertIn("Start-Sleep -Milliseconds 8000", probe_ps)
+        self.assertIn("Start-Sleep -Milliseconds 2000", probe_ps)
+        # Ensure script never gates failure on MainWindowHandle == 0.
+        self.assertNotIn("MainWindowHandle -eq 0", probe_ps)
+
+        cleanup_ps = win_gate.build_gui_cleanup_ps(
+            win_dir,
+            "MumboQA-GUI-deadbeef",
+            pid=4242,
+            exclude_pids=[101],
+        )
+        self.assertIn("$winDir = 'C:\\Users\\O''Brien\\QA Builds\\Mumbo Preview; $(calc)'", cleanup_ps)
+        self.assertIn("Stop-ScheduledTask -TaskName $taskName", cleanup_ps)
+        self.assertIn("Stop-Process -Id $targetPid -Force", cleanup_ps)
+        self.assertIn("Unregister-ScheduledTask -TaskName $taskName -Confirm:$false", cleanup_ps)
+        self.assertIn("$targetPid = 4242", cleanup_ps)
+        self.assertIn("$excludePids = @(101)", cleanup_ps)
+
+        loader_cmd, payload = win_gate.encode_ps_stdin_call(probe_ps)
+        self.assertLess(len(loader_cmd), 1000)
+        self.assertEqual(_decode_encoded_ps(loader_cmd, payload), probe_ps)
+        self.assertLess(len(win_gate.encode_ps_command(cleanup_ps)), 8000)
+
+        # Forward slashes must be normalized to backslashes so Win32_Process.ExecutablePath -ieq matches.
+        self.assertEqual(win_gate.clean_win_dir("C:/QA Builds/Mumbo Preview/"), r"C:\QA Builds\Mumbo Preview")
+        self.assertEqual(win_gate.clean_win_dir("C:/"), "C:\\")
+        self.assertEqual(win_gate.clean_win_dir(r"\\server\share\Mumbo/"), r"\\server\share\Mumbo")
+        slash_ps = win_gate.build_gui_probe_ps("C:/QA Builds/Mumbo Preview/", "MumboQA-GUI-deadbeef")
+        self.assertIn(r"$winDir = 'C:\QA Builds\Mumbo Preview'", slash_ps)
+
+    def test_evaluate_cpu_spin_hang_fails_with_diagnostics(self) -> None:
+        sample = {
+            "launched": True,
+            "running": True,
+            "pid": 9124,
+            "session_id": 1,
+            "main_window_handle": 0,
+            "cpu_delta_ms": 1950.0,
+            "sample_window_ms": 2000.0,
+            "top_threads": [
+                {"id": 333, "cpu_delta_ms": 12.0, "total_cpu_ms": 80.0, "thread_state": "Wait", "wait_reason": "UserRequest"},
+                {"id": 111, "cpu_delta_ms": 1920.5, "total_cpu_ms": 9410.0, "thread_state": "Running", "wait_reason": ""},
+                {"id": 222, "cpu_delta_ms": 18.0, "total_cpu_ms": 110.0, "thread_state": "Wait", "wait_reason": "Executive"},
+            ],
+            "events": [],
+            "launch_time_utc": "2026-12-31T06:00:00.0000000Z",
+        }
+        res = win_gate.evaluate_gui_startup_sample(
+            sample,
+            r"C:\QA\Mumbo Preview",
+            cpu_spin_threshold_ms=1500.0,
+        )
+        self.assertEqual(res.code, "W-U0b")
+        self.assertFalse(res.passed)
+        self.assertIn("PID=9124", res.detail)
+        self.assertIn("SessionId=1", res.detail)
+        self.assertIn("1950ms/2000ms", res.detail)
+        self.assertIn("tid=111 cpu_delta=1920ms", res.detail)
+        self.assertLess(res.detail.index("tid=111"), res.detail.index("tid=222"))
+
+    def test_evaluate_healthy_idle_with_zero_hwnd_passes(self) -> None:
+        for cpu_delta in (0.0, 150.0, 1499.0):
+            sample = {
+                "launched": True,
+                "running": True,
+                "pid": 4321,
+                "session_id": 2,
+                "main_window_handle": 0,
+                "cpu_start_ms": 500.0,
+                "cpu_end_ms": 500.0 + cpu_delta,
+                "sample_window_ms": 2000.0,
+                "top_threads": [
+                    {
+                        "id": 7,
+                        "cpu_delta_ms": cpu_delta,
+                        "total_cpu_ms": 500.0 + cpu_delta,
+                        "thread_state": "Wait",
+                        "wait_reason": "UserRequest",
+                    }
+                ],
+                "events": [],
+                "launch_time_utc": "2026-12-31T06:00:00Z",
+            }
+            res = win_gate.evaluate_gui_startup_sample(
+                sample,
+                r"C:\QA\Mumbo Preview",
+                cpu_spin_threshold_ms=1500.0,
+            )
+            self.assertTrue(res.passed, f"Expected pass for cpu_delta={cpu_delta}: {res.detail}")
+            self.assertIn("hwnd=0 (informational)", res.detail)
+
+        # Exact threshold (1500ms / 2s) must fail.
+        boundary_sample = {
+            "launched": True,
+            "running": True,
+            "pid": 4321,
+            "session_id": 2,
+            "main_window_handle": 0,
+            "cpu_delta_ms": 1500.0,
+            "sample_window_ms": 2000.0,
+            "top_threads": [],
+            "events": [],
+            "launch_time_utc": "2026-12-31T06:00:00Z",
+        }
+        self.assertFalse(
+            win_gate.evaluate_gui_startup_sample(
+                boundary_sample,
+                r"C:\QA\Mumbo Preview",
+                cpu_spin_threshold_ms=1500.0,
+            ).passed
+        )
+
+    def test_evaluate_early_exit_session_zero_and_launch_error_fail(self) -> None:
+        win_dir = r"C:\QA\Mumbo Preview"
+        exited = {
+            "launched": True,
+            "running": False,
+            "pid": 777,
+            "exit_code": -1073741819,
+            "launch_time_utc": "2026-12-31T06:00:00Z",
+            "events": [
+                {
+                    "id": 1000,
+                    "time_created": "2026-12-31T06:00:02.1234567Z",
+                    "provider": "Application Error",
+                    "message": r"Faulting application path: C:\QA\Mumbo Preview\Mumbo.Windows.exe",
+                    "properties": [],
+                }
+            ],
+        }
+        res_exit = win_gate.evaluate_gui_startup_sample(exited, win_dir)
+        self.assertFalse(res_exit.passed)
+        self.assertIn("exited early", res_exit.detail)
+        self.assertIn("Id=1000", res_exit.detail)
+
+        sess0 = {
+            "launched": True,
+            "running": True,
+            "pid": 888,
+            "session_id": 0,
+            "main_window_handle": 0,
+            "cpu_delta_ms": 10.0,
+            "sample_window_ms": 2000.0,
+            "events": [],
+        }
+        res_s0 = win_gate.evaluate_gui_startup_sample(sess0, win_dir)
+        self.assertFalse(res_s0.passed)
+        self.assertIn("SessionId=0", res_s0.detail)
+
+        launch_err = {"launched": False, "launch_error": "Access is denied.", "events": []}
+        res_err = win_gate.evaluate_gui_startup_sample(launch_err, win_dir)
+        self.assertFalse(res_err.passed)
+        self.assertIn("Access is denied.", res_err.detail)
+
+        missing_cpu = {"launched": True, "running": True, "pid": 999, "session_id": 1, "events": []}
+        self.assertFalse(win_gate.evaluate_gui_startup_sample(missing_cpu, win_dir).passed)
+
+    def test_filter_app_events_scopes_ids_paths_and_timestamps(self) -> None:
+        win_dir = r"C:\QA\Mumbo Preview"
+        min_ts = datetime(2026, 12, 31, 6, 0, 0, tzinfo=timezone.utc)
+        events = [
+            # Valid 1000 matching win_dir (mixed slashes + lowercase + 7-digit ticks)
+            {
+                "id": 1000,
+                "time_created": "2026-12-31T06:00:03.1234567Z",
+                "provider": "Application Error",
+                "message": "Faulting application path: c:/qa/mumbo preview/Mumbo.Windows.exe",
+                "properties": [],
+            },
+            # Valid 1002 with Application Path in properties
+            {
+                "id": 1002,
+                "time_created": "2026-12-31T06:00:05Z",
+                "provider": "Application Hang",
+                "message": "The program Mumbo.Windows.exe version 1.0.0.0 stopped interacting with Windows.",
+                "properties": ["Mumbo.Windows.exe", r"C:\QA\Mumbo Preview\Mumbo.Windows.exe"],
+            },
+            # Valid 1026 .NET Runtime without directory path
+            {
+                "id": 1026,
+                "time_created": "2026-12-31T06:00:06+00:00",
+                "provider": ".NET Runtime",
+                "message": "Application: Mumbo.Windows.exe\nDescription: The process was terminated due to an unhandled exception.",
+                "properties": [],
+            },
+            # Ignored: stale timestamp
+            {
+                "id": 1002,
+                "time_created": "2026-12-31T05:59:59.9999999Z",
+                "provider": "Application Hang",
+                "message": r"Application Path: C:\QA\Mumbo Preview\Mumbo.Windows.exe",
+                "properties": [],
+            },
+            # Ignored: unparseable timestamp
+            {
+                "id": 1002,
+                "time_created": "not-a-timestamp",
+                "provider": "Application Hang",
+                "message": r"Application Path: C:\QA\Mumbo Preview\Mumbo.Windows.exe",
+                "properties": [],
+            },
+            # Ignored: different directory (sibling prefix)
+            {
+                "id": 1000,
+                "time_created": "2026-12-31T06:00:04Z",
+                "provider": "Application Error",
+                "message": r"Faulting application path: C:\QA\Mumbo Preview 2\Mumbo.Windows.exe",
+                "properties": [],
+            },
+            # Ignored: 1002 referencing a different directory
+            {
+                "id": 1002,
+                "time_created": "2026-12-31T06:00:04Z",
+                "provider": "Application Hang",
+                "message": "The program Mumbo.Windows.exe stopped interacting.\nApplication Path: C:\\Other\\Mumbo.Windows.exe",
+                "properties": [],
+            },
+            # Ignored: 1000 without full path
+            {
+                "id": 1000,
+                "time_created": "2026-12-31T06:00:04Z",
+                "provider": "Application Error",
+                "message": "Faulting application name: Mumbo.Windows.exe",
+                "properties": [],
+            },
+            # Ignored: unrelated app
+            {
+                "id": 1002,
+                "time_created": "2026-12-31T06:00:04Z",
+                "provider": "Application Hang",
+                "message": r"Application Path: C:\Windows\System32\notepad.exe",
+                "properties": [],
+            },
+            # Ignored: lookalike exe name
+            {
+                "id": 1026,
+                "time_created": "2026-12-31T06:00:04Z",
+                "provider": ".NET Runtime",
+                "message": "Application: FakeMumbo.Windows.exe",
+                "properties": [],
+            },
+            # Ignored: unrelated event id
+            {
+                "id": 1001,
+                "time_created": "2026-12-31T06:00:04Z",
+                "provider": "Windows Error Reporting",
+                "message": r"C:\QA\Mumbo Preview\Mumbo.Windows.exe",
+                "properties": [],
+            },
+        ]
+        matched = win_gate.filter_app_events(events, win_dir, min_ts)
+        self.assertEqual([e["id"] for e in matched], [1000, 1002, 1026])
+
+        # Idle CPU + matching Event ID 1002 must fail W-U0b.
+        sample_hang = {
+            "launched": True,
+            "running": True,
+            "pid": 555,
+            "session_id": 1,
+            "main_window_handle": 0,
+            "cpu_delta_ms": 20.0,
+            "sample_window_ms": 2000.0,
+            "launch_time_utc": "2026-12-31T06:00:00Z",
+            "events": [events[1]],
+        }
+        hang_res = win_gate.evaluate_gui_startup_sample(sample_hang, win_dir)
+        self.assertFalse(hang_res.passed)
+        self.assertIn("Id=1002", hang_res.detail)
+
+        # Idle CPU + only stale/unrelated 1002 must pass W-U0b.
+        sample_clean = dict(sample_hang, events=[events[3], events[6], events[8]])
+        self.assertTrue(win_gate.evaluate_gui_startup_sample(sample_clean, win_dir).passed)
+
+        # Idle CPU + matching .NET Runtime 1026 must fail W-U0b.
+        sample_dotnet = dict(sample_hang, events=[events[2]])
+        dotnet_res = win_gate.evaluate_gui_startup_sample(sample_dotnet, win_dir)
+        self.assertFalse(dotnet_res.passed)
+        self.assertIn("Id=1026", dotnet_res.detail)
+
+    def test_run_gui_startup_probe_always_cleans_up(self) -> None:
+        win_dir = r"C:\QA Builds\Mumbo Preview"
+        run_tag = "abcd1234"
+        expected_task = f"MumboQA-GUI-{run_tag}"
+
+        def make_payload(**overrides):
+            base = {
+                "task_name": expected_task,
+                "launched": True,
+                "running": True,
+                "pid": 3141,
+                "before_pids": [99],
+                "session_id": 1,
+                "main_window_handle": 0,
+                "cpu_delta_ms": 40.0,
+                "sample_window_ms": 2000.0,
+                "top_threads": [],
+                "events": [],
+                "launch_time_utc": "2026-12-31T06:00:00Z",
+            }
+            base.update(overrides)
+            return "GUI_PROBE_JSON:" + json.dumps(base)
+
+        # Case 1: PASS
+        calls_pass: list[str] = []
+
+        def runner_pass(_host, cmd, timeout=120, input_text=None):
+            calls_pass.append(_decode_encoded_ps(cmd, input_text))
+            if len(calls_pass) == 1:
+                return subprocess.CompletedProcess([], 0, stdout=make_payload(), stderr="")
+            return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
+
+        res_pass = win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_pass)
+        self.assertTrue(res_pass.passed)
+        self.assertEqual(len(calls_pass), 2)
+        self.assertIn(expected_task, calls_pass[1])
+        self.assertIn("$targetPid = 3141", calls_pass[1])
+        self.assertIn("$excludePids = @(99)", calls_pass[1])
+        self.assertIn("Unregister-ScheduledTask", calls_pass[1])
+
+        # Case 2: FAIL (CPU spin)
+        calls_fail: list[str] = []
+
+        def runner_fail(_host, cmd, timeout=120, input_text=None):
+            calls_fail.append(_decode_encoded_ps(cmd, input_text))
+            if len(calls_fail) == 1:
+                return subprocess.CompletedProcess([], 0, stdout=make_payload(cpu_delta_ms=1980.0), stderr="")
+            return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
+
+        res_fail = win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_fail)
+        self.assertFalse(res_fail.passed)
+        self.assertEqual(len(calls_fail), 2)
+        self.assertIn("Stop-Process", calls_fail[1])
+        self.assertIn("Unregister-ScheduledTask", calls_fail[1])
+
+        # Case 3: FAIL (missing JSON output)
+        calls_bad: list[str] = []
+
+        def runner_bad(_host, cmd, timeout=120, input_text=None):
+            calls_bad.append(_decode_encoded_ps(cmd, input_text))
+            if len(calls_bad) == 1:
+                return subprocess.CompletedProcess([], 1, stdout="", stderr="ssh failed")
+            return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
+
+        res_bad = win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_bad)
+        self.assertFalse(res_bad.passed)
+        self.assertEqual(len(calls_bad), 2)
+        self.assertIn(expected_task, calls_bad[1])
+
+        # Case 4: Exception raised during probe
+        calls_exc: list[str] = []
+
+        def runner_exc(_host, cmd, timeout=120, input_text=None):
+            calls_exc.append(_decode_encoded_ps(cmd, input_text))
+            if len(calls_exc) == 1:
+                raise subprocess.TimeoutExpired(cmd="ssh", timeout=timeout)
+            return subprocess.CompletedProcess([], 0, stdout="GUI_CLEANUP_OK", stderr="")
+
+        with self.assertRaises(subprocess.TimeoutExpired):
+            win_gate.run_gui_startup_probe("win-host", win_dir, run_tag, ssh_runner=runner_exc)
+        self.assertEqual(len(calls_exc), 2)
+        self.assertIn(expected_task, calls_exc[1])
+        self.assertIn("Stop-Process", calls_exc[1])
+        self.assertIn("Unregister-ScheduledTask", calls_exc[1])
+
+    def test_resolve_gui_cpu_spin_threshold_and_cli_flags(self) -> None:
+        self.assertEqual(win_gate.resolve_gui_cpu_spin_threshold_ms(2.0), 1500.0)
+        self.assertEqual(win_gate.resolve_gui_cpu_spin_threshold_ms(4.0), 3000.0)
+        self.assertEqual(win_gate.resolve_gui_cpu_spin_threshold_ms(4.0, 1200.0), 1200.0)
+
+        help_res = subprocess.run(
+            [sys.executable, "-B", str(WIN_SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0)
+        for flag in ("--gui-settle-seconds", "--gui-sample-seconds", "--gui-cpu-spin-ms"):
+            self.assertIn(flag, help_res.stdout)
+
+        bad_res = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(WIN_SCRIPT),
+                "--win-host",
+                "win-host",
+                "--win-dir",
+                r"C:\QA\Mumbo",
+                "--gui-sample-seconds",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertNotEqual(bad_res.returncode, 0)
 
 
 if __name__ == "__main__":

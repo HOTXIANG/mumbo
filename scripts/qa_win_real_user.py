@@ -20,6 +20,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -32,7 +33,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+
+GUI_TARGET_EXE = "Mumbo.Windows.exe"
+RELEVANT_EVENT_IDS = (1000, 1002, 1026)
+DEFAULT_GUI_SETTLE_SECONDS = 8.0
+DEFAULT_GUI_SAMPLE_SECONDS = 2.0
+DEFAULT_GUI_CPU_SPIN_THRESHOLD_MS = 1500.0
+DEFAULT_GUI_CPU_SPIN_RATIO = 0.75
+_EVENT_PATH_HEADER_RE = re.compile(r"(?:faulting\s+)?application\s+path:\s*([^\r\n]+)", re.IGNORECASE)
+_ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
 
 
 @dataclass
@@ -454,9 +466,15 @@ Console.Out.Flush();
 """
 
 
-def run_ssh(win_host: str, cmd: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def run_ssh(
+    win_host: str,
+    cmd: str,
+    timeout: int = 120,
+    input_text: str | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", win_host, cmd],
+        input=input_text,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -604,6 +622,562 @@ def check_event_log_and_exe(
     enc = base64.b64encode(ps.encode("utf-16le")).decode("ascii")
     res = run_ssh(win_host, f"powershell -NoProfile -EncodedCommand {enc}", timeout=30)
     return parse_event_log_check_output(res.stdout, res.returncode)
+
+
+def ps_single_quote(value: str) -> str:
+    """Quote a string as a PowerShell single-quoted literal (safe against injection and spaces)."""
+    return "'" + value.replace("'", "''") + "'"
+
+
+_PS_STDIN_LOADER = (
+    "$ProgressPreference='SilentlyContinue';"
+    "$s=[Text.Encoding]::Unicode.GetString("
+    "[Convert]::FromBase64String([Console]::In.ReadToEnd()));"
+    "&([scriptblock]::Create($s))"
+)
+
+
+def encode_ps_command(script: str) -> str:
+    """Encode a short PowerShell script as a Base64 UTF-16LE -EncodedCommand invocation."""
+    enc = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    return f"powershell -NoProfile -NonInteractive -EncodedCommand {enc}"
+
+
+def encode_ps_stdin_call(script: str) -> tuple[str, str]:
+    """Build a short -EncodedCommand loader plus line-wrapped Base64 UTF-16LE stdin payload.
+
+    Avoids Windows cmd.exe's 8191-character command-line limit while preserving full Unicode fidelity.
+    """
+    loader_cmd = encode_ps_command(_PS_STDIN_LOADER)
+    payload = base64.encodebytes(script.encode("utf-16le")).decode("ascii")
+    return loader_cmd, payload
+
+
+def clean_win_dir(win_dir: str) -> str:
+    """Normalize separators and trim trailing slashes from a Windows directory path."""
+    cleaned = win_dir.strip().replace("/", "\\")
+    is_unc = cleaned.startswith(r"\\")
+    cleaned = re.sub(r"\\+", r"\\", cleaned)
+    if is_unc and not cleaned.startswith(r"\\"):
+        cleaned = "\\" + cleaned
+    stripped = cleaned.rstrip("\\")
+    if not stripped and is_unc:
+        return r"\\"
+    if re.fullmatch(r"[A-Za-z]:", stripped):
+        return stripped + "\\"
+    return stripped
+
+
+def _normalize_win_path_preserve_unc(path: str) -> str:
+    return clean_win_dir(path.strip().strip('"').strip("'")).lower()
+
+
+def parse_iso_utc(raw: str | None) -> datetime | None:
+    """Parse an ISO-8601 timestamp (including 7-digit Windows ticks) into aware UTC datetime."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    text = _ISO_FRAC_RE.sub(r"\1", text)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def resolve_gui_cpu_spin_threshold_ms(
+    sample_seconds: float,
+    explicit_threshold_ms: float | None = None,
+) -> float:
+    """Resolve the CPU delta spin threshold in milliseconds for the configured sample window."""
+    if explicit_threshold_ms is not None:
+        return float(explicit_threshold_ms)
+    return round(float(sample_seconds) * 1000.0 * DEFAULT_GUI_CPU_SPIN_RATIO, 2)
+
+
+def _as_list(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    return [value]
+
+
+def _extract_json_line(stdout: str, prefix: str) -> dict[str, Any] | None:
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(prefix):
+            parsed = json.loads(stripped[len(prefix) :])
+            if isinstance(parsed, dict):
+                return parsed
+    return None
+
+
+def _event_matches_target(
+    event_id: int,
+    combined_text: str,
+    win_dir: str,
+    exe_name: str,
+) -> bool:
+    norm_dir = _normalize_win_path_preserve_unc(win_dir)
+    sep = "" if norm_dir.endswith("\\") else "\\"
+    exe_lower = exe_name.lower()
+    expected_exe = f"{norm_dir}{sep}{exe_lower}"
+    norm_text = combined_text.replace("/", "\\").lower()
+    norm_text_collapsed = re.sub(r"\\{2,}", r"\\", norm_text)
+    expected_cmp = re.sub(r"\\{2,}", r"\\", expected_exe)
+
+    exe_boundary = rf"(?<![\w.-]){re.escape(exe_lower)}(?![\w.-])"
+    if not re.search(exe_boundary, norm_text):
+        return False
+
+    header_paths = [m.group(1).strip() for m in _EVENT_PATH_HEADER_RE.finditer(combined_text)]
+    if header_paths:
+        for hp in header_paths:
+            hp_norm = re.sub(r"\\{2,}", r"\\", _normalize_win_path_preserve_unc(hp))
+            if hp_norm == expected_cmp:
+                return True
+        return False
+
+    expected_re = rf"(?<![\w\\/-]){re.escape(expected_cmp)}(?![\w.-])"
+    if re.search(expected_re, norm_text_collapsed):
+        return True
+
+    # If the event references any other full path ending with the target exe, exclude it.
+    any_full_path_re = rf"(?:[a-z]:\\|\\\\)[^\r\n\"'<>|;]*?{re.escape(exe_lower)}(?![\w.-])"
+    if re.search(any_full_path_re, norm_text):
+        return False
+
+    # Event ID 1000 (Application Error) always carries a faulting application path on Windows.
+    # Event IDs 1002 (Application Hang) and 1026 (.NET Runtime) may omit the directory path.
+    return event_id in (1002, 1026)
+
+
+def filter_app_events(
+    events: list[dict[str, Any]],
+    win_dir: str,
+    min_timestamp_utc: datetime | None,
+    exe_name: str = GUI_TARGET_EXE,
+) -> list[dict[str, Any]]:
+    """Filter Windows Application Event Log entries to crash/hang IDs 1000, 1002, 1026.
+
+    Strictly scopes entries to <win-dir> (when a full path is present, and always for Event ID 1000)
+    and rejects entries older than min_timestamp_utc or with unparseable timestamps.
+    """
+    matched: list[dict[str, Any]] = []
+    for raw in _as_list(events):
+        if not isinstance(raw, dict):
+            continue
+        try:
+            event_id = int(raw.get("id", -1))
+        except (TypeError, ValueError):
+            continue
+        if event_id not in RELEVANT_EVENT_IDS:
+            continue
+
+        event_ts = parse_iso_utc(raw.get("time_created"))
+        if min_timestamp_utc is not None:
+            if event_ts is None or event_ts < min_timestamp_utc:
+                continue
+
+        message = str(raw.get("message") or "")
+        props = " ".join(str(p) for p in _as_list(raw.get("properties")) if p is not None)
+        combined = f"{message}\n{props}" if props else message
+        if not _event_matches_target(event_id, combined, win_dir, exe_name):
+            continue
+
+        matched.append(
+            {
+                "id": event_id,
+                "time_created": event_ts.isoformat() if event_ts else str(raw.get("time_created") or ""),
+                "provider": str(raw.get("provider") or ""),
+                "message": message.strip(),
+            }
+        )
+    return matched
+
+
+def _format_matched_events(events: list[dict[str, Any]]) -> str:
+    if not events:
+        return "0"
+    parts = []
+    for ev in events[:3]:
+        provider = ev.get("provider") or "Application"
+        parts.append(f"Id={ev['id']}({provider}@{ev['time_created']})")
+    suffix = f" (+{len(events) - 3} more)" if len(events) > 3 else ""
+    return f"{len(events)} [{', '.join(parts)}{suffix}]"
+
+
+def _format_top_threads(top_threads: list[dict[str, Any]], limit: int = 3) -> str:
+    valid: list[dict[str, Any]] = [t for t in _as_list(top_threads) if isinstance(t, dict)]
+    if not valid:
+        return "none"
+    valid.sort(
+        key=lambda t: (float(t.get("cpu_delta_ms", 0.0) or 0.0), float(t.get("total_cpu_ms", 0.0) or 0.0)),
+        reverse=True,
+    )
+    parts = []
+    for t in valid[:limit]:
+        tid = t.get("id", "?")
+        delta = float(t.get("cpu_delta_ms", 0.0) or 0.0)
+        total = float(t.get("total_cpu_ms", 0.0) or 0.0)
+        state = str(t.get("thread_state") or "Unknown")
+        wait_reason = str(t.get("wait_reason") or "")
+        state_str = f"{state}/{wait_reason}" if wait_reason else state
+        parts.append(f"tid={tid} cpu_delta={delta:.0f}ms total={total:.0f}ms state={state_str}")
+    return "; ".join(parts)
+
+
+def evaluate_gui_startup_sample(
+    sample: dict[str, Any],
+    win_dir: str,
+    min_timestamp_utc: datetime | None = None,
+    cpu_spin_threshold_ms: float = DEFAULT_GUI_CPU_SPIN_THRESHOLD_MS,
+    sample_window_ms: float | None = None,
+) -> CheckResult:
+    """Evaluate a sampled interactive GUI startup payload and return the W-U0b CheckResult."""
+    gate_code = "W-U0b"
+    gate_name = "Windows GUI Startup Responsiveness"
+
+    effective_min_ts = min_timestamp_utc
+    if effective_min_ts is None:
+        effective_min_ts = parse_iso_utc(sample.get("launch_time_utc")) or parse_iso_utc(
+            sample.get("binary_mtime_utc")
+        )
+    matched_events = filter_app_events(_as_list(sample.get("events")), win_dir, effective_min_ts)
+    events_summary = _format_matched_events(matched_events)
+
+    if sample.get("launched") is False:
+        err = str(sample.get("launch_error") or "unknown launch error")
+        return CheckResult(
+            gate_code,
+            gate_name,
+            False,
+            f"Failed to launch {GUI_TARGET_EXE} in interactive session: {err}; app_events={events_summary}",
+        )
+
+    running = bool(sample.get("running"))
+    pid = sample.get("pid")
+    session_id = sample.get("session_id")
+    hwnd = sample.get("main_window_handle")
+    exit_code = sample.get("exit_code")
+
+    if not running or pid is None or int(pid) <= 0:
+        exit_detail = f", exit_code={exit_code}" if exit_code is not None else ""
+        return CheckResult(
+            gate_code,
+            gate_name,
+            False,
+            f"{GUI_TARGET_EXE} exited early or failed to stay running (pid={pid}{exit_detail}); app_events={events_summary}",
+        )
+
+    pid_int = int(pid)
+    if session_id is None or int(session_id) <= 0:
+        return CheckResult(
+            gate_code,
+            gate_name,
+            False,
+            f"{GUI_TARGET_EXE} running outside interactive desktop session (PID={pid_int}, SessionId={session_id}); app_events={events_summary}",
+        )
+    session_int = int(session_id)
+
+    cpu_delta_raw = sample.get("cpu_delta_ms")
+    if cpu_delta_raw is None:
+        cpu_start = sample.get("cpu_start_ms")
+        cpu_end = sample.get("cpu_end_ms")
+        if cpu_start is not None and cpu_end is not None:
+            cpu_delta_raw = float(cpu_end) - float(cpu_start)
+
+    if cpu_delta_raw is None:
+        return CheckResult(
+            gate_code,
+            gate_name,
+            False,
+            f"Missing CPU sample delta (PID={pid_int}, SessionId={session_int}, hwnd={hwnd}); app_events={events_summary}",
+        )
+
+    cpu_delta_ms = float(cpu_delta_raw)
+    window_ms = float(sample_window_ms or sample.get("sample_window_ms") or (DEFAULT_GUI_SAMPLE_SECONDS * 1000.0))
+    top_threads_summary = _format_top_threads(_as_list(sample.get("top_threads")))
+    cpu_spin = cpu_delta_ms >= cpu_spin_threshold_ms
+
+    # Note: MainWindowHandle == 0 is intentionally never treated as a failure because
+    # SSH Session 0 cross-session inspection reports 0 even for healthy WinUI 3 windows.
+    diag = (
+        f"PID={pid_int}, SessionId={session_int}, "
+        f"cpu_delta={cpu_delta_ms:.0f}ms/{window_ms:.0f}ms (threshold={cpu_spin_threshold_ms:.0f}ms), "
+        f"hwnd={hwnd} (informational), app_events={events_summary}"
+    )
+
+    reasons: list[str] = []
+    if cpu_spin:
+        reasons.append(f"CPU spin detected; top_threads=[{top_threads_summary}]")
+    if matched_events:
+        reasons.append("Application crash/hang event detected")
+
+    if reasons:
+        return CheckResult(gate_code, gate_name, False, f"{'; '.join(reasons)}; {diag}")
+
+    return CheckResult(gate_code, gate_name, True, diag)
+
+
+def build_gui_probe_ps(
+    win_dir: str,
+    task_name: str,
+    settle_seconds: float = DEFAULT_GUI_SETTLE_SECONDS,
+    sample_seconds: float = DEFAULT_GUI_SAMPLE_SECONDS,
+) -> str:
+    """Build PowerShell script that launches <win-dir>\\Mumbo.Windows.exe interactively and samples health."""
+    q_dir = ps_single_quote(clean_win_dir(win_dir))
+    q_task = ps_single_quote(task_name)
+    q_exe = ps_single_quote(GUI_TARGET_EXE)
+    settle_ms = max(0, int(round(settle_seconds * 1000.0)))
+    sample_ms = max(100, int(round(sample_seconds * 1000.0)))
+    return f"""$ErrorActionPreference = 'Stop'
+$winDir = {q_dir}
+$taskName = {q_task}
+$exeName = {q_exe}
+$exePath = Join-Path -Path $winDir -ChildPath $exeName
+$result = [ordered]@{{
+    task_name = $taskName
+    launched = $false
+    running = $false
+    pid = $null
+    before_pids = @()
+    session_id = $null
+    main_window_handle = $null
+    exit_code = $null
+    cpu_start_ms = $null
+    cpu_end_ms = $null
+    cpu_delta_ms = $null
+    sample_window_ms = $null
+    top_threads = @()
+    events = @()
+    launch_time_utc = $null
+    binary_mtime_utc = $null
+    launch_error = $null
+}}
+if (-not (Test-Path -LiteralPath $exePath)) {{
+    $result.launch_error = "Executable not found: $exePath"
+    Write-Output ('GUI_PROBE_JSON:' + ($result | ConvertTo-Json -Depth 6 -Compress))
+    return
+}}
+$result.binary_mtime_utc = (Get-Item -LiteralPath $exePath).LastWriteTimeUtc.ToString('o')
+$beforePids = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) }} |
+    ForEach-Object {{ [int]$_.ProcessId }})
+$result.before_pids = $beforePids
+$launchUtc = (Get-Date).ToUniversalTime()
+$result.launch_time_utc = $launchUtc.ToString('o')
+try {{
+    $userId = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).UserName
+    if ([string]::IsNullOrWhiteSpace($userId)) {{
+        $exp = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction SilentlyContinue |
+            Where-Object {{ $_.SessionId -gt 0 }} |
+            Select-Object -First 1
+        if ($exp) {{
+            $owner = Invoke-CimMethod -InputObject $exp -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($owner -and $owner.User) {{
+                $userId = if ($owner.Domain) {{ "$($owner.Domain)\\$($owner.User)" }} else {{ $owner.User }}
+            }}
+        }}
+    }}
+    if ([string]::IsNullOrWhiteSpace($userId)) {{
+        $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    }}
+    $action = New-ScheduledTaskAction -Execute $exePath -WorkingDirectory $winDir
+    $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 5)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Principal $principal -Settings $settings -Force | Out-Null
+    Start-ScheduledTask -TaskName $taskName
+    $result.launched = $true
+    if ({settle_ms} -gt 0) {{
+        Start-Sleep -Milliseconds {settle_ms}
+    }}
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($beforePids -notcontains [int]$_.ProcessId) }} |
+        Sort-Object CreationDate -Descending)
+    if ($procs.Count -gt 0) {{
+        $targetPid = [int]$procs[0].ProcessId
+        $result.pid = $targetPid
+        $p = Get-Process -Id $targetPid -ErrorAction SilentlyContinue
+        if ($p -and (-not $p.HasExited)) {{
+            $p.Refresh()
+            $result.running = $true
+            $result.session_id = [int]$p.SessionId
+            $result.main_window_handle = [int64]$p.MainWindowHandle
+            $thr0 = @{{}}
+            foreach ($th in $p.Threads) {{
+                try {{ $thr0[[int]$th.Id] = $th.TotalProcessorTime.TotalMilliseconds }} catch {{}}
+            }}
+            $cpu0 = $p.TotalProcessorTime.TotalMilliseconds
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            Start-Sleep -Milliseconds {sample_ms}
+            try {{ $p.Refresh() }} catch {{}}
+            if ($p.HasExited) {{
+                $result.running = $false
+                try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
+            }} else {{
+                $elapsed = $sw.Elapsed.TotalMilliseconds
+                try {{
+                    $cpu1 = $p.TotalProcessorTime.TotalMilliseconds
+                    $result.cpu_start_ms = [Math]::Round($cpu0, 2)
+                    $result.cpu_end_ms = [Math]::Round($cpu1, 2)
+                    $result.cpu_delta_ms = [Math]::Round(($cpu1 - $cpu0), 2)
+                    $result.sample_window_ms = [Math]::Round($elapsed, 2)
+                    $tstats = @()
+                    foreach ($th in $p.Threads) {{
+                        try {{
+                            $tid = [int]$th.Id
+                            $tot = $th.TotalProcessorTime.TotalMilliseconds
+                            $prev = if ($thr0.ContainsKey($tid)) {{ [double]$thr0[$tid] }} else {{ 0.0 }}
+                            $wr = if ($th.ThreadState -eq 'Wait') {{ [string]$th.WaitReason }} else {{ '' }}
+                            $tstats += [pscustomobject]@{{
+                                id = $tid
+                                cpu_delta_ms = [Math]::Round(($tot - $prev), 2)
+                                total_cpu_ms = [Math]::Round($tot, 2)
+                                thread_state = [string]$th.ThreadState
+                                wait_reason = $wr
+                            }}
+                        }} catch {{}}
+                    }}
+                    $result.top_threads = @($tstats | Sort-Object -Property @{{Expression={{ $_.cpu_delta_ms }}; Descending=$true}}, @{{Expression={{ $_.total_cpu_ms }}; Descending=$true}} | Select-Object -First 5)
+                }} catch {{
+                    if ($p.HasExited) {{
+                        $result.running = $false
+                        try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
+                    }} else {{
+                        $result.launch_error = $_.Exception.Message
+                    }}
+                }}
+            }}
+        }} elseif ($p) {{
+            try {{ $result.exit_code = [int]$p.ExitCode }} catch {{}}
+        }}
+    }}
+}} catch {{
+    $result.launch_error = $_.Exception.Message
+}}
+try {{
+    $rawEvents = @(Get-WinEvent -FilterHashtable @{{ LogName = 'Application'; Id = 1000, 1002, 1026; StartTime = $launchUtc }} -MaxEvents 50 -ErrorAction SilentlyContinue)
+    $result.events = @($rawEvents | ForEach-Object {{
+        $msg = [string]$_.Message
+        if ($msg.Length -gt 4000) {{ $msg = $msg.Substring(0, 4000) }}
+        [ordered]@{{
+            id = [int]$_.Id
+            time_created = $_.TimeCreated.ToUniversalTime().ToString('o')
+            provider = [string]$_.ProviderName
+            message = $msg
+            properties = @($_.Properties | Select-Object -First 20 | ForEach-Object {{ [string]$_.Value }})
+        }}
+    }})
+}} catch {{}}
+Write-Output ('GUI_PROBE_JSON:' + ($result | ConvertTo-Json -Depth 6 -Compress))
+"""
+
+
+def build_gui_cleanup_ps(
+    win_dir: str,
+    task_name: str,
+    pid: int | None = None,
+    exclude_pids: list[int] | None = None,
+) -> str:
+    """Build PowerShell script that unconditionally stops the test GUI process and unregisters the task."""
+    q_dir = ps_single_quote(clean_win_dir(win_dir))
+    q_task = ps_single_quote(task_name)
+    q_exe = ps_single_quote(GUI_TARGET_EXE)
+    pid_expr = str(int(pid)) if pid is not None and int(pid) > 0 else "$null"
+    excluded = ", ".join(str(int(x)) for x in (exclude_pids or []) if int(x) > 0)
+    exclude_expr = f"@({excluded})" if excluded else "@()"
+    return f"""$ErrorActionPreference = 'SilentlyContinue'
+$winDir = {q_dir}
+$taskName = {q_task}
+$exeName = {q_exe}
+$exePath = Join-Path -Path $winDir -ChildPath $exeName
+$targetPid = {pid_expr}
+$excludePids = {exclude_expr}
+try {{ Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue }} catch {{}}
+if ($null -ne $targetPid -and $targetPid -gt 0) {{
+    try {{ Stop-Process -Id $targetPid -Force -ErrorAction SilentlyContinue }} catch {{}}
+}}
+try {{
+    Get-CimInstance Win32_Process -Filter "Name='$exeName'" -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.ExecutablePath -and ($_.ExecutablePath -ieq $exePath) -and ($excludePids -notcontains [int]$_.ProcessId) }} |
+        ForEach-Object {{ Stop-Process -Id ([int]$_.ProcessId) -Force -ErrorAction SilentlyContinue }}
+}} catch {{}}
+try {{ Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue }} catch {{}}
+Write-Output 'GUI_CLEANUP_OK'
+"""
+
+
+def run_gui_startup_probe(
+    win_host: str,
+    win_dir: str,
+    run_tag: str,
+    settle_seconds: float = DEFAULT_GUI_SETTLE_SECONDS,
+    sample_seconds: float = DEFAULT_GUI_SAMPLE_SECONDS,
+    cpu_spin_threshold_ms: float | None = None,
+    ssh_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> CheckResult:
+    """Launch real packaged Mumbo.Windows.exe interactively, check CPU spin / hangs, and always clean up."""
+    runner = ssh_runner or run_ssh
+    task_name = f"MumboQA-GUI-{run_tag}"
+    threshold_ms = resolve_gui_cpu_spin_threshold_ms(sample_seconds, cpu_spin_threshold_ms)
+    probe_timeout = max(45, int(round(settle_seconds + sample_seconds + 30)))
+    target_pid: int | None = None
+    before_pids: list[int] = []
+
+    try:
+        ps = build_gui_probe_ps(
+            win_dir,
+            task_name,
+            settle_seconds=settle_seconds,
+            sample_seconds=sample_seconds,
+        )
+        loader_cmd, payload = encode_ps_stdin_call(ps)
+        res = runner(win_host, loader_cmd, timeout=probe_timeout, input_text=payload)
+        sample = _extract_json_line(res.stdout or "", "GUI_PROBE_JSON:")
+        if sample is None:
+            return CheckResult(
+                "W-U0b",
+                "Windows GUI Startup Responsiveness",
+                False,
+                f"Could not inspect GUI startup health (rc={res.returncode})",
+            )
+        if sample.get("pid") is not None:
+            try:
+                target_pid = int(sample["pid"])
+            except (TypeError, ValueError):
+                target_pid = None
+        for bp in _as_list(sample.get("before_pids")):
+            try:
+                before_pids.append(int(bp))
+            except (TypeError, ValueError):
+                pass
+
+        return evaluate_gui_startup_sample(
+            sample,
+            win_dir,
+            cpu_spin_threshold_ms=threshold_ms,
+        )
+    finally:
+        cleanup_ps = build_gui_cleanup_ps(
+            win_dir,
+            task_name,
+            pid=target_pid,
+            exclude_pids=before_pids,
+        )
+        try:
+            cleanup_cmd, cleanup_payload = encode_ps_stdin_call(cleanup_ps)
+            runner(win_host, cleanup_cmd, timeout=20, input_text=cleanup_payload)
+        except Exception:
+            pass
 
 
 def inspect_sfu_audio(
@@ -793,9 +1367,33 @@ def parse_args() -> argparse.Namespace:
         default="dotnet",
         help="Process name to sample when --perf-output is set (default: dotnet for WinRealUserProbe).",
     )
+    p.add_argument(
+        "--gui-settle-seconds",
+        type=float,
+        default=DEFAULT_GUI_SETTLE_SECONDS,
+        help="Seconds to wait after launching Mumbo.Windows.exe interactively before sampling CPU.",
+    )
+    p.add_argument(
+        "--gui-sample-seconds",
+        type=float,
+        default=DEFAULT_GUI_SAMPLE_SECONDS,
+        help="Seconds between the two TotalProcessorTime samples for W-U0b GUI responsiveness.",
+    )
+    p.add_argument(
+        "--gui-cpu-spin-ms",
+        type=float,
+        default=None,
+        help="CPU delta failure threshold in ms over --gui-sample-seconds (defaults to 75%% of window, e.g. 1500ms for 2s).",
+    )
     args = p.parse_args()
     if not math.isfinite(args.crash_lookback_hours) or args.crash_lookback_hours < 0:
         p.error("--crash-lookback-hours must be a finite non-negative number")
+    if not math.isfinite(args.gui_settle_seconds) or args.gui_settle_seconds < 0:
+        p.error("--gui-settle-seconds must be a finite non-negative number")
+    if not math.isfinite(args.gui_sample_seconds) or args.gui_sample_seconds <= 0:
+        p.error("--gui-sample-seconds must be a finite positive number")
+    if args.gui_cpu_spin_ms is not None and (not math.isfinite(args.gui_cpu_spin_ms) or args.gui_cpu_spin_ms <= 0):
+        p.error("--gui-cpu-spin-ms must be a finite positive number")
     return args
 
 
@@ -819,6 +1417,22 @@ def main() -> int:
         args.win_dir,
         crash_lookback_hours=args.crash_lookback_hours,
     )
+    try:
+        gui_check = run_gui_startup_probe(
+            args.win_host,
+            args.win_dir,
+            run_tag,
+            settle_seconds=args.gui_settle_seconds,
+            sample_seconds=args.gui_sample_seconds,
+            cpu_spin_threshold_ms=args.gui_cpu_spin_ms,
+        )
+    except Exception as exc:
+        gui_check = CheckResult(
+            "W-U0b",
+            "Windows GUI Startup Responsiveness",
+            False,
+            f"GUI startup probe error: {exc}",
+        )
 
     local_tmp = tempfile.mkdtemp(prefix="mumbo-win-ru-")
     try:
@@ -946,6 +1560,7 @@ def main() -> int:
                 ),
             )
         )
+        checks.append(gui_check)
 
         u1 = probe_results.get("W-U1", {})
         checks.append(
