@@ -6,14 +6,15 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
     private final class FakeBackend: MumboCallAudioBackend, @unchecked Sendable {
         var isAutomatic = true
         var isEngineAllowed = true
-        var configureCount = 0
+        var configureCalls: [(speakerPreferred: Bool, isSessionActive: Bool)] = []
+        var configureCount: Int { configureCalls.count }
         var failsConfiguration = false
 
         func setAutomaticSessionConfiguration(_ isEnabled: Bool) { isAutomatic = isEnabled }
 
-        func configureCallSession(speakerPreferred: Bool) throws {
+        func configureCallSession(speakerPreferred: Bool, isSessionActive: Bool) throws {
             if failsConfiguration { throw CocoaError(.featureUnsupported) }
-            configureCount += 1
+            configureCalls.append((speakerPreferred: speakerPreferred, isSessionActive: isSessionActive))
         }
 
         func setEngineAllowed(_ isAllowed: Bool) throws { isEngineAllowed = isAllowed }
@@ -265,6 +266,28 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
         XCTAssertTrue(backend.isEngineAllowed)
     }
 
+    func testConfigurationFailureDuringActivationClearsActivatedFlagForNextCall() {
+        let (coordinator, audio) = makeCoordinator()
+        audio.callWillStart()
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertFalse(audio.isAudioRunning)
+
+        backend.failsConfiguration = true
+        coordinator.systemCallAudioDidActivate()
+        XCTAssertFalse(audio.isSystemOwned)
+        XCTAssertTrue(backend.isAutomatic)
+        XCTAssertTrue(backend.isEngineAllowed)
+
+        audio.callDidEnd()
+        coordinator.update(.idle)
+        backend.failsConfiguration = false
+
+        audio.callWillStart()
+        XCTAssertTrue(audio.isSystemOwned)
+        XCTAssertFalse(audio.isAudioRunning)
+        XCTAssertFalse(backend.isEngineAllowed)
+    }
+
     func testWithoutCallKitInterruptionPausesAndResumes() {
         let (coordinator, audio) = makeCoordinator(usesSystemCalls: false)
         audio.callWillStart()
@@ -293,8 +316,14 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
         XCTAssertEqual(backend.configureCount, 0)
         await join(coordinator, audio)
         XCTAssertEqual(backend.configureCount, 2)
+        XCTAssertEqual(backend.configureCalls[0].speakerPreferred, false)
+        XCTAssertEqual(backend.configureCalls[0].isSessionActive, false)
+        XCTAssertEqual(backend.configureCalls[1].speakerPreferred, false)
+        XCTAssertEqual(backend.configureCalls[1].isSessionActive, true)
         audio.setSpeakerPreferred(true)
         XCTAssertEqual(backend.configureCount, 3)
+        XCTAssertEqual(backend.configureCalls[2].speakerPreferred, true)
+        XCTAssertEqual(backend.configureCalls[2].isSessionActive, true)
     }
 
     func testProviderDidResetWithoutDeactivateClearsOwnershipAndResetsNextCall() async {
@@ -394,6 +423,24 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
     }
 
     func testOutputPortOverridePolicy() {
+        for ports: [MumboCallAudioRoutePort] in [[.builtInReceiver], [.builtInSpeaker], [], [.external]] {
+            XCTAssertEqual(
+                MumboCallAudioRoutePolicy.outputPortOverride(
+                    speakerPreferred: true,
+                    currentOutputs: ports,
+                    isSessionActive: false
+                ),
+                .none
+            )
+            XCTAssertEqual(
+                MumboCallAudioRoutePolicy.outputPortOverride(
+                    speakerPreferred: false,
+                    currentOutputs: ports,
+                    isSessionActive: false
+                ),
+                .none
+            )
+        }
         XCTAssertEqual(
             MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: true, currentOutputs: [.builtInReceiver]),
             .speaker
@@ -411,11 +458,19 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
             .none
         )
         XCTAssertEqual(
-            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: true, currentOutputs: []),
-            .speaker
+            MumboCallAudioRoutePolicy.outputPortOverride(
+                speakerPreferred: true,
+                currentOutputs: [],
+                isSessionActive: true
+            ),
+            .none
         )
         XCTAssertEqual(
-            MumboCallAudioRoutePolicy.outputPortOverride(speakerPreferred: false, currentOutputs: []),
+            MumboCallAudioRoutePolicy.outputPortOverride(
+                speakerPreferred: false,
+                currentOutputs: [],
+                isSessionActive: true
+            ),
             .none
         )
         XCTAssertEqual(
@@ -449,6 +504,11 @@ final class MumboVoiceCallCoordinatorTests: XCTestCase {
         XCTAssertTrue(MumboCallKitFlagParser.isEnabled("yes"))
         XCTAssertTrue(MumboCallKitFlagParser.isEnabled(" YES "))
         XCTAssertFalse(MumboCallKitFlagParser.isEnabled("NO"))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled("true"))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled("TRUE"))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled("1"))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled(1))
+        XCTAssertFalse(MumboCallKitFlagParser.isEnabled(0))
         XCTAssertFalse(MumboCallKitFlagParser.isEnabled(""))
         XCTAssertFalse(MumboCallKitFlagParser.isEnabled(nil))
     }

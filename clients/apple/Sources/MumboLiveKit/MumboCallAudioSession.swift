@@ -17,13 +17,15 @@ public enum MumboCallAudioPortOverride: Equatable, Sendable {
     case speaker
 }
 
-/// Pure route-override policy that never hijacks external outputs (Bluetooth, wired, CarPlay, AirPlay).
+/// Pure route-override policy that never hijacks external outputs (Bluetooth, wired, CarPlay, AirPlay)
+/// or overrides the port before the session is active / when outputs are empty.
 public enum MumboCallAudioRoutePolicy {
     public static func outputPortOverride(
         speakerPreferred: Bool,
-        currentOutputs: [MumboCallAudioRoutePort]
+        currentOutputs: [MumboCallAudioRoutePort],
+        isSessionActive: Bool = true
     ) -> MumboCallAudioPortOverride {
-        if currentOutputs.contains(.external) {
+        if !isSessionActive || currentOutputs.isEmpty || currentOutputs.contains(.external) {
             return .none
         }
         return speakerPreferred ? .speaker : .none
@@ -34,8 +36,8 @@ public enum MumboCallAudioRoutePolicy {
 public protocol MumboCallAudioBackend: AnyObject, Sendable {
     /// Lets LiveKit configure and activate `AVAudioSession` by itself.
     func setAutomaticSessionConfiguration(_ isEnabled: Bool)
-    /// Sets category and mode without activating the session.
-    func configureCallSession(speakerPreferred: Bool) throws
+    /// Sets category and mode without activating the session; only overrides output port when active.
+    func configureCallSession(speakerPreferred: Bool, isSessionActive: Bool) throws
     /// Allows or forbids the LiveKit audio engine to run. LiveKit keeps pending requests while forbidden.
     func setEngineAllowed(_ isAllowed: Bool) throws
 }
@@ -153,7 +155,10 @@ public final class MumboCallAudioSession: @unchecked Sendable {
             guard state.isSpeakerPreferred != isPreferred else { return }
             state.isSpeakerPreferred = isPreferred
             if state.isInCall, state.isSystemOwned {
-                try? backend.configureCallSession(speakerPreferred: isPreferred)
+                try? backend.configureCallSession(
+                    speakerPreferred: isPreferred,
+                    isSessionActive: state.isSystemActivated
+                )
             }
         }
     }
@@ -174,10 +179,14 @@ public final class MumboCallAudioSession: @unchecked Sendable {
         backend.setAutomaticSessionConfiguration(!state.isSystemOwned)
         if state.isSystemOwned {
             do {
-                try backend.configureCallSession(speakerPreferred: state.isSpeakerPreferred)
+                try backend.configureCallSession(
+                    speakerPreferred: state.isSpeakerPreferred,
+                    isSessionActive: state.isSystemActivated
+                )
             } catch {
                 // A call with app-managed audio is better than a silent system call.
                 state.isSystemOwned = false
+                state.isSystemActivated = false
                 backend.setAutomaticSessionConfiguration(true)
             }
         }
@@ -192,13 +201,14 @@ final class LiveKitCallAudioBackend: MumboCallAudioBackend {
         AudioManager.shared.audioSession.isAutomaticConfigurationEnabled = isEnabled
     }
 
-    func configureCallSession(speakerPreferred: Bool) throws {
-        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP]
+    func configureCallSession(speakerPreferred: Bool, isSessionActive: Bool) throws {
+        var options: AVAudioSession.CategoryOptions = [.allowBluetoothHFP, .allowBluetoothA2DP, .allowAirPlay]
         if speakerPreferred {
             options.insert(.defaultToSpeaker)
         }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
+        guard isSessionActive else { return }
         let ports = session.currentRoute.outputs.map { output -> MumboCallAudioRoutePort in
             switch output.portType {
             case .builtInSpeaker:
@@ -211,7 +221,8 @@ final class LiveKitCallAudioBackend: MumboCallAudioBackend {
         }
         let override = MumboCallAudioRoutePolicy.outputPortOverride(
             speakerPreferred: speakerPreferred,
-            currentOutputs: ports
+            currentOutputs: ports,
+            isSessionActive: true
         )
         try? session.overrideOutputAudioPort(override == .speaker ? .speaker : .none)
     }
