@@ -175,6 +175,12 @@ public enum MumboWorkspacePage: String, CaseIterable, Equatable, Hashable, Senda
     case audioMixer
 }
 
+/// Primary tab destination displayed on compact-width iOS while connected to a server.
+public enum MumboCompactWorkspaceTab: String, CaseIterable, Equatable, Hashable, Sendable {
+    case channels
+    case messages
+}
+
 /// Canonical layout metadata for the simplified server titlebar toolbar.
 ///
 /// - macOS: renders only Mute, Deafen, and Leave (when in a voice channel); secondary
@@ -251,10 +257,12 @@ public enum MumboMacToolbarLayout {
 /// Pure, offline-testable choice of the iOS / iPadOS workspace root.
 ///
 /// Regular width keeps one split view mounted across login and logout, as macOS does.
-/// Compact width shows the single-column Welcome screen until a server is connected.
+/// Compact width shows Welcome until connected, a native two-tab `TabView` while connected,
+/// and the standalone Audio Plugin Mixer whenever `activePage == .audioMixer`.
 public enum MumboAdaptiveWorkspaceLayout {
     public enum Root: Equatable, Sendable {
         case splitView
+        case compactConnected
         case audioMixer
         case compactWelcome
     }
@@ -276,8 +284,9 @@ public enum MumboAdaptiveWorkspaceLayout {
         isRegularWidth: Bool,
         activePage: MumboWorkspacePage
     ) -> Root {
-        if isConnected || isRegularWidth { return .splitView }
-        return activePage == .audioMixer ? .audioMixer : .compactWelcome
+        if isRegularWidth { return .splitView }
+        if activePage == .audioMixer { return .audioMixer }
+        return isConnected ? .compactConnected : .compactWelcome
     }
 
     public static func detail(isConnected: Bool, activePage: MumboWorkspacePage) -> Detail {
@@ -296,6 +305,63 @@ public enum MumboAdaptiveWorkspaceLayout {
         return MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .detail
             ? .audioControls
             : .none
+    }
+}
+
+/// Pure, offline-testable tab routing, badge formatting, and visibility rules for compact iOS (`TabView`).
+public enum MumboCompactTabRouter {
+    /// Opening a direct message switches compact iOS to the `Messages` tab.
+    public static func tabForOpenDirectMessage() -> MumboCompactWorkspaceTab {
+        .messages
+    }
+
+    /// Tapping "Watch Live" on a channel switches compact iOS to the `Messages` tab.
+    public static func tabForWatchLive() -> MumboCompactWorkspaceTab {
+        .messages
+    }
+
+    /// Opening any notification destination switches compact iOS to the `Messages` tab.
+    public static func tabForNotificationDestination(_ destination: MumboNotificationDestination) -> MumboCompactWorkspaceTab {
+        switch destination {
+        case .channel, .directMessage:
+            return .messages
+        }
+    }
+
+    /// Selecting or joining a channel from the `Channels` tab stays on the current tab (`.channels`).
+    public static func tabForChannelSelection(currentTab: MumboCompactWorkspaceTab) -> MumboCompactWorkspaceTab {
+        currentTab == .channels ? .channels : currentTab
+    }
+
+    /// Disconnecting from a server resets the compact tab back to `Channels`.
+    public static func tabOnDisconnect() -> MumboCompactWorkspaceTab {
+        .channels
+    }
+
+    /// Returning from the connected compact Audio Plugin Mixer lands on `Channels`, matching its Back title.
+    public static func tabOnAudioMixerBack() -> MumboCompactWorkspaceTab {
+        .channels
+    }
+
+    /// Formats the compact `Messages` tab badge from `store.totalUnreadCount`.
+    /// Hides the badge (`nil`) when `totalUnreadCount <= 0` and caps at `"99+"`.
+    public static func messagesBadgeText(for totalUnreadCount: Int) -> String? {
+        guard totalUnreadCount > 0 else { return nil }
+        return MumboDirectMessagePolicy.cappedBadgeText(for: totalUnreadCount)
+    }
+
+    /// Returns whether the conversation timeline surface is visibly active on screen.
+    public static func isConversationSurfaceVisible(
+        isRegularWidth: Bool,
+        isConnected: Bool,
+        activePage: MumboWorkspacePage,
+        compactTab: MumboCompactWorkspaceTab
+    ) -> Bool {
+        if isRegularWidth {
+            return activePage == .channels
+        }
+        guard isConnected else { return true }
+        return activePage == .channels && compactTab == .messages
     }
 }
 
@@ -409,6 +475,7 @@ public struct MumboWorkspaceView: View {
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    @State private var compactTab: MumboCompactWorkspaceTab = .channels
     #endif
     #if os(macOS)
     #if DEBUG
@@ -470,6 +537,13 @@ public struct MumboWorkspaceView: View {
                 nil
                 #endif
             }(),
+            compactTab: {
+                #if os(iOS)
+                $compactTab
+                #else
+                nil
+                #endif
+            }(),
             onSetCaptureGoLiveTab: {
                 #if os(macOS) && DEBUG
                 { captureGoLiveInitialTab = $0 }
@@ -486,6 +560,13 @@ public struct MumboWorkspaceView: View {
                 selectedChannelID: $selectedChannelID,
                 activePage: $activePage,
                 directMessageTarget: $directMessageTarget,
+                compactTab: {
+                    #if os(iOS)
+                    $compactTab
+                    #else
+                    nil
+                    #endif
+                }(),
                 modals: modals,
                 onWindowReopened: onWindowReopened
             )
@@ -580,7 +661,8 @@ private enum MumboWorkspaceActions {
         store: MumboSessionStore,
         selectedChannelID: Binding<String?>,
         activePage: Binding<MumboWorkspacePage>,
-        directMessageTarget: Binding<MessagesView.DirectMessageTarget?>
+        directMessageTarget: Binding<MessagesView.DirectMessageTarget?>,
+        compactTab: Binding<MumboCompactWorkspaceTab>? = nil
     ) {
         guard store.isConnectedToServer,
               let destination = store.consumePendingNotificationDestination() else {
@@ -594,6 +676,7 @@ private enum MumboWorkspaceActions {
             store.setFocusedDirectPeer(nil)
             selectedChannelID.wrappedValue = channelID
             activePage.wrappedValue = .channels
+            compactTab?.wrappedValue = MumboCompactTabRouter.tabForNotificationDestination(destination)
             store.setFocusedChannel(channelID)
             Task {
                 await store.loadChannelHistory(channelID: channelID)
@@ -608,8 +691,10 @@ private enum MumboWorkspaceActions {
                 store: store,
                 identity: peerIdentity,
                 displayName: displayName,
-                directMessageTarget: directMessageTarget
+                directMessageTarget: directMessageTarget,
+                compactTab: compactTab
             )
+            compactTab?.wrappedValue = MumboCompactTabRouter.tabForNotificationDestination(destination)
         }
     }
 
@@ -643,7 +728,8 @@ private enum MumboWorkspaceActions {
         store: MumboSessionStore,
         identity: String,
         displayName: String,
-        directMessageTarget: Binding<MessagesView.DirectMessageTarget?>
+        directMessageTarget: Binding<MessagesView.DirectMessageTarget?>,
+        compactTab: Binding<MumboCompactWorkspaceTab>? = nil
     ) {
         let trimmedID = identity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty, trimmedID != store.effectiveLocalIdentity else { return }
@@ -660,6 +746,7 @@ private enum MumboWorkspaceActions {
             displayName: resolvedName
         )
         store.setFocusedDirectPeer(trimmedID)
+        compactTab?.wrappedValue = MumboCompactTabRouter.tabForOpenDirectMessage()
         Task {
             await store.loadDirectMessages(peerIdentity: trimmedID)
             await store.refreshDirectReadCursor(peerIdentity: trimmedID)
@@ -751,6 +838,7 @@ private struct MumboWorkspaceStackHost: View {
     var isSearchFocused: FocusState<Bool>.Binding
     let modals: WorkspaceModalState
     let columnVisibility: Binding<NavigationSplitViewVisibility>?
+    let compactTab: Binding<MumboCompactWorkspaceTab>?
     let onSetCaptureGoLiveTab: ((GoLiveTab) -> Void)?
 
     private var isPTTActive: Bool {
@@ -805,15 +893,36 @@ private struct MumboWorkspaceStackHost: View {
                             searchState: $searchState,
                             isSearchFocused: isSearchFocused,
                             modals: modals,
-                            columnVisibility: columnVisibility
+                            columnVisibility: columnVisibility,
+                            compactTab: compactTab
+                        )
+                    }
+                case .compactConnected:
+                    if let compactTab {
+                        MumboCompactConnectedTabHost(
+                            store: store,
+                            preferences: preferences,
+                            searchPullCooldown: searchPullCooldown,
+                            videoViewProvider: videoViewProvider,
+                            selectedChannelID: $selectedChannelID,
+                            activePage: $activePage,
+                            directMessageTarget: $directMessageTarget,
+                            compactTab: compactTab,
+                            searchState: $searchState,
+                            isSearchFocused: isSearchFocused,
+                            modals: modals
                         )
                     }
                 case .audioMixer:
-                    MumboAudioMixerPageHost(
-                        store: store,
-                        rackManager: rackManager,
-                        activePage: $activePage
-                    )
+                    NavigationStack {
+                        MumboAudioMixerPageHost(
+                            store: store,
+                            rackManager: rackManager,
+                            activePage: $activePage,
+                            compactTab: compactTab
+                        )
+                        .toolbar(.hidden, for: .navigationBar)
+                    }
                 case .compactWelcome:
                     WelcomeView(store: store, preferences: preferences, hubState: welcomeHubState)
                 }
@@ -855,6 +964,19 @@ private struct MumboWorkspaceStackHost: View {
         .onAppear {
             store.bindPreferences(preferences)
         }
+        #if os(iOS)
+        .modifier(
+            ConversationVisibilitySyncModifier(
+                store: store,
+                key: ConversationVisibilitySyncKey(
+                    isConnected: store.isConnectedToServer,
+                    isRegularWidth: horizontalSizeClass == .regular,
+                    activePage: activePage,
+                    compactTab: compactTab?.wrappedValue ?? .channels
+                )
+            )
+        )
+        #endif
         .modifier(
             NotificationDestinationModifier(
                 destination: store.pendingNotificationDestination,
@@ -864,7 +986,8 @@ private struct MumboWorkspaceStackHost: View {
                         store: store,
                         selectedChannelID: $selectedChannelID,
                         activePage: $activePage,
-                        directMessageTarget: $directMessageTarget
+                        directMessageTarget: $directMessageTarget,
+                        compactTab: compactTab
                     )
                 }
             )
@@ -895,6 +1018,7 @@ private struct WorkspaceNotificationRoutingModifier: ViewModifier {
     @Binding var selectedChannelID: String?
     @Binding var activePage: MumboWorkspacePage
     @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    let compactTab: Binding<MumboCompactWorkspaceTab>?
     let modals: WorkspaceModalState
     let onWindowReopened: (() -> Void)?
 
@@ -912,6 +1036,7 @@ private struct WorkspaceNotificationRoutingModifier: ViewModifier {
                         directMessageTarget = nil
                         modals.movePickerParticipant = nil
                         activePage = .channels
+                        compactTab?.wrappedValue = MumboCompactTabRouter.tabOnDisconnect()
                     }
                 )
             )
@@ -1483,6 +1608,7 @@ private struct MumboConnectedSidebarHost: View {
     @Binding var selectedChannelID: String?
     @Binding var activePage: MumboWorkspacePage
     @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    var compactTab: Binding<MumboCompactWorkspaceTab>? = nil
     @Binding var searchState: SidebarSearchState
     var isSearchFocused: FocusState<Bool>.Binding
     let modals: WorkspaceModalState
@@ -1516,6 +1642,7 @@ private struct MumboConnectedSidebarHost: View {
                 selectedChannelID: $selectedChannelID,
                 activePage: $activePage,
                 directMessageTarget: $directMessageTarget,
+                compactTab: compactTab,
                 searchState: $searchState,
                 isSearchFocused: isSearchFocused,
                 modals: modals
@@ -1560,6 +1687,7 @@ private struct MumboConnectedChannelTreeHost: View {
     @Binding var selectedChannelID: String?
     @Binding var activePage: MumboWorkspacePage
     @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    var compactTab: Binding<MumboCompactWorkspaceTab>? = nil
     @Binding var searchState: SidebarSearchState
     var isSearchFocused: FocusState<Bool>.Binding
     let modals: WorkspaceModalState
@@ -1624,10 +1752,16 @@ private struct MumboConnectedChannelTreeHost: View {
             onSelectChannel: { channel in
                 selectedChannelID = channel.id
                 activePage = .channels
+                if let compactTab {
+                    compactTab.wrappedValue = MumboCompactTabRouter.tabForChannelSelection(currentTab: compactTab.wrappedValue)
+                }
             },
             onJoinChannel: { channel in
                 selectedChannelID = channel.id
                 activePage = .channels
+                if let compactTab {
+                    compactTab.wrappedValue = MumboCompactTabRouter.tabForChannelSelection(currentTab: compactTab.wrappedValue)
+                }
                 Task { await store.joinChannel(channel, isUserInitiated: true) }
             },
             onCreateSubchannel: { parent in
@@ -1768,7 +1902,8 @@ private struct MumboConnectedChannelTreeHost: View {
                     store: store,
                     identity: participant.id,
                     displayName: participant.displayName,
-                    directMessageTarget: $directMessageTarget
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: compactTab
                 )
             },
             onToggleIgnoreParticipant: { participant in
@@ -1793,7 +1928,8 @@ private struct MumboConnectedChannelTreeHost: View {
                     store: store,
                     identity: conversation.peerIdentity,
                     displayName: resolved,
-                    directMessageTarget: $directMessageTarget
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: compactTab
                 )
             },
             onStartNewDirectMessage: { candidate in
@@ -1801,7 +1937,8 @@ private struct MumboConnectedChannelTreeHost: View {
                     store: store,
                     identity: candidate.identity,
                     displayName: candidate.displayName,
-                    directMessageTarget: $directMessageTarget
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: compactTab
                 )
             },
             onExpandDirectMessagesSection: {
@@ -1812,7 +1949,14 @@ private struct MumboConnectedChannelTreeHost: View {
                 store.isGoLiveSheetPresented = true
             },
             onWatchLive: { channel in
+                if directMessageTarget != nil {
+                    store.stopOutboundTyping()
+                    directMessageTarget = nil
+                }
                 selectedChannelID = channel.id
+                store.setFocusedChannel(channel.id)
+                store.setFocusedDirectPeer(nil)
+                compactTab?.wrappedValue = MumboCompactTabRouter.tabForWatchLive()
                 guard store.activeChannelID == channel.id else {
                     Task { await store.joinChannel(channel, isUserInitiated: true) }
                     return
@@ -1954,8 +2098,150 @@ private struct MumboConnectedChannelTreeHost: View {
 }
 
 #if !os(macOS)
-/// Split view shared by iPhone (collapsed) and iPad. In regular width it stays mounted
-/// after logout and only swaps its column contents, so columns never collapse or jump.
+private struct ConversationVisibilitySyncKey: Equatable {
+    let isConnected: Bool
+    let isRegularWidth: Bool
+    let activePage: MumboWorkspacePage
+    let compactTab: MumboCompactWorkspaceTab
+}
+
+private struct ConversationVisibilitySyncModifier: ViewModifier {
+    let store: MumboSessionStore
+    let key: ConversationVisibilitySyncKey
+
+    private var isVisible: Bool {
+        MumboCompactTabRouter.isConversationSurfaceVisible(
+            isRegularWidth: key.isRegularWidth,
+            isConnected: key.isConnected,
+            activePage: key.activePage,
+            compactTab: key.compactTab
+        )
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                store.setConversationSurfaceVisible(isVisible)
+            }
+            .onChange(of: key) { _, _ in
+                store.setConversationSurfaceVisible(isVisible)
+            }
+    }
+}
+
+/// Native compact-width iOS two-tab connected workspace (`Channels` and `Messages`).
+/// Extracted as a concrete `View` struct to stay well under the iOS main-thread stack budget.
+private struct MumboCompactConnectedTabHost: View {
+    @ObservedObject var store: MumboSessionStore
+    @ObservedObject var preferences: MumboPreferencesStore
+    @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+
+    let videoViewProvider: any LiveVideoViewProviding
+    @Binding var selectedChannelID: String?
+    @Binding var activePage: MumboWorkspacePage
+    @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    @Binding var compactTab: MumboCompactWorkspaceTab
+    @Binding var searchState: SidebarSearchState
+    var isSearchFocused: FocusState<Bool>.Binding
+    let modals: WorkspaceModalState
+
+    private var selectedChannel: MumboChannel? {
+        MumboWorkspaceActions.selectedChannel(in: store, selectedChannelID: selectedChannelID)
+    }
+
+    private var messagesNavigationTitle: String {
+        if let target = directMessageTarget {
+            return MumboDirectMessageDisplayLogic.resolvedDisplayTitle(
+                peerIdentity: target.identity,
+                peerDisplayName: target.displayName
+            )
+        }
+        return selectedChannel.map { "# \($0.name)" } ?? ""
+    }
+
+    private var isConversationVisible: Bool {
+        MumboCompactTabRouter.isConversationSurfaceVisible(
+            isRegularWidth: false,
+            isConnected: store.isConnectedToServer,
+            activePage: activePage,
+            compactTab: compactTab
+        )
+    }
+
+    var body: some View {
+        TabView(selection: $compactTab) {
+            NavigationStack {
+                MumboConnectedSidebarHost(
+                    store: store,
+                    preferences: preferences,
+                    searchPullCooldown: searchPullCooldown,
+                    selectedChannelID: $selectedChannelID,
+                    activePage: $activePage,
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: $compactTab,
+                    searchState: $searchState,
+                    isSearchFocused: isSearchFocused,
+                    modals: modals
+                )
+                .navigationTitle(store.serverInfo?.name ?? "Mumbo")
+                .navigationBarTitleDisplayMode(.automatic)
+                .toolbar {
+                    MumboWorkspaceToolbarContent(
+                        store: store,
+                        activePage: $activePage,
+                        modals: modals
+                    )
+                }
+            }
+            .tag(MumboCompactWorkspaceTab.channels)
+            .tabItem {
+                Label(String(localized: "Channels"), systemImage: "person.3.fill")
+            }
+
+            NavigationStack {
+                MumboWorkspaceDetailHost(
+                    store: store,
+                    videoViewProvider: videoViewProvider,
+                    selectedChannelID: selectedChannelID,
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: $compactTab,
+                    isConversationVisible: isConversationVisible,
+                    showingStreamsPanel: Binding(
+                        get: { modals.showingStreamsPanel },
+                        set: { modals.showingStreamsPanel = $0 }
+                    ),
+                    showingAccountAuth: Binding(
+                        get: { modals.showingAccountAuth },
+                        set: { modals.showingAccountAuth = $0 }
+                    )
+                )
+                .navigationTitle(messagesNavigationTitle)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    MumboWorkspaceToolbarContent(
+                        store: store,
+                        activePage: $activePage,
+                        modals: modals
+                    )
+                }
+            }
+            .tag(MumboCompactWorkspaceTab.messages)
+            .tabItem {
+                Label(String(localized: "Messages"), systemImage: "bubble.left.fill")
+            }
+            .badge(MumboCompactTabRouter.messagesBadgeText(for: store.totalUnreadCount))
+        }
+        .onAppear {
+            store.setConversationSurfaceVisible(isConversationVisible)
+        }
+        .onChange(of: isConversationVisible) { _, visible in
+            store.setConversationSurfaceVisible(visible)
+        }
+    }
+}
+
+/// Split view shared by iPad regular width. Stays mounted after logout and only swaps its
+/// column contents, so columns never collapse or jump.
 private struct MumboAdaptiveSplitHost: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
@@ -1972,6 +2258,7 @@ private struct MumboAdaptiveSplitHost: View {
     var isSearchFocused: FocusState<Bool>.Binding
     let modals: WorkspaceModalState
     @Binding var columnVisibility: NavigationSplitViewVisibility
+    var compactTab: Binding<MumboCompactWorkspaceTab>? = nil
 
     private var isRegularWidth: Bool {
         horizontalSizeClass == .regular
@@ -1992,6 +2279,7 @@ private struct MumboAdaptiveSplitHost: View {
                         selectedChannelID: $selectedChannelID,
                         activePage: $activePage,
                         directMessageTarget: $directMessageTarget,
+                        compactTab: compactTab,
                         searchState: $searchState,
                         isSearchFocused: isSearchFocused,
                         modals: modals
@@ -2023,7 +2311,8 @@ private struct MumboAdaptiveSplitHost: View {
                     MumboAudioMixerPageHost(
                         store: store,
                         rackManager: rackManager,
-                        activePage: $activePage
+                        activePage: $activePage,
+                        compactTab: compactTab
                     )
                     .navigationTitle("")
                 case .conversation:
@@ -2032,6 +2321,8 @@ private struct MumboAdaptiveSplitHost: View {
                         videoViewProvider: videoViewProvider,
                         selectedChannelID: selectedChannelID,
                         directMessageTarget: $directMessageTarget,
+                        compactTab: compactTab,
+                        isConversationVisible: activePage == .channels,
                         showingStreamsPanel: Binding(
                             get: { modals.showingStreamsPanel },
                             set: { modals.showingStreamsPanel = $0 }
@@ -2078,6 +2369,7 @@ private struct MumboAudioMixerPageHost: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var rackManager: AudioPluginRackManager
     @Binding var activePage: MumboWorkspacePage
+    var compactTab: Binding<MumboCompactWorkspaceTab>? = nil
 
     var body: some View {
         AudioPluginMixerView(
@@ -2086,6 +2378,9 @@ private struct MumboAudioMixerPageHost: View {
             backTitle: store.isConnectedToServer ? "Channels" : "Back",
             onBack: {
                 activePage = .channels
+                if store.isConnectedToServer {
+                    compactTab?.wrappedValue = MumboCompactTabRouter.tabOnAudioMixerBack()
+                }
             }
         )
     }
@@ -2635,6 +2930,8 @@ private struct MumboWorkspaceDetailHost: View {
     let videoViewProvider: any LiveVideoViewProviding
     let selectedChannelID: String?
     @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    var compactTab: Binding<MumboCompactWorkspaceTab>? = nil
+    var isConversationVisible: Bool = true
     @Binding var showingStreamsPanel: Bool
     @Binding var showingAccountAuth: Bool
 
@@ -2700,6 +2997,8 @@ private struct MumboWorkspaceDetailHost: View {
                     channel: channel,
                     isJoined: isJoined,
                     directMessageTarget: $directMessageTarget,
+                    compactTab: compactTab,
+                    isConversationVisible: isConversationVisible,
                     showingStreamsPanel: $showingStreamsPanel,
                     showingAccountAuth: $showingAccountAuth
                 )
@@ -2787,6 +3086,8 @@ private struct MumboDetailMessagesHost: View {
     let channel: MumboChannel
     let isJoined: Bool
     @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
+    var compactTab: Binding<MumboCompactWorkspaceTab>? = nil
+    var isConversationVisible: Bool = true
     @Binding var showingStreamsPanel: Bool
     @Binding var showingAccountAuth: Bool
 
@@ -2842,7 +3143,8 @@ private struct MumboDetailMessagesHost: View {
                     store: store,
                     identity: participant.id,
                     displayName: participant.displayName,
-                    directMessageTarget: $directMessageTarget
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: compactTab
                 )
             },
             onResetUserBio: { userID, reason, adminToken in
@@ -2948,7 +3250,8 @@ private struct MumboDetailMessagesHost: View {
                     store: store,
                     identity: target.identity,
                     displayName: target.displayName,
-                    directMessageTarget: $directMessageTarget
+                    directMessageTarget: $directMessageTarget,
+                    compactTab: compactTab
                 )
             },
             onRetryMessage: { failedMessage in
@@ -3131,7 +3434,7 @@ private struct MumboDetailMessagesHost: View {
             onOpenWHIP: profileStage.onOpenWHIP,
             onToggleCamera: profileStage.onToggleCamera,
             onOpenStreamsPanel: profileStage.onOpenStreamsPanel,
-            isWindowActive: store.isApplicationActive,
+            isWindowActive: store.isApplicationActive && isConversationVisible,
             onMarkConversationRead: conversationSend.onMarkConversationRead,
             onBottomLockChanged: conversationSend.onBottomLockChanged,
             onComposerTypingChanged: conversationSend.onComposerTypingChanged,

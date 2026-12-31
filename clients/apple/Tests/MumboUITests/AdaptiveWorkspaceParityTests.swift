@@ -1,4 +1,6 @@
 import CoreGraphics
+import Foundation
+import MumboCore
 import XCTest
 @testable import MumboUI
 #if os(iOS)
@@ -31,8 +33,309 @@ final class AdaptiveWorkspaceParityTests: XCTestCase {
         )
         XCTAssertEqual(
             MumboAdaptiveWorkspaceLayout.root(isConnected: true, isRegularWidth: false, activePage: .channels),
+            .compactConnected
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.root(isConnected: true, isRegularWidth: false, activePage: .audioMixer),
+            .audioMixer
+        )
+        XCTAssertEqual(
+            MumboAdaptiveWorkspaceLayout.root(isConnected: true, isRegularWidth: true, activePage: .audioMixer),
             .splitView
         )
+    }
+
+    // MARK: - Compact tab router & badge semantics
+
+    func testCompactTabRouterTransitions() {
+        XCTAssertEqual(MumboCompactWorkspaceTab.allCases, [.channels, .messages])
+        XCTAssertEqual(MumboCompactTabRouter.tabForOpenDirectMessage(), .messages)
+        XCTAssertEqual(MumboCompactTabRouter.tabForWatchLive(), .messages)
+        XCTAssertEqual(
+            MumboCompactTabRouter.tabForNotificationDestination(.channel(channelID: "root")),
+            .messages
+        )
+        XCTAssertEqual(
+            MumboCompactTabRouter.tabForNotificationDestination(
+                .directMessage(peerIdentity: "bob", displayName: "Bob")
+            ),
+            .messages
+        )
+        XCTAssertEqual(MumboCompactTabRouter.tabForChannelSelection(currentTab: .channels), .channels)
+        XCTAssertEqual(MumboCompactTabRouter.tabForChannelSelection(currentTab: .messages), .messages)
+        XCTAssertEqual(MumboCompactTabRouter.tabOnDisconnect(), .channels)
+        XCTAssertEqual(MumboCompactTabRouter.tabOnAudioMixerBack(), .channels)
+    }
+
+    func testCompactMessagesBadgeFormattingAndCappedPolicyParity() {
+        XCTAssertNil(MumboCompactTabRouter.messagesBadgeText(for: -5))
+        XCTAssertNil(MumboCompactTabRouter.messagesBadgeText(for: 0))
+        XCTAssertEqual(MumboCompactTabRouter.messagesBadgeText(for: 1), "1")
+        XCTAssertEqual(MumboCompactTabRouter.messagesBadgeText(for: 42), "42")
+        XCTAssertEqual(MumboCompactTabRouter.messagesBadgeText(for: 99), "99")
+        XCTAssertEqual(MumboCompactTabRouter.messagesBadgeText(for: 100), "99+")
+        XCTAssertEqual(MumboCompactTabRouter.messagesBadgeText(for: 250), "99+")
+        // Preserve MumboDirectMessagePolicy.cappedBadgeText(for: 0) == "0".
+        XCTAssertEqual(MumboDirectMessagePolicy.cappedBadgeText(for: 0), "0")
+    }
+
+    func testConversationSurfaceVisibilityMatrix() {
+        XCTAssertTrue(
+            MumboCompactTabRouter.isConversationSurfaceVisible(
+                isRegularWidth: true, isConnected: true, activePage: .channels, compactTab: .channels
+            )
+        )
+        XCTAssertFalse(
+            MumboCompactTabRouter.isConversationSurfaceVisible(
+                isRegularWidth: true, isConnected: true, activePage: .audioMixer, compactTab: .messages
+            )
+        )
+        XCTAssertFalse(
+            MumboCompactTabRouter.isConversationSurfaceVisible(
+                isRegularWidth: false, isConnected: true, activePage: .channels, compactTab: .channels
+            )
+        )
+        XCTAssertTrue(
+            MumboCompactTabRouter.isConversationSurfaceVisible(
+                isRegularWidth: false, isConnected: true, activePage: .channels, compactTab: .messages
+            )
+        )
+        XCTAssertFalse(
+            MumboCompactTabRouter.isConversationSurfaceVisible(
+                isRegularWidth: false, isConnected: true, activePage: .audioMixer, compactTab: .messages
+            )
+        )
+    }
+
+    // MARK: - Conversation surface visibility unread gating
+
+    private final class ParityStreamBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: AsyncThrowingStream<MumboServerEvent, Error>.Continuation?
+
+        func set(_ continuation: AsyncThrowingStream<MumboServerEvent, Error>.Continuation) {
+            lock.withLock { self.continuation = continuation }
+        }
+
+        func yield(_ event: MumboServerEvent) {
+            lock.withLock { _ = continuation?.yield(event) }
+        }
+
+        func finish() {
+            let existing = lock.withLock {
+                let current = continuation
+                continuation = nil
+                return current
+            }
+            existing?.finish()
+        }
+    }
+
+    private final class ParityStubURLProtocol: URLProtocol, @unchecked Sendable {
+        static let lock = NSLock()
+        nonisolated(unsafe) static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            let handler = Self.lock.withLock { Self.handler }
+            guard let handler else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
+            }
+            do {
+                let (response, data) = try handler(request)
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+        }
+
+        override func stopLoading() {}
+    }
+
+    @MainActor
+    private func makeConnectedParityStore(
+        streamBox: ParityStreamBox
+    ) async -> (MumboSessionStore, String) {
+        let suite = "com.mumbo.adaptive-parity.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        ParityStubURLProtocol.lock.withLock {
+            ParityStubURLProtocol.handler = { request in
+                let path = request.url?.path ?? ""
+                let data: Data
+                if path.hasSuffix("/api/v1/server") {
+                    data = Data(#"{"name":"Test","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":2}"#.utf8)
+                } else if path.hasSuffix("/api/v1/channels") {
+                    data = Data(#"{"channels":[{"id":"root","parent_id":null,"name":"Lobby","description":"","position":0,"max_users":0,"room_name":"room-root","created_at":"2026-12-26T00:00:00Z"},{"id":"dev","parent_id":"root","name":"Dev","description":"","position":1,"max_users":0,"room_name":"room-dev","created_at":"2026-12-26T00:00:00Z"}]}"#.utf8)
+                } else if path.hasSuffix("/api/v1/presence") {
+                    data = Data(#"{"participants":[]}"#.utf8)
+                } else if path.hasSuffix("/token") {
+                    data = Data(#"{"url":"ws://127.0.0.1:7880","token":"jwt-test-token","channel_id":"root","room_name":"room-root","identity":"alice","display_name":"Alice","expires_at":"2026-12-27T01:00:00Z"}"#.utf8)
+                } else if path.hasSuffix("/api/v1/direct-messages") {
+                    data = Data(#"{"conversations":[]}"#.utf8)
+                } else {
+                    data = Data(#"{"messages":[],"has_more":false}"#.utf8)
+                }
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (response, data)
+            }
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ParityStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            credentialStore: MumboInMemoryCredentialStore(),
+            preferences: prefs,
+            presencePollInterval: .seconds(60),
+            authenticatedEventStreamFactory: { _, _, _ in
+                AsyncThrowingStream { continuation in streamBox.set(continuation) }
+            },
+            apiClientFactory: { baseURL in
+                MumboAPIClient(baseURL: baseURL, session: session)
+            }
+        )
+        let bookmark = MumboServerBookmark(
+            name: "Local",
+            baseURLString: "https://example.test",
+            identity: "alice",
+            displayName: "Alice"
+        )
+        await store.connect(to: bookmark, autoJoinRoot: true)
+        store.setActiveJoinToken("test-token")
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        return (store, suite)
+    }
+
+    @MainActor
+    func testConversationSurfaceVisibilityGatesUnreadAutoClearAndBadgeTotals() async {
+        let streamBox = ParityStreamBox()
+        let (store, suite) = await makeConnectedParityStore(streamBox: streamBox)
+        defer {
+            streamBox.finish()
+            ParityStubURLProtocol.lock.withLock { ParityStubURLProtocol.handler = nil }
+            UserDefaults.standard.removePersistentDomain(forName: suite)
+        }
+
+        store.preferences.notificationsEnabled = true
+        store.preferences.notificationPreferences.chatMention = true
+        store.preferences.notificationPreferences.directMessage = true
+        store.setApplicationActive(true)
+        store.setFocusedChannel("root")
+        XCTAssertTrue(store.isConversationSurfaceVisible)
+        XCTAssertTrue(store.isChannelFocusedForNotifications("root"))
+        XCTAssertTrue(store.isFocusedChannelEligibleForAutoRead("root"))
+
+        var mentionEvents: [String] = []
+        var dmEvents: [String] = []
+        store.onMentionNotification = { _, ch in mentionEvents.append(ch) }
+        store.onDirectMessageNotification = { _, peer in dmEvents.append(peer) }
+
+        // Hide the conversation surface (e.g., user is on compact Channels tab).
+        store.setConversationSurfaceVisible(false)
+        XCTAssertTrue(store.isApplicationActive)
+        XCTAssertFalse(store.isConversationSurfaceVisible)
+        XCTAssertFalse(store.isChannelFocusedForNotifications("root"))
+        XCTAssertFalse(store.isFocusedChannelEligibleForAutoRead("root"))
+
+        // Incoming non-mention message in focused channel counts toward totalUnreadCount, not totalUnreadBadgeCount.
+        streamBox.yield(MumboServerEvent(
+            id: 21,
+            type: "message_created",
+            channelID: "root",
+            message: MumboMessage(
+                id: "m-plain-hidden",
+                seq: 1,
+                clientMsgID: "c-plain-hidden",
+                scope: .channel,
+                channelID: "root",
+                senderIdentity: "bob",
+                senderDisplayName: "Bob",
+                body: "hello channel",
+                format: .plain,
+                createdAt: "2026-12-27T01:00:00Z"
+            )
+        ))
+        // Incoming mention in focused channel still notifies and increments both totals while hidden.
+        streamBox.yield(MumboServerEvent(
+            id: 22,
+            type: "message_created",
+            channelID: "root",
+            message: MumboMessage(
+                id: "m-mention-hidden",
+                seq: 2,
+                clientMsgID: "c-mention-hidden",
+                scope: .channel,
+                channelID: "root",
+                senderIdentity: "bob",
+                senderDisplayName: "Bob",
+                body: "@alice ping",
+                format: .plain,
+                mentionIdentities: ["alice"],
+                createdAt: "2026-12-27T01:00:01Z"
+            )
+        ))
+        // Incoming DM while hidden increments both totals and notifies.
+        streamBox.yield(MumboServerEvent(
+            id: 23,
+            type: "direct_message_created",
+            message: MumboMessage(
+                id: "dm-hidden",
+                seq: 1,
+                clientMsgID: "c-dm-hidden",
+                scope: .direct,
+                senderIdentity: "maya",
+                senderDisplayName: "Maya",
+                recipientIdentity: "alice",
+                body: "dm while on channels",
+                format: .plain,
+                createdAt: "2026-12-27T01:00:02Z"
+            )
+        ))
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertEqual(mentionEvents, ["root"])
+        XCTAssertEqual(dmEvents, ["maya"])
+        XCTAssertEqual(store.unreadCount(forChannel: "root"), 2)
+        XCTAssertEqual(store.unreadCount(forDirectPeer: "maya"), 1)
+        XCTAssertEqual(store.totalUnreadCount, 3)
+        XCTAssertEqual(store.totalUnreadBadgeCount, 2)
+        XCTAssertEqual(MumboCompactTabRouter.messagesBadgeText(for: store.totalUnreadCount), "3")
+        XCTAssertFalse(store.reportLatestReadForFocusedConversationIfEligible())
+        XCTAssertEqual(store.unreadCount(forChannel: "root"), 2)
+
+        // Focusing a DM while hidden must still report false for eligibility and keep DM unread intact.
+        store.setFocusedDirectPeer("maya")
+        XCTAssertFalse(store.isDirectPeerFocusedForNotifications("maya"))
+        XCTAssertFalse(store.isFocusedDirectPeerEligibleForAutoRead("maya"))
+        XCTAssertEqual(store.unreadCount(forDirectPeer: "maya"), 1)
+
+        // Returning the conversation surface clears the focused DM only, leaving channel unreads intact.
+        store.setConversationSurfaceVisible(true)
+        XCTAssertTrue(store.isDirectPeerFocusedForNotifications("maya"))
+        XCTAssertTrue(store.isFocusedDirectPeerEligibleForAutoRead("maya"))
+        XCTAssertEqual(store.unreadCount(forDirectPeer: "maya"), 0)
+        XCTAssertEqual(store.unreadCount(forChannel: "root"), 2)
+        XCTAssertEqual(store.totalUnreadCount, 2)
+        XCTAssertEqual(store.totalUnreadBadgeCount, 1)
+
+        // Clearing DM focus while visible clears the underlying focused channel unreads.
+        store.setFocusedDirectPeer(nil)
+        XCTAssertEqual(store.unreadCount(forChannel: "root"), 0)
+        XCTAssertEqual(store.totalUnreadCount, 0)
+        XCTAssertEqual(store.totalUnreadBadgeCount, 0)
+        XCTAssertNil(MumboCompactTabRouter.messagesBadgeText(for: store.totalUnreadCount))
+
+        // Session reset restores isConversationSurfaceVisible to true.
+        store.setConversationSurfaceVisible(false)
+        await store.disconnectFromServer()
+        XCTAssertTrue(store.isConversationSurfaceVisible)
     }
 
     func testDetailColumnContent() {

@@ -284,6 +284,9 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var pendingNotificationDestination: MumboNotificationDestination?
     /// Tracks whether the app's main conversation window is currently active/visible in the foreground.
     @Published public private(set) var isApplicationActive: Bool = true
+    /// Tracks whether the conversation timeline surface is currently visible (separate from app foreground state
+    /// so compact iOS tabs can suppress hidden-tab unread auto-clearing without pausing latency polling).
+    @Published public private(set) var isConversationSurfaceVisible: Bool = true
     /// Tracks whether the currently focused conversation timeline is pinned to the bottom.
     @Published public private(set) var isFocusedConversationPinnedToBottom: Bool = true
     @Published public private(set) var channelReadCursorsByChannel: [String: [MumboReadCursor]] = [:]
@@ -1748,17 +1751,23 @@ public final class MumboSessionStore: ObservableObject {
     }
 
     public func isChannelFocusedForNotifications(_ channelID: String) -> Bool {
-        isApplicationActive && focusedDirectPeerID == nil && focusedChannelID == channelID
+        isApplicationActive
+            && isConversationSurfaceVisible
+            && focusedDirectPeerID == nil
+            && focusedChannelID == channelID
     }
 
     public func isDirectPeerFocusedForNotifications(_ peerIdentity: String) -> Bool {
-        isApplicationActive && focusedDirectPeerID == peerIdentity
+        isApplicationActive
+            && isConversationSurfaceVisible
+            && focusedDirectPeerID == peerIdentity
     }
 
     public func isFocusedChannelEligibleForAutoRead(_ channelID: String) -> Bool {
         let trimmed = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return isApplicationActive
+            && isConversationSurfaceVisible
             && isFocusedConversationPinnedToBottom
             && focusedDirectPeerID == nil
             && focusedChannelID == trimmed
@@ -1768,6 +1777,7 @@ public final class MumboSessionStore: ObservableObject {
         let trimmed = peerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return isApplicationActive
+            && isConversationSurfaceVisible
             && isFocusedConversationPinnedToBottom
             && focusedDirectPeerID == trimmed
     }
@@ -1815,7 +1825,7 @@ public final class MumboSessionStore: ObservableObject {
     public func reportLatestReadForFocusedConversationIfEligible(
         notifyConversationRead: Bool = true
     ) -> Bool {
-        guard isApplicationActive, isFocusedConversationPinnedToBottom else { return false }
+        guard isApplicationActive, isConversationSurfaceVisible, isFocusedConversationPinnedToBottom else { return false }
         if let peerIdentity = focusedDirectPeerID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !peerIdentity.isEmpty {
             let hadUnread = unreadTracker.count(forDirectPeer: peerIdentity) > 0
@@ -1864,6 +1874,17 @@ public final class MumboSessionStore: ObservableObject {
             reportLatestReadForFocusedConversationIfEligible()
         } else {
             stopServerLatencyPolling()
+        }
+    }
+
+    /// Updates whether the conversation timeline surface (channel or DM) is currently visible.
+    /// Separate from `isApplicationActive` so hidden compact tabs avoid silent read clearing
+    /// without stopping latency polling or outbound typing lifecycle.
+    public func setConversationSurfaceVisible(_ isVisible: Bool) {
+        guard isConversationSurfaceVisible != isVisible else { return }
+        isConversationSurfaceVisible = isVisible
+        if isVisible {
+            reportLatestReadForFocusedConversationIfEligible()
         }
     }
 
@@ -3425,6 +3446,7 @@ public final class MumboSessionStore: ObservableObject {
         focusedChannelID = nil
         focusedDirectPeerID = nil
         isFocusedConversationPinnedToBottom = true
+        isConversationSurfaceVisible = true
         pendingNotificationDestination = nil
         lastSeenPublicEventID = 0
         attachmentsByID = [:]
