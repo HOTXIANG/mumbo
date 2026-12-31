@@ -5,6 +5,7 @@ import com.mumbo.core.network.ChannelReadCursorsResponse
 import com.mumbo.core.network.CreateChannelRequest
 import com.mumbo.core.network.CreateMessageRequest
 import com.mumbo.core.network.CreateTokenRequest
+import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectMessageListResponse
 import com.mumbo.core.network.DirectReadCursor
 import com.mumbo.core.network.DirectReadCursorResponse
@@ -24,6 +25,7 @@ import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.network.SetReadCursorRequest
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.VoiceParticipant
+import com.mumbo.feature.channels.ui.formatTabContentDescription
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -114,6 +116,35 @@ class ReadReceiptPolicyAndSyncTest {
         assertEquals("3", ReadReceiptPolicy.formatUnreadBadge(3))
         assertEquals("99", ReadReceiptPolicy.formatUnreadBadge(99))
         assertEquals("99+", ReadReceiptPolicy.formatUnreadBadge(100))
+
+        assertEquals("Messages", formatTabContentDescription("Messages", 0))
+        assertEquals("Messages", formatTabContentDescription("Messages", -4))
+        assertEquals("Messages, 3 unread", formatTabContentDescription("Messages", 3))
+        assertEquals("Messages, 99 unread", formatTabContentDescription("Messages", 99))
+        assertEquals("Messages, 99+ unread", formatTabContentDescription("Messages", 100))
+
+        val combinedState = ChannelSessionUiState(
+            unreadCountsByChannel = mapOf("lobby" to 3, "studio" to -2, "ops" to 97),
+            directUnreadCountsByPeer = mapOf("alex" to 4, "eve" to -5),
+            directConversations = listOf(
+                DirectConversation(
+                    peerIdentity = "alex",
+                    peerDisplayName = "Alex",
+                    lastMessageId = "dm_1",
+                    lastMessageSeq = 1L,
+                    lastMessagePreview = "hi",
+                    lastMessageSenderIdentity = "alex",
+                    lastMessageAt = "2026-12-31T12:00:00Z",
+                    unreadCount = 1,
+                ),
+            ),
+        )
+        assertEquals(104, combinedState.totalUnreadCount)
+        assertEquals("99+", ReadReceiptPolicy.formatUnreadBadge(combinedState.totalUnreadCount))
+        // totalDirectUnreadCount keeps its existing directConversations iteration semantics.
+        assertEquals(4, combinedState.totalDirectUnreadCount)
+        assertEquals(0, ChannelSessionUiState(unreadCountsByChannel = mapOf("a" to -1), directUnreadCountsByPeer = mapOf("b" to -2)).totalUnreadCount)
+        assertNull(ReadReceiptPolicy.formatUnreadBadge(ChannelSessionUiState().totalUnreadCount))
 
         assertEquals(
             "Sending…",
@@ -781,6 +812,128 @@ class ReadReceiptPolicyAndSyncTest {
         )
     }
 
+    @Test
+    fun `SSE channel and DM messages increment unread and skip read cursors while on CHANNELS tab`() = runTest {
+        val fakeApi = FakeSyncApiClient()
+        val fakeVoice = FakeVoiceTransport()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = fakeVoice,
+            apiClientFactory = { fakeApi },
+            ioDispatcher = testDispatcher,
+        )
+        val bookmark = ServerBookmark("srv-1", "Demo", "http://10.0.2.2:8080", "maya", "Maya")
+        vm.connectToServer(bookmark)
+        advanceUntilIdle()
+        val lobby = vm.uiState.value.channels.first { it.id == "lobby" }
+        vm.joinChannel(lobby)
+        advanceUntilIdle()
+
+        // Focus DM with alex, then switch back to CHANNELS tab so both currentChatChannelId
+        // and activeDirectPeer match while the Messages surface is hidden.
+        vm.openDirectConversation("alex", "Alex")
+        advanceUntilIdle()
+        vm.setActiveTab(ChannelTab.CHANNELS)
+        fakeApi.putChannelCursorCalls.clear()
+        fakeApi.putDirectCursorCalls.clear()
+
+        // Incoming channel message while on CHANNELS increments unread without advancing read cursor.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 50L,
+                timestamp = "2026-12-31T12:05:00Z",
+                type = PublicEvent.TYPE_MESSAGE_CREATED,
+                channelId = "lobby",
+                message = MessageDto(
+                    id = "msg_chan_gated",
+                    seq = 50L,
+                    scope = "channel",
+                    channelId = "lobby",
+                    senderIdentity = "alex",
+                    senderDisplayName = "Alex",
+                    body = "hidden tab channel msg",
+                    createdAt = "2026-12-31T12:05:00Z",
+                ),
+            ),
+        )
+        // Incoming DM message while on CHANNELS increments unread without advancing read cursor.
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 51L,
+                timestamp = "2026-12-31T12:05:01Z",
+                type = PublicEvent.TYPE_DIRECT_MESSAGE_CREATED,
+                message = MessageDto(
+                    id = "dm_gated",
+                    seq = 51L,
+                    scope = "direct",
+                    senderIdentity = "alex",
+                    senderDisplayName = "Alex",
+                    recipientIdentity = "maya",
+                    body = "hidden tab dm msg",
+                    createdAt = "2026-12-31T12:05:01Z",
+                ),
+            ),
+        )
+        advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 150L)
+        advanceUntilIdle()
+
+        assertEquals(1, vm.uiState.value.unreadCountForChannel("lobby"))
+        assertEquals(1, vm.uiState.value.unreadCountForDirectPeer("alex"))
+        assertEquals(2, vm.uiState.value.totalUnreadCount)
+        assertTrue(fakeApi.putChannelCursorCalls.isEmpty())
+        assertTrue(fakeApi.putDirectCursorCalls.isEmpty())
+
+        // Once on MESSAGES viewing the DM, incoming DM auto-marks read.
+        vm.setActiveTab(ChannelTab.MESSAGES)
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 52L,
+                timestamp = "2026-12-31T12:05:02Z",
+                type = PublicEvent.TYPE_DIRECT_MESSAGE_CREATED,
+                message = MessageDto(
+                    id = "dm_visible",
+                    seq = 52L,
+                    scope = "direct",
+                    senderIdentity = "alex",
+                    senderDisplayName = "Alex",
+                    recipientIdentity = "maya",
+                    body = "visible tab dm msg",
+                    createdAt = "2026-12-31T12:05:02Z",
+                ),
+            ),
+        )
+        advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 150L)
+        advanceUntilIdle()
+
+        assertEquals(0, vm.uiState.value.unreadCountForDirectPeer("alex"))
+        assertTrue(fakeApi.putDirectCursorCalls.any { it == ("alex" to "dm_visible") })
+
+        // Closing DM while staying on MESSAGES makes incoming channel message auto-mark read.
+        vm.closeDirectConversation()
+        fakeApi.sseEvents.emit(
+            PublicEvent(
+                id = 53L,
+                timestamp = "2026-12-31T12:05:03Z",
+                type = PublicEvent.TYPE_MESSAGE_CREATED,
+                channelId = "lobby",
+                message = MessageDto(
+                    id = "msg_chan_visible",
+                    seq = 53L,
+                    scope = "channel",
+                    channelId = "lobby",
+                    senderIdentity = "alex",
+                    senderDisplayName = "Alex",
+                    body = "visible tab channel msg",
+                    createdAt = "2026-12-31T12:05:03Z",
+                ),
+            ),
+        )
+        advanceTimeBy(ReadReceiptPolicy.READ_CURSOR_DEBOUNCE_MS + 150L)
+        advanceUntilIdle()
+
+        assertEquals(1, vm.uiState.value.unreadCountForChannel("lobby"))
+        assertTrue(fakeApi.putChannelCursorCalls.any { it == ("lobby" to "msg_chan_visible") })
+    }
+
     companion object {
         private fun isoOffset(baseMs: Long, offsetMs: Long): String =
             SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
@@ -794,6 +947,7 @@ class ReadReceiptPolicyAndSyncTest {
         val historyCalls = mutableListOf<String>()
         val getChannelCursorsCalls = mutableListOf<String>()
         val putChannelCursorCalls = mutableListOf<Pair<String, String>>()
+        val putDirectCursorCalls = mutableListOf<Pair<String, String>>()
         var pendingChannelsGate: CompletableDeferred<List<Channel>>? = null
         var pendingHistoryGate: CompletableDeferred<MessageListResponse>? = null
         var channelCursorsResponse: ChannelReadCursorsResponse = ChannelReadCursorsResponse("lobby", emptyList(), 0)
@@ -935,6 +1089,9 @@ class ReadReceiptPolicyAndSyncTest {
             peerIdentity: String,
             request: SetReadCursorRequest,
             bearerToken: String,
-        ): DirectReadCursorResponse = directCursorResponse
+        ): DirectReadCursorResponse {
+            putDirectCursorCalls.add(peerIdentity to request.lastReadMessageId)
+            return directCursorResponse
+        }
     }
 }

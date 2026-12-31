@@ -517,6 +517,7 @@ fun ChannelTreeScreen(
     onStopWhipIngress: () -> Unit = {},
     onWhipStreamKeyCopied: () -> Unit = {},
     onWatchStream: (String) -> Unit = {},
+    onWatchChannelStream: ((channelId: String, streamId: String?) -> Unit)? = null,
     onStopWatchingStream: (String) -> Unit = {},
     onStreamVolumeChange: (String, Float) -> Unit = { _, _ -> },
     onStreamMuteChange: (String, Boolean) -> Unit = { _, _ -> },
@@ -862,7 +863,11 @@ fun ChannelTreeScreen(
                             val firstStream = state.liveStreamsByChannel[channel.id]
                                 ?.firstOrNull { it.isActive }
                             if (firstStream != null) {
-                                onWatchStream(firstStream.streamId)
+                                if (onWatchChannelStream != null) {
+                                    onWatchChannelStream(channel.id, firstStream.streamId)
+                                } else {
+                                    onWatchStream(firstStream.streamId)
+                                }
                             }
                         },
                         onTapParticipant = { selectedUserForAudio = it },
@@ -1082,7 +1087,15 @@ fun ChannelTreeScreen(
                                     val firstStream = state.liveStreamsByChannel[channel.id]
                                         ?.firstOrNull { it.isActive }
                                     if (firstStream != null) {
-                                        onWatchStream(firstStream.streamId)
+                                        if (onWatchChannelStream != null) {
+                                            onWatchChannelStream(channel.id, firstStream.streamId)
+                                        } else {
+                                            if (state.isViewingDirectMessage) {
+                                                onCloseDirectConversation?.invoke()
+                                            }
+                                            onSelectTab(ChannelTab.MESSAGES)
+                                            onWatchStream(firstStream.streamId)
+                                        }
                                     }
                                 },
                                 onTapParticipant = { selectedUserForAudio = it },
@@ -1278,6 +1291,7 @@ fun ChannelTreeScreen(
                 FloatingGlassTabCapsule(
                     activeTab = state.activeTab,
                     onSelectTab = onSelectTab,
+                    messagesUnreadCount = state.totalUnreadCount,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = 14.dp),
