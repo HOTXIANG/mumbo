@@ -3,44 +3,30 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   launch-preview:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Launch the published preview package
+      - name: Bisect published packages and dump stacks
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download preview -R mumbo-org/mumbo -p mumbo-windows-x64.zip
-          Expand-Archive mumbo-windows-x64.zip app
-          Add-Type -AssemblyName System.Drawing,System.Windows.Forms
-          function Shot($n) {
-            $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-            $i=New-Object Drawing.Bitmap $b.Width,$b.Height
-            [Drawing.Graphics]::FromImage($i).CopyFromScreen(0,0,0,0,$i.Size)
-            $t=New-Object Drawing.Bitmap $i,640,([int](640*$b.Height/$b.Width))
-            $m=New-Object IO.MemoryStream; $t.Save($m,[Drawing.Imaging.ImageFormat]::Jpeg)
-            "SHOT $n " + [Convert]::ToBase64String($m.ToArray())
+          dotnet tool install -g dotnet-stack | Out-Null
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          $runs=[ordered]@{'77c578e'=52716663346;'c8b5c68'=52712097438;'0bf9849'=52703505986;'826c6ea'=52695021537;'b4446b3'=52591433772}
+          foreach ($k in $runs.Keys) {
+            "=== $k"
+            gh run download $runs[$k] -R mumbo-org/mumbo -n rolling-windows -D "dl-$k"
+            Expand-Archive "dl-$k/mumbo-windows-x64.zip" "app-$k"
+            Remove-Item -Recurse -Force "$env:LOCALAPPDATA/Mumbo" -ErrorAction SilentlyContinue
+            $p=Start-Process ".\app-$k\Mumbo.Windows.exe" -PassThru; $null=$p.Handle
+            $ended=$p.WaitForExit(12000); $p.Refresh()
+            if ($ended) { "EXITED 0x$('{0:X8}' -f $p.ExitCode)" } else {
+              "ALIVE responding=$($p.Responding) cpu=$($p.TotalProcessorTime.TotalSeconds)s"
+              if (!$p.Responding) { 1..2 | % { "--- stack $_"; dotnet-stack report -p $p.Id; Start-Sleep 2 } }
+              $p.Kill(); $p.WaitForExit() }
           }
-          function Go($n,$secs,$close) {
-            "=== $n"; $t0=Get-Date
-            $p=Start-Process .\app\Mumbo.Windows.exe -PassThru; $null=$p.Handle
-            $ended=$p.WaitForExit($secs*1000); $p.Refresh()
-            if ($ended) { "EXITED after $(((Get-Date)-$t0).TotalSeconds)s code 0x$('{0:X8}' -f $p.ExitCode)" }
-            else { "ALIVE title='$($p.MainWindowTitle)' hwnd=$($p.MainWindowHandle) responding=$($p.Responding)"; Shot $n
-              if ($close) { "closed: $($p.CloseMainWindow()) exited: $($p.WaitForExit(8000))" }
-              if (!$p.HasExited) { $p.Kill(); $p.WaitForExit() } }
-            Get-ChildItem "$env:LOCALAPPDATA/Mumbo" -Recurse -File -ErrorAction SilentlyContinue | % { "$($_.FullName) $($_.Length)" }
-            Get-Content "$env:LOCALAPPDATA/Mumbo/startup-guard.json","$env:LOCALAPPDATA/Mumbo/logs/crash.log" -ErrorAction SilentlyContinue
-            Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$t0} -ErrorAction SilentlyContinue | ? Message -Match 'Mumbo' | % Message
-          }
-          Go first 25 $true
-          Go second 6 $false
-          Go third 6 $false
-          Go fourth-safemode 20 $false
-          Remove-Item -Recurse -Force "$env:LOCALAPPDATA/Mumbo" -ErrorAction SilentlyContinue
-          Set-WinUserLanguageList zh-CN -Force; Set-Culture zh-CN
-          Go chinese 25 $true
           exit 0
