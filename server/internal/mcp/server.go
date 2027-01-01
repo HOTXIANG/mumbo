@@ -67,6 +67,9 @@ type Dependencies struct {
 	AllowAnonymous            bool
 	WebhookDiag               func() any
 	StartedAt                 time.Time
+	// AudioMixCapabilities returns safe read-only ADR-0009 capability metadata
+	// (server_audio_mix, default_downlink_audio_mode, mixer_healthy_workers).
+	AudioMixCapabilities func() map[string]any
 }
 
 // ToolHandler executes a registered MCP tool.

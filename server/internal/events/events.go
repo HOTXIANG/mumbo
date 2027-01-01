@@ -445,6 +445,10 @@ func (p *PresenceStore) ApplyWebhook(event, roomName, participantIdentity, parti
 	if roomName == "" || livekit.IsLoopbackRoom(roomName) {
 		return
 	}
+	// The hidden server-side mixer (ADR-0009) is never tracked as a participant.
+	if livekit.IsMixerIdentity(participantIdentity) && (event == "participant_joined" || event == "participant_left") {
+		return
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()

@@ -516,6 +516,15 @@ func (t *Tracker) HandleWebhookEvent(ev WebhookEvent, resolveChannel func(roomNa
 	}
 	channelID := resolveChannelID(resolveChannel, roomName)
 	identity := strings.TrimSpace(ev.Participant.Identity)
+	// The hidden server-side mixer (ADR-0009) never mutates presence, live
+	// streams, change listeners, or the temp-channel hook.
+	if livekit.IsMixerIdentity(identity) {
+		switch strings.TrimSpace(ev.Event) {
+		case "room_started", "room_finished":
+		default:
+			return
+		}
+	}
 
 	var (
 		listeners     []func(ChangeEvent)
@@ -1198,7 +1207,7 @@ func (t *Tracker) reconcileRoomLocked(
 	liveSet := make(map[string]Participant, len(snapshots))
 	for _, snap := range snapshots {
 		identity := strings.TrimSpace(snap.Identity)
-		if identity == "" {
+		if identity == "" || livekit.IsMixerIdentity(identity) {
 			continue
 		}
 		existing, existed := existingRoom[identity]
@@ -1378,7 +1387,7 @@ func (t *Tracker) MoveParticipant(fromRoom, identity, toRoom, toChannelID string
 	fromRoom = strings.TrimSpace(fromRoom)
 	identity = strings.TrimSpace(identity)
 	toRoom = strings.TrimSpace(toRoom)
-	if fromRoom == "" || identity == "" || toRoom == "" || livekit.IsLoopbackRoom(fromRoom) || livekit.IsLoopbackRoom(toRoom) {
+	if fromRoom == "" || identity == "" || toRoom == "" || livekit.IsLoopbackRoom(fromRoom) || livekit.IsLoopbackRoom(toRoom) || livekit.IsMixerIdentity(identity) {
 		return
 	}
 	t.mu.Lock()
@@ -1523,7 +1532,19 @@ func (t *Tracker) RoomParticipantCount(roomName string) int {
 	}
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return len(t.rooms[roomName])
+	return countNonMixerParticipants(t.rooms[roomName])
+}
+
+// countNonMixerParticipants counts room participants excluding the hidden
+// server mixer (defense in depth; the mixer is never inserted).
+func countNonMixerParticipants(room map[string]Participant) int {
+	count := 0
+	for id := range room {
+		if !livekit.IsMixerIdentity(id) {
+			count++
+		}
+	}
+	return count
 }
 
 // ActiveRoomCount satisfies events.PresenceBackend.
@@ -1613,7 +1634,7 @@ func (t *Tracker) Reset() {
 func (t *Tracker) HasParticipant(roomName, identity string) bool {
 	roomName = strings.TrimSpace(roomName)
 	identity = strings.TrimSpace(identity)
-	if roomName == "" || identity == "" || livekit.IsLoopbackRoom(roomName) {
+	if roomName == "" || identity == "" || livekit.IsLoopbackRoom(roomName) || livekit.IsMixerIdentity(identity) {
 		return false
 	}
 	t.mu.RLock()
@@ -1645,6 +1666,9 @@ func (t *Tracker) listParticipantsLocked() []Participant {
 			continue
 		}
 		for _, p := range room {
+			if livekit.IsMixerIdentity(p.Identity) {
+				continue
+			}
 			p.JoinedAt = p.JoinedAt.UTC()
 			out = append(out, p)
 		}
@@ -1906,6 +1930,9 @@ func (t *Tracker) recordSourceLocked(source string, now time.Time) {
 func (t *Tracker) buildRoomPresenceLocked(roomName string, room map[string]Participant) events.RoomPresence {
 	participants := make(map[string]events.ParticipantPresence, len(room))
 	for id, p := range room {
+		if livekit.IsMixerIdentity(id) {
+			continue
+		}
 		participants[id] = events.ParticipantPresence{
 			Identity:    p.Identity,
 			DisplayName: p.DisplayName,

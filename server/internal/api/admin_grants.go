@@ -253,6 +253,9 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_identity", "identity is required and must not exceed maximum length")
 		return
 	}
+	if rejectReservedMixerIdentity(w, identity) {
+		return
+	}
 	displayName := strings.TrimSpace(req.DisplayName)
 	if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
 		writeError(w, http.StatusBadRequest, "invalid_display_name", "display_name exceeds maximum length")

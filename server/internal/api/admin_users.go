@@ -398,7 +398,7 @@ func (s *Server) disconnectIdentityFromActiveRooms(ctx context.Context, identity
 			continue
 		}
 		for _, p := range participants {
-			if !strings.EqualFold(strings.TrimSpace(p.Identity), strings.TrimSpace(identity)) {
+			if livekit.IsMixerIdentity(p.Identity) || !strings.EqualFold(strings.TrimSpace(p.Identity), strings.TrimSpace(identity)) {
 				continue
 			}
 			rmCtx, rmCancel := context.WithTimeout(ctx, roomCallTimeout)

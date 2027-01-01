@@ -56,6 +56,10 @@ tags:
     description: Authenticated user profiles and pluggable avatar file/object storage with ETag caching
   - name: invites
     description: Member-created channel invite links
+  - name: audio-mix
+    description: Per-listener server-side mixed downlink audio preferences and split-out handshake (ADR-0009)
+  - name: internal
+    description: Internal `mumbo-server` <-> `mumbo-mixer` control contract authenticated by a shared secret (ADR-0009); not for end-user clients
 
 paths:
   /healthz:
@@ -493,22 +497,37 @@ paths:
               schema:
                 $ref: "#/components/schemas/JoinTokenResponse"
         "400":
-          description: Invalid request payload
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-        "403":
           description: |
-            Access denied by active ban (`error.code=banned`), enforced allowlist
-            (`error.code=not_allowlisted`), missing channel password
-            (`error.code=channel_password_required`), or wrong channel password
-            (`error.code=invalid_channel_password`).
+            Invalid request payload, or `preferred_audio_mix_mode` is a non-empty value other than
+            `mixed` / `direct` (`error.code=invalid_audio_mix_mode`).
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
               examples:
+                invalid_audio_mix_mode:
+                  value:
+                    error:
+                      code: invalid_audio_mix_mode
+                      message: preferred_audio_mix_mode must be mixed or direct
+        "403":
+          description: |
+            Access denied by active ban (`error.code=banned`), enforced allowlist
+            (`error.code=not_allowlisted`), missing channel password
+            (`error.code=channel_password_required`), wrong channel password
+            (`error.code=invalid_channel_password`), or the requested identity is the
+            reserved mixer service identity `mumbo-mixer` (case-insensitive, trimmed;
+            `error.code=reserved_identity`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                reserved_identity:
+                  value:
+                    error:
+                      code: reserved_identity
+                      message: identity is reserved
                 banned:
                   value:
                     error:
@@ -632,7 +651,9 @@ paths:
               schema:
                 $ref: "#/components/schemas/JoinTokenResponse"
         "400":
-          description: Invalid request payload
+          description: |
+            Invalid request payload, or `preferred_audio_mix_mode` is a non-empty value other than
+            `mixed` / `direct` (`error.code=invalid_audio_mix_mode`).
           content:
             application/json:
               schema:
@@ -647,8 +668,10 @@ paths:
           description: |
             Access denied by active ban (`error.code=banned`), enforced allowlist
             (`error.code=not_allowlisted`), missing channel password
-            (`error.code=channel_password_required`), or wrong channel password
-            (`error.code=invalid_channel_password`).
+            (`error.code=channel_password_required`), wrong channel password
+            (`error.code=invalid_channel_password`), or the requested identity is the
+            reserved mixer service identity `mumbo-mixer` (case-insensitive, trimmed;
+            `error.code=reserved_identity`).
           content:
             application/json:
               schema:
@@ -679,6 +702,225 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
           description: Token minting failed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/channels/{id}/audio-mix/preferences:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Channel identifier
+        schema:
+          type: string
+          minLength: 1
+      - name: identity
+        in: query
+        required: false
+        description: Optional listener identity assertion. Must equal the join JWT identity, otherwise `403 identity_mismatch`.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+      - name: X-Mumbo-Identity
+        in: header
+        required: false
+        description: Optional listener identity assertion. Must equal the join JWT identity, otherwise `403 identity_mismatch`.
+        schema:
+          type: string
+          minLength: 1
+          maxLength: 128
+    get:
+      tags: [audio-mix]
+      operationId: getAudioMixPreferences
+      summary: Fetch the caller's effective server-side mix state and per-speaker preferences
+      description: |
+        Returns the caller's effective downlink audio mode (ADR-0009), stored per-speaker
+        preferences, and the revision/ack handshake state. Authenticated strictly by an
+        active, unexpired join JWT for this channel's voice room; a caller can only ever
+        read its own preferences. E2EE channels always report `mode: direct`, `reason: e2ee`.
+      security:
+        - joinBearerAuth: []
+      responses:
+        "200":
+          description: Current audio mix preferences
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AudioMixPreferences"
+        "401":
+          description: Missing, invalid, or expired bearer join token (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Join token room does not match this channel or is a loopback token (`forbidden`), the `identity` query parameter / `X-Mumbo-Identity` header / body `identity` names someone other than the token identity (`identity_mismatch`), or the token identity is the reserved `mumbo-mixer` (`reserved_identity`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found (`error.code=channel_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    put:
+      tags: [audio-mix]
+      operationId: putAudioMixPreferences
+      summary: Update the caller's downlink mode and per-speaker mix preferences
+      description: |
+        Updates the caller's preferred mode and/or replaces the whole per-speaker map
+        (when `speakers` is present). Each successful PUT atomically increments the
+        monotonic per-`(room_name, listener_identity)` `revision` and wakes mixer
+        assignment long-polls.
+
+        Anti-double-audio handshake:
+        - Split-out (`split: false -> true`): PUT `split: true`, wait until
+          `applied_revision >= revision`, THEN subscribe to the speaker's raw SFU track.
+        - Re-fold (`split: true -> false`): unsubscribe from the raw SFU track FIRST,
+          then PUT `split: false`.
+      security:
+        - joinBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AudioMixPreferencesUpdate"
+            example:
+              mode: mixed
+              speakers:
+                bob:
+                  volume: 1.5
+                  muted: false
+                  split: false
+                carol:
+                  volume: 1.0
+                  muted: false
+                  split: true
+      responses:
+        "200":
+          description: Updated audio mix preferences (with the new `revision` and `sync_state`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AudioMixPreferences"
+        "400":
+          description: |
+            Invalid request body, invalid `mode` (`error.code=invalid_audio_mix_mode`), or invalid
+            speaker preferences such as non-finite or out-of-range `volume`, more than 128 speakers,
+            or invalid speaker keys (`error.code=invalid_audio_mix_preference`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                invalid_audio_mix_mode:
+                  value:
+                    error:
+                      code: invalid_audio_mix_mode
+                      message: mode must be mixed or direct
+                invalid_audio_mix_preference:
+                  value:
+                    error:
+                      code: invalid_audio_mix_preference
+                      message: speaker volume must be within [0.0, 3.0]
+        "401":
+          description: Missing, invalid, or expired bearer join token (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Join token room does not match this channel or is a loopback token (`forbidden`), the `identity` query parameter / `X-Mumbo-Identity` header / body `identity` names someone other than the token identity (`identity_mismatch`), or the token identity is the reserved `mumbo-mixer` (`reserved_identity`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found (`error.code=channel_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: "Explicit `mode: mixed` requested on an E2EE channel (`error.code=e2ee_mix_forbidden`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                e2ee_mix_forbidden:
+                  value:
+                    error:
+                      code: e2ee_mix_forbidden
+                      message: server-side mixing is forbidden on E2EE channels
+        "429":
+          description: Per-IP audio mix preference rate limit exceeded (scope `audio_mix_preferences`, 240 requests/minute; `error.code=rate_limited`)
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Audio mix preference store capacity exhausted (`error.code=audio_mix_store_full`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+    delete:
+      tags: [audio-mix]
+      operationId: deleteAudioMixPreferences
+      summary: Reset the caller's audio mix preferences to defaults
+      description: |
+        Clears the caller's preferred mode and per-speaker map back to defaults, increments
+        `revision` (it never goes backwards), and wakes the owning mixer so any split-out
+        speakers re-fold cleanly. Returns `200` with the reset state so clients can track
+        re-fold confirmation via `applied_revision` / `sync_state`.
+      security:
+        - joinBearerAuth: []
+      responses:
+        "200":
+          description: Reset audio mix preferences
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AudioMixPreferences"
+        "401":
+          description: Missing, invalid, or expired bearer join token (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "403":
+          description: "Join token room does not match this channel or is a loopback token (`forbidden`), the `identity` query parameter / `X-Mumbo-Identity` header / body `identity` names someone other than the token identity (`identity_mismatch`), or the token identity is the reserved `mumbo-mixer` (`reserved_identity`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found (`error.code=channel_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "429":
+          description: Per-IP audio mix preference rate limit exceeded (scope `audio_mix_preferences`, 240 requests/minute; `error.code=rate_limited`)
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
@@ -3507,6 +3749,287 @@ paths:
                 $ref: "#/components/schemas/ErrorResponse"
         "401":
           description: Missing or invalid webhook signature
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/internal/mixer/heartbeat:
+    post:
+      tags: [internal]
+      operationId: postMixerHeartbeat
+      summary: Register or refresh a mixer worker heartbeat
+      description: |
+        Registers or refreshes `mumbo-mixer` worker liveness (ADR-0009). A media node has a
+        healthy mixer iff `MUMBO_MIXER_ENABLED` and at least one worker covering that node has
+        `now - last_seen_at <= MUMBO_MIXER_HEARTBEAT_TTL`.
+
+        Common internal errors: `503 mixer_auth_not_configured` when `MUMBO_MIXER_SHARED_SECRET`
+        is unset (checked first), `401 unauthorized` for a missing/wrong bearer, and
+        `503 mixer_disabled` when `MUMBO_MIXER_ENABLED=false`. All responses carry
+        `Cache-Control: no-store`.
+      security:
+        - mixerSharedSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MixerHeartbeatRequest"
+            example:
+              worker_id: mixer-a.example-1
+              node_ids: [default]
+              active_rooms: [mumbo-root]
+              version: 0.1.0
+              capacity_rooms: 64
+      responses:
+        "200":
+          description: Heartbeat accepted
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MixerHeartbeatResponse"
+        "400":
+          description: Invalid request (`error.code=invalid_request`) or a declared `node_ids` entry is not a registered ADR-0008 media node (`error.code=invalid_node`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or wrong mixer shared-secret bearer (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Mixer shared secret not configured (`error.code=mixer_auth_not_configured`) or server mixing disabled (`error.code=mixer_disabled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/internal/mixer/assignments:
+    get:
+      tags: [internal]
+      operationId: getMixerAssignments
+      summary: Long-poll room assignments for a mixer worker
+      description: |
+        Returns the non-E2EE voice rooms owned by `worker_id` (ADR-0009). Eligible rooms are
+        channels whose ADR-0008 voice node is served by the worker, with at least one live
+        non-mixer participant (when presence tracking is available), strictly excluding E2EE
+        channels (`e2ee_enabled` or `e2ee_mode != none`), split live rooms (`mumbo-live-*`), and
+        loopback rooms (`mumbo-loopback-*`). Each room is deterministically owned by exactly
+        one healthy worker covering its node (rendezvous hashing on `worker_id` + `room_name`).
+
+        Long-poll: when `wait_ms > 0`, returns immediately if `since` is given and differs from
+        the current `generation`; otherwise blocks until any change (preference PUT/DELETE,
+        token-mode change, channel change, presence change, heartbeat set change) or timeout.
+      security:
+        - mixerSharedSecretAuth: []
+      parameters:
+        - name: worker_id
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/MixerWorkerID"
+        - name: node_id
+          in: query
+          required: false
+          description: Optional ADR-0008 media node filter; must be one the worker declared in its heartbeat, otherwise `400 invalid_request`.
+          schema:
+            type: string
+            minLength: 1
+        - name: wait_ms
+          in: query
+          required: false
+          description: Optional long-poll wait in milliseconds (`0` returns immediately).
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 25000
+            default: 0
+        - name: since
+          in: query
+          required: false
+          description: Optional last observed assignment `generation` (uint64).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+      responses:
+        "200":
+          description: Current room assignments for the worker
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MixerAssignmentsResponse"
+        "400":
+          description: Invalid query parameters (`error.code=invalid_request`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or wrong mixer shared-secret bearer (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: No healthy heartbeat registered for `worker_id` (`error.code=worker_not_registered`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Mixer shared secret not configured (`error.code=mixer_auth_not_configured`) or server mixing disabled (`error.code=mixer_disabled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/internal/mixer/room-token:
+    post:
+      tags: [internal]
+      operationId: createMixerRoomToken
+      summary: Mint a hidden mumbo-mixer join token for an assigned voice room
+      description: |
+        Resolves the channel's ADR-0008 voice node and mints a LiveKit join JWT on that node's
+        minter with identity `mumbo-mixer`, `hidden: true`, `canPublish: true`,
+        `canSubscribe: true`, `canPublishData: false`, `canPublishSources: [microphone]`, and TTL
+        `MUMBO_MIXER_TOKEN_TTL`. E2EE channels are rejected. The raw JWT is never logged,
+        audited, or retained by the control plane.
+      security:
+        - mixerSharedSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MixerRoomTokenRequest"
+            example:
+              worker_id: mixer-a.example-1
+              channel_id: root
+              room_name: mumbo-root
+      responses:
+        "200":
+          description: Signed hidden mixer join token
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MixerRoomTokenResponse"
+        "400":
+          description: Invalid request (`error.code=invalid_request`) or `room_name` is a split live room (`mumbo-live-*`), loopback room (`mumbo-loopback-*`), or does not match the channel's voice room (`error.code=invalid_room`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or wrong mixer shared-secret bearer (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: Channel not found (`error.code=channel_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Channel is E2EE (`error.code=e2ee_room_forbidden`), the worker has no healthy heartbeat (`error.code=worker_not_registered`), or the worker does not cover the channel's voice node (`error.code=node_not_served`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+              examples:
+                e2ee_room_forbidden:
+                  value:
+                    error:
+                      code: e2ee_room_forbidden
+                      message: mixer may not join E2EE rooms
+        "503":
+          description: Mixer shared secret not configured (`error.code=mixer_auth_not_configured`), server mixing disabled (`error.code=mixer_disabled`), or token minting failed (`error.code=token_mint_failed`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
+  /api/v1/internal/mixer/ack:
+    post:
+      tags: [internal]
+      operationId: postMixerAck
+      summary: Acknowledge an applied listener preference revision
+      description: |
+        Idempotently and monotonically advances the stored `applied_revision` for
+        `(room_name, listener_identity)`. Stale (lower) revisions are ignored and still return
+        `200`; an `applied_revision` greater than the current `revision` returns
+        `400 invalid_revision`. Clients observe the ack via `AudioMixPreferences.applied_revision`
+        to complete the split-out handshake.
+      security:
+        - mixerSharedSecretAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MixerAckRequest"
+            example:
+              worker_id: mixer-a.example-1
+              room_name: mumbo-root
+              listener_identity: alice
+              applied_revision: 3
+      responses:
+        "200":
+          description: Acknowledgement recorded (or ignored as stale)
+          headers:
+            Cache-Control:
+              description: Always `no-store`
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MixerAckResponse"
+        "400":
+          description: Invalid request (`error.code=invalid_request`) or `applied_revision` exceeds the current revision (`error.code=invalid_revision`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "401":
+          description: Missing or wrong mixer shared-secret bearer (`error.code=unauthorized`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: No healthy heartbeat registered for `worker_id` (`error.code=worker_not_registered`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Mixer shared secret not configured (`error.code=mixer_auth_not_configured`) or server mixing disabled (`error.code=mixer_disabled`)
           content:
             application/json:
               schema:
@@ -7825,6 +8348,14 @@ components:
     adminBearerAuth:
       type: http
       scheme: bearer
+    mixerSharedSecretAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Internal `mumbo-mixer` worker authentication (ADR-0009): `Authorization: Bearer <shared-secret>`
+        where the secret is `MUMBO_MIXER_SHARED_SECRET`, verified with a constant-time comparison.
+        When the secret is unset every `/api/v1/internal/mixer/*` route fails closed with
+        `503 mixer_auth_not_configured`. The secret is never logged or returned.
 
   schemas:
     HealthResponse:
@@ -7887,6 +8418,23 @@ components:
           description: Whether `/api/v1/admin/*` routes are mounted and initialized on this client-facing listener. Never exposes listener addresses, ports, mount paths, or bootstrap token presence/metadata.
         retention_policy:
           $ref: "#/components/schemas/RetentionPolicyInfo"
+        capabilities:
+          $ref: "#/components/schemas/ServerCapabilities"
+
+    ServerCapabilities:
+      type: object
+      additionalProperties: false
+      required:
+        - server_audio_mix
+        - default_downlink_audio_mode
+      description: Non-sensitive server feature capabilities (never exposes mixer worker IDs, addresses, secrets, or tokens).
+      properties:
+        server_audio_mix:
+          type: boolean
+          description: True iff `MUMBO_MIXER_ENABLED`, `MUMBO_MIXER_SHARED_SECRET` is configured, and at least one mixer worker heartbeat is healthy (`now - last_seen_at <= MUMBO_MIXER_HEARTBEAT_TTL`) (ADR-0009).
+        default_downlink_audio_mode:
+          $ref: "#/components/schemas/AudioMixMode"
+          description: "`mixed` iff `server_audio_mix` is true, otherwise `direct`."
 
     RetentionPolicyInfo:
       type: object
@@ -8398,6 +8946,9 @@ components:
             target channel's flags: `microphone` by default, plus `screen_share`
             and `screen_share_audio` when `allow_screen_share` is `true`, and
             `camera` when `allow_video` is `true`.
+        preferred_audio_mix_mode:
+          $ref: "#/components/schemas/AudioMixMode"
+          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. E2EE channels always resolve to `direct`.
 
     RefreshTokenRequest:
       type: object
@@ -8433,6 +8984,9 @@ components:
           format: password
           writeOnly: true
           description: Optional previously issued join JWT bound to the same `identity` and channel room (never logged, audited, or echoed)
+        preferred_audio_mix_mode:
+          $ref: "#/components/schemas/AudioMixMode"
+          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. E2EE channels always resolve to `direct`.
 
     JoinTokenResponse:
       type: object
@@ -8502,6 +9056,436 @@ components:
           type: string
           format: date-time
           description: Control-plane UTC timestamp when the token was minted, enabling clients to compensate for local clock skew when scheduling refreshes.
+        audio_mix:
+          $ref: "#/components/schemas/AudioMixDescriptor"
+
+    AudioMixMode:
+      type: string
+      enum:
+        - mixed
+        - direct
+      description: |
+        Downlink audio mode (ADR-0009).
+        - `mixed`: subscribe only to the per-listener server mix track `mumbo-mix:<listener_identity>`.
+        - `direct`: subscribe to per-speaker raw SFU tracks (legacy behavior).
+
+    AudioMixReason:
+      type: string
+      enum:
+        - default
+        - e2ee
+        - mixer_unavailable
+        - client_override
+      description: |
+        Why the effective downlink mode was chosen, resolved in strict precedence order:
+        `e2ee` (E2EE channel, fail-closed direct) > `mixer_unavailable` (mixing disabled,
+        shared secret unset, or no healthy mixer heartbeat covering the channel's voice node) >
+        `client_override` (caller requested `direct`) > `default` (`mixed`).
+
+    AudioMixSyncState:
+      type: string
+      enum:
+        - applied
+        - pending
+        - unavailable
+      description: |
+        Mixer sync state of the caller's preferences: `unavailable` when the effective mode is
+        forced `direct` by `e2ee` / `mixer_unavailable`; otherwise `applied` when
+        `applied_revision >= revision`, else `pending`.
+
+    AudioMixDescriptor:
+      type: object
+      additionalProperties: false
+      required:
+        - mode
+        - reason
+        - mixer_identity
+        - mix_track_name
+        - sample_rate_hz
+        - channels
+      description: Effective server-side mixed downlink audio descriptor for the minted join token (ADR-0009).
+      properties:
+        mode:
+          $ref: "#/components/schemas/AudioMixMode"
+        reason:
+          $ref: "#/components/schemas/AudioMixReason"
+        mixer_identity:
+          type: string
+          const: mumbo-mixer
+          description: Reserved hidden mixer service participant identity.
+        mix_track_name:
+          type: string
+          description: Per-listener mix track name `mumbo-mix:<identity>`, derived strictly from the minted JWT identity.
+          example: "mumbo-mix:alice"
+        sample_rate_hz:
+          type: integer
+          const: 48000
+        channels:
+          type: integer
+          const: 2
+
+    AudioMixSpeakerPreference:
+      type: object
+      additionalProperties: false
+      description: Per-speaker preference applied inside the server mix (or, when `split` is true, locally after split-out).
+      properties:
+        volume:
+          type: number
+          minimum: 0.0
+          maximum: 3.0
+          default: 1.0
+          description: Finite linear gain in `[0.0, 3.0]` (NaN/Inf rejected with `400 invalid_audio_mix_preference`).
+        muted:
+          type: boolean
+          default: false
+          description: Listener-local mute of this speaker, applied inside the server mix.
+        split:
+          type: boolean
+          default: false
+          description: |
+            When true, the mixer excludes this speaker from `mumbo-mix:<listener_identity>` so the
+            client can subscribe to the raw SFU track (local per-user DSP/FX or manual split).
+            Use the revision/ack handshake to avoid double audio.
+
+    AudioMixSpeakerMap:
+      type: object
+      maxProperties: 128
+      description: |
+        Map of speaker identity -> `AudioMixSpeakerPreference`. Keys are 1..128 bytes, with no
+        leading/trailing whitespace or control characters, and never the reserved `mumbo-mixer`
+        (case-insensitive).
+      propertyNames:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^[^\s\x00-\x1F\x7F](?:[^\x00-\x1F\x7F]*[^\s\x00-\x1F\x7F])?$'
+        not:
+          const: mumbo-mixer
+      additionalProperties:
+        $ref: "#/components/schemas/AudioMixSpeakerPreference"
+
+    AudioMixPreferences:
+      type: object
+      additionalProperties: false
+      required:
+        - channel_id
+        - room_name
+        - listener_identity
+        - mode
+        - reason
+        - mixer_identity
+        - mix_track_name
+        - sample_rate_hz
+        - channels
+        - speakers
+        - revision
+        - applied_revision
+        - sync_state
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        listener_identity:
+          type: string
+          description: Caller identity (always the join JWT identity).
+        mode:
+          $ref: "#/components/schemas/AudioMixMode"
+        reason:
+          $ref: "#/components/schemas/AudioMixReason"
+        preferred_mode:
+          $ref: "#/components/schemas/AudioMixMode"
+          description: Caller's stored explicit preferred mode; omitted when none has been set.
+        mixer_identity:
+          type: string
+          const: mumbo-mixer
+        mix_track_name:
+          type: string
+          description: "`mumbo-mix:<listener_identity>`"
+          example: "mumbo-mix:alice"
+        sample_rate_hz:
+          type: integer
+          const: 48000
+        channels:
+          type: integer
+          const: 2
+        speakers:
+          $ref: "#/components/schemas/AudioMixSpeakerMap"
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Monotonic per-`(room_name, listener_identity)` preference revision, incremented by every PUT/DELETE.
+        applied_revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Highest revision acknowledged as applied by the owning mixer worker.
+        sync_state:
+          $ref: "#/components/schemas/AudioMixSyncState"
+        updated_at:
+          type: string
+          format: date-time
+          description: Last write time; omitted when preferences were never written.
+
+    AudioMixPreferencesUpdate:
+      type: object
+      additionalProperties: false
+      properties:
+        identity:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional identity assertion; must equal the join JWT identity, otherwise `403 identity_mismatch`.
+        mode:
+          $ref: "#/components/schemas/AudioMixMode"
+          description: Optional preferred mode (invalid values return `400 invalid_audio_mix_mode`; omitted leaves it unchanged). Explicit `mixed` on an E2EE channel returns `409 e2ee_mix_forbidden`.
+        speakers:
+          $ref: "#/components/schemas/AudioMixSpeakerMap"
+          description: When present, REPLACES the caller's whole per-speaker map.
+
+    MixerWorkerID:
+      type: string
+      minLength: 1
+      maxLength: 128
+      pattern: '^[A-Za-z0-9._:-]{1,128}$'
+      description: Opaque mixer worker identifier (never exposed on public endpoints or MCP outputs).
+
+    MixerHeartbeatRequest:
+      type: object
+      additionalProperties: false
+      required: [worker_id]
+      properties:
+        worker_id:
+          $ref: "#/components/schemas/MixerWorkerID"
+        node_ids:
+          type: array
+          maxItems: 64
+          default: [default]
+          items:
+            type: string
+            minLength: 1
+          description: ADR-0008 media node IDs served by this worker; each must be a registered node, otherwise `400 invalid_node`.
+        active_rooms:
+          type: array
+          maxItems: 4096
+          items:
+            type: string
+          description: LiveKit room names the worker is currently mixing.
+        version:
+          type: string
+          maxLength: 64
+        capacity_rooms:
+          type: integer
+          minimum: 0
+          description: Optional advisory maximum number of rooms this worker can mix.
+
+    MixerHeartbeatResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - accepted
+        - server_time
+        - heartbeat_ttl_seconds
+        - assigned_rooms
+      properties:
+        accepted:
+          type: boolean
+          const: true
+        server_time:
+          type: string
+          format: date-time
+        heartbeat_ttl_seconds:
+          type: integer
+          minimum: 1
+          description: Effective `MUMBO_MIXER_HEARTBEAT_TTL` in seconds.
+        assigned_rooms:
+          type: array
+          items:
+            type: string
+          description: Room names currently owned by this worker.
+
+    MixerListenerAssignment:
+      type: object
+      additionalProperties: false
+      required:
+        - identity
+        - mode
+        - revision
+        - applied_revision
+        - speakers
+      properties:
+        identity:
+          type: string
+          description: Listener identity; the mixer publishes `mumbo-mix:<identity>` for it.
+        mode:
+          $ref: "#/components/schemas/AudioMixMode"
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+        applied_revision:
+          type: integer
+          format: int64
+          minimum: 0
+        speakers:
+          $ref: "#/components/schemas/AudioMixSpeakerMap"
+
+    MixerRoomAssignment:
+      type: object
+      additionalProperties: false
+      required:
+        - channel_id
+        - room_name
+        - node_id
+        - ws_url
+        - audio_profile
+        - max_users
+        - priority_speakers
+        - listeners
+      properties:
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        node_id:
+          type: string
+          description: Owning ADR-0008 voice media node ID.
+        ws_url:
+          type: string
+          format: uri
+          description: Client-facing LiveKit WebSocket URL of the owning voice node.
+        audio_profile:
+          $ref: "#/components/schemas/ChannelAudioProfile"
+        max_users:
+          type: integer
+          minimum: 0
+        priority_speakers:
+          type: array
+          items:
+            type: string
+          description: Reserved for priority-speaker ducking; currently always `[]`.
+        listeners:
+          type: array
+          items:
+            $ref: "#/components/schemas/MixerListenerAssignment"
+
+    MixerAssignmentsResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - worker_id
+        - generation
+        - server_time
+        - assignments
+      properties:
+        worker_id:
+          $ref: "#/components/schemas/MixerWorkerID"
+        generation:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Assignment generation (uint64); pass back as `since` for long-polling.
+        server_time:
+          type: string
+          format: date-time
+        assignments:
+          type: array
+          items:
+            $ref: "#/components/schemas/MixerRoomAssignment"
+
+    MixerRoomTokenRequest:
+      type: object
+      additionalProperties: false
+      required: [worker_id, channel_id]
+      properties:
+        worker_id:
+          $ref: "#/components/schemas/MixerWorkerID"
+        channel_id:
+          type: string
+          minLength: 1
+        room_name:
+          type: string
+          description: Optional expected voice room name; must equal the channel's voice room, otherwise `400 invalid_room`.
+
+    MixerRoomTokenResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - url
+        - token
+        - channel_id
+        - room_name
+        - node_id
+        - identity
+        - expires_at
+        - token_ttl_seconds
+        - server_time
+      properties:
+        url:
+          type: string
+          format: uri
+          description: LiveKit WebSocket URL of the channel's ADR-0008 voice node.
+        token:
+          type: string
+          description: Hidden `mumbo-mixer` join JWT (never logged, audited, or retained by the control plane).
+        channel_id:
+          type: string
+        room_name:
+          type: string
+        node_id:
+          type: string
+        identity:
+          type: string
+          const: mumbo-mixer
+        expires_at:
+          type: string
+          format: date-time
+        token_ttl_seconds:
+          type: integer
+          minimum: 1
+          description: Effective `MUMBO_MIXER_TOKEN_TTL` in seconds.
+        server_time:
+          type: string
+          format: date-time
+
+    MixerAckRequest:
+      type: object
+      additionalProperties: false
+      required: [worker_id, room_name, listener_identity, applied_revision]
+      properties:
+        worker_id:
+          $ref: "#/components/schemas/MixerWorkerID"
+        room_name:
+          type: string
+          minLength: 1
+        listener_identity:
+          type: string
+          minLength: 1
+          maxLength: 128
+        applied_revision:
+          type: integer
+          format: int64
+          minimum: 0
+
+    MixerAckResponse:
+      type: object
+      additionalProperties: false
+      required: [acknowledged, applied_revision, revision]
+      properties:
+        acknowledged:
+          type: boolean
+          const: true
+        applied_revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Stored (monotonic) applied revision after this ack.
+        revision:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Current preference revision.
 
     PresenceParticipant:
       type: object
@@ -8968,6 +9952,15 @@ components:
         message_cleanup_interval_seconds:
           $ref: "#/components/schemas/AdminIntField"
         attachment_cleanup_interval_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        mixer_enabled:
+          $ref: "#/components/schemas/AdminBoolField"
+        mixer_shared_secret:
+          $ref: "#/components/schemas/AdminSecretField"
+          description: "`MUMBO_MIXER_SHARED_SECRET` presence only (`configured`, `redacted: true`, `source`); `masked` is never populated."
+        mixer_heartbeat_ttl_seconds:
+          $ref: "#/components/schemas/AdminIntField"
+        mixer_token_ttl_seconds:
           $ref: "#/components/schemas/AdminIntField"
 
     PublicStatusResponse:

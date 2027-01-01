@@ -349,9 +349,13 @@ func (h *PublicEventHub) PublishPresenceChange(ev presence.ChangeEvent) {
 	if h == nil || livekit.IsLoopbackRoom(ev.RoomName) {
 		return
 	}
+	// Never emit join/leave SSE events for the hidden server mixer (ADR-0009).
+	if livekit.IsMixerIdentity(ev.Identity) {
+		return
+	}
 	list := make([]presence.Participant, 0, len(ev.Participants))
 	for _, p := range ev.Participants {
-		if livekit.IsLoopbackRoom(p.RoomName) {
+		if livekit.IsLoopbackRoom(p.RoomName) || livekit.IsMixerIdentity(p.Identity) {
 			continue
 		}
 		list = append(list, p)

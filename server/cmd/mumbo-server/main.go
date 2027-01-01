@@ -20,6 +20,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/adminui"
 	"github.com/mumbo-org/mumbo/server/internal/api"
 	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/audiomix"
 	"github.com/mumbo-org/mumbo/server/internal/audit"
 	"github.com/mumbo-org/mumbo/server/internal/auth"
 	"github.com/mumbo-org/mumbo/server/internal/channel"
@@ -434,6 +435,15 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 	}
 	logger.Info("media node registry initialized", "node_count", len(nodeRegistry.List()))
 
+	// ADR-0009 server-side mixed downlink audio: node-aware mixer heartbeat
+	// registry and per-listener preference store. Never log the shared secret.
+	audioMix := audiomix.NewManager(audiomix.Options{HeartbeatTTL: cfg.EffectiveMixerHeartbeatTTL()})
+	logger.Info("server audio mixer control plane initialized",
+		"mixer_enabled", cfg.MixerEnabled,
+		"mixer_auth_configured", cfg.MixerSharedSecretConfigured(),
+		"mixer_heartbeat_ttl", cfg.EffectiveMixerHeartbeatTTL().String(),
+	)
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
@@ -837,6 +847,7 @@ func run(logger *slog.Logger, mcpStdio bool) error {
 		api.WithRoomManager(roomManager),
 		api.WithAgentDispatcher(roomManager),
 		api.WithNodeRegistry(nodeRegistry),
+		api.WithAudioMixManager(audioMix),
 		api.WithPresenceTracker(tracker),
 		api.WithPresenceReconciler(reconciler),
 		api.WithEventLog(eventLog),

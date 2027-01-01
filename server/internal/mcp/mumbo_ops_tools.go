@@ -77,6 +77,9 @@ func registerMumboOpsTools(
 		if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {
 			return ToolErrorResult("identity is required and must be at most 128 characters"), nil
 		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: identity is reserved for the server audio mixer"), nil
+		}
 		displayName := strings.TrimSpace(in.DisplayName)
 		if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
 			return ToolErrorResult("display_name exceeds maximum length"), nil

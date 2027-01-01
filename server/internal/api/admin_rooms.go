@@ -285,6 +285,10 @@ func (s *Server) handleAdminListRoomParticipants(w http.ResponseWriter, r *http.
 			}
 			participants = make([]adminParticipantSummary, 0, len(liveParticipants))
 			for _, p := range liveParticipants {
+				// The hidden server mixer (ADR-0009) is never listed as a participant.
+				if livekit.IsMixerIdentity(p.Identity) {
+					continue
+				}
 				mod := s.resolveModerationState(roomName, p.Identity, p.IsMuted)
 				canSub := p.CanSubscribe
 				canPub := p.CanPublish
@@ -320,6 +324,9 @@ func (s *Server) handleAdminListRoomParticipants(w http.ResponseWriter, r *http.
 		if rp, ok := s.mcpPresence.Room(roomName); ok {
 			participants = make([]adminParticipantSummary, 0, len(rp.Participants))
 			for _, p := range rp.Participants {
+				if livekit.IsMixerIdentity(p.Identity) {
+					continue
+				}
 				mod := s.resolveModerationState(roomName, p.Identity, false)
 				participants = append(participants, adminParticipantSummary{
 					Identity:             p.Identity,
@@ -687,6 +694,9 @@ func (s *Server) handleAdminDeafenParticipant(w http.ResponseWriter, r *http.Req
 func (s *Server) handleAdminMoveParticipant(w http.ResponseWriter, r *http.Request) {
 	roomName, identity, ok := parseRoomParticipantPath(w, r)
 	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, identity) {
 		return
 	}
 

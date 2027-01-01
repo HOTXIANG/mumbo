@@ -87,6 +87,7 @@ func NewMumboServer(
 				"admin_tools":      cfg.MCPAllowAdminTools,
 				"auth_required":    strings.TrimSpace(cfg.MCPAuthToken) != "",
 			},
+			"capabilities": audioMixCapabilitiesSnapshot(deps.AudioMixCapabilities),
 		}
 	}
 
@@ -331,6 +332,9 @@ func registerMumboTools(
 		identity := strings.TrimSpace(in.Identity)
 		if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {
 			return ToolErrorResult("identity is required and must be at most 128 characters"), nil
+		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: identity is reserved for the server audio mixer"), nil
 		}
 		displayName := strings.TrimSpace(in.DisplayName)
 		if utf8.RuneCountInString(displayName) > maxDisplayNameLen {
@@ -1231,6 +1235,9 @@ func registerMumboResources(
 				{"method": "DELETE", "path": "/api/v1/invites/{id}", "summary": "Revoke an invite the caller created"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token", "summary": "Issue LiveKit join token"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/token/refresh", "summary": "Refresh LiveKit join token"},
+				{"method": "GET", "path": "/api/v1/channels/{id}/audio-mix/preferences", "summary": "Get caller's server-side mixed downlink audio preferences (join JWT)"},
+				{"method": "PUT", "path": "/api/v1/channels/{id}/audio-mix/preferences", "summary": "Update caller's mixed audio preferences (per-speaker volume/mute/split; monotonic revision)"},
+				{"method": "DELETE", "path": "/api/v1/channels/{id}/audio-mix/preferences", "summary": "Reset caller's mixed audio preferences to defaults"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/participants/{identity}/move", "summary": "Move participant to another channel using ACL authorization"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/live/token", "summary": "Mint scoped LiveKit token for a split channel live-stream room"},
 				{"method": "POST", "path": "/api/v1/channels/{id}/live/whip", "summary": "Create channel-scoped WHIP live stream ingress"},

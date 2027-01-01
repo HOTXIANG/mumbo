@@ -973,6 +973,9 @@ func (s *MessageStore) SetReadCursor(identity, channelID, lastReadMessageID stri
 	if err != nil {
 		return message.ReadCursor{}, err
 	}
+	if message.IsReservedReaderIdentity(id) {
+		return message.ReadCursor{}, fmt.Errorf("%w: identity is reserved and cannot hold read cursors", message.ErrInvalidInput)
+	}
 	cid, err := validateMsgIdentity("channel_id", channelID, true)
 	if err != nil {
 		return message.ReadCursor{}, err
@@ -1086,6 +1089,9 @@ func (s *MessageStore) GetReadCursor(identity, channelID string) (message.ReadCu
 	if err != nil {
 		return message.ReadCursor{}, err
 	}
+	if message.IsReservedReaderIdentity(id) {
+		return message.ReadCursor{}, fmt.Errorf("%w: identity is reserved and cannot hold read cursors", message.ErrInvalidInput)
+	}
 	cid, err := validateMsgIdentity("channel_id", channelID, true)
 	if err != nil {
 		return message.ReadCursor{}, err
@@ -1184,6 +1190,9 @@ func (s *MessageStore) ListChannelReadCursors(channelID string) ([]message.ReadC
 		if err := rows.Scan(&rr.identity, &rr.msgID, &rr.updatedRaw, &rr.seq); err != nil {
 			_ = rows.Close()
 			return nil, fmt.Errorf("scan channel read cursor: %w", err)
+		}
+		if message.IsReservedReaderIdentity(rr.identity) {
+			continue
 		}
 		rawRows = append(rawRows, rr)
 	}

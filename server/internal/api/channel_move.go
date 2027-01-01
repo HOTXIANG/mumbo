@@ -54,6 +54,9 @@ func (s *Server) handleMoveChannelParticipant(w http.ResponseWriter, r *http.Req
 		writeError(w, http.StatusBadRequest, "invalid_identity", "participant identity is invalid")
 		return
 	}
+	if rejectReservedMixerIdentity(w, identity) {
+		return
+	}
 
 	var req moveChannelParticipantRequest
 	if err := decodeJSON(w, r, &req); err != nil {
