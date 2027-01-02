@@ -4915,6 +4915,7 @@ pub struct MumboSessionState {
     audio_mix_pending_server_revisions: Vec<(u64, u64)>,
     audio_mix_next_ack_poll_ms: Option<u64>,
     audio_mix_known_remote_participants: BTreeSet<String>,
+    audio_mix_coordinator_speakers: BTreeSet<String>,
     audio_mix_last_ack_timeout_count: u64,
     active_join_token_expires_at_ms: Option<i64>,
     active_join_token_refresh_in_flight: bool,
@@ -5093,6 +5094,7 @@ impl MumboSessionState {
             audio_mix_pending_server_revisions: Vec::new(),
             audio_mix_next_ack_poll_ms: None,
             audio_mix_known_remote_participants: BTreeSet::new(),
+            audio_mix_coordinator_speakers: BTreeSet::new(),
             audio_mix_last_ack_timeout_count: 0,
             active_join_token_expires_at_ms: None,
             active_join_token_refresh_in_flight: false,
@@ -8324,14 +8326,20 @@ impl MumboSessionState {
         }
         self.sync_persisted_user_audio_for_active_server();
 
-        if self.is_voice_connected() && self.is_remote_human_speaker(identity) {
-            let _ = self.voice.push_audio_mix_event_at(
-                AudioMixEvent::SetSpeakerVolume {
-                    identity: identity.to_string(),
-                    volume: snapped as f32,
-                },
-                now_ms,
-            );
+        if self.is_voice_connected()
+            && self.is_remote_human_speaker(identity)
+            && self
+                .voice
+                .push_audio_mix_event_at(
+                    AudioMixEvent::SetSpeakerVolume {
+                        identity: identity.to_string(),
+                        volume: snapped as f32,
+                    },
+                    now_ms,
+                )
+                .is_ok()
+        {
+            self.record_audio_mix_coordinator_speaker(identity);
             self.process_drained_audio_mix_actions(now_ms, false, BTreeSet::new(), false);
         }
         snapped
@@ -8357,14 +8365,20 @@ impl MumboSessionState {
         }
         self.sync_persisted_user_audio_for_active_server();
 
-        if self.is_voice_connected() && self.is_remote_human_speaker(identity) {
-            let _ = self.voice.push_audio_mix_event_at(
-                AudioMixEvent::SetSpeakerMuted {
-                    identity: identity.to_string(),
-                    muted,
-                },
-                now_ms,
-            );
+        if self.is_voice_connected()
+            && self.is_remote_human_speaker(identity)
+            && self
+                .voice
+                .push_audio_mix_event_at(
+                    AudioMixEvent::SetSpeakerMuted {
+                        identity: identity.to_string(),
+                        muted,
+                    },
+                    now_ms,
+                )
+                .is_ok()
+        {
+            self.record_audio_mix_coordinator_speaker(identity);
             self.process_drained_audio_mix_actions(now_ms, false, BTreeSet::new(), false);
         }
     }
@@ -8458,22 +8472,7 @@ impl MumboSessionState {
 
     /// Deterministic clock-injected variant of [`Self::reset_channel_audio_mix_preferences`].
     pub fn reset_channel_audio_mix_preferences_at(&mut self, now_ms: u64) {
-        let mut split_ids: BTreeSet<String> = self
-            .voice
-            .audio_mix_status()
-            .split_identities
-            .into_iter()
-            .chain(self.audio_mix_pending_splits.iter().cloned())
-            .collect();
-        let mut reset_speakers: BTreeMap<String, SpeakerMixPreference> = BTreeMap::new();
-        for (id, setting) in &self.user_audio_settings {
-            if setting.manual_split {
-                split_ids.insert(id.clone());
-            }
-            if !setting.is_default() || setting.manual_split {
-                reset_speakers.insert(id.clone(), SpeakerMixPreference::default());
-            }
-        }
+        let mut fx_bypassed_ids: BTreeSet<String> = BTreeSet::new();
         for (track_key, effects) in &mut self.remote_user_effects {
             let had_enabled = effects.iter().any(|fx| fx.enabled);
             for fx in effects.iter_mut() {
@@ -8481,32 +8480,64 @@ impl MumboSessionState {
             }
             if had_enabled {
                 if let Some(id) = parse_remote_user_track_key(track_key) {
-                    split_ids.insert(id.to_string());
-                    reset_speakers.insert(id.to_string(), SpeakerMixPreference::default());
+                    fx_bypassed_ids.insert(id.to_string());
                 }
             }
         }
-        // Anti-double-audio: unconditionally refold (drop raw direct track
-        // subscriptions for) EVERY split speaker before queuing `DELETE`, so the
-        // server re-adding them to `mumbo-mix:<self>` can never produce double audio.
-        for id in split_ids {
-            let _ = self
+        if self.is_voice_connected() {
+            let mut split_ids: BTreeSet<String> = self
                 .voice
-                .push_audio_mix_event_at(AudioMixEvent::RequestRefold { identity: id }, now_ms);
-        }
-        // Clear any remaining non-default volumes/mutes/splits in the coordinator
-        // so subsequent PUTs or late joins never re-upload cleared preferences.
-        if !reset_speakers.is_empty() {
-            let _ = self.voice.push_audio_mix_event_at(
-                AudioMixEvent::HydrateSpeakerPreferences {
-                    speakers: reset_speakers,
-                },
-                now_ms,
-            );
-        }
-        for action in self.voice.drain_audio_mix_actions() {
-            if let AudioMixAction::ApplyLocalGain { identity, gain } = action {
-                let _ = self.voice.set_remote_speaker_local_gain(&identity, gain);
+                .audio_mix_status()
+                .split_identities
+                .into_iter()
+                .chain(self.audio_mix_pending_splits.iter().cloned())
+                .collect();
+            for id in &fx_bypassed_ids {
+                if self.audio_mix_coordinator_speakers.contains(id) {
+                    split_ids.insert(id.clone());
+                }
+            }
+            for id in &self.audio_mix_coordinator_speakers {
+                if self
+                    .user_audio_settings
+                    .get(id)
+                    .is_some_and(|s| s.manual_split)
+                {
+                    split_ids.insert(id.clone());
+                }
+            }
+            // Only reset speakers actually tracked in the active room's coordinator
+            // (never off-room cross-channel entries from `user_audio_settings`) so
+            // `AudioMixCoordinator::sanitize_and_merge_speakers` never fills its
+            // 128-speaker cap with off-room defaults or truncates in-room speakers.
+            let mut reset_speakers: BTreeMap<String, SpeakerMixPreference> = BTreeMap::new();
+            for id in self
+                .audio_mix_coordinator_speakers
+                .iter()
+                .chain(split_ids.iter())
+            {
+                reset_speakers.insert(id.clone(), SpeakerMixPreference::default());
+            }
+            // Anti-double-audio: unconditionally refold (drop raw direct track
+            // subscriptions for) EVERY split speaker before queuing `DELETE`, so the
+            // server re-adding them to `mumbo-mix:<self>` can never produce double audio.
+            for id in split_ids {
+                let _ = self
+                    .voice
+                    .push_audio_mix_event_at(AudioMixEvent::RequestRefold { identity: id }, now_ms);
+            }
+            if !reset_speakers.is_empty() {
+                let _ = self.voice.push_audio_mix_event_at(
+                    AudioMixEvent::HydrateSpeakerPreferences {
+                        speakers: reset_speakers,
+                    },
+                    now_ms,
+                );
+            }
+            for action in self.voice.drain_audio_mix_actions() {
+                if let AudioMixAction::ApplyLocalGain { identity, gain } = action {
+                    let _ = self.voice.set_remote_speaker_local_gain(&identity, gain);
+                }
             }
         }
         self.user_audio_settings.clear();
@@ -8516,6 +8547,15 @@ impl MumboSessionState {
         self.audio_mix_pending_push = None;
         if self.is_voice_connected() && self.audio_mix_server_supported_for_room {
             self.audio_mix_pending_delete = true;
+        }
+    }
+
+    fn record_audio_mix_coordinator_speaker(&mut self, identity: &str) {
+        if self.audio_mix_coordinator_speakers.contains(identity)
+            || self.audio_mix_coordinator_speakers.len() < MAX_SPEAKER_PREFERENCES
+        {
+            self.audio_mix_coordinator_speakers
+                .insert(identity.to_string());
         }
     }
 
@@ -8729,8 +8769,11 @@ impl MumboSessionState {
                 let mut targets = BTreeSet::new();
                 targets.insert(identity.to_string());
                 let accepted = self.process_drained_audio_mix_actions(now_ms, true, targets, false);
-                if status.effective_mode == DownlinkAudioMode::Mixed {
+                if status.effective_mode == DownlinkAudioMode::Direct {
+                    self.record_audio_mix_coordinator_speaker(identity);
+                } else if status.effective_mode == DownlinkAudioMode::Mixed {
                     if accepted.contains(identity) {
+                        self.record_audio_mix_coordinator_speaker(identity);
                         self.audio_mix_failed_speakers.remove(identity);
                         self.audio_mix_pending_splits.insert(identity.to_string());
                     } else if !already_split && !self.audio_mix_pending_splits.contains(identity) {
@@ -8779,6 +8822,7 @@ impl MumboSessionState {
         self.audio_mix_pending_server_revisions.clear();
         self.audio_mix_next_ack_poll_ms = None;
         self.audio_mix_known_remote_participants.clear();
+        self.audio_mix_coordinator_speakers.clear();
         self.audio_mix_last_ack_timeout_count = 0;
     }
 
@@ -8913,6 +8957,7 @@ impl MumboSessionState {
         self.audio_mix_channels = token_config.channels;
 
         let speakers = self.build_hydrated_speaker_preferences(channel_id, &token.identity);
+        let hydrated_keys: Vec<String> = speakers.keys().cloned().collect();
         let split_targets: BTreeSet<String> = speakers
             .iter()
             .filter(|&(_, p)| p.split)
@@ -8928,6 +8973,9 @@ impl MumboSessionState {
             speakers,
         };
         if self.voice.configure_audio_mix(config).is_ok() {
+            for key in hydrated_keys {
+                self.record_audio_mix_coordinator_speaker(&key);
+            }
             let effective_mixed =
                 self.voice.audio_mix_status().effective_mode == DownlinkAudioMode::Mixed;
             let accepted =
@@ -8959,6 +9007,7 @@ impl MumboSessionState {
                     mode,
                     speakers,
                 } => {
+                    self.audio_mix_coordinator_speakers = speakers.keys().cloned().collect();
                     let due_at_ms = if immediate_push {
                         0
                     } else {
@@ -9119,8 +9168,9 @@ impl MumboSessionState {
                     );
                 }
             }
-            if !late_hydrate.is_empty()
-                && self
+            if !late_hydrate.is_empty() {
+                let late_keys: Vec<String> = late_hydrate.keys().cloned().collect();
+                if self
                     .voice
                     .push_audio_mix_event_at(
                         AudioMixEvent::HydrateSpeakerPreferences {
@@ -9129,24 +9179,28 @@ impl MumboSessionState {
                         now_ms,
                     )
                     .is_ok()
-            {
-                let accepted = self.process_drained_audio_mix_actions(
-                    now_ms,
-                    true,
-                    late_split_targets.clone(),
-                    false,
-                );
-                for id in late_split_targets {
-                    if accepted.contains(&id) {
-                        self.audio_mix_failed_speakers.remove(&id);
-                        self.audio_mix_pending_splits.insert(id);
-                    } else {
-                        self.audio_mix_failed_speakers.insert(
-                            id,
-                            format!(
-                                "Cannot split speaker: limit of {MAX_SPEAKER_PREFERENCES} per-speaker preferences reached."
-                            ),
-                        );
+                {
+                    for key in late_keys {
+                        self.record_audio_mix_coordinator_speaker(&key);
+                    }
+                    let accepted = self.process_drained_audio_mix_actions(
+                        now_ms,
+                        true,
+                        late_split_targets.clone(),
+                        false,
+                    );
+                    for id in late_split_targets {
+                        if accepted.contains(&id) {
+                            self.audio_mix_failed_speakers.remove(&id);
+                            self.audio_mix_pending_splits.insert(id);
+                        } else {
+                            self.audio_mix_failed_speakers.insert(
+                                id,
+                                format!(
+                                    "Cannot split speaker: limit of {MAX_SPEAKER_PREFERENCES} per-speaker preferences reached."
+                                ),
+                            );
+                        }
                     }
                 }
             }
@@ -21610,6 +21664,94 @@ mod audio_mix_tests {
         );
         assert!(body.contains("\"muted\":true"));
         assert!(body.contains("0.6"));
+    }
+
+    #[test]
+    fn audio_mix_reset_with_over_128_off_room_entries_clears_in_room_zoe_without_filling_cap() {
+        let http = ScriptedHttp::new(vec![
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":1,"applied_revision":1,"sync_state":"applied","speakers":{"zoe":{"volume":1.0,"muted":true,"split":false}}}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":2,"applied_revision":2,"sync_state":"applied","speakers":{}}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":3,"applied_revision":3,"sync_state":"applied","speakers":{"sam":{"volume":1.0,"muted":false,"split":true},"zoe":{"volume":1.0,"muted":false,"split":false}}}"#,
+            ),
+        ]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+
+        // Pre-populate 130 off-room custom-volume entries alphabetically BEFORE "zoe".
+        for i in 0..130 {
+            session.set_user_volume_at(&format!("off-{i:03}"), 1.4, 1);
+        }
+
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix".to_string(),
+            },
+            10,
+        );
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixTrackSubscribed, 12);
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "zoe".to_string(),
+            },
+            15,
+        );
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "sam".to_string(),
+            },
+            16,
+        );
+
+        // Mute in-room speaker `zoe` and sync to server.
+        session.set_user_muted_at("zoe", true, 20);
+        assert!(session.flush_due_audio_mix_network_work_at(80));
+
+        // Reset channel audio-mix preferences: MUST emit DELETE only (no extra PUT before DELETE),
+        // MUST clear `zoe` in coordinator, and MUST NOT inject any of the 130 off-room entries!
+        session.reset_channel_audio_mix_preferences_at(100);
+        assert!(session.flush_due_audio_mix_network_work_at(100));
+        let reqs_after_reset = http.recorded();
+        assert_eq!(reqs_after_reset.len(), 2);
+        assert_eq!(reqs_after_reset[1].method, "DELETE");
+
+        // Immediately splitting `sam` in the same room MUST succeed (proving 128 cap was NOT
+        // filled by off-room entries) AND the resulting PUT must show `zoe` unmuted + zero `off-*` keys!
+        session.set_user_manual_split_at("sam", true, 120);
+        assert!(
+            !session
+                .downlink_audio_status()
+                .failed_split_errors
+                .contains_key("sam"),
+            "Reset must never fill the 128-speaker coordinator cap with off-room entries"
+        );
+        assert!(session.flush_due_audio_mix_network_work_at(120));
+        let reqs = http.recorded();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[2].method, "PUT");
+        let body = String::from_utf8(reqs[2].body.clone().unwrap()).unwrap();
+        assert!(body.contains("\"sam\""));
+        assert!(body.contains("\"zoe\":{\"volume\":1.0,\"muted\":false,\"split\":false}"));
+        assert!(
+            !body.contains("\"off-000\""),
+            "Reset must never inject off-room shell entries into coordinator, got {body}"
+        );
     }
 
     #[test]
