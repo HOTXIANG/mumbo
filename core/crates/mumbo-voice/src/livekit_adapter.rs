@@ -157,6 +157,13 @@ fn map_livekit_audio_source(source: TrackSource) -> RemoteAudioTrackSource {
     }
 }
 
+fn should_accept_remote_audio_subscription(
+    router: &AudioMixSubscriptionRouter,
+    publication: &RemoteAudioPublication,
+) -> bool {
+    router.decide(publication).decision == SubscriptionDecision::Subscribe
+}
+
 fn apply_audio_mix_room_actions(
     room: &Room,
     router: &AudioMixSubscriptionRouter,
@@ -3810,6 +3817,17 @@ impl LiveKitVoiceAdapter {
                                 remote_id.clone(),
                                 audio_track,
                             ));
+                            if publication.source() == TrackSource::Microphone {
+                                if let Ok(mut am) = self.audio_mix.lock() {
+                                    let now_ms = am.now_ms();
+                                    initial_mix_actions.extend(am.handle_event(
+                                        AudioMixEvent::DirectTrackSubscribed {
+                                            identity: remote_id.clone(),
+                                        },
+                                        now_ms,
+                                    ));
+                                }
+                            }
                         } else {
                             publication.set_subscribed(false);
                         }
@@ -5492,8 +5510,7 @@ async fn run_room_event_loop(
                             let expected = am.coordinator.mix_track_name();
                             if !expected.is_empty() && publication.name() == expected {
                                 let now_ms = am.now_ms();
-                                let _ =
-                                    am.handle_event(AudioMixEvent::MixTrackUnsubscribed, now_ms);
+                                let _ = am.handle_event(AudioMixEvent::MixTrackUnpublished, now_ms);
                             }
                         }
                         true
@@ -5579,6 +5596,16 @@ async fn run_room_event_loop(
                     if let Some(ref room) = room {
                         apply_audio_mix_room_actions(room, &post_router, &post_actions);
                     }
+                    continue;
+                }
+                let remote_pub = RemoteAudioPublication {
+                    participant_identity: pid.clone(),
+                    track_name: publication.name(),
+                    source: map_livekit_audio_source(publication.source()),
+                    is_muted: publication.is_muted(),
+                };
+                if !should_accept_remote_audio_subscription(&router, &remote_pub) {
+                    publication.set_subscribed(false);
                     continue;
                 }
                 subscribe_livekit_audio_track(
@@ -6845,6 +6872,12 @@ impl VoiceTransport for LiveKitVoiceAdapter {
             );
         }
         Ok(())
+    }
+
+    fn reset_audio_mix(&mut self) {
+        if let Ok(mut am) = self.audio_mix.lock() {
+            am.reset("");
+        }
     }
 
     fn push_audio_mix_event(&mut self, event: AudioMixEvent) -> Result<(), VoiceError> {
@@ -8445,5 +8478,87 @@ mod tests {
 
         drop(tx_mix);
         let _ = adapter.remote_audio.clear_all(true);
+    }
+
+    #[test]
+    fn livekit_non_mixer_track_subscribed_gate_blocks_unsplit_mic_in_mixed_mode() {
+        let mut splits = std::collections::BTreeSet::new();
+        splits.insert("bob".to_string());
+        let mixed_router = AudioMixSubscriptionRouter::new(
+            DownlinkAudioMode::Mixed,
+            "alice",
+            DEFAULT_MIXER_IDENTITY,
+            "mumbo-mix:alice",
+            splits.clone(),
+        );
+        let direct_router = AudioMixSubscriptionRouter::new(
+            DownlinkAudioMode::Direct,
+            "alice",
+            DEFAULT_MIXER_IDENTITY,
+            "mumbo-mix:alice",
+            splits,
+        );
+
+        let unsplit_mic = RemoteAudioPublication {
+            participant_identity: "carol".to_string(),
+            track_name: "microphone".to_string(),
+            source: RemoteAudioTrackSource::Microphone,
+            is_muted: false,
+        };
+        let split_mic = RemoteAudioPublication {
+            participant_identity: "bob".to_string(),
+            track_name: "microphone".to_string(),
+            source: RemoteAudioTrackSource::Microphone,
+            is_muted: false,
+        };
+        let screen_audio = RemoteAudioPublication {
+            participant_identity: "carol".to_string(),
+            track_name: "screen_audio".to_string(),
+            source: RemoteAudioTrackSource::ScreenShareAudio,
+            is_muted: false,
+        };
+        let whip_audio = RemoteAudioPublication {
+            participant_identity: "obs-ingress".to_string(),
+            track_name: "ingress".to_string(),
+            source: RemoteAudioTrackSource::UnknownWhip,
+            is_muted: false,
+        };
+
+        // Mixed mode rejects unsplit human mic (preventing double audio under races)
+        // while allowing split human mic, screen-share audio, and WHIP audio.
+        assert!(!should_accept_remote_audio_subscription(
+            &mixed_router,
+            &unsplit_mic
+        ));
+        assert!(should_accept_remote_audio_subscription(
+            &mixed_router,
+            &split_mic
+        ));
+        assert!(should_accept_remote_audio_subscription(
+            &mixed_router,
+            &screen_audio
+        ));
+        assert!(should_accept_remote_audio_subscription(
+            &mixed_router,
+            &whip_audio
+        ));
+
+        // Direct mode accepts all non-mixer audio identically to pre-mix behavior.
+        assert!(should_accept_remote_audio_subscription(
+            &direct_router,
+            &unsplit_mic
+        ));
+        assert!(should_accept_remote_audio_subscription(
+            &direct_router,
+            &split_mic
+        ));
+        assert!(should_accept_remote_audio_subscription(
+            &direct_router,
+            &screen_audio
+        ));
+        assert!(should_accept_remote_audio_subscription(
+            &direct_router,
+            &whip_audio
+        ));
     }
 }

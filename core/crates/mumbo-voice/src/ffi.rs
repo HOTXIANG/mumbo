@@ -475,6 +475,13 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         let url = req.url.clone();
         let audio_mix_cfg = req.audio_mix.take();
         let audio_mix_speakers = std::mem::take(&mut req.audio_mix_speakers);
+        if (audio_mix_cfg.is_some() || !audio_mix_speakers.is_empty())
+            && validate_speaker_preferences(&audio_mix_speakers).is_err()
+        {
+            zeroize_string(&mut req.token);
+            session.last_error = Some("invalid audio_mix_speakers preference".to_string());
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
         let e2ee_active_for_mix = options.e2ee_enabled
             || options.e2ee_mode != "none"
             || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
@@ -493,6 +500,40 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             live_room_name: req.live_room_name,
         };
 
+        let already_active = matches!(
+            session.transport.state(),
+            VoiceConnectionState::Connecting
+                | VoiceConnectionState::Connected
+                | VoiceConnectionState::Reconnecting { .. }
+        );
+        let mut configured_audio_mix_before_connect = false;
+        if !already_active {
+            if let Some(token_config) = audio_mix_cfg {
+                #[cfg(not(feature = "livekit"))]
+                let has_e2ee_key = session.e2ee.status().has_key;
+                #[cfg(feature = "livekit")]
+                let has_e2ee_key = session.transport.e2ee_status().has_key;
+                let mix_session_cfg = AudioMixSessionConfig {
+                    token_config,
+                    e2ee_active: e2ee_active_for_mix,
+                    has_e2ee_key,
+                    own_identity: if identity.is_empty() {
+                        None
+                    } else {
+                        Some(identity.clone())
+                    },
+                    server_audio_mix_supported: None,
+                    speakers: audio_mix_speakers,
+                };
+                if let Err(err) = session.transport.configure_audio_mix(mix_session_cfg) {
+                    zeroize_string(&mut params.token);
+                    session.last_error = Some(err.to_string());
+                    return MUMBO_VOICE_ERR_INVALID_ARG;
+                }
+                configured_audio_mix_before_connect = true;
+            }
+        }
+
         #[cfg(not(feature = "livekit"))]
         {
             session.video_stage.reset_session();
@@ -505,34 +546,13 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             Ok(()) => {
                 session.active_room = Some(room_name);
                 session.active_channel_id = Some(channel_id);
-                session.active_identity = Some(identity.clone());
+                session.active_identity = Some(identity);
                 #[cfg(not(feature = "livekit"))]
                 {
                     session.video_stage.reset_session();
                     session.active_url = Some(url.clone());
                     session.channel_switch_validator.reset();
                     session.channel_switch_inbox.clear();
-                }
-                if let Some(token_config) = audio_mix_cfg {
-                    #[cfg(not(feature = "livekit"))]
-                    let has_e2ee_key = session.e2ee.status().has_key;
-                    #[cfg(feature = "livekit")]
-                    let has_e2ee_key = session.transport.e2ee_status().has_key;
-                    let mix_session_cfg = AudioMixSessionConfig {
-                        token_config,
-                        e2ee_active: e2ee_active_for_mix,
-                        has_e2ee_key,
-                        own_identity: if identity.is_empty() {
-                            None
-                        } else {
-                            Some(identity)
-                        },
-                        server_audio_mix_supported: None,
-                        speakers: audio_mix_speakers,
-                    };
-                    if let Err(err) = session.transport.configure_audio_mix(mix_session_cfg) {
-                        session.last_error = Some(err.to_string());
-                    }
                 }
                 session.transmitting = false;
                 session.ptt_active = false;
@@ -544,6 +564,9 @@ pub unsafe extern "C" fn mumbo_voice_connect(
                 MUMBO_VOICE_OK
             }
             Err(err) => {
+                if configured_audio_mix_before_connect {
+                    session.transport.reset_audio_mix();
+                }
                 session.last_error = Some(err.to_string());
                 MUMBO_VOICE_ERR_TRANSPORT
             }
@@ -2573,6 +2596,15 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
         let url = req.url.clone();
         let audio_mix_cfg = req.audio_mix.take();
         let audio_mix_speakers = std::mem::take(&mut req.audio_mix_speakers);
+        if (audio_mix_cfg.is_some() || !audio_mix_speakers.is_empty())
+            && validate_speaker_preferences(&audio_mix_speakers).is_err()
+        {
+            zeroize_string(&mut req.token);
+            let msg = "invalid audio_mix_speakers preference".to_string();
+            session.transport.fail_warm_switch(generation, &msg);
+            session.last_error = Some(msg);
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
         let e2ee_active_for_mix = options.e2ee_enabled
             || options.e2ee_mode != "none"
             || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
@@ -2610,6 +2642,14 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
                         session.ptt_active = false;
                     }
                 }
+                #[cfg(feature = "livekit")]
+                {
+                    session.transmitting = session.transport.is_transmitting();
+                    if !same_server {
+                        session.ptt_active = false;
+                    }
+                }
+                let mut audio_mix_err: Option<String> = None;
                 if let Some(token_config) = audio_mix_cfg {
                     #[cfg(not(feature = "livekit"))]
                     let has_e2ee_key = session.e2ee.status().has_key;
@@ -2628,15 +2668,16 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
                         speakers: audio_mix_speakers,
                     };
                     if let Err(err) = session.transport.configure_audio_mix(mix_session_cfg) {
-                        session.last_error = Some(err.to_string());
+                        audio_mix_err = Some(err.to_string());
                     }
                 }
-                #[cfg(feature = "livekit")]
-                {
-                    session.transmitting = session.transport.is_transmitting();
-                    if !same_server {
-                        session.ptt_active = false;
+                if let Some(err_msg) = audio_mix_err {
+                    session.last_error = Some(err_msg);
+                    drop(session);
+                    if let Ok(mut active_url) = h.active_url.lock() {
+                        *active_url = Some(url);
                     }
+                    return MUMBO_VOICE_ERR_TRANSPORT;
                 }
                 session.last_error = None;
                 drop(session);
@@ -3374,8 +3415,9 @@ pub unsafe extern "C" fn mumbo_voice_audio_mix_configure_json(
 /// `remote_participant_left`, `request_split`, `request_refold`,
 /// `set_speaker_volume`, `set_speaker_muted`, `preferences_acked`,
 /// `mixer_presence`, `mix_track_published`, `mix_track_subscribed`,
-/// `mix_track_unsubscribed`, `direct_track_subscribed`,
-/// `direct_track_unsubscribed`, `tick`, or `configure`).
+/// `mix_track_unsubscribed`, `mix_track_unpublished`,
+/// `direct_track_subscribed`, `direct_track_unsubscribed`, `tick`, or
+/// `configure`).
 ///
 /// An optional integer `now_ms` field overrides the monotonic clock for
 /// deterministic callers; when omitted the session's monotonic clock is used.
@@ -6022,6 +6064,85 @@ mod tests {
                 mumbo_voice_audio_mix_event_json(handle, bad_event.as_ptr()),
                 MUMBO_VOICE_ERR_JSON
             );
+
+            // Invalid preference bounds / reserved key return MUMBO_VOICE_ERR_INVALID_ARG.
+            let bad_vol_cfg = CString::new(
+                r#"{"mode":"mixed","speakers":{"bob":{"volume":3.5,"muted":false,"split":true}}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_configure_json(handle, bad_vol_cfg.as_ptr()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            let reserved_key_ev = CString::new(
+                r#"{"type":"hydrate_speaker_preferences","speakers":{"mumbo-mixer":{"volume":1.0,"muted":false,"split":true}}}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, reserved_key_ev.as_ptr()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+
+            // `mumbo_voice_connect` rejects invalid `audio_mix_speakers` before connecting,
+            // and rolls back pre-configured audio-mix state if connect fails.
+            let bad_connect_mix = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "eyJhbGciOiJIUzI1NiJ9.reject.sig",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "audio_mix": {
+                        "mode": "mixed",
+                        "reason": "default",
+                        "mixer_identity": "mumbo-mixer",
+                        "mix_track_name": "mumbo-mix:alice",
+                        "sample_rate_hz": 48000,
+                        "channels": 2
+                    },
+                    "audio_mix_speakers": {
+                        "bob": { "volume": -0.5, "muted": false, "split": true }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, bad_connect_mix.as_ptr()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+
+            let failing_connect_with_mix = CString::new(
+                serde_json::json!({
+                    "url": "",
+                    "token": "eyJhbGciOiJIUzI1NiJ9.fail.sig",
+                    "channel_id": "general",
+                    "room_name": "",
+                    "identity": "alice",
+                    "audio_mix": {
+                        "mode": "mixed",
+                        "reason": "default",
+                        "mixer_identity": "mumbo-mixer",
+                        "mix_track_name": "mumbo-mix:alice",
+                        "sample_rate_hz": 48000,
+                        "channels": 2
+                    },
+                    "audio_mix_speakers": {
+                        "bob": { "volume": 1.2, "muted": false, "split": true }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, failing_connect_with_mix.as_ptr()),
+                MUMBO_VOICE_ERR_TRANSPORT
+            );
+            // Pre-configured audio-mix state must be rolled back on connect failure.
+            let post_fail_actions = read_and_free(mumbo_voice_audio_mix_poll_actions_json(handle));
+            assert_eq!(post_fail_actions, serde_json::json!([]));
+            let post_fail_status = read_and_free(mumbo_voice_audio_mix_status_json(handle));
+            assert_eq!(post_fail_status["effective_mode"], "direct");
 
             // Optional embedded `audio_mix` on `mumbo_voice_connect` (mock backend offline test).
             #[cfg(not(feature = "livekit"))]

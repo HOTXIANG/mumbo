@@ -332,6 +332,7 @@ pub enum AudioMixEvent {
     },
     MixTrackSubscribed,
     MixTrackUnsubscribed,
+    MixTrackUnpublished,
     RequestSplit {
         identity: String,
     },
@@ -659,6 +660,7 @@ impl AudioMixCoordinator {
             }
             AudioMixEvent::MixTrackSubscribed => self.handle_mix_track_subscribed(),
             AudioMixEvent::MixTrackUnsubscribed => self.handle_mix_track_unsubscribed(now_ms),
+            AudioMixEvent::MixTrackUnpublished => self.handle_mix_track_unpublished(now_ms),
             AudioMixEvent::RequestSplit { identity } => self.handle_request_split(identity, now_ms),
             AudioMixEvent::RequestRefold { identity } => self.handle_request_refold(identity),
             AudioMixEvent::SetSpeakerVolume { identity, volume } => {
@@ -1097,6 +1099,22 @@ impl AudioMixCoordinator {
     }
 
     fn handle_mix_track_unsubscribed(&mut self, now_ms: u64) -> Vec<AudioMixAction> {
+        // Local unsubscribe (e.g., Mixed -> Direct or transient drop) leaves
+        // `mix_track_sid` intact while the remote track remains published so a
+        // prompt `SetMode(Mixed)` or return-to-mixed can re-subscribe without
+        // waiting for a new `TrackPublished` event.
+        self.mix_track_subscribed = false;
+        self.return_to_mixed_subscribing = false;
+        if let Some(pending) = &mut self.pending_mode_switch_to_mixed {
+            pending.mix_subscribed = false;
+        }
+        if self.effective_mode == DownlinkAudioMode::Mixed && self.mix_grace_deadline_ms.is_none() {
+            self.mix_grace_deadline_ms = Some(now_ms.saturating_add(AUDIO_MIX_GRACE_MS));
+        }
+        Vec::new()
+    }
+
+    fn handle_mix_track_unpublished(&mut self, now_ms: u64) -> Vec<AudioMixAction> {
         self.mix_track_subscribed = false;
         self.mix_track_sid = None;
         self.return_stable_since_ms = None;
@@ -2710,5 +2728,108 @@ mod tests {
                 identity: "bob".to_string()
             }]
         );
+    }
+
+    #[test]
+    fn live_hot_switch_mixed_to_direct_track_unsubscribed_then_back_to_mixed_resubscribes_mix() {
+        let mut coord = AudioMixCoordinator::new("alice");
+        coord.handle_event(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            0,
+        );
+        coord.handle_event(
+            AudioMixEvent::Configure {
+                config: session_cfg(mixed_token_config("alice"), false),
+            },
+            10,
+        );
+        coord.handle_event(AudioMixEvent::MixerPresence { present: true }, 20);
+        coord.handle_event(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix_1".to_string(),
+            },
+            25,
+        );
+        coord.handle_event(AudioMixEvent::MixTrackSubscribed, 30);
+
+        // Switch Mixed -> Direct emits UnsubscribeMix + SubscribeDirect + ApplyLocalGain + PushPreferences.
+        let to_direct = coord.handle_event(
+            AudioMixEvent::SetMode {
+                mode: DownlinkAudioMode::Direct,
+            },
+            100,
+        );
+        assert_eq!(to_direct[0], AudioMixAction::UnsubscribeMix);
+
+        // SFU emits TrackUnsubscribed (local unsubscribe), while mixer has NOT unpublished the track.
+        assert!(coord
+            .handle_event(AudioMixEvent::MixTrackUnsubscribed, 110)
+            .is_empty());
+
+        // Switching promptly back to Mixed (with no new TrackPublished) MUST emit both
+        // PushPreferences { mode: Mixed } AND SubscribeMix because `mix_track_sid` was preserved.
+        let back_to_mixed = coord.handle_event(
+            AudioMixEvent::SetMode {
+                mode: DownlinkAudioMode::Mixed,
+            },
+            150,
+        );
+        assert_eq!(back_to_mixed.len(), 2);
+        let rev = match &back_to_mixed[0] {
+            AudioMixAction::PushPreferences {
+                revision,
+                mode: DownlinkAudioMode::Mixed,
+                ..
+            } => *revision,
+            other => panic!("expected PushPreferences(Mixed), got {other:?}"),
+        };
+        assert_eq!(back_to_mixed[1], AudioMixAction::SubscribeMix);
+
+        // Once both ack and MixTrackSubscribed arrive, bob is unsubscribed cleanly.
+        assert!(coord
+            .handle_event(
+                AudioMixEvent::PreferencesAcked {
+                    applied_revision: rev
+                },
+                200
+            )
+            .is_empty());
+        let done = coord.handle_event(AudioMixEvent::MixTrackSubscribed, 220);
+        assert_eq!(
+            done,
+            vec![
+                AudioMixAction::ReturnToMixed,
+                AudioMixAction::UnsubscribeDirect {
+                    identity: "bob".to_string()
+                },
+            ]
+        );
+        assert_eq!(coord.effective_mode(), DownlinkAudioMode::Mixed);
+
+        // By contrast, remote TrackUnpublished DOES clear `mix_track_sid`, so switching to Direct
+        // after unpublish and back to Mixed waits for a new MixTrackPublished before SubscribeMix.
+        coord.handle_event(
+            AudioMixEvent::SetMode {
+                mode: DownlinkAudioMode::Direct,
+            },
+            300,
+        );
+        coord.handle_event(AudioMixEvent::MixTrackUnpublished, 310);
+        let without_pub = coord.handle_event(
+            AudioMixEvent::SetMode {
+                mode: DownlinkAudioMode::Mixed,
+            },
+            350,
+        );
+        assert_eq!(without_pub.len(), 1);
+        assert!(matches!(
+            without_pub[0],
+            AudioMixAction::PushPreferences {
+                mode: DownlinkAudioMode::Mixed,
+                ..
+            }
+        ));
     }
 }

@@ -3746,12 +3746,20 @@ pub trait VoiceTransport: Send + Sync {
 
     /// Configures server-side mixed downlink audio for the current or upcoming
     /// voice session without altering [`VoiceJoinParams`].
+    ///
+    /// Note: warm channel switches reset per-room audio-mix state; callers must
+    /// invoke `configure_audio_mix` again for the target room's token (or pass
+    /// `audio_mix` in `mumbo_voice_switch_connect`).
     fn configure_audio_mix(
         &mut self,
         _config: audio_mix::AudioMixSessionConfig,
     ) -> Result<(), VoiceError> {
         Ok(())
     }
+
+    /// Resets per-session audio-mix state and clears any queued actions (used
+    /// when rolling back a pre-connect configuration after a failed connect).
+    fn reset_audio_mix(&mut self) {}
 
     /// Feeds an [`audio_mix::AudioMixEvent`] into the transport's audio-mix
     /// coordinator using the transport's monotonic clock.
@@ -4808,6 +4816,12 @@ impl VoiceTransport for MockVoiceTransport {
             .handle_event(audio_mix::AudioMixEvent::Configure { config }, now_ms);
         self.apply_mock_audio_mix_actions(actions);
         Ok(())
+    }
+
+    fn reset_audio_mix(&mut self) {
+        self.audio_mix = audio_mix::AudioMixCoordinator::default();
+        self.audio_mix_actions.clear();
+        self.subscribed_direct_tracks.clear();
     }
 
     fn push_audio_mix_event(&mut self, event: audio_mix::AudioMixEvent) -> Result<(), VoiceError> {

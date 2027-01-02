@@ -663,8 +663,9 @@ int32_t mumbo_voice_audio_mix_configure_json(
  * `"request_split"`, `"request_refold"`, `"set_speaker_volume"`,
  * `"set_speaker_muted"`, `"preferences_acked"`, `"mixer_presence"`,
  * `"mix_track_published"`, `"mix_track_subscribed"`,
- * `"mix_track_unsubscribed"`, `"direct_track_subscribed"`,
- * `"direct_track_unsubscribed"`, `"tick"`, or `"configure"`).
+ * `"mix_track_unsubscribed"`, `"mix_track_unpublished"`,
+ * `"direct_track_subscribed"`, `"direct_track_unsubscribed"`, `"tick"`, or
+ * `"configure"`).
  * Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_NULL (-1) on NULL,
  * MUMBO_VOICE_ERR_UTF8 (-2) on invalid UTF-8, MUMBO_VOICE_ERR_JSON (-3) on
  * malformed JSON, MUMBO_VOICE_ERR_INVALID_ARG (-6) on invalid preferences, or
