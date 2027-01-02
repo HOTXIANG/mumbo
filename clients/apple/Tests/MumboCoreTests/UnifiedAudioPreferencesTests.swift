@@ -245,4 +245,24 @@ final class UnifiedAudioPreferencesTests: XCTestCase {
         store.releaseAudioLease(.inputSettings)
         XCTAssertEqual(coordinator.currentMode, .idleAmbient)
     }
+
+    func testDownlinkAudioModeAndManualSplitsPersistAcrossPreferencesReloads() {
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(prefs.downlinkAudioMode, .mixed)
+
+        let transport = MockVoiceTransport()
+        let store = MumboSessionStore(
+            voiceTransport: transport,
+            userDefaults: defaults,
+            preferences: prefs
+        )
+        store.setDownlinkAudioMode(.direct)
+        XCTAssertEqual(prefs.downlinkAudioMode, .direct)
+
+        store.setDownlinkAudioMode(.mixed)
+        XCTAssertEqual(prefs.downlinkAudioMode, .mixed)
+
+        let reloaded = MumboPreferencesStore(userDefaults: defaults)
+        XCTAssertEqual(reloaded.downlinkAudioMode, .mixed)
+    }
 }

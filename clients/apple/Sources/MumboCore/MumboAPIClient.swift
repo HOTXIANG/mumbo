@@ -91,6 +91,51 @@ public enum MumboAPIError: Error, Equatable, LocalizedError, Sendable {
         return false
     }
 
+    /// Returns `true` when the audio-mix preferences endpoint is missing or feature-disabled,
+    /// indicating silent degradation to direct mode without surfacing a hard user error.
+    public var isAudioMixEndpointUnavailable: Bool {
+        guard case let .httpError(statusCode, code, _) = self else {
+            return false
+        }
+        if statusCode == 404 || statusCode == 501 {
+            return true
+        }
+        let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if statusCode == 503 && (
+            normalizedCode == "mixer_disabled"
+                || normalizedCode == "feature_disabled"
+                || normalizedCode == "audio_mix_disabled"
+                || normalizedCode == "auth_unavailable"
+        ) {
+            return true
+        }
+        if statusCode == 409 && normalizedCode == "node_disabled" {
+            return true
+        }
+        return false
+    }
+
+    public var isAudioMixE2EEForbidden: Bool {
+        if case let .httpError(statusCode, code, _) = self {
+            return statusCode == 409 && code == "e2ee_mix_forbidden"
+        }
+        return false
+    }
+
+    public var isAudioMixRateLimited: Bool {
+        if case let .httpError(statusCode, code, _) = self {
+            return statusCode == 429 && code == "rate_limited"
+        }
+        return false
+    }
+
+    public var isAudioMixStoreFull: Bool {
+        if case let .httpError(statusCode, code, _) = self {
+            return statusCode == 503 && code == "audio_mix_store_full"
+        }
+        return false
+    }
+
     public var errorDescription: String? {
         switch self {
         case let .invalidURL(value):
@@ -199,19 +244,7 @@ public struct MumboAPIClient: Sendable {
             throw MumboAPIError.invalidResponse
         }
         guard (200..<300).contains(http.statusCode) else {
-            if let envelope = try? decoder.decode(MumboAPIErrorEnvelope.self, from: data) {
-                throw MumboAPIError.httpError(
-                    statusCode: http.statusCode,
-                    code: envelope.error.code,
-                    message: envelope.error.message
-                )
-            }
-            let fallback = String(data: data, encoding: .utf8) ?? "Unexpected HTTP error"
-            throw MumboAPIError.httpError(
-                statusCode: http.statusCode,
-                code: "http_error",
-                message: fallback
-            )
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: nil)
         }
 
         return (data, rttMs, metricsDelegate.snapshot())
@@ -485,6 +518,109 @@ public struct MumboAPIClient: Sendable {
         } catch let MumboAPIError.httpError(statusCode, _, _) where statusCode == 404 {
             return try await requestJoinToken(channelID: channelID, request: request, bearerToken: bearerToken)
         }
+    }
+
+    // MARK: - Server-Side Mixed Downlink Audio Preferences (ADR-0009)
+
+    /// Fetches the caller's effective server-side audio-mix preferences via
+    /// `GET /api/v1/channels/{id}/audio-mix/preferences`.
+    /// Returns `nil` when the endpoint is missing (`404`/`501`) or mixer/feature disabled so callers
+    /// degrade silently to direct mode without presenting a user-visible hard error.
+    public func fetchAudioMixPreferences(
+        channelID: String,
+        bearerToken: String,
+        identity: String? = nil
+    ) async throws -> MumboAudioMixPreferences? {
+        let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID must not be empty")
+        }
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        let encodedID = Self.encodePathSegment(trimmedChannel)
+        let headers = Self.audioMixIdentityHeaders(identity)
+        do {
+            let data = try await perform(
+                method: "GET",
+                path: "api/v1/channels/\(encodedID)/audio-mix/preferences",
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                bearerToken: trimmedToken,
+                headers: headers
+            )
+            return try decode(MumboAudioMixPreferences.self, from: data)
+        } catch let error as MumboAPIError where error.isAudioMixEndpointUnavailable {
+            return nil
+        }
+    }
+
+    /// Updates the caller's downlink audio mode and/or per-speaker mix preferences via
+    /// `PUT /api/v1/channels/{id}/audio-mix/preferences`.
+    /// Returns `nil` when the endpoint is missing (`404`/`501`) or feature-disabled so callers
+    /// degrade silently to direct mode without presenting a user-visible hard error.
+    public func putAudioMixPreferences(
+        channelID: String,
+        request: MumboAudioMixPreferencesUpdate,
+        bearerToken: String,
+        identity: String? = nil
+    ) async throws -> MumboAudioMixPreferences? {
+        let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID must not be empty")
+        }
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        let encodedID = Self.encodePathSegment(trimmedChannel)
+        let bodyData = try encoder.encode(request)
+        let headers = Self.audioMixIdentityHeaders(identity)
+        do {
+            let data = try await perform(
+                method: "PUT",
+                path: "api/v1/channels/\(encodedID)/audio-mix/preferences",
+                bodyData: bodyData,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                bearerToken: trimmedToken,
+                headers: headers
+            )
+            return try decode(MumboAudioMixPreferences.self, from: data)
+        } catch let error as MumboAPIError where error.isAudioMixEndpointUnavailable {
+            return nil
+        }
+    }
+
+    /// Resets the caller's downlink audio mode and per-speaker preferences to defaults via
+    /// `DELETE /api/v1/channels/{id}/audio-mix/preferences`.
+    /// Returns `nil` when the endpoint is missing (`404`/`501`) or feature-disabled so callers
+    /// degrade silently to direct mode without presenting a user-visible hard error.
+    public func deleteAudioMixPreferences(
+        channelID: String,
+        bearerToken: String,
+        identity: String? = nil
+    ) async throws -> MumboAudioMixPreferences? {
+        let trimmedChannel = channelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChannel.isEmpty else {
+            throw MumboAPIError.invalidURL("channelID must not be empty")
+        }
+        let trimmedToken = try Self.requireBearerToken(bearerToken)
+        let encodedID = Self.encodePathSegment(trimmedChannel)
+        let headers = Self.audioMixIdentityHeaders(identity)
+        do {
+            let data = try await perform(
+                method: "DELETE",
+                path: "api/v1/channels/\(encodedID)/audio-mix/preferences",
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                bearerToken: trimmedToken,
+                headers: headers
+            )
+            return try decode(MumboAudioMixPreferences.self, from: data)
+        } catch let error as MumboAPIError where error.isAudioMixEndpointUnavailable {
+            return nil
+        }
+    }
+
+    private static func audioMixIdentityHeaders(_ identity: String?) -> [String: String] {
+        guard let trimmed = identity?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return [:]
+        }
+        return ["X-Mumbo-Identity": trimmed]
     }
 
     /// Creates an ephemeral private server audio loopback session via `POST /api/v1/loopback/session`.
@@ -2043,19 +2179,7 @@ public struct MumboAPIClient: Sendable {
         }
 
         guard (200..<300).contains(http.statusCode) else {
-            if let envelope = try? decoder.decode(MumboAPIErrorEnvelope.self, from: data) {
-                throw MumboAPIError.httpError(
-                    statusCode: http.statusCode,
-                    code: envelope.error.code,
-                    message: envelope.error.message
-                )
-            }
-            let fallback = String(data: data, encoding: .utf8) ?? "Unexpected HTTP error"
-            throw MumboAPIError.httpError(
-                statusCode: http.statusCode,
-                code: "http_error",
-                message: fallback
-            )
+            throw makeHTTPError(statusCode: http.statusCode, data: data, bearerToken: bearerToken)
         }
 
         return (data, http)

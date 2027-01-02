@@ -1705,6 +1705,22 @@ final class AccountAuthAndCapabilitiesTests: XCTestCase {
         XCTAssertFalse(AccountAuthMockURLProtocol.requests().contains { $0.path == "/api/v1/channels/root/token" })
     }
 
+    func testServerInfoCapabilitiesAdvertiseServerAudioMixOrDefaultDirect() throws {
+        let withMixJSON = """
+        {"name":"Mix","version":"1.0.0","protocol_version":"1","root_channel_id":"root","channel_count":1,"capabilities":{"server_audio_mix":true,"default_downlink_audio_mode":"mixed"}}
+        """
+        let withMix = try JSONDecoder().decode(MumboServerInfo.self, from: Data(withMixJSON.utf8))
+        XCTAssertTrue(withMix.supportsServerAudioMix)
+        XCTAssertEqual(withMix.defaultDownlinkAudioMode, .mixed)
+
+        let withoutMixJSON = """
+        {"name":"Legacy","version":"0.9.0","protocol_version":"1","root_channel_id":"root","channel_count":1}
+        """
+        let withoutMix = try JSONDecoder().decode(MumboServerInfo.self, from: Data(withoutMixJSON.utf8))
+        XCTAssertFalse(withoutMix.supportsServerAudioMix)
+        XCTAssertEqual(withoutMix.defaultDownlinkAudioMode, .direct)
+    }
+
     private static func readStreamBody(_ request: URLRequest) -> Data? {
         guard let stream = request.httpBodyStream else { return nil }
         stream.open()

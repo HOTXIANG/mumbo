@@ -265,6 +265,7 @@ final class MumboReferenceCaptureContext {
             )
         ]
         self.store = sessionStore
+        sessionStore.bindRemotePluginObserver(rack)
         Self.activeLaunchContext = self
         self.didFinishLaunchingObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didFinishLaunchingNotification,
@@ -513,8 +514,14 @@ final class MumboReferenceCaptureContext {
             NotificationCenter.default.post(name: .mumboUIReferenceSetLiveStageStatsHUD, object: true)
             await settleAsyncMainActor(duration: 0.15)
         } else if config.scenario == .audioMixer {
-            // Give SwiftUI's AudioPluginMixerView `.task` and `.onAppear` time to bind live meter snapshots.
-            await settleAsyncMainActor(duration: 0.35)
+            // Give SwiftUI's AudioPluginMixerView `.task` and `.onAppear` time to bind live meter snapshots
+            // and select the synthetic split remote-user track so both badges and FX rack are visible.
+            await settleAsyncMainActor(duration: 0.25)
+            NotificationCenter.default.post(
+                name: .mumboSelectAudioMixerTrack,
+                object: MumboTrackKey.remoteUser(identity: "bob")
+            )
+            await settleAsyncMainActor(duration: 0.2)
         } else if config.scenario == .welcome {
             await settleAsyncMainActor(duration: 0.45)
         } else if config.scenario == .connectedChat
@@ -853,14 +860,32 @@ final class MumboReferenceCaptureContext {
 
         case .preferencesAudio:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
+            mockTransport.participants = [
+                MumboParticipant(id: "alex", displayName: "Alex", channelID: "studio-a", isSelf: true),
+                MumboParticipant(id: "maya", displayName: "Maya", channelID: "studio-a", talkingState: .talking, audioLevel: 0.65),
+                MumboParticipant(id: "bob", displayName: "Bob", channelID: "studio-a", talkingState: .passive, audioLevel: 0.0)
+            ]
+            mockTransport.simulateDownlinkAudioMixEvent(.mixTrackSubscribed(trackName: "mumbo-mix:alex"))
             await settleAsyncMainActor(duration: 0.2)
             NotificationCenter.default.post(name: .mumboOpenAudioSettings, object: nil)
 
         case .audioMixer:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "studio-a")
+            mockTransport.participants = [
+                MumboParticipant(id: "alex", displayName: "Alex", channelID: "studio-a", isSelf: true),
+                MumboParticipant(id: "maya", displayName: "Maya", channelID: "studio-a", talkingState: .talking, audioLevel: 0.65),
+                MumboParticipant(id: "bob", displayName: "Bob", channelID: "studio-a", talkingState: .passive, audioLevel: 0.0)
+            ]
+            mockTransport.simulateDownlinkAudioMixEvent(.mixTrackSubscribed(trackName: "mumbo-mix:alex"))
             seedSyntheticAudioRack()
-            await settleAsyncMainActor(duration: 0.2)
+            await settleAsyncMainActor(duration: 0.25)
+            store.toast = nil
             NotificationCenter.default.post(name: .mumboOpenAudioMixer, object: nil)
+            await settleAsyncMainActor(duration: 0.2)
+            NotificationCenter.default.post(
+                name: .mumboSelectAudioMixerTrack,
+                object: MumboTrackKey.remoteUser(identity: "bob")
+            )
 
         case .sidebarCategories:
             await connectAndJoinStudio(bookmark: demoBookmark, targetChannelID: "lobby")
@@ -968,6 +993,19 @@ final class MumboReferenceCaptureContext {
                     bypassed: false,
                     stageGain: 1.0,
                     mix: 1.0,
+                    autoLoad: true
+                )
+            ],
+            MumboTrackKey.remoteUser(identity: "bob").rawKey: [
+                MumboTrackPlugin(
+                    id: "syn-deess-bob-1",
+                    name: "Reference Vocal De-Esser",
+                    subtitle: "Synthetic AU Fixture",
+                    source: .audioUnit,
+                    identifier: "org.example.au.deesser",
+                    bypassed: false,
+                    stageGain: 1.0,
+                    mix: 0.78,
                     autoLoad: true
                 )
             ]
@@ -1489,7 +1527,7 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
         } else if path.hasSuffix("/api/v1/server") {
             statusCode = 200
             body = """
-            {"server_id":"srv-demo","name":"Demo Server","version":"1.0.0","protocol_version":"1","livekit_url":"\(MumboUIReferenceFixtures.liveKitURLString)","root_channel_id":"root","channel_count":\(Self.activeScenario == .sidebarCategories ? 8 : 3)}
+            {"server_id":"srv-demo","name":"Demo Server","version":"1.0.0","protocol_version":"1","livekit_url":"\(MumboUIReferenceFixtures.liveKitURLString)","root_channel_id":"root","channel_count":\(Self.activeScenario == .sidebarCategories ? 8 : 3),"capabilities":{"server_audio_mix":true,"default_downlink_audio_mode":"mixed"}}
             """
         } else if path.hasSuffix("/api/v1/channels") && method == "GET" {
             statusCode = 200
@@ -1497,12 +1535,25 @@ private final class SyntheticReferenceURLProtocol: URLProtocol {
         } else if path.hasSuffix("/api/v1/presence") {
             statusCode = 200
             body = Self.presenceJSON(for: Self.activeScenario)
+        } else if path.hasSuffix("/audio-mix/preferences") {
+            statusCode = 200
+            let channelID = Self.extractChannelID(from: path) ?? "studio-a"
+            let isE2EE = channelID == "lobby-e2ee"
+            let mode = isE2EE ? "direct" : "mixed"
+            let reason = isE2EE ? "e2ee" : "default"
+            let syncState = isE2EE ? "unavailable" : "applied"
+            body = """
+            {"channel_id":"\(channelID)","room_name":"mumbo-\(channelID)","listener_identity":"alex","mode":"\(mode)","reason":"\(reason)","mixer_identity":"mumbo-mixer","mix_track_name":"mumbo-mix:alex","sample_rate_hz":48000,"channels":2,"speakers":{"bob":{"volume":1.0,"muted":false,"split":true}},"revision":2,"applied_revision":2,"sync_state":"\(syncState)"}
+            """
         } else if path.hasSuffix("/token") {
             statusCode = 200
-            let roomName = path.contains("lobby-e2ee") ? "mumbo-lobby-e2ee" : "mumbo-studio-a"
-            let channelID = path.contains("lobby-e2ee") ? "lobby-e2ee" : "studio-a"
+            let isE2EE = path.contains("lobby-e2ee")
+            let roomName = isE2EE ? "mumbo-lobby-e2ee" : "mumbo-studio-a"
+            let channelID = isE2EE ? "lobby-e2ee" : "studio-a"
+            let mixMode = isE2EE ? "direct" : "mixed"
+            let mixReason = isE2EE ? "e2ee" : "default"
             body = """
-            {"url":"\(MumboUIReferenceFixtures.liveKitURLString)","token":"\(MumboUIReferenceFixtures.syntheticTokenPlaceholder)","room_name":"\(roomName)","channel_id":"\(channelID)","identity":"alex","display_name":"Alex","expires_at":"2026-12-28T00:00:00Z"}
+            {"url":"\(MumboUIReferenceFixtures.liveKitURLString)","token":"\(MumboUIReferenceFixtures.syntheticTokenPlaceholder)","room_name":"\(roomName)","channel_id":"\(channelID)","identity":"alex","display_name":"Alex","e2ee_enabled":\(isE2EE ? "true" : "false"),"expires_at":"2026-12-28T00:00:00Z","audio_mix":{"mode":"\(mixMode)","reason":"\(mixReason)","mixer_identity":"mumbo-mixer","mix_track_name":"mumbo-mix:alex","sample_rate_hz":48000,"channels":2}}
             """
         } else if path.hasSuffix("/api/v1/direct-messages") && method == "GET" {
             statusCode = 200

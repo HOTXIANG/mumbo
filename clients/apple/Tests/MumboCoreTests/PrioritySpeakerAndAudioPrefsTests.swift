@@ -677,4 +677,51 @@ final class PrioritySpeakerAndAudioPrefsTests: XCTestCase {
         XCTAssertFalse(reloaded.speakerOutputPreferred)
         XCTAssertEqual(reloaded.pluginHostBufferFrames, 1024)
     }
+
+    @MainActor
+    func testDownlinkAudioModeAndPerServerManualSplitPersistenceAndTolerantDecoding() {
+        let splitKey = "mumbo.test.manualSplits.\(UUID().uuidString)"
+        let prefs = MumboPreferencesStore(
+            userDefaults: defaults,
+            manualSplitParticipantsStorageKey: splitKey
+        )
+        XCTAssertEqual(prefs.downlinkAudioMode, .mixed)
+        XCTAssertEqual(prefs.manualSplitParticipants(forServerKey: "server-id:s1"), [])
+
+        prefs.downlinkAudioMode = .direct
+        prefs.setParticipantManuallySplit(serverKey: "server-id:s1", identity: "bob", split: true)
+        prefs.setParticipantManuallySplit(serverKey: "server-id:s1", identity: "mumbo-mixer", split: true) // rejected!
+        prefs.setParticipantManuallySplit(serverKey: "server-id:s2", identity: "carol", split: true)
+
+        XCTAssertEqual(prefs.manualSplitParticipants(forServerKey: "server-id:s1"), ["bob"])
+        XCTAssertEqual(prefs.manualSplitParticipants(forServerKey: "server-id:s2"), ["carol"])
+
+        let reloaded = MumboPreferencesStore(
+            userDefaults: defaults,
+            manualSplitParticipantsStorageKey: splitKey
+        )
+        XCTAssertEqual(reloaded.downlinkAudioMode, .direct)
+        XCTAssertTrue(reloaded.isParticipantManuallySplit(serverKey: "server-id:s1", identity: "bob"))
+        XCTAssertFalse(reloaded.isParticipantManuallySplit(serverKey: "server-id:s1", identity: "carol"))
+        XCTAssertTrue(reloaded.isParticipantManuallySplit(serverKey: "server-id:s2", identity: "carol"))
+
+        // Tolerant decoding: corrupted bytes & unknown downlinkAudioMode string never crash and fall back cleanly.
+        defaults.set("corrupt_future_mode", forKey: "mumbo.prefs.downlinkAudioMode.v1")
+        defaults.set(Data("not-json".utf8), forKey: splitKey)
+        let tolerant = MumboPreferencesStore(
+            userDefaults: defaults,
+            manualSplitParticipantsStorageKey: splitKey
+        )
+        XCTAssertEqual(tolerant.downlinkAudioMode, .mixed)
+        XCTAssertEqual(tolerant.manualSplitParticipants(forServerKey: "server-id:s1"), [])
+
+        // Mixed-type / reserved entries inside JSON array are tolerated and sanitized.
+        let mixedPayload = #"{"server-id:s1":["bob", 123, "mumbo-mixer", "  ", "dave"],"bad":"not-an-array"}"#
+        defaults.set(Data(mixedPayload.utf8), forKey: splitKey)
+        let sanitized = MumboPreferencesStore(
+            userDefaults: defaults,
+            manualSplitParticipantsStorageKey: splitKey
+        )
+        XCTAssertEqual(sanitized.manualSplitParticipants(forServerKey: "server-id:s1"), ["bob", "dave"])
+    }
 }

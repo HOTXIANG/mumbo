@@ -483,6 +483,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     private static let duckingTickInterval: Duration = .milliseconds(16)
     private var participantVolumes: [String: Double] = [:]
     private var locallyMutedParticipantIDs: Set<String> = []
+    private var downlinkAudioRouting: MumboDownlinkAudioRouting = .defaultDirect
+    public var downlinkAudioStatus: MumboAudioMixStatus {
+        downlinkAudioRouting.status
+    }
+    public var onDownlinkAudioMixEvent: ((MumboDownlinkAudioTransportEvent) -> Void)?
+    private var audioSubscriptionReconcileTask: Task<Void, Never>?
     private var prioritySpeakerOverrides: Set<String> = []
     private var duckingController = PrioritySpeakerDuckingController()
     private var duckingEnvelopeTask: Task<Void, Never>?
@@ -589,6 +595,18 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 self?.handleAudioSessionModeChanged(mode)
             }
         }
+    }
+
+    /// Case-sensitive exact match identifying the hidden `mumbo-mixer` service participant (ADR-0009).
+    public static func isMixerServiceParticipant(
+        _ identity: String?,
+        mixerIdentity: String = MumboAudioMixInfo.defaultMixerIdentity
+    ) -> Bool {
+        LiveKitAudioMixPolicy.isMixerServiceParticipant(identity, mixerIdentity: mixerIdentity)
+    }
+
+    private func isActiveMixerParticipant(_ identity: String?) -> Bool {
+        Self.isMixerServiceParticipant(identity, mixerIdentity: downlinkAudioRouting.mixerIdentity)
     }
 
     public static func makeConnectOptions(
@@ -1464,6 +1482,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         stopQoSSamplingLoop()
         stopMeteringLoop()
         stopObservingAudioDevices()
+        audioSubscriptionReconcileTask?.cancel()
+        audioSubscriptionReconcileTask = nil
         resetRemoteVolumeQueue()
 
         let existingRoom = room
@@ -1942,7 +1962,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         sourceRoom: Room?
     ) {
         guard let room, let sourceRoom, sourceRoom === room else { return }
+        if isActiveMixerParticipant(participantIdentity) {
+            reconcileAudioSubscriptions(in: room)
+            return
+        }
         rebuildParticipants()
+        onDownlinkAudioMixEvent?(.remoteParticipantJoined(identity: participantIdentity))
         guard e2eeConfiguration.enabled, e2eeConfiguration.mode == .sframeRatchet else { return }
         let expectedGeneration = connectionGeneration
         Task { [weak self] in
@@ -1964,7 +1989,12 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         sourceRoom: Room?
     ) {
         guard let room, let sourceRoom, sourceRoom === room else { return }
+        if isActiveMixerParticipant(participantIdentity) {
+            onDownlinkAudioMixEvent?(.mixerParticipantLeft(identity: participantIdentity))
+            return
+        }
         rebuildParticipants()
+        onDownlinkAudioMixEvent?(.remoteParticipantLeft(identity: participantIdentity))
         guard e2eeConfiguration.enabled,
               e2eeConfiguration.mode == .sframeRatchet,
               let material = activeE2EEKeyMaterial,
@@ -2773,22 +2803,92 @@ public final class LiveKitVoiceTransport: VoiceTransport {
     }
 
     private func subscribeExistingAudioTracks(in room: Room) async {
-        var targets: [RemoteTrackPublication] = []
+        let routing = downlinkAudioRouting
+        var subscribeTargets: [RemoteTrackPublication] = []
+        var unsubscribeTargets: [RemoteTrackPublication] = []
+        var muteBeforeUnsubscribe: [(RemoteAudioTrack, Double)] = []
         for remote in room.remoteParticipants.values {
+            let remoteID = remote.identity?.stringValue
             for publication in remote.trackPublications.values {
-                guard publication.kind == .audio, !publication.isSubscribed else { continue }
-                if let remotePub = publication as? RemoteTrackPublication {
-                    targets.append(remotePub)
+                guard publication.kind == .audio,
+                      let remotePub = publication as? RemoteTrackPublication else {
+                    continue
+                }
+                let isStreamAudio = Self.isStreamAudioPublication(publication, on: remote, mixerIdentity: routing.mixerIdentity)
+                let shouldSub = LiveKitAudioMixPolicy.shouldSubscribeAudioPublication(
+                    participantIdentity: remoteID,
+                    publicationName: publication.name,
+                    isStreamAudio: isStreamAudio,
+                    routing: routing
+                )
+                if shouldSub && !publication.isSubscribed {
+                    subscribeTargets.append(remotePub)
+                } else if !shouldSub && publication.isSubscribed {
+                    if let audioTrack = publication.track as? RemoteAudioTrack {
+                        muteBeforeUnsubscribe.append((audioTrack, 0.0))
+                    }
+                    unsubscribeTargets.append(remotePub)
                 }
             }
         }
-        await Self.subscribeAudioPublicationsConcurrently(targets) { remotePub in
+        if !muteBeforeUnsubscribe.isEmpty {
+            enqueueRemoteVolumeUpdates(muteBeforeUnsubscribe)
+        }
+        await Self.subscribeAudioPublicationsConcurrently(unsubscribeTargets) { remotePub in
+            try? await remotePub.set(subscribed: false)
+        }
+        await Self.subscribeAudioPublicationsConcurrently(subscribeTargets) { remotePub in
             try? await remotePub.set(subscribed: true)
+        }
+        notifyAlreadySubscribedMixTrackIfNeeded(in: room)
+    }
+
+    private func reconcileAudioSubscriptions(in room: Room) {
+        let expectedGeneration = connectionGeneration
+        audioSubscriptionReconcileTask?.cancel()
+        audioSubscriptionReconcileTask = Task { @MainActor [weak self, weak sourceRoom = room] in
+            guard let self,
+                  let activeRoom = self.room,
+                  let sourceRoom,
+                  sourceRoom === activeRoom,
+                  self.connectionGeneration == expectedGeneration else {
+                return
+            }
+            await self.subscribeExistingAudioTracks(in: activeRoom)
+            guard !Task.isCancelled,
+                  let currentRoom = self.room,
+                  currentRoom === activeRoom,
+                  self.connectionGeneration == expectedGeneration else {
+                return
+            }
+            self.updateDuckingAndPlayoutVolumes(in: currentRoom)
+            self.rebuildParticipants()
         }
     }
 
-    static func isStreamAudioPublication(_ publication: TrackPublication, on participant: RemoteParticipant) -> Bool {
-        publication.source == .screenShareAudio || isWhipParticipant(participant)
+    private func notifyAlreadySubscribedMixTrackIfNeeded(in room: Room) {
+        let routing = downlinkAudioRouting
+        guard routing.subscribeMixTrack, !routing.mixTrackName.isEmpty else { return }
+        for remote in room.remoteParticipants.values {
+            guard Self.isMixerServiceParticipant(remote.identity?.stringValue, mixerIdentity: routing.mixerIdentity) else {
+                continue
+            }
+            for pub in remote.trackPublications.values where pub.kind == .audio && pub.isSubscribed && pub.name == routing.mixTrackName {
+                onDownlinkAudioMixEvent?(.mixTrackSubscribed(trackName: pub.name))
+                return
+            }
+        }
+    }
+
+    static func isStreamAudioPublication(
+        _ publication: TrackPublication,
+        on participant: RemoteParticipant,
+        mixerIdentity: String = MumboAudioMixInfo.defaultMixerIdentity
+    ) -> Bool {
+        if Self.isMixerServiceParticipant(participant.identity?.stringValue, mixerIdentity: mixerIdentity) {
+            return false
+        }
+        return publication.source == .screenShareAudio || isWhipParticipant(participant, mixerIdentity: mixerIdentity)
     }
 
     private func effectiveStreamAudioVolume(for publication: TrackPublication, on participant: RemoteParticipant) -> Double {
@@ -2814,7 +2914,13 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         return min(10.0, max(0.0, uiVolume.isFinite ? uiVolume : 1.0))
     }
 
-    static func isWhipParticipant(_ participant: RemoteParticipant) -> Bool {
+    static func isWhipParticipant(
+        _ participant: RemoteParticipant,
+        mixerIdentity: String = MumboAudioMixInfo.defaultMixerIdentity
+    ) -> Bool {
+        if Self.isMixerServiceParticipant(participant.identity?.stringValue, mixerIdentity: mixerIdentity) {
+            return false
+        }
         if let id = participant.identity?.stringValue.lowercased(), id.hasPrefix("whip-") || id.hasPrefix("ingress-") {
             return true
         }
@@ -3094,7 +3200,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         } else {
             participantVolumes[id] = clamped
         }
-        if let room {
+        if let room,
+           LiveKitAudioMixPolicy.shouldApplyLocalPlayoutUpdateOnVolumeMutation(for: id, routing: downlinkAudioRouting) {
             updateDuckingAndPlayoutVolumes(in: room)
         }
         rebuildParticipants()
@@ -3106,10 +3213,72 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         } else {
             locallyMutedParticipantIDs.remove(id)
         }
-        if let room {
+        if let room,
+           LiveKitAudioMixPolicy.shouldApplyLocalPlayoutUpdateOnVolumeMutation(for: id, routing: downlinkAudioRouting) {
             updateDuckingAndPlayoutVolumes(in: room)
         }
         rebuildParticipants()
+    }
+
+    public func setDownlinkAudioRouting(_ routing: MumboDownlinkAudioRouting) {
+        let previous = downlinkAudioRouting
+        downlinkAudioRouting = routing
+        if let room {
+            let needsSubscriptionSync = (previous.mode != routing.mode)
+                || (previous.subscribeMixTrack != routing.subscribeMixTrack)
+                || (previous.mixTrackName != routing.mixTrackName)
+                || (previous.subscribedRawIdentities != routing.subscribedRawIdentities)
+            if needsSubscriptionSync {
+                reconcileAudioSubscriptions(in: room)
+            }
+            updateDuckingAndPlayoutVolumes(in: room)
+            rebuildParticipants()
+        } else if previous.status != routing.status {
+            onStateChange?()
+        }
+    }
+
+    public func muteAndUnsubscribeRawAudioTrack(
+        for identity: String,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        guard let room,
+              !isActiveMixerParticipant(identity),
+              let remote = room.remoteParticipants.values.first(where: { $0.identity?.stringValue == identity }) else {
+            completion()
+            return
+        }
+        var muteUpdates: [(RemoteAudioTrack, Double)] = []
+        var pubsToUnsubscribe: [RemoteTrackPublication] = []
+        for pub in remote.trackPublications.values where pub.kind == .audio && pub.isSubscribed {
+            guard !Self.isStreamAudioPublication(pub, on: remote, mixerIdentity: downlinkAudioRouting.mixerIdentity) else {
+                continue
+            }
+            if let audioTrack = pub.track as? RemoteAudioTrack {
+                muteUpdates.append((audioTrack, 0.0))
+            }
+            if let remotePub = pub as? RemoteTrackPublication {
+                pubsToUnsubscribe.append(remotePub)
+            }
+        }
+        if !muteUpdates.isEmpty {
+            enqueueRemoteVolumeUpdates(muteUpdates)
+        }
+        guard !pubsToUnsubscribe.isEmpty else {
+            completion()
+            return
+        }
+        let expectedGen = connectionGeneration
+        Task { @MainActor [weak self] in
+            await Self.subscribeAudioPublicationsConcurrently(pubsToUnsubscribe) { remotePub in
+                try? await remotePub.set(subscribed: false)
+            }
+            guard let self, self.connectionGeneration == expectedGen else {
+                completion()
+                return
+            }
+            completion()
+        }
     }
 
     public func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {
@@ -5170,7 +5339,18 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
         var eligibleRemoteIDs: [String] = []
         var hasZeroVolumeUnmutedRemote = false
-        for entry in participants where !entry.isSelf {
+        for entry in participants where !entry.isSelf && !isActiveMixerParticipant(entry.id) {
+            let remoteRef = room.remoteParticipants.values.first(where: { $0.identity?.stringValue == entry.id })
+            let hasSubRawAudio = remoteRef?.trackPublications.values.contains(where: {
+                $0.kind == .audio && $0.isSubscribed && !Self.isStreamAudioPublication($0, on: remoteRef!, mixerIdentity: downlinkAudioRouting.mixerIdentity)
+            }) ?? false
+            guard LiveKitAudioMixPolicy.shouldUseLocalAudioLevelFusion(
+                for: entry.id,
+                hasSubscribedAudioTrack: hasSubRawAudio,
+                routing: downlinkAudioRouting
+            ) else {
+                continue
+            }
             let hardMuted = entry.isMuted || entry.isServerMuted || entry.isServerDeafened
             if !hardMuted && !entry.isLocalMuted {
                 if entry.localVolume > 0.01 {
@@ -5206,31 +5386,52 @@ public final class LiveKitVoiceTransport: VoiceTransport {
                 let remoteID = updated[idx].id
                 activeRemoteIDs.insert(remoteID)
                 let remoteHardMuted = updated[idx].isMuted || updated[idx].isServerMuted || updated[idx].isServerDeafened
-                let fused = MumboAudioLevelSmoother.fuseRemoteInput(
-                    activeSpeakerFlag: remote.isSpeaking,
-                    remoteAudioLevel: remote.audioLevel,
-                    mixOutputLevel: mixOutputLevel,
-                    isMixProcessorActive: isMixProcessorActive,
-                    isSingleEligibleRemote: remoteID == singleEligibleRemoteID,
-                    mixSilenceSeconds: remoteMixSilenceSeconds,
-                    canExtinguishFromMixSilence: canExtinguishFromMixSilence,
-                    holdSeconds: MumboAudioLevelBallistics.remote.talkingHoldSeconds,
-                    isHardMuted: remoteHardMuted
-                )
+                let hasSubRawAudio = remote.trackPublications.values.contains(where: {
+                    $0.kind == .audio && $0.isSubscribed && !Self.isStreamAudioPublication($0, on: remote, mixerIdentity: downlinkAudioRouting.mixerIdentity)
+                })
+                let nextState: MumboTalkingState
+                let nextLevel: Float
+                let levelChanged: Bool
 
-                var smoother = remoteLevelSmoothers[remoteID] ?? MumboAudioLevelSmoother(ballistics: .remote)
-                let result = smoother.update(
-                    rawLevel: fused.rawLevel,
-                    deltaTimeSeconds: deltaTime,
-                    isHardMuted: remoteHardMuted,
-                    externalSpeaking: fused.externalSpeaking
-                )
-                remoteLevelSmoothers[remoteID] = smoother
+                if LiveKitAudioMixPolicy.shouldUseLocalAudioLevelFusion(
+                    for: remoteID,
+                    hasSubscribedAudioTrack: hasSubRawAudio,
+                    routing: downlinkAudioRouting
+                ) {
+                    let fused = MumboAudioLevelSmoother.fuseRemoteInput(
+                        activeSpeakerFlag: remote.isSpeaking,
+                        remoteAudioLevel: remote.audioLevel,
+                        mixOutputLevel: mixOutputLevel,
+                        isMixProcessorActive: isMixProcessorActive,
+                        isSingleEligibleRemote: remoteID == singleEligibleRemoteID,
+                        mixSilenceSeconds: remoteMixSilenceSeconds,
+                        canExtinguishFromMixSilence: canExtinguishFromMixSilence,
+                        holdSeconds: MumboAudioLevelBallistics.remote.talkingHoldSeconds,
+                        isHardMuted: remoteHardMuted
+                    )
 
-                let nextState: MumboTalkingState = remoteHardMuted ? .passive : (result.isTalking ? .talking : .passive)
-                let nextLevel: Float = remoteHardMuted ? 0.0 : result.level
+                    var smoother = remoteLevelSmoothers[remoteID] ?? MumboAudioLevelSmoother(ballistics: .remote)
+                    let result = smoother.update(
+                        rawLevel: fused.rawLevel,
+                        deltaTimeSeconds: deltaTime,
+                        isHardMuted: remoteHardMuted,
+                        externalSpeaking: fused.externalSpeaking
+                    )
+                    remoteLevelSmoothers[remoteID] = smoother
+                    nextState = remoteHardMuted ? .passive : (result.isTalking ? .talking : .passive)
+                    nextLevel = remoteHardMuted ? 0.0 : result.level
+                    levelChanged = result.levelChanged
+                } else {
+                    // Mixed-mode unsubscribed speaker: drive speaking avatar strictly from SFU active-speaker state.
+                    remoteLevelSmoothers.removeValue(forKey: remoteID)
+                    let isSpeaking = !remoteHardMuted && remote.isSpeaking
+                    nextState = isSpeaking ? .talking : .passive
+                    nextLevel = isSpeaking ? 0.65 : 0.0
+                    levelChanged = abs(updated[idx].audioLevel - nextLevel) >= 0.01
+                }
+
                 if updated[idx].talkingState != nextState
-                    || result.levelChanged
+                    || levelChanged
                     || (nextLevel == 0.0 && updated[idx].audioLevel != 0.0) {
                     if updated[idx].talkingState != nextState {
                         talkingChanged = true
@@ -5269,18 +5470,33 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         publication: RemoteTrackPublication
     ) {
         guard let room, let sourceRoom, sourceRoom === room else { return }
+        let remoteID = participant.identity?.stringValue
         if publication.kind == .audio && !publication.isSubscribed {
-            // Auto-subscribe audio tracks only; video tracks remain on-demand.
-            Task { @MainActor [weak self, weak sourceRoom] in
-                try? await publication.set(subscribed: true)
-                guard let self, let activeRoom = self.room, let sourceRoom, sourceRoom === activeRoom else { return }
-                self.rebuildParticipants()
-                self.updateDuckingAndPlayoutVolumes(in: activeRoom)
+            let isStreamAudio = Self.isStreamAudioPublication(
+                publication,
+                on: participant,
+                mixerIdentity: downlinkAudioRouting.mixerIdentity
+            )
+            let shouldSubscribe = LiveKitAudioMixPolicy.shouldSubscribeAudioPublication(
+                participantIdentity: remoteID,
+                publicationName: publication.name,
+                isStreamAudio: isStreamAudio,
+                routing: downlinkAudioRouting
+            )
+            if shouldSubscribe {
+                Task { @MainActor [weak self, weak sourceRoom] in
+                    try? await publication.set(subscribed: true)
+                    guard let self, let activeRoom = self.room, let sourceRoom, sourceRoom === activeRoom else { return }
+                    self.rebuildParticipants()
+                    self.updateDuckingAndPlayoutVolumes(in: activeRoom)
+                }
+                return
             }
-            return
         }
-        rebuildParticipants()
-        updateDuckingAndPlayoutVolumes(in: room)
+        if !isActiveMixerParticipant(remoteID) {
+            rebuildParticipants()
+            updateDuckingAndPlayoutVolumes(in: room)
+        }
     }
 
     fileprivate func handleRoomDidSubscribeRemoteTrack(
@@ -5289,6 +5505,64 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         publication: RemoteTrackPublication
     ) {
         guard let room, let sourceRoom, sourceRoom === room else { return }
+        let remoteID = participant.identity?.stringValue ?? ""
+        if publication.kind == .audio {
+            let routing = downlinkAudioRouting
+            let isStreamAudio = Self.isStreamAudioPublication(
+                publication,
+                on: participant,
+                mixerIdentity: routing.mixerIdentity
+            )
+            let shouldSub = LiveKitAudioMixPolicy.shouldSubscribeAudioPublication(
+                participantIdentity: remoteID.isEmpty ? nil : remoteID,
+                publicationName: publication.name,
+                isStreamAudio: isStreamAudio,
+                routing: routing
+            )
+            if !shouldSub {
+                if let audioTrack = publication.track as? RemoteAudioTrack {
+                    enqueueRemoteVolumeUpdates([(audioTrack, 0.0)])
+                }
+                Task {
+                    try? await publication.set(subscribed: false)
+                }
+                return
+            }
+        }
+        if isActiveMixerParticipant(remoteID) {
+            if publication.kind == .audio && publication.name == downlinkAudioRouting.mixTrackName {
+                applyAllRemoteAudioPlayoutVolumes(in: room)
+                onDownlinkAudioMixEvent?(.mixTrackSubscribed(trackName: publication.name))
+            }
+            return
+        }
+        if publication.kind == .audio,
+           !remoteID.isEmpty,
+           !Self.isStreamAudioPublication(publication, on: participant, mixerIdentity: downlinkAudioRouting.mixerIdentity) {
+            onDownlinkAudioMixEvent?(.rawTrackSubscribed(identity: remoteID))
+        }
+        rebuildParticipants()
+        updateDuckingAndPlayoutVolumes(in: room)
+    }
+
+    fileprivate func handleRoomDidUnsubscribeOrUnpublishRemoteTrack(
+        sourceRoom: Room?,
+        participant: RemoteParticipant,
+        publication: RemoteTrackPublication
+    ) {
+        guard let room, let sourceRoom, sourceRoom === room else { return }
+        let remoteID = participant.identity?.stringValue ?? ""
+        if isActiveMixerParticipant(remoteID) {
+            if publication.kind == .audio && publication.name == downlinkAudioRouting.mixTrackName {
+                onDownlinkAudioMixEvent?(.mixTrackUnsubscribed(trackName: publication.name))
+            }
+            return
+        }
+        if publication.kind == .audio,
+           !remoteID.isEmpty,
+           !Self.isStreamAudioPublication(publication, on: participant, mixerIdentity: downlinkAudioRouting.mixerIdentity) {
+            onDownlinkAudioMixEvent?(.rawTrackUnsubscribed(identity: remoteID))
+        }
         rebuildParticipants()
         updateDuckingAndPlayoutVolumes(in: room)
     }
@@ -5511,6 +5785,8 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         stopQoSSamplingLoop()
         stopMeteringLoop()
         stopObservingAudioDevices()
+        audioSubscriptionReconcileTask?.cancel()
+        audioSubscriptionReconcileTask = nil
         resetRemoteVolumeQueue()
         self.room = nil
         delegateProxy = nil
@@ -5562,6 +5838,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             connectionState = .disconnected
         }
         onMediaStateChange?()
+        onDownlinkAudioMixEvent?(.roomDisconnected)
         onDisconnectedWithReason?(reason)
     }
 
@@ -5582,6 +5859,7 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         endReconnectBackgroundTask()
         mediaPlaneState = .connected
         onSDKReconnected?()
+        reconcileAudioSubscriptions(in: room)
         rebuildParticipants()
     }
 
@@ -5699,7 +5977,11 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         let localIdentity = room.localParticipant.identity?.stringValue
-        let remoteIDs = Set(room.remoteParticipants.values.compactMap { $0.identity?.stringValue })
+        let remoteIDs = Set(
+            room.remoteParticipants.values
+                .compactMap { $0.identity?.stringValue }
+                .filter { !isActiveMixerParticipant($0) }
+        )
 
         do {
             let command = try switchValidator.validate(
@@ -6067,8 +6349,10 @@ public final class LiveKitVoiceTransport: VoiceTransport {
             nextRemoteTracks = splitStreamManager.isConnected ? splitStreamManager.remoteVideoTracks : []
         } else {
             for remote in room.remoteParticipants.values {
-                guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
-                let isWhip = Self.isWhipParticipant(remote)
+                guard let remoteID = remote.identity?.stringValue,
+                      !remoteID.isEmpty,
+                      !isActiveMixerParticipant(remoteID) else { continue }
+                let isWhip = Self.isWhipParticipant(remote, mixerIdentity: downlinkAudioRouting.mixerIdentity)
                 let associatedAudioPub = remote.trackPublications.values.first { pub in
                     pub.kind == .audio && (pub.source == .screenShareAudio || isWhip)
                 }
@@ -6154,31 +6438,47 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         }
 
         for remote in room.remoteParticipants.values {
-            guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { continue }
+            guard let remoteID = remote.identity?.stringValue,
+                  !remoteID.isEmpty,
+                  !isActiveMixerParticipant(remoteID) else { continue }
             let remoteName = (remote.name?.isEmpty == false) ? remote.name! : remoteID
             let remoteServerDeafened = !remote.permissions.canSubscribe
             let remoteServerMuted = !remote.permissions.canPublish || remoteServerDeafened
             let remoteMuted = !remote.isMicrophoneEnabled() || remoteServerMuted
             let remoteHardMuted = remoteMuted || remoteServerDeafened
+            let hasSubRawAudio = remote.trackPublications.values.contains(where: {
+                $0.kind == .audio && $0.isSubscribed && !Self.isStreamAudioPublication($0, on: remote, mixerIdentity: downlinkAudioRouting.mixerIdentity)
+            })
+            let useLocalFusion = LiveKitAudioMixPolicy.shouldUseLocalAudioLevelFusion(
+                for: remoteID,
+                hasSubscribedAudioTrack: hasSubRawAudio,
+                routing: downlinkAudioRouting
+            )
             let remoteSmoother = remoteLevelSmoothers[remoteID]
             let rawRemote: Float
             let remoteTalking: Bool
-            let isMixActive = !LiveKitAudioRackBridge.shared.isSafeModeEnabled
-                && LiveKitAudioRackBridge.shared.outputLevelSnapshot().hasProcessedFrames
-                && !isDeafened
-                && !isServerDeafened
-            let remoteMixQuiet = isMixActive
-                && remoteMixSilenceSeconds >= MumboAudioLevelBallistics.remote.talkingHoldSeconds
             if remoteHardMuted {
                 rawRemote = 0.0
                 remoteTalking = false
-            } else if let remoteSmoother {
-                rawRemote = remoteSmoother.level
-                remoteTalking = remoteSmoother.isTalking || (remote.isSpeaking && !remoteMixQuiet)
+            } else if !useLocalFusion {
+                // Mixed-mode unsubscribed speaker: keep speaking avatar driven strictly by SFU active-speaker state.
+                remoteTalking = remote.isSpeaking
+                rawRemote = remoteTalking ? 0.65 : 0.0
             } else {
-                rawRemote = max(0.0, min(1.0, remote.audioLevel))
-                remoteTalking = (remote.isSpeaking && !remoteMixQuiet)
-                    || rawRemote >= MumboAudioLevelBallistics.remote.talkingOnThreshold
+                let isMixActive = !LiveKitAudioRackBridge.shared.isSafeModeEnabled
+                    && LiveKitAudioRackBridge.shared.outputLevelSnapshot().hasProcessedFrames
+                    && !isDeafened
+                    && !isServerDeafened
+                let remoteMixQuiet = isMixActive
+                    && remoteMixSilenceSeconds >= MumboAudioLevelBallistics.remote.talkingHoldSeconds
+                if let remoteSmoother {
+                    rawRemote = remoteSmoother.level
+                    remoteTalking = remoteSmoother.isTalking || (remote.isSpeaking && !remoteMixQuiet)
+                } else {
+                    rawRemote = max(0.0, min(1.0, remote.audioLevel))
+                    remoteTalking = (remote.isSpeaking && !remoteMixQuiet)
+                        || rawRemote >= MumboAudioLevelBallistics.remote.talkingOnThreshold
+                }
             }
             let remoteAttrs = remote.attributes
             let remotePriority = prioritySpeakerOverrides.contains(remoteID)
@@ -6226,7 +6526,9 @@ public final class LiveKitVoiceTransport: VoiceTransport {
 
     private func makeDuckingParticipants(in room: Room) -> [PrioritySpeakerDuckingParticipant] {
         room.remoteParticipants.values.compactMap { remote in
-            guard let remoteID = remote.identity?.stringValue, !remoteID.isEmpty else { return nil }
+            guard let remoteID = remote.identity?.stringValue,
+                  !remoteID.isEmpty,
+                  !isActiveMixerParticipant(remoteID) else { return nil }
             let rawRemote = max(0.0, min(1.0, remote.audioLevel))
             return PrioritySpeakerDuckingParticipant(
                 id: remoteID,
@@ -6297,21 +6599,33 @@ public final class LiveKitVoiceTransport: VoiceTransport {
         in room: Room,
         snapshots: [PrioritySpeakerDuckingParticipant]? = nil
     ) {
+        let routing = downlinkAudioRouting
         let resolvedSnapshots = snapshots ?? makeDuckingParticipants(in: room)
         let volumesByID = duckingController.effectiveVolumes(for: resolvedSnapshots, isLocalDeafened: isDeafened)
         let globalGain = isDeafened ? 0.0 : MumboPreferencesStore.clampGlobalOutputVolume(globalOutputVolume)
         let updates: [(RemoteAudioTrack, Double)] = room.remoteParticipants.values.flatMap { participant in
             let remoteID = participant.identity?.stringValue ?? ""
             let baseVolume = volumesByID[remoteID] ?? effectiveVolume(for: remoteID, in: room)
-            let volume = ParticipantAudioPreference.clampVolume(baseVolume * globalGain)
+            let localVolume = ParticipantAudioPreference.clampVolume(baseVolume * globalGain)
             return participant.trackPublications.values.compactMap { publication -> (RemoteAudioTrack, Double)? in
                 guard publication.kind == .audio,
                       let track = publication.track as? RemoteAudioTrack else { return nil }
-                // Keep stream audio (screenShareAudio / WHIP) independent from voice playout & priority ducking.
-                if Self.isStreamAudioPublication(publication, on: participant) {
+                let isStream = Self.isStreamAudioPublication(publication, on: participant, mixerIdentity: routing.mixerIdentity)
+                switch LiveKitAudioMixPolicy.volumeRoute(for: remoteID, isStreamAudio: isStream, routing: routing) {
+                case .streamAudio:
                     return (track, effectiveStreamAudioVolume(for: publication, on: participant))
+                case let .serverMixTrack(mutedForTransition):
+                    let mixGain = LiveKitAudioMixPolicy.resolvedMixTrackVolume(
+                        isDeafened: isDeafened,
+                        mutedForTransition: mutedForTransition,
+                        globalOutputVolume: globalOutputVolume
+                    )
+                    return (track, mixGain)
+                case let .localTrack(mutedForFold):
+                    return (track, mutedForFold ? 0.0 : localVolume)
+                case .serverManagedDoNotTouch:
+                    return nil
                 }
-                return (track, volume)
             }
         }
         enqueueRemoteVolumeUpdates(updates)
@@ -6540,7 +6854,13 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didUnpublishTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged(from: room)
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUnsubscribeOrUnpublishRemoteTrack(
+                sourceRoom: sourceRoom,
+                participant: participant,
+                publication: publication
+            )
+        }
     }
 
     func room(
@@ -6554,7 +6874,13 @@ private final class RoomDelegateProxy: NSObject, RoomDelegate, @unchecked Sendab
     }
 
     func room(_ room: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
-        notifyParticipantsChanged(from: room)
+        Task { @MainActor [weak self, weak sourceRoom = room] in
+            self?.owner?.handleRoomDidUnsubscribeOrUnpublishRemoteTrack(
+                sourceRoom: sourceRoom,
+                participant: participant,
+                publication: publication
+            )
+        }
     }
 
     func room(

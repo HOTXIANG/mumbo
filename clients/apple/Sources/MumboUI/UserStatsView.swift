@@ -76,6 +76,7 @@ public struct UserStatsView: View {
                     }
 
                     Section("Media") {
+                        DownlinkAudioStatsRow(status: store.downlinkAudioStatus)
                         LabeledContent("Codec") {
                             Text(qos?.audioCodec ?? stats?.audioCodec ?? "—")
                                 .font(.caption.monospaced())

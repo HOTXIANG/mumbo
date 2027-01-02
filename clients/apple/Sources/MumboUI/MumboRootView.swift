@@ -2022,6 +2022,29 @@ private struct MumboConnectedChannelTreeHost: View {
             localIdentity: store.effectiveLocalIdentity,
             ignoredIDs: store.ignoredParticipantIDs
         )
+        let isActiveChannelE2EE: Bool = {
+            if let activeID = store.activeChannelID,
+               let channel = store.channels.first(where: { $0.id == activeID }),
+               channel.isE2EEEnabled {
+                return true
+            }
+            return store.e2eeStatus.enabled
+        }()
+        let audioMixContext = MumboChannelTreeAudioMixContext(
+            status: store.downlinkAudioStatus,
+            userPreferredMode: preferences.downlinkAudioMode,
+            isConnectedToServer: store.serverInfo != nil,
+            serverSupportsAudioMix: store.serverInfo?.supportsServerAudioMix ?? false,
+            isE2EEChannel: isActiveChannelE2EE,
+            manualSplitParticipantIDs: store.manualSplitParticipantIDs,
+            enabledRemotePluginIdentities: store.enabledRemotePluginIdentities,
+            onSetManualSplit: { id, split in
+                store.setParticipantManualSplit(id: id, split: split)
+            },
+            onSwitchToServerMixed: {
+                store.setDownlinkAudioMode(.mixed)
+            }
+        )
         ChannelTreeView(
             nodes: sections.tree,
             pinnedChannels: sections.pinned,
@@ -2092,7 +2115,8 @@ private struct MumboConnectedChannelTreeHost: View {
             onLoadUserProfile: dmStream.onLoadUserProfile,
             onLoadUserAvatar: dmStream.onLoadUserAvatar,
             onResetUserBio: dmStream.onResetUserBio,
-            onBlankAreaTap: dmStream.onBlankAreaTap
+            onBlankAreaTap: dmStream.onBlankAreaTap,
+            audioMixContext: audioMixContext
         )
     }
 }

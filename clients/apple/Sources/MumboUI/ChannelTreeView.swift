@@ -325,6 +325,7 @@ public struct ChannelTreeView: View {
     public let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     public let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
     public let onBlankAreaTap: (() -> Void)?
+    public let audioMixContext: MumboChannelTreeAudioMixContext?
 
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var isDirectMessagesExpanded: Bool = true
@@ -404,7 +405,8 @@ public struct ChannelTreeView: View {
         onLoadUserProfile: ((String) async throws -> MumboUserProfile)? = nil,
         onLoadUserAvatar: ((String, String?) async throws -> Data?)? = nil,
         onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)? = nil,
-        onBlankAreaTap: (() -> Void)? = nil
+        onBlankAreaTap: (() -> Void)? = nil,
+        audioMixContext: MumboChannelTreeAudioMixContext? = nil
     ) {
         self.nodes = nodes
         self.pinnedChannels = pinnedChannels
@@ -479,6 +481,7 @@ public struct ChannelTreeView: View {
         self.onLoadUserAvatar = onLoadUserAvatar
         self.onResetUserBio = onResetUserBio
         self.onBlankAreaTap = onBlankAreaTap
+        self.audioMixContext = audioMixContext
     }
 
     public var body: some View {
@@ -733,7 +736,8 @@ public struct ChannelTreeView: View {
                                 avatarVersionsByID: avatarVersionsByID,
                                 onLoadUserProfile: onLoadUserProfile,
                                 onLoadUserAvatar: onLoadUserAvatar,
-                                onResetUserBio: onResetUserBio
+                                onResetUserBio: onResetUserBio,
+                                audioMixContext: audioMixContext
                             )
                         }
 
@@ -851,7 +855,8 @@ public struct ChannelTreeView: View {
                             avatarVersionsByID: avatarVersionsByID,
                             onLoadUserProfile: onLoadUserProfile,
                             onLoadUserAvatar: onLoadUserAvatar,
-                            onResetUserBio: onResetUserBio
+                            onResetUserBio: onResetUserBio,
+                            audioMixContext: audioMixContext
                         )
                     }
                 }
@@ -1010,6 +1015,7 @@ private struct ChannelRowView: View {
     let onLoadUserProfile: ((String) async throws -> MumboUserProfile)?
     let onLoadUserAvatar: ((String, String?) async throws -> Data?)?
     let onResetUserBio: ((String, String?, String) async throws -> MumboAdminResetUserBioResponse)?
+    let audioMixContext: MumboChannelTreeAudioMixContext?
 
     @State private var isDropTargeted: Bool = false
     @State private var lastTapUptime: TimeInterval = 0
@@ -1422,7 +1428,8 @@ private struct ChannelRowView: View {
                     onToggleIgnore: onToggleIgnoreParticipant.map { handler in
                         { handler(participant) }
                     },
-                    isPriorityDuckingEnabled: isPriorityDuckingEnabled
+                    isPriorityDuckingEnabled: isPriorityDuckingEnabled,
+                    audioMixContext: audioMixContext
                 )
             }
         }
@@ -1466,6 +1473,7 @@ private struct UserRowView: View {
     let onToggleIgnore: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
     let isPriorityDuckingEnabled: Bool
+    let audioMixContext: MumboChannelTreeAudioMixContext?
 
     private var indentWidth: CGFloat {
         CGFloat(depth) * MumboChannelMetrics.indentUnit + MumboChannelMetrics.arrowWidth + 10
@@ -1658,7 +1666,8 @@ private struct UserRowView: View {
                     } : nil,
                     onSetFriend: onSetFriend,
                     onSetIgnored: onSetIgnored,
-                    onSetNote: onSetNote
+                    onSetNote: onSetNote,
+                    audioMixContext: audioMixContext
                 )
             case .note:
                 UserNoteEditorPopover(
@@ -2128,6 +2137,7 @@ private struct UserAudioSettingsPopover: View {
     let onSetFriend: ((Bool) -> Void)?
     let onSetIgnored: ((Bool) -> Void)?
     let onSetNote: ((String?) -> Void)?
+    let audioMixContext: MumboChannelTreeAudioMixContext?
 
     @State private var volume: Double
     @State private var isLocalMuted: Bool
@@ -2146,7 +2156,8 @@ private struct UserAudioSettingsPopover: View {
         onOpenProfile: (() -> Void)? = nil,
         onSetFriend: ((Bool) -> Void)? = nil,
         onSetIgnored: ((Bool) -> Void)? = nil,
-        onSetNote: ((String?) -> Void)? = nil
+        onSetNote: ((String?) -> Void)? = nil,
+        audioMixContext: MumboChannelTreeAudioMixContext? = nil
     ) {
         self.participant = participant
         self.socialPreference = socialPreference
@@ -2159,6 +2170,7 @@ private struct UserAudioSettingsPopover: View {
         self.onSetFriend = onSetFriend
         self.onSetIgnored = onSetIgnored
         self.onSetNote = onSetNote
+        self.audioMixContext = audioMixContext
         _volume = State(initialValue: ParticipantAudioPreference.clampVolume(participant.localVolume))
         _isLocalMuted = State(initialValue: participant.isLocalMuted)
         _isFriend = State(initialValue: socialPreference.isFriend)
@@ -2256,6 +2268,19 @@ private struct UserAudioSettingsPopover: View {
                     .foregroundStyle(.secondary)
             }
 
+            if let audioMixContext {
+                Divider()
+                MumboPerUserAudioMixSection(
+                    state: audioMixContext.controlState(for: participant.id),
+                    onSetManualSplit: { split in
+                        audioMixContext.onSetManualSplit(participant.id, split)
+                    },
+                    onSwitchToServerMixed: {
+                        audioMixContext.onSwitchToServerMixed()
+                    }
+                )
+            }
+
             if onSetFriend != nil || onSetIgnored != nil || onSetNote != nil {
                 Divider()
 
@@ -2315,18 +2340,12 @@ private struct UserAudioSettingsPopover: View {
             Divider()
 
             if let onOpenAudioMixer {
-                VStack(alignment: .leading, spacing: 4) {
-                    Button(action: onOpenAudioMixer) {
-                        Label("Open Audio Plugin Mixer", systemImage: "slider.horizontal.3")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Text("Per-user remote AU DSP tracks are not yet available; opens the main mixer.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                Button(action: onOpenAudioMixer) {
+                    Label("Open Audio Plugin Mixer", systemImage: "slider.horizontal.3")
+                        .frame(maxWidth: .infinity)
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
 
             HStack {
@@ -2688,6 +2707,13 @@ extension ChannelRowView: Equatable {
             && lhs.sessionScopeGeneration == rhs.sessionScopeGeneration
             && lhs.userProfilesByID == rhs.userProfilesByID
             && lhs.avatarVersionsByID == rhs.avatarVersionsByID
+            && {
+                switch (lhs.audioMixContext, rhs.audioMixContext) {
+                case (nil, nil): return true
+                case let (l?, r?): return l.hasSameState(as: r)
+                default: return false
+                }
+            }()
     }
 }
 
@@ -2708,5 +2734,12 @@ extension UserRowView: Equatable {
             && lhs.isDragEnabled == rhs.isDragEnabled
             && lhs.isIgnored == rhs.isIgnored
             && lhs.isPriorityDuckingEnabled == rhs.isPriorityDuckingEnabled
+            && {
+                switch (lhs.audioMixContext, rhs.audioMixContext) {
+                case (nil, nil): return true
+                case let (l?, r?): return l.hasSameState(as: r)
+                default: return false
+                }
+            }()
     }
 }

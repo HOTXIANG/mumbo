@@ -559,6 +559,10 @@ public protocol VoiceTransport: AnyObject {
     func refreshAudioDevices()
     func setParticipantVolume(id: String, volume: Double) async
     func setParticipantLocalMuted(id: String, muted: Bool) async
+    var downlinkAudioStatus: MumboAudioMixStatus { get }
+    var onDownlinkAudioMixEvent: ((MumboDownlinkAudioTransportEvent) -> Void)? { get set }
+    func setDownlinkAudioRouting(_ routing: MumboDownlinkAudioRouting)
+    func muteAndUnsubscribeRawAudioTrack(for identity: String, completion: @escaping @MainActor () -> Void)
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig)
     func setPrioritySpeakerOverrides(_ participantIDs: Set<String>)
     func setGlobalOutputVolume(_ volume: Double)
@@ -662,6 +666,19 @@ public extension VoiceTransport {
     var isCustomRendererEnabled: Bool { MumboCustomAudioIOGate.defaultCustomRendererEnabled }
 
     func setPrioritySpeakerDuckingConfig(_ config: PrioritySpeakerDuckingConfig) {}
+
+    var downlinkAudioStatus: MumboAudioMixStatus { .defaultDirect }
+
+    var onDownlinkAudioMixEvent: ((MumboDownlinkAudioTransportEvent) -> Void)? {
+        get { nil }
+        set {}
+    }
+
+    func setDownlinkAudioRouting(_ routing: MumboDownlinkAudioRouting) {}
+
+    func muteAndUnsubscribeRawAudioTrack(for identity: String, completion: @escaping @MainActor () -> Void) {
+        completion()
+    }
 
     func setPrioritySpeakerOverrides(_ participantIDs: Set<String>) {}
 
@@ -937,6 +954,15 @@ public final class MockVoiceTransport: VoiceTransport {
     public var onE2EEStateChange: ((MumboE2EEState) -> Void)?
     public var onE2EEKeyRotation: ((MumboE2EEKeyRotationEvent) -> Void)?
     public var onE2EEDecryptionFailure: ((MumboE2EEDecryptionFailureEvent) -> Void)?
+    public var onDownlinkAudioMixEvent: ((MumboDownlinkAudioTransportEvent) -> Void)?
+    public private(set) var downlinkAudioRouting: MumboDownlinkAudioRouting = .defaultDirect
+    public private(set) var recordedDownlinkAudioRoutings: [MumboDownlinkAudioRouting] = []
+    public private(set) var recordedMuteAndUnsubscribeIdentities: [String] = []
+    public var deferMuteAndUnsubscribeCompletion: Bool = false
+    private var pendingMuteAndUnsubscribeCompletions: [String: [@MainActor () -> Void]] = [:]
+    public var downlinkAudioStatus: MumboAudioMixStatus {
+        downlinkAudioRouting.status
+    }
     public var chatTransportMode: MumboChatTransportMode = .textStream
 
     public private(set) var e2eeState: MumboE2EEState = .disabled {
@@ -1190,6 +1216,34 @@ public final class MockVoiceTransport: VoiceTransport {
         mediaPlaneState = .disconnected
         connectionState = .disconnected
         onMediaStateChange?()
+    }
+
+    public func setDownlinkAudioRouting(_ routing: MumboDownlinkAudioRouting) {
+        downlinkAudioRouting = routing
+        recordedDownlinkAudioRoutings.append(routing)
+        onStateChange?()
+    }
+
+    public func muteAndUnsubscribeRawAudioTrack(for identity: String, completion: @escaping @MainActor () -> Void) {
+        recordedMuteAndUnsubscribeIdentities.append(identity)
+        if deferMuteAndUnsubscribeCompletion {
+            pendingMuteAndUnsubscribeCompletions[identity, default: []].append(completion)
+        } else {
+            completion()
+        }
+    }
+
+    public func completeDeferredMuteAndUnsubscribe(for identity: String) {
+        guard let callbacks = pendingMuteAndUnsubscribeCompletions.removeValue(forKey: identity) else {
+            return
+        }
+        for callback in callbacks {
+            callback()
+        }
+    }
+
+    public func simulateDownlinkAudioMixEvent(_ event: MumboDownlinkAudioTransportEvent) {
+        onDownlinkAudioMixEvent?(event)
     }
 
     public func connectSplitStreamRoom(using liveToken: LiveStreamTokenResponse) async throws {

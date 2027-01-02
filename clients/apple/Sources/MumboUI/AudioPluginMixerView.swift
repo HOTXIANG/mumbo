@@ -60,6 +60,7 @@ public struct AudioPluginMixerView: View {
         store: MumboSessionStore,
         backTitle: String = "Channels",
         showsBackButton: Bool = true,
+        initialTrack: MumboTrackKey = .input,
         onBack: (() -> Void)? = nil
     ) {
         self.rackManager = rackManager
@@ -67,12 +68,78 @@ public struct AudioPluginMixerView: View {
         self.backTitle = backTitle
         self.showsBackButton = showsBackButton
         self.onBack = onBack
+        _selectedTrack = State(initialValue: initialTrack)
     }
 
     private var trackKey: String { selectedTrack.rawKey }
     private var slots: [MumboTrackPlugin] { rackManager.plugins(for: trackKey) }
     private var slotCount: Int { rackManager.slotCount(for: trackKey) }
     private var canRestorePrevious: Bool { rackManager.canRestorePreviousChain(for: trackKey) }
+
+    /// Remote participants in the active voice channel (plus any persisted remote-user plugin keys).
+    private var remoteUserTracks: [(track: MumboTrackKey, identity: String, displayName: String)] {
+        var displayByID: [String: String] = [:]
+        for participant in store.liveParticipants where !participant.isSelf {
+            displayByID[participant.id] = participant.displayName
+        }
+        if displayByID.isEmpty, let activeID = store.activeChannelID,
+           let channelUsers = store.participantsByChannel[activeID] {
+            for participant in channelUsers where !participant.isSelf {
+                displayByID[participant.id] = participant.displayName
+            }
+        }
+        for rawKey in rackManager.pluginChainByTrack.keys {
+            if case let .remoteUser(identity) = MumboTrackKey(rawKey: rawKey),
+               !(rackManager.pluginChainByTrack[rawKey]?.isEmpty ?? true),
+               displayByID[identity] == nil {
+                displayByID[identity] = identity
+            }
+        }
+        return displayByID
+            .sorted { lhs, rhs in
+                let cmp = lhs.value.localizedCaseInsensitiveCompare(rhs.value)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return lhs.key < rhs.key
+            }
+            .map { (track: .remoteUser(identity: $0.key), identity: $0.key, displayName: $0.value) }
+    }
+
+    private var activeChannelIsE2EE: Bool {
+        if let activeID = store.activeChannelID,
+           let channel = store.channels.first(where: { $0.id == activeID }),
+           channel.isE2EEEnabled {
+            return true
+        }
+        return store.e2eeStatus.enabled
+    }
+
+    private func remoteControlState(for identity: String) -> MumboPerUserAudioMixControlState {
+        MumboPerUserAudioMixControlState.resolve(
+            participantID: identity,
+            status: store.downlinkAudioStatus,
+            userPreferredMode: store.preferences.downlinkAudioMode,
+            isConnectedToServer: store.serverInfo != nil,
+            serverSupportsAudioMix: store.serverInfo?.supportsServerAudioMix ?? false,
+            isE2EEChannel: activeChannelIsE2EE,
+            isManuallySplit: store.isParticipantManuallySplit(identity),
+            hasEnabledPlugins: rackManager.enabledRemotePluginIdentities.contains(identity)
+        )
+    }
+
+    private func remoteTrackDisplayName(for identity: String) -> String {
+        if let match = remoteUserTracks.first(where: { $0.identity == identity }) {
+            return match.displayName
+        }
+        return identity
+    }
+
+    /// Returns `true` when the currently selected track is a remote user who is still inside
+    /// `Server Mix` (not split out locally), so plugin processing UI never implies audible effect.
+    private var isSelectedRemoteTrackInServerMix: Bool {
+        guard case let .remoteUser(identity) = selectedTrack else { return false }
+        let state = remoteControlState(for: identity)
+        return state.badgeKind == .serverMix
+    }
 
     public var body: some View {
         Group {
@@ -158,8 +225,17 @@ public struct AudioPluginMixerView: View {
                 try? await Task.sleep(for: .milliseconds(40))
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .mumboSelectAudioMixerTrack)) { notification in
+            if let track = notification.object as? MumboTrackKey {
+                selectedTrack = track
+            } else if let rawKey = notification.object as? String,
+                      let parsed = MumboTrackKey(rawKey: rawKey) {
+                selectedTrack = parsed
+            }
+        }
         .onAppear {
             isMixerVisible = true
+            store.bindRemotePluginObserver(rackManager)
             meterSnapshot = store.voiceTransport.rackMeterSnapshot
             audioMode = store.audioSessionCoordinator.currentMode
             activateMixerLease()
@@ -234,6 +310,18 @@ public struct AudioPluginMixerView: View {
                 ForEach(MumboTrackKey.fixedTracks, id: \.rawKey) { track in
                     trackSidebarRow(track)
                 }
+
+                if !remoteUserTracks.isEmpty {
+                    Divider()
+                        .padding(.vertical, 4)
+                    Text(MumboAudioMixLocalization.l10n("Remote Users"))
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                    ForEach(remoteUserTracks, id: \.track.rawKey) { item in
+                        trackSidebarRow(item.track, displayNameOverride: item.displayName)
+                    }
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
@@ -270,6 +358,18 @@ public struct AudioPluginMixerView: View {
                     safeModeBanner
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
+                if case let .remoteUser(identity) = selectedTrack {
+                    MumboRemoteTrackMixHeaderCard(
+                        displayName: remoteTrackDisplayName(for: identity),
+                        controlState: remoteControlState(for: identity),
+                        onSetManualSplit: { split in
+                            store.setParticipantManualSplit(id: identity, split: split)
+                        },
+                        onSwitchToServerMixed: {
+                            store.setDownlinkAudioMode(.mixed)
+                        }
+                    )
+                }
                 trackSendsCard
                 meterStrip
                 pluginChainCard
@@ -286,10 +386,17 @@ public struct AudioPluginMixerView: View {
         }
     }
 
+    private var selectedTrackDisplayTitle: String {
+        if case let .remoteUser(identity) = selectedTrack {
+            return remoteTrackDisplayName(for: identity)
+        }
+        return selectedTrack.displayTitle
+    }
+
     @ToolbarContentBuilder
     private var macDetailTitleToolbarItem: some ToolbarContent {
         let titleContent = HStack(spacing: 8) {
-            Text(selectedTrack.displayTitle)
+            Text(selectedTrackDisplayTitle)
                 .font(.headline.weight(.semibold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
@@ -470,11 +577,24 @@ public struct AudioPluginMixerView: View {
 
     private var trackSidebar: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(MumboTrackKey.fixedTracks, id: \.rawKey) { track in
-                trackSidebarRow(track)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(MumboTrackKey.fixedTracks, id: \.rawKey) { track in
+                        trackSidebarRow(track)
+                    }
+                    if !remoteUserTracks.isEmpty {
+                        Divider()
+                            .padding(.vertical, 4)
+                        Text(MumboAudioMixLocalization.l10n("Remote Users"))
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 8)
+                        ForEach(remoteUserTracks, id: \.track.rawKey) { item in
+                            trackSidebarRow(item.track, displayNameOverride: item.displayName)
+                        }
+                    }
+                }
             }
-
-            Spacer()
 
             Divider()
 
@@ -493,9 +613,16 @@ public struct AudioPluginMixerView: View {
         .background(.ultraThinMaterial)
     }
 
-    private func trackSidebarRow(_ track: MumboTrackKey) -> some View {
+    private func trackSidebarRow(_ track: MumboTrackKey, displayNameOverride: String? = nil) -> some View {
         let isSelected = selectedTrack == track
         let count = rackManager.plugins(for: track.rawKey).count
+        let titleText = displayNameOverride ?? track.displayTitle
+        let remoteMixState: MumboPerUserAudioMixControlState? = {
+            if case let .remoteUser(identity) = track {
+                return remoteControlState(for: identity)
+            }
+            return nil
+        }()
 
         return Button {
             selectedTrack = track
@@ -510,9 +637,9 @@ public struct AudioPluginMixerView: View {
                             .fill(isSelected ? Color.white.opacity(0.92) : Color.accentColor.opacity(0.18))
                     )
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 4) {
-                        Text(track.displayTitle)
+                        Text(titleText)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
                         if count > 0 {
@@ -520,13 +647,25 @@ public struct AudioPluginMixerView: View {
                                 .font(.caption2.monospacedDigit())
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
-                                .background(Capsule().fill(Color.primary.opacity(0.14)))
+                                .background(
+                                    Capsule().fill(
+                                        isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.14)
+                                    )
+                                )
                         }
                     }
-                    Text(track.displaySubtitle)
-                        .font(.caption2)
-                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
-                        .lineLimit(1)
+                    if let remoteMixState {
+                        MumboAudioMixRouteBadge(
+                            kind: remoteMixState.badgeKind,
+                            isPending: remoteMixState.isPending,
+                            isOnAccentBackground: isSelected
+                        )
+                    } else {
+                        Text(track.displaySubtitle)
+                            .font(.caption2)
+                            .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer(minLength: 0)
@@ -559,12 +698,43 @@ public struct AudioPluginMixerView: View {
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
+                        #if os(iOS)
+                        .frame(minHeight: MumboAudioMixStyle.iosMinimumTouchTargetHeight)
+                        #endif
                         .background(
                             Capsule().fill(isSelected ? Color.accentColor : Color.primary.opacity(0.1))
                         )
                         .foregroundStyle(isSelected ? Color.white : Color.primary)
                     }
                     .buttonStyle(.plain)
+                }
+                ForEach(remoteUserTracks, id: \.track.rawKey) { item in
+                    let isSelected = selectedTrack == item.track
+                    let state = remoteControlState(for: item.identity)
+                    Button {
+                        selectedTrack = item.track
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(item.track.shortBadge)
+                                .font(.caption2.weight(.bold).monospaced())
+                            Text(item.displayName)
+                                .font(.caption.weight(.medium))
+                            Image(systemName: state.badgeKind.systemImage)
+                                .font(.caption2)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        #if os(iOS)
+                        .frame(minHeight: MumboAudioMixStyle.iosMinimumTouchTargetHeight)
+                        #endif
+                        .background(
+                            Capsule().fill(isSelected ? Color.accentColor : Color.primary.opacity(0.1))
+                        )
+                        .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(item.displayName)
+                    .accessibilityValue(state.badgeKind.accessibilityValue)
                 }
             }
             .padding(.horizontal, 16)
@@ -601,6 +771,18 @@ public struct AudioPluginMixerView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if case let .remoteUser(identity) = selectedTrack {
+                        MumboRemoteTrackMixHeaderCard(
+                            displayName: remoteTrackDisplayName(for: identity),
+                            controlState: remoteControlState(for: identity),
+                            onSetManualSplit: { split in
+                                store.setParticipantManualSplit(id: identity, split: split)
+                            },
+                            onSwitchToServerMixed: {
+                                store.setDownlinkAudioMode(.mixed)
+                            }
+                        )
+                    }
                     trackSendsCard
                     meterStrip
                     pluginChainCard
@@ -674,6 +856,17 @@ public struct AudioPluginMixerView: View {
                 Label(
                     "Sidetone Track only receives audio sends from Input Track and plays locally without altering uplink.",
                     systemImage: "headphones"
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            } else if case let .remoteUser(identity) = selectedTrack {
+                Label(
+                    isSelectedRemoteTrackInServerMix
+                        ? MumboAudioMixLocalization.l10n("Track is in Server Mix — local effects apply once split out.")
+                        : "\(remoteTrackDisplayName(for: identity)) is split onto a dedicated local track so per-user plugins run before final playback.",
+                    systemImage: isSelectedRemoteTrackInServerMix
+                        ? MumboAudioMixStyle.serverMixSymbol
+                        : MumboAudioMixStyle.splitTrackSymbol
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -1042,6 +1235,21 @@ public struct AudioPluginMixerView: View {
                 .disabled(slots.count >= MumboAudioRackConfig.maxInsertSlots)
             }
 
+            if isSelectedRemoteTrackInServerMix {
+                HStack(spacing: 8) {
+                    Image(systemName: MumboAudioMixStyle.serverMixSymbol)
+                        .foregroundStyle(.secondary)
+                    Text(MumboAudioMixLocalization.l10n("Track is in Server Mix — local effects apply once split out."))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
+            }
+
             if slots.isEmpty {
                 VStack(spacing: 6) {
                     Text("No Effects")
@@ -1092,9 +1300,10 @@ public struct AudioPluginMixerView: View {
             Button {
                 rackManager.toggleBypass(pluginID: plugin.id, on: trackKey)
             } label: {
+                let isEffectivelyProcessing = !plugin.bypassed && !isSelectedRemoteTrackInServerMix
                 Image(systemName: plugin.bypassed ? "power.circle" : "power.circle.fill")
                     .font(.title3)
-                    .foregroundStyle(plugin.bypassed ? Color.secondary : Color.green)
+                    .foregroundStyle(isEffectivelyProcessing ? Color.green : Color.secondary)
             }
             .buttonStyle(.plain)
             .help(plugin.bypassed ? "Enable plugin" : "Bypass plugin")
@@ -1103,11 +1312,15 @@ public struct AudioPluginMixerView: View {
                 HStack(spacing: 6) {
                     Text(plugin.name)
                         .font(.body.weight(.medium))
-                        .foregroundStyle(plugin.bypassed ? .secondary : .primary)
+                        .foregroundStyle((plugin.bypassed || isSelectedRemoteTrackInServerMix) ? .secondary : .primary)
                     if isAutoBypassed {
                         Text("AUTO-BYPASSED")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.orange)
+                    } else if isSelectedRemoteTrackInServerMix && !plugin.bypassed {
+                        Text(MumboAudioMixLocalization.l10n("Server Mix"))
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
                 }
                 HStack(spacing: 6) {

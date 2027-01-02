@@ -7,6 +7,7 @@ public extension Notification.Name {
     static let mumboOpenPreferences = Notification.Name("com.mumbo.apple.openPreferences")
     static let mumboOpenAudioSettings = Notification.Name("com.mumbo.apple.openAudioSettings")
     static let mumboOpenAudioMixer = Notification.Name("com.mumbo.apple.openAudioMixer")
+    static let mumboSelectAudioMixerTrack = Notification.Name("com.mumbo.apple.selectAudioMixerTrack")
     static let mumboOpenConnectionStats = Notification.Name("com.mumbo.apple.openConnectionStats")
     static let mumboOpenAdminAuth = Notification.Name("com.mumbo.apple.openAdminAuth")
     static let mumboOpenBanList = Notification.Name("com.mumbo.apple.openBanList")
