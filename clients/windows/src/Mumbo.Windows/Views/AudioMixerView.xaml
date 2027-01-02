@@ -86,10 +86,10 @@
                             <StackPanel x:Name="SplitFixedTracksPanel" Spacing="4" />
 
                             <StackPanel x:Name="SplitRemoteSection" Spacing="4" Visibility="Collapsed">
-                                <TextBlock Text="REMOTE"
-                                           FontSize="10"
+                                <TextBlock x:Name="SplitRemoteHeaderText"
+                                           Text="Remote Users"
+                                           FontSize="11"
                                            FontWeight="SemiBold"
-                                           CharacterSpacing="60"
                                            Margin="8,6,0,2"
                                            Foreground="{ThemeResource MixerMutedTextBrush}" />
                                 <StackPanel x:Name="SplitRemoteTracksPanel" Spacing="4" />

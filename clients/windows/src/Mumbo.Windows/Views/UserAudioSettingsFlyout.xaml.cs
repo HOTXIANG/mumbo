@@ -5,9 +5,24 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
+
+/// <summary>Event arguments raised when the user changes a remote speaker's manual split-out choice.</summary>
+public sealed class UserManualSplitChangedEventArgs : EventArgs
+{
+    public UserManualSplitChangedEventArgs(string participantIdentity, bool isManualSplit)
+    {
+        ParticipantIdentity = participantIdentity;
+        IsManualSplit = isManualSplit;
+    }
+
+    public string ParticipantIdentity { get; }
+
+    public bool IsManualSplit { get; }
+}
 
 /// <summary>
 /// Event arguments for per-user audio flyout actions such as Reset or Open in Mixer.
@@ -78,6 +93,7 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
     private double _volumePercent = DefaultVolumePercent;
     private bool _isLocalMuted;
     private bool _isUpdating;
+    private PerUserAudioMixControlState? _audioMixControlState;
     private readonly LiquidGlassBrush _surfaceGlassBrush;
 
     public UserAudioSettingsFlyout()
@@ -99,6 +115,10 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
     public event EventHandler<UserAudioFlyoutEventArgs>? ResetRequested;
 
     public event EventHandler<UserAudioFlyoutEventArgs>? OpenInMixerRequested;
+
+    public event EventHandler<UserManualSplitChangedEventArgs>? ManualSplitChanged;
+
+    public event EventHandler? SwitchToServerMixedRequested;
 
     public string ParticipantIdentity => _participantIdentity;
 
@@ -219,6 +239,61 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
         ResetRequested?.Invoke(this, new UserAudioFlyoutEventArgs(_participantIdentity, _displayName));
     }
 
+    /// <summary>Updates the Downlink Audio routing badge, split toggle, or non-E2EE Direct override controls.</summary>
+    public void SetAudioMixControlState(PerUserAudioMixControlState state)
+    {
+        ArgumentNullException.ThrowIfNull(state);
+        _audioMixControlState = state;
+        ApplyAudioMixControlVisuals();
+    }
+
+    private void SplitTrackActionButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating || _audioMixControlState is null)
+        {
+            return;
+        }
+
+        if (_audioMixControlState.InteractionMode != PerUserAudioMixInteractionMode.ActiveMixed
+            || !_audioMixControlState.IsToggleEnabled)
+        {
+            return;
+        }
+
+        bool nextManualSplit = !_audioMixControlState.IsEffectiveSplit;
+        ManualSplitChanged?.Invoke(this, new UserManualSplitChangedEventArgs(_participantIdentity, nextManualSplit));
+    }
+
+    private void DirectOverrideServerMixButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating)
+        {
+            return;
+        }
+
+        ManualSplitChanged?.Invoke(this, new UserManualSplitChangedEventArgs(_participantIdentity, false));
+    }
+
+    private void DirectOverrideIndependentButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating)
+        {
+            return;
+        }
+
+        ManualSplitChanged?.Invoke(this, new UserManualSplitChangedEventArgs(_participantIdentity, true));
+    }
+
+    private void SwitchToServerMixedButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isUpdating)
+        {
+            return;
+        }
+
+        SwitchToServerMixedRequested?.Invoke(this, EventArgs.Empty);
+    }
+
     private void OpenInMixerButton_Click(object sender, RoutedEventArgs e)
     {
         OpenInMixerRequested?.Invoke(this, new UserAudioFlyoutEventArgs(_participantIdentity, _displayName));
@@ -248,6 +323,127 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
         LocalMuteContainer.Background = _isLocalMuted
             ? BrushAppleRedTint
             : ResolveThemeBrush("FlyoutPillBgBrush");
+
+        ApplyAudioMixControlVisuals();
+    }
+
+    private void ApplyAudioMixControlVisuals()
+    {
+        DownlinkAudioHeaderText.Text = AudioMixLocalization.Get("AudioMixSectionTitle");
+        PerUserRoutingLabelText.Text = AudioMixLocalization.Get("AudioMixPerUserRoutingLabel");
+        DirectOverrideServerMixButton.Content = AudioMixLocalization.Get("AudioMixBadgeServerMix");
+        DirectOverrideIndependentButton.Content = AudioMixLocalization.Get("AudioMixOptionIndependentTrack");
+        DirectOverrideHintText.Text = AudioMixLocalization.Get("AudioMixDirectOverrideHint");
+        SwitchToServerMixedText.Text = AudioMixLocalization.Get("AudioMixActionSwitchToServerMixed");
+
+        if (_audioMixControlState is null)
+        {
+            DownlinkAudioSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        DownlinkAudioSection.Visibility = Visibility.Visible;
+        PerUserAudioMixControlState state = _audioMixControlState;
+
+        DownlinkRouteBadgeHost.Content = AudioMixBadgeFactory.CreateBadge(
+            state.BadgeKind,
+            ActualTheme,
+            isPending: state.IsBadgePending,
+            isOnAccentBackground: false);
+
+        if (state.InteractionMode == PerUserAudioMixInteractionMode.DirectClientOverride)
+        {
+            SplitTrackActionButton.Visibility = Visibility.Collapsed;
+            DirectOverridePanel.Visibility = Visibility.Visible;
+            DownlinkNoteRow.Visibility = Visibility.Collapsed;
+
+            SolidColorBrush accentBrush = AudioMixBadgeFactory.CreateAccentBrush(ActualTheme);
+            SolidColorBrush transparentBrush = new(Colors.Transparent);
+            SolidColorBrush whiteBrush = new(Colors.White);
+            Brush mutedFg = ResolveThemeBrush("FlyoutPrimaryTextBrush");
+
+            bool independentSelected = state.IsManualSplitPinned;
+            DirectOverrideServerMixButton.Background = independentSelected ? transparentBrush : accentBrush;
+            DirectOverrideServerMixButton.Foreground = independentSelected ? mutedFg : whiteBrush;
+            DirectOverrideIndependentButton.Background = independentSelected ? accentBrush : transparentBrush;
+            DirectOverrideIndependentButton.Foreground = independentSelected ? whiteBrush : mutedFg;
+            SwitchToServerMixedButton.IsEnabled = !state.IsModeSwitchInFlight;
+        }
+        else if (state.InteractionMode == PerUserAudioMixInteractionMode.Disabled)
+        {
+            DirectOverridePanel.Visibility = Visibility.Collapsed;
+            SplitTrackActionButton.Visibility = Visibility.Visible;
+            SplitTrackActionButton.IsEnabled = false;
+            SplitTrackActionIcon.Glyph = AudioMixBadgeFactory.SplitTrackGlyph;
+            SplitTrackActionText.Text = AudioMixLocalization.Get("AudioMixActionSplitTrack");
+
+            DownlinkAudioDisabledReason reason = state.DisabledReason ?? DownlinkAudioDisabledReason.MixerUnavailable;
+            string reasonCopy = AudioMixLocalization.GetDisabledReasonFootnote(reason);
+            ToolTipService.SetToolTip(SplitTrackActionButton, reasonCopy);
+            DownlinkNoteIcon.Glyph = AudioMixLocalization.GetDisabledReasonGlyph(reason);
+            DownlinkNoteIcon.Foreground = reason == DownlinkAudioDisabledReason.E2ee
+                ? ResolveThemeBrush("FlyoutMutedTextBrush")
+                : BrushAppleOrange;
+            DownlinkNoteIcon.Visibility = Visibility.Visible;
+            DownlinkNoteText.Text = reasonCopy;
+            DownlinkNoteRow.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            // ActiveMixed
+            DirectOverridePanel.Visibility = Visibility.Collapsed;
+            SplitTrackActionButton.Visibility = Visibility.Visible;
+            SplitTrackActionButton.IsEnabled = state.IsToggleEnabled;
+
+            if (state.IsEffectiveSplit)
+            {
+                SplitTrackActionIcon.Glyph = AudioMixBadgeFactory.ServerMixGlyph;
+                SplitTrackActionText.Text = AudioMixLocalization.Get("AudioMixActionReturnToServerMix");
+            }
+            else
+            {
+                SplitTrackActionIcon.Glyph = AudioMixBadgeFactory.SplitTrackGlyph;
+                SplitTrackActionText.Text = AudioMixLocalization.Get("AudioMixActionSplitTrack");
+            }
+
+            if (state.IsLockedByActivePlugins)
+            {
+                string fxHint = AudioMixLocalization.Get("AudioMixDisableFxToReturnHint");
+                ToolTipService.SetToolTip(SplitTrackActionButton, fxHint);
+                DownlinkNoteIcon.Visibility = Visibility.Collapsed;
+                DownlinkNoteText.Text = fxHint;
+                DownlinkNoteRow.Visibility = Visibility.Visible;
+            }
+            else if (state.HasEnabledLocalPlugins && state.IsEffectiveSplit)
+            {
+                ToolTipService.SetToolTip(SplitTrackActionButton, AudioMixLocalization.Get("AudioMixDisableFxToReturnHint"));
+                DownlinkNoteIcon.Visibility = Visibility.Collapsed;
+                DownlinkNoteText.Text = AudioMixLocalization.Get("AudioMixSplitForLocalFxNote");
+                DownlinkNoteRow.Visibility = Visibility.Visible;
+            }
+            else if (state.HasEnabledLocalPlugins && !state.IsEffectiveSplit)
+            {
+                SplitTrackActionButton.ClearValue(ToolTipService.ToolTipProperty);
+                DownlinkNoteIcon.Visibility = Visibility.Collapsed;
+                DownlinkNoteText.Text = AudioMixLocalization.Get("AudioMixTrackInServerMixFxHint");
+                DownlinkNoteRow.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                SplitTrackActionButton.ClearValue(ToolTipService.ToolTipProperty);
+                DownlinkNoteRow.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(state.ScopedErrorMessage))
+        {
+            DownlinkErrorText.Text = state.ScopedErrorMessage;
+            DownlinkErrorRow.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            DownlinkErrorRow.Visibility = Visibility.Collapsed;
+        }
     }
 
     private Brush ResolveThemeBrush(string resourceKey)
@@ -270,7 +466,7 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
     }
 
     private static double SnapVolumePercent(double rawPercent) =>
-        VolumeSliderMath.SnapPercent(rawPercent);
+        VolumeSliderMath.SnapPercent(rawPercent, maxPercent: VolumeSliderMath.ParticipantMaxPercent);
 
     private static SolidColorBrush BrushFromArgb(byte a, byte r, byte g, byte b) =>
         new(global::Windows.UI.Color.FromArgb(a, r, g, b));

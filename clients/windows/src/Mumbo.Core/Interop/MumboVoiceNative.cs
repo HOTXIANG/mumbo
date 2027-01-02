@@ -250,6 +250,18 @@ public static partial class MumboVoiceNative
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_stream_room_status_json")]
     private static partial nint mumbo_voice_stream_room_status_json(nint handle);
 
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_audio_mix_configure_json")]
+    private static partial int mumbo_voice_audio_mix_configure_json(nint handle, nint configJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_audio_mix_event_json")]
+    private static partial int mumbo_voice_audio_mix_event_json(nint handle, nint eventJsonUtf8);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_audio_mix_poll_actions_json")]
+    private static partial nint mumbo_voice_audio_mix_poll_actions_json(nint handle);
+
+    [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_audio_mix_status_json")]
+    private static partial nint mumbo_voice_audio_mix_status_json(nint handle);
+
     [LibraryImport(LibraryName, EntryPoint = "mumbo_voice_free_string")]
     private static partial void mumbo_voice_free_string(nint ptr);
 
@@ -1159,6 +1171,140 @@ public static partial class MumboVoiceNative
         try
         {
             ptr = mumbo_voice_stream_room_status_json(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+        catch (DllNotFoundException)
+        {
+            return null;
+        }
+
+        return ReadAndFreeNativeString(ptr);
+    }
+
+    /// <summary>
+    /// Configures server-side mixed downlink audio (ADR-0009) via <c>mumbo_voice_audio_mix_configure_json</c>.
+    /// Guards null handles, empty JSON, and missing native exports cleanly for offline unit tests.
+    /// </summary>
+    public static int AudioMixConfigureJson(nint handle, string configJson)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        if (string.IsNullOrWhiteSpace(configJson))
+        {
+            return ErrInvalidArg;
+        }
+
+        nint jsonPtr = AllocUtf8OrZero(configJson);
+        try
+        {
+            return mumbo_voice_audio_mix_configure_json(handle, jsonPtr);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ErrTransport;
+        }
+        catch (DllNotFoundException)
+        {
+            return ErrTransport;
+        }
+        finally
+        {
+            if (jsonPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(jsonPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Feeds a tagged audio-mix coordinator event JSON object via <c>mumbo_voice_audio_mix_event_json</c>.
+    /// Guards null handles, empty JSON, and missing native exports cleanly for offline unit tests.
+    /// </summary>
+    public static int AudioMixEventJson(nint handle, string eventJson)
+    {
+        if (handle == nint.Zero)
+        {
+            return ErrNull;
+        }
+
+        if (string.IsNullOrWhiteSpace(eventJson))
+        {
+            return ErrInvalidArg;
+        }
+
+        nint jsonPtr = AllocUtf8OrZero(eventJson);
+        try
+        {
+            return mumbo_voice_audio_mix_event_json(handle, jsonPtr);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return ErrTransport;
+        }
+        catch (DllNotFoundException)
+        {
+            return ErrTransport;
+        }
+        finally
+        {
+            if (jsonPtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(jsonPtr);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Drains pending <c>AudioMixAction</c> entries via <c>mumbo_voice_audio_mix_poll_actions_json</c>.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c>. Returns <see langword="null"/>
+    /// gracefully on null handles or missing native exports.
+    /// </summary>
+    public static string? PollAudioMixActionsJson(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return null;
+        }
+
+        nint ptr;
+        try
+        {
+            ptr = mumbo_voice_audio_mix_poll_actions_json(handle);
+        }
+        catch (EntryPointNotFoundException)
+        {
+            return null;
+        }
+        catch (DllNotFoundException)
+        {
+            return null;
+        }
+
+        return ReadAndFreeNativeString(ptr);
+    }
+
+    /// <summary>
+    /// Queries the strictly redacted <c>AudioMixStatus</c> JSON via <c>mumbo_voice_audio_mix_status_json</c>.
+    /// Native strings are freed via <c>mumbo_voice_free_string</c>. Returns <see langword="null"/>
+    /// gracefully on null handles or missing native exports.
+    /// </summary>
+    public static string? GetAudioMixStatusJson(nint handle)
+    {
+        if (handle == nint.Zero)
+        {
+            return null;
+        }
+
+        nint ptr;
+        try
+        {
+            ptr = mumbo_voice_audio_mix_status_json(handle);
         }
         catch (EntryPointNotFoundException)
         {

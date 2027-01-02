@@ -191,6 +191,7 @@ public sealed partial class MainWindow : Window
         _audioDeviceService = audioDeviceService;
         _audioRackStore = audioRackStore ?? new JsonAudioPluginRackStore();
         _audioRackState = _audioRackStore.LoadRack();
+        _ = _session.SyncAudioPluginRackStateAsync(_audioRackState);
         _appearancePrefs = _audioRackStore.LoadAppearance();
         _crashGuard = crashGuard ?? new StartupCrashGuard();
         _initialCrashGuardSnapshot = initialCrashGuardSnapshot ?? _crashGuard.CurrentSnapshot;
@@ -1711,7 +1712,16 @@ public sealed partial class MainWindow : Window
                 _session.AudioRole,
                 _session.AudioRoleStatus,
                 connected);
+            _preferencesWindow.View.SetDownlinkAudioState(
+                _session.PreferredDownlinkAudioMode,
+                _session.DownlinkAudioStatus,
+                _session.IsConnected,
+                inVoice,
+                _session.ServerSupportsAudioMix,
+                _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled);
         }
+
+        SyncMixerDownlinkAudioContext();
     }
 
     private async Task HydrateDirectInboxPostJoinAsync(string inboxScopeKey, long hydrationGen)
@@ -3175,6 +3185,13 @@ public sealed partial class MainWindow : Window
             _session.AudioRole,
             _session.AudioRoleStatus,
             _session.IsConnected);
+        view.SetDownlinkAudioState(
+            _session.PreferredDownlinkAudioMode,
+            _session.DownlinkAudioStatus,
+            _session.IsConnected,
+            _session.VoiceState != VoiceConnectionState.Disconnected,
+            _session.ServerSupportsAudioMix,
+            _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled);
         view.SetDevicesLoading(_session.IsRefreshingAudioDevices);
 
         if (!string.IsNullOrWhiteSpace(_session.LastAudioDeviceError))
@@ -3308,7 +3325,43 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        SyncMixerDownlinkAudioContext();
         _audioMixerWindow.View.SetRemoteUsers(_session.Participants);
+    }
+
+    private void SyncMixerDownlinkAudioContext()
+    {
+        if (_audioMixerWindow is null || _isClosed)
+        {
+            return;
+        }
+
+        bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        bool isE2ee = _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled;
+        _audioMixerWindow.View.SetAudioMixContext(
+            preferredMode: _session.PreferredDownlinkAudioMode,
+            status: _session.DownlinkAudioStatus,
+            isConnectedToServer: _session.IsConnected,
+            isInVoiceChannel: inVoice,
+            serverSupportsAudioMix: _session.ServerSupportsAudioMix,
+            isE2eeChannel: isE2ee,
+            isManualSplitLookup: _session.IsParticipantManualSplit);
+    }
+
+    private PerUserAudioMixControlState ResolvePerUserAudioMixControlState(string identity)
+    {
+        bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
+        bool isE2ee = _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled;
+        return PerUserAudioMixControlState.Resolve(
+            participantIdentity: identity,
+            userPreferredMode: _session.PreferredDownlinkAudioMode,
+            status: _session.DownlinkAudioStatus,
+            isManualSplitPinned: _session.IsParticipantManualSplit(identity),
+            hasEnabledLocalPlugins: _session.HasEnabledRemoteTrackPlugins(identity),
+            isConnectedToServer: _session.IsConnected,
+            isInVoiceChannel: inVoice,
+            serverSupportsAudioMix: _session.ServerSupportsAudioMix,
+            isE2eeChannel: isE2ee);
     }
 
     private async Task<ContentDialogResult?> ShowDialogSafeAsync(ContentDialog dialog)
@@ -4126,13 +4179,68 @@ public sealed partial class MainWindow : Window
         ParticipantAudioPreference pref = _session.GetParticipantAudioPreference(participant.Identity);
         var flyoutContent = new UserAudioSettingsFlyout();
         flyoutContent.Configure(participant.Identity, participant.DisplayName, pref.Volume, pref.IsLocalMuted);
+        flyoutContent.SetAudioMixControlState(ResolvePerUserAudioMixControlState(participant.Identity));
 
         var flyout = new Flyout { Content = flyoutContent };
+
+        void OnSessionChangedForFlyout(object? _, System.ComponentModel.PropertyChangedEventArgs args)
+        {
+            if (_isClosed)
+            {
+                return;
+            }
+
+            if (string.Equals(args.PropertyName, nameof(MumboSessionStore.DownlinkAudioStatus), StringComparison.Ordinal)
+                || string.Equals(args.PropertyName, nameof(MumboSessionStore.PreferredDownlinkAudioMode), StringComparison.Ordinal)
+                || string.Equals(args.PropertyName, nameof(MumboSessionStore.E2eeStatus), StringComparison.Ordinal)
+                || string.Equals(args.PropertyName, nameof(MumboSessionStore.VoiceState), StringComparison.Ordinal)
+                || string.Equals(args.PropertyName, nameof(MumboSessionStore.ActiveChannel), StringComparison.Ordinal))
+            {
+                DispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (!_isClosed)
+                    {
+                        flyoutContent.SetAudioMixControlState(ResolvePerUserAudioMixControlState(participant.Identity));
+                    }
+                });
+            }
+        }
+
+        _session.PropertyChanged += OnSessionChangedForFlyout;
+        flyout.Closed += (_, _) => _session.PropertyChanged -= OnSessionChangedForFlyout;
 
         flyoutContent.VolumeChanged += (_, args) =>
             _session.SetParticipantVolume(args.ParticipantIdentity, args.VolumeLinear);
         flyoutContent.LocalMuteChanged += (_, args) =>
             _session.SetParticipantLocalMuted(args.ParticipantIdentity, args.IsLocalMuted);
+        flyoutContent.ManualSplitChanged += async (_, args) =>
+        {
+            try
+            {
+                await _session.SetParticipantManualSplitAsync(args.ParticipantIdentity, args.IsManualSplit);
+            }
+            catch (Exception ex)
+            {
+                if (!_isClosed)
+                {
+                    ToastBanner.Show(ToastKind.Error, "Audio routing update failed", ex.Message);
+                }
+            }
+        };
+        flyoutContent.SwitchToServerMixedRequested += async (_, _) =>
+        {
+            try
+            {
+                await _session.SetDownlinkAudioModeAsync(DownlinkAudioMode.Mixed);
+            }
+            catch (Exception ex)
+            {
+                if (!_isClosed)
+                {
+                    ToastBanner.Show(ToastKind.Error, "Downlink mode switch failed", ex.Message);
+                }
+            }
+        };
         flyoutContent.ResetRequested += (_, args) =>
             _session.ResetParticipantAudio(args.ParticipantIdentity);
         flyoutContent.OpenInMixerRequested += (_, args) =>
@@ -4880,6 +4988,13 @@ public sealed partial class MainWindow : Window
             _session.AudioRole,
             _session.AudioRoleStatus,
             _session.IsConnected);
+        view.SetDownlinkAudioState(
+            _session.PreferredDownlinkAudioMode,
+            _session.DownlinkAudioStatus,
+            _session.IsConnected,
+            _session.VoiceState != VoiceConnectionState.Disconnected,
+            _session.ServerSupportsAudioMix,
+            _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled);
         view.UpdateInputDevices(_session.InputDevices, _session.SelectedInputDeviceId);
         view.UpdateOutputDevices(_session.OutputDevices, _session.SelectedOutputDeviceId);
         view.UpdateSocialLists(_session.SocialLists);
@@ -4943,6 +5058,7 @@ public sealed partial class MainWindow : Window
         view.HiResAudioChanged += PreferencesView_HiResAudioChanged;
         view.AutoGainControlChanged += PreferencesView_AutoGainControlChanged;
         view.AudioRoleChanged += PreferencesView_AudioRoleChanged;
+        view.DownlinkAudioModeChanged += PreferencesView_DownlinkAudioModeChanged;
         view.TransmitModeChanged += PreferencesView_TransmitModeChanged;
         view.VadThresholdsChanged += PreferencesView_VadThresholdsChanged;
         view.VadTutorialRequested += PreferencesView_VadTutorialRequested;
@@ -4985,6 +5101,7 @@ public sealed partial class MainWindow : Window
             view.HiResAudioChanged -= PreferencesView_HiResAudioChanged;
             view.AutoGainControlChanged -= PreferencesView_AutoGainControlChanged;
             view.AudioRoleChanged -= PreferencesView_AudioRoleChanged;
+            view.DownlinkAudioModeChanged -= PreferencesView_DownlinkAudioModeChanged;
             view.TransmitModeChanged -= PreferencesView_TransmitModeChanged;
             view.VadThresholdsChanged -= PreferencesView_VadThresholdsChanged;
             view.VadTutorialRequested -= PreferencesView_VadTutorialRequested;
@@ -5134,7 +5251,8 @@ public sealed partial class MainWindow : Window
             ToastBanner.Show(ToastKind.Error, "Rack save failed", ex.Message);
         }
 
-        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        _ = _session.SyncAudioPluginRackStateAsync(_audioRackState);
+        _audioMixerWindow?.View.SetAudioPluginRackState(_audioRackState);
     }
 
     private void PreferencesView_AppearancePreferencesChanged(object? sender, AudioAppearancePreferences preferences)
@@ -5397,6 +5515,8 @@ public sealed partial class MainWindow : Window
                 }
 
                 _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+                _ = _session.SyncAudioPluginRackStateAsync(_audioRackState);
+                _audioMixerWindow?.View.SetAudioPluginRackState(_audioRackState);
                 ToastBanner.Show(
                     ToastKind.Info,
                     AppUpdateLocalization.Get("SafeModeBadge"),
@@ -5556,7 +5676,8 @@ public sealed partial class MainWindow : Window
         ApplyThemeMode(_appearancePrefs.ThemeMode);
         _preferencesWindow?.View.SetAppearancePreferences(_appearancePrefs);
         _preferencesWindow?.View.SetAudioRackState(_audioRackState);
-        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        _ = _session.SyncAudioPluginRackStateAsync(_audioRackState);
+        _audioMixerWindow?.View.SetAudioPluginRackState(_audioRackState);
         ToastBanner.Show(ToastKind.Info, "Preferences reset", "Appearance, advanced, and DSP rack settings restored to defaults.");
     }
 
@@ -5815,6 +5936,40 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async void PreferencesView_DownlinkAudioModeChanged(object? sender, DownlinkAudioMode mode)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetDownlinkAudioModeAsync(mode);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Downlink audio mode update failed", ex.Message);
+            }
+        }
+        finally
+        {
+            if (!_isClosed)
+            {
+                _preferencesWindow?.View.SetDownlinkAudioState(
+                    _session.PreferredDownlinkAudioMode,
+                    _session.DownlinkAudioStatus,
+                    _session.IsConnected,
+                    _session.VoiceState != VoiceConnectionState.Disconnected,
+                    _session.ServerSupportsAudioMix,
+                    _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled);
+                SyncMixerDownlinkAudioContext();
+            }
+        }
+    }
+
     private async void PreferencesView_TransmitModeChanged(object? sender, PreferencesTransmitMode mode)
     {
         if (_isClosed)
@@ -5902,9 +6057,17 @@ public sealed partial class MainWindow : Window
         var window = new AudioMixerWindow();
         AudioMixerView view = window.View;
         view.ShowsBackButton = false;
+        view.SetAudioPluginRackState(_audioRackState);
+        view.SetAudioMixContext(
+            preferredMode: _session.PreferredDownlinkAudioMode,
+            status: _session.DownlinkAudioStatus,
+            isConnectedToServer: _session.IsConnected,
+            isInVoiceChannel: _session.VoiceState != VoiceConnectionState.Disconnected,
+            serverSupportsAudioMix: _session.ServerSupportsAudioMix,
+            isE2eeChannel: _session.ActiveChannel?.E2eeEnabled == true || _session.E2eeStatus.Enabled,
+            isManualSplitLookup: _session.IsParticipantManualSplit);
         view.SetRemoteUsers(_session.Participants);
         view.SetAudioMonitorStatus(_session.VoiceState == VoiceConnectionState.Connected, _localMicPreviewLeaseCount > 0);
-        view.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
         ApplyThemeToWindow(window, _appearancePrefs.ThemeMode);
         if (!string.IsNullOrWhiteSpace(focusParticipantIdentity))
         {
@@ -5915,6 +6078,9 @@ public sealed partial class MainWindow : Window
         view.ResetRequested += MixerView_ResetRequested;
         view.PresetChanged += MixerView_PresetChanged;
         view.EditRackRequested += MixerView_EditRackRequested;
+        view.RemoteManualSplitChanged += MixerView_RemoteManualSplitChanged;
+        view.SwitchToServerMixedRequested += MixerView_SwitchToServerMixedRequested;
+        view.AudioRackChanged += MixerView_AudioRackChanged;
 
         window.Closed += (_, _) =>
         {
@@ -5922,6 +6088,9 @@ public sealed partial class MainWindow : Window
             view.ResetRequested -= MixerView_ResetRequested;
             view.PresetChanged -= MixerView_PresetChanged;
             view.EditRackRequested -= MixerView_EditRackRequested;
+            view.RemoteManualSplitChanged -= MixerView_RemoteManualSplitChanged;
+            view.SwitchToServerMixedRequested -= MixerView_SwitchToServerMixedRequested;
+            view.AudioRackChanged -= MixerView_AudioRackChanged;
 
             if (ReferenceEquals(_audioMixerWindow, window))
             {
@@ -5999,6 +6168,82 @@ public sealed partial class MainWindow : Window
         OpenPreferencesWindow(PreferencesTab.Rack);
     }
 
+    private async void MixerView_RemoteManualSplitChanged(object? sender, UserManualSplitChangedEventArgs e)
+    {
+        if (_isClosed || string.IsNullOrWhiteSpace(e.ParticipantIdentity))
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetParticipantManualSplitAsync(e.ParticipantIdentity, e.IsManualSplit);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Audio routing update failed", ex.Message);
+            }
+        }
+        finally
+        {
+            if (!_isClosed)
+            {
+                SyncMixerDownlinkAudioContext();
+            }
+        }
+    }
+
+    private async void MixerView_SwitchToServerMixedRequested(object? sender, EventArgs e)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        try
+        {
+            await _session.SetDownlinkAudioModeAsync(DownlinkAudioMode.Mixed);
+        }
+        catch (Exception ex)
+        {
+            if (!_isClosed)
+            {
+                ToastBanner.Show(ToastKind.Error, "Downlink mode switch failed", ex.Message);
+            }
+        }
+        finally
+        {
+            if (!_isClosed)
+            {
+                SyncMixerDownlinkAudioContext();
+            }
+        }
+    }
+
+    private void MixerView_AudioRackChanged(object? sender, AudioPluginRackState state)
+    {
+        if (_isClosed)
+        {
+            return;
+        }
+
+        _audioRackState = state.Clone().Normalize();
+        try
+        {
+            _audioRackStore.SaveRack(_audioRackState);
+        }
+        catch (Exception ex)
+        {
+            ToastBanner.Show(ToastKind.Error, "Rack save failed", ex.Message);
+        }
+
+        _ = _session.SyncAudioPluginRackStateAsync(_audioRackState);
+        _preferencesWindow?.View.SetAudioRackState(_audioRackState);
+        SyncMixerDownlinkAudioContext();
+    }
+
     private void MixerView_PresetChanged(object? sender, string presetName)
     {
         if (_isClosed)
@@ -6021,7 +6266,8 @@ public sealed partial class MainWindow : Window
         }
 
         _preferencesWindow?.View.SetAudioRackState(_audioRackState);
-        _audioMixerWindow?.View.SetActiveRackPreset(_audioRackState.ActivePresetId, _audioRackState.ActiveSlotCount);
+        _ = _session.SyncAudioPluginRackStateAsync(_audioRackState);
+        _audioMixerWindow?.View.SetAudioPluginRackState(_audioRackState);
     }
 
     private void MixerView_ResetRequested(object? sender, EventArgs e)

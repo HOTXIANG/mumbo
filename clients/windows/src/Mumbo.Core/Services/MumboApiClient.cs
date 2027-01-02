@@ -48,6 +48,16 @@ public sealed class MumboApiException : Exception
         StatusCode == HttpStatusCode.Conflict
         && string.Equals(ErrorCode, "e2ee_live_split_forbidden", StringComparison.OrdinalIgnoreCase);
 
+    public bool IsE2eeMixForbidden =>
+        StatusCode == HttpStatusCode.Conflict
+        && string.Equals(ErrorCode, "e2ee_mix_forbidden", StringComparison.OrdinalIgnoreCase);
+
+    public bool IsAudioMixUnsupported =>
+        StatusCode == HttpStatusCode.NotImplemented
+        || (StatusCode == HttpStatusCode.NotFound
+            && !string.Equals(ErrorCode, "channel_not_found", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(ErrorCode, "node_not_found", StringComparison.OrdinalIgnoreCase));
+
     public bool IsDirectMessageAccountRequired =>
         StatusCode == HttpStatusCode.Forbidden
         && string.Equals(ErrorCode, "account_required", StringComparison.OrdinalIgnoreCase);
@@ -543,15 +553,261 @@ public sealed class MumboApiClient
         try
         {
             token = await ReadJsonOrThrowAsync<JoinTokenResponse>(
-                response, cancellationToken, redactedToken: rawBearer)
+                response,
+                cancellationToken,
+                redactedToken: rawBearer,
+                extraSecret: request.Password)
                 .ConfigureAwait(false);
         }
         catch (MumboApiException ex)
         {
-            throw RedactApiExceptionJwt(ex, secretToken: rawBearer);
+            MumboApiException scrubbed = RedactApiExceptionJwt(ex, secretToken: rawBearer);
+            if (!string.IsNullOrEmpty(request.Password))
+            {
+                scrubbed = RedactApiExceptionJwt(scrubbed, secretToken: request.Password);
+            }
+
+            throw scrubbed;
         }
         return (token, timing);
     }
+
+    /// <summary>
+    /// Refreshes a channel join token via <c>POST /api/v1/channels/{id}/token/refresh</c>.
+    /// Modern clients always send an explicit <see cref="RefreshJoinTokenRequest.PreferredAudioMixMode"/>
+    /// (<c>"mixed"</c> or <c>"direct"</c>). Never logs bearer tokens, previous tokens, or passwords.
+    /// </summary>
+    public async Task<JoinTokenResponse> RefreshJoinTokenAsync(
+        string channelId,
+        RefreshJoinTokenRequest request,
+        CancellationToken cancellationToken = default,
+        string? bearerToken = null)
+    {
+        (JoinTokenResponse token, _) = await RefreshJoinTokenWithTimingAsync(
+            channelId, request, cancellationToken, bearerToken).ConfigureAwait(false);
+        return token;
+    }
+
+    /// <summary>
+    /// Refreshes a channel join token via <c>POST /api/v1/channels/{id}/token/refresh</c> and returns
+    /// both the refreshed token payload and parsed <c>Server-Timing</c> durations.
+    /// </summary>
+    public async Task<(JoinTokenResponse Token, ServerTimingMetrics ServerTiming)> RefreshJoinTokenWithTimingAsync(
+        string channelId,
+        RefreshJoinTokenRequest request,
+        CancellationToken cancellationToken = default,
+        string? bearerToken = null)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        ArgumentNullException.ThrowIfNull(request);
+        string encodedId = Uri.EscapeDataString(channelId);
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/token/refresh");
+        string? rawBearer = null;
+        if (!string.IsNullOrWhiteSpace(bearerToken))
+        {
+            EnsureSameOrigin(targetUri);
+            rawBearer = ExtractBearerToken(bearerToken);
+        }
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, targetUri)
+        {
+            Content = JsonContent.Create(request, options: JsonOptions),
+        };
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        if (rawBearer is not null)
+        {
+            httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawBearer);
+        }
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        ServerTimingMetrics timing = ParseServerTimingHeader(response);
+        Volatile.Write(ref _lastJoinTokenServerTiming, timing);
+        try
+        {
+            JoinTokenResponse token = await ReadJsonOrThrowAsync<JoinTokenResponse>(
+                response,
+                cancellationToken,
+                redactedToken: rawBearer ?? request.PreviousToken,
+                extraSecret: request.Password).ConfigureAwait(false);
+            return (token, timing);
+        }
+        catch (MumboApiException ex)
+        {
+            MumboApiException scrubbed = RedactApiExceptionJwt(ex, secretToken: rawBearer);
+            if (!string.IsNullOrEmpty(request.PreviousToken))
+            {
+                scrubbed = RedactApiExceptionJwt(scrubbed, secretToken: request.PreviousToken);
+            }
+
+            if (!string.IsNullOrEmpty(request.Password))
+            {
+                scrubbed = RedactApiExceptionJwt(scrubbed, secretToken: request.Password);
+            }
+
+            throw scrubbed;
+        }
+    }
+
+    #region Audio Mix Preferences API (ADR-0009)
+
+    /// <summary>
+    /// Fetches the caller's effective downlink audio-mix preferences and revision/ACK state via
+    /// <c>GET /api/v1/channels/{id}/audio-mix/preferences</c>, authenticated strictly by the
+    /// active voice-room join JWT.
+    /// </summary>
+    public async Task<AudioMixPreferences> GetAudioMixPreferencesAsync(
+        string channelId,
+        string joinBearerToken,
+        string? expectedIdentity = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string encodedId = Uri.EscapeDataString(channelId);
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/audio-mix/preferences");
+        EnsureSameOrigin(targetUri);
+        string rawToken = ExtractBearerToken(joinBearerToken);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, targetUri);
+        AttachAudioMixAuthHeaders(httpRequest, rawToken, expectedIdentity);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return await ReadJsonOrThrowAsync<AudioMixPreferences>(
+                response, cancellationToken, redactedToken: rawToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex)
+        {
+            throw RedactApiExceptionJwt(ex, secretToken: rawToken);
+        }
+    }
+
+    /// <summary>
+    /// Updates the caller's downlink audio-mix mode and/or per-speaker preferences via
+    /// <c>PUT /api/v1/channels/{id}/audio-mix/preferences</c>, authenticated strictly by the
+    /// active voice-room join JWT.
+    /// </summary>
+    public async Task<AudioMixPreferences> PutAudioMixPreferencesAsync(
+        string channelId,
+        AudioMixPreferencesUpdate update,
+        string joinBearerToken,
+        string? expectedIdentity = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        ArgumentNullException.ThrowIfNull(update);
+        if (!string.IsNullOrWhiteSpace(update.Identity)
+            && AudioMixConstants.IsMixerIdentity(update.Identity))
+        {
+            throw new ArgumentException("Reserved mixer identity cannot be used.", nameof(update));
+        }
+
+        if (update.Speakers is not null
+            && !AudioMixConstants.TryValidateSpeakerPreferences(update.Speakers, out string? validationError))
+        {
+            throw new ArgumentException(validationError ?? "Invalid speaker preferences.", nameof(update));
+        }
+
+        string encodedId = Uri.EscapeDataString(channelId);
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/audio-mix/preferences");
+        EnsureSameOrigin(targetUri);
+        string rawToken = ExtractBearerToken(joinBearerToken);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Put, targetUri)
+        {
+            Content = JsonContent.Create(update, options: JsonOptions),
+        };
+        AttachAudioMixAuthHeaders(httpRequest, rawToken, expectedIdentity);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return await ReadJsonOrThrowAsync<AudioMixPreferences>(
+                response, cancellationToken, redactedToken: rawToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex)
+        {
+            throw RedactApiExceptionJwt(ex, secretToken: rawToken);
+        }
+    }
+
+    /// <summary>
+    /// Resets the caller's downlink audio-mix preferences to defaults via
+    /// <c>DELETE /api/v1/channels/{id}/audio-mix/preferences</c>, authenticated strictly by the
+    /// active voice-room join JWT.
+    /// </summary>
+    public async Task<AudioMixPreferences> DeleteAudioMixPreferencesAsync(
+        string channelId,
+        string joinBearerToken,
+        string? expectedIdentity = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        string encodedId = Uri.EscapeDataString(channelId);
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedId}/audio-mix/preferences");
+        EnsureSameOrigin(targetUri);
+        string rawToken = ExtractBearerToken(joinBearerToken);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Delete, targetUri);
+        AttachAudioMixAuthHeaders(httpRequest, rawToken, expectedIdentity);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        try
+        {
+            return await ReadJsonOrThrowAsync<AudioMixPreferences>(
+                response, cancellationToken, redactedToken: rawToken).ConfigureAwait(false);
+        }
+        catch (MumboApiException ex)
+        {
+            throw RedactApiExceptionJwt(ex, secretToken: rawToken);
+        }
+    }
+
+    private static void AttachAudioMixAuthHeaders(
+        HttpRequestMessage request,
+        string rawJoinToken,
+        string? expectedIdentity)
+    {
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        request.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawJoinToken);
+        if (!string.IsNullOrWhiteSpace(expectedIdentity))
+        {
+            if (AudioMixConstants.IsMixerIdentity(expectedIdentity))
+            {
+                throw new ArgumentException("Reserved mixer identity cannot be asserted.", nameof(expectedIdentity));
+            }
+
+            string sanitizedIdentity = SanitizeHeaderValue(expectedIdentity);
+            if (sanitizedIdentity.Length > 0)
+            {
+                request.Headers.TryAddWithoutValidation("X-Mumbo-Identity", sanitizedIdentity);
+            }
+        }
+    }
+
+    #endregion
 
     #region User Account Auth API
 

@@ -151,4 +151,31 @@
   <data name="DiagnosticsExportFailed" xml:space="preserve"><value>Could not export diagnostic bundle.</value></data>
   <data name="DiagnosticsExportFallbackNotice" xml:space="preserve"><value>File picker unavailable — saved redacted bundle to logs folder.</value></data>
   <data name="DiagnosticsBundleFileTypeLabel" xml:space="preserve"><value>Mumbo Redacted Diagnostics</value></data>
+  <data name="AudioMixSectionTitle" xml:space="preserve"><value>Downlink Audio</value></data>
+  <data name="AudioMixModeLabel" xml:space="preserve"><value>Downlink Audio Mode</value></data>
+  <data name="AudioMixModeMixedDefault" xml:space="preserve"><value>Server Mixed (Default)</value></data>
+  <data name="AudioMixModeDirectPerUser" xml:space="preserve"><value>Direct Per-User</value></data>
+  <data name="AudioMixBadgeServerMix" xml:space="preserve"><value>Server Mix</value></data>
+  <data name="AudioMixBadgeSplitTrackLocalFx" xml:space="preserve"><value>Split Track · Local FX</value></data>
+  <data name="AudioMixOptionIndependentTrack" xml:space="preserve"><value>Independent Track</value></data>
+  <data name="AudioMixActionSplitTrack" xml:space="preserve"><value>Split Track</value></data>
+  <data name="AudioMixActionReturnToServerMix" xml:space="preserve"><value>Return to Server Mix</value></data>
+  <data name="AudioMixActionSwitchToServerMixed" xml:space="preserve"><value>Switch to Server Mixed</value></data>
+  <data name="AudioMixPerUserRoutingLabel" xml:space="preserve"><value>Per-User Audio Routing</value></data>
+  <data name="AudioMixSplitForLocalFxNote" xml:space="preserve"><value>Split from server mix to apply local effects</value></data>
+  <data name="AudioMixDirectOverrideHint" xml:space="preserve"><value>Your default mode is Direct Per-User (all tracks independent). Switch default to Server Mixed to mix non-split users.</value></data>
+  <data name="AudioMixFootnoteE2ee" xml:space="preserve"><value>End-to-end encrypted channels always use Direct Per-User audio.</value></data>
+  <data name="AudioMixFootnoteServerUnsupported" xml:space="preserve"><value>This server does not advertise server-side audio mixing.</value></data>
+  <data name="AudioMixFootnoteMixerUnavailable" xml:space="preserve"><value>Server mixer is currently unavailable. Falling back to Direct Per-User audio.</value></data>
+  <data name="AudioMixFootnoteMixed" xml:space="preserve"><value>Receives a single 48 kHz stereo server mix to reduce bandwidth and CPU. Per-user FX automatically splits that speaker out.</value></data>
+  <data name="AudioMixFootnoteDirect" xml:space="preserve"><value>Subscribes to each remote speaker independently. Switches live in-room without reconnecting.</value></data>
+  <data name="AudioMixDisableFxToReturnHint" xml:space="preserve"><value>Disable or remove local effects to return to Server Mix.</value></data>
+  <data name="AudioMixTrackInServerMixFxHint" xml:space="preserve"><value>Track is in Server Mix — local effects apply once split out.</value></data>
+  <data name="AudioMixSwitchingMode" xml:space="preserve"><value>Switching downlink mode…</value></data>
+  <data name="AudioMixReasonE2ee" xml:space="preserve"><value>E2EE</value></data>
+  <data name="AudioMixReasonMixerUnavailable" xml:space="preserve"><value>Mixer Unavailable</value></data>
+  <data name="AudioMixReasonClientOverride" xml:space="preserve"><value>Client Override</value></data>
+  <data name="AudioMixRemoteUsersHeading" xml:space="preserve"><value>Remote Users</value></data>
+  <data name="AudioMixA11yServerMix" xml:space="preserve"><value>Server mix</value></data>
+  <data name="AudioMixA11ySplitTrackLocalFx" xml:space="preserve"><value>Split track, local effects</value></data>
 </root>

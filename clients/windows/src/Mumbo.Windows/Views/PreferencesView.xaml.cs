@@ -123,6 +123,7 @@ public sealed partial class PreferencesView : UserControl
     private readonly List<ProfilePickerItem> _profileItems = [];
     private readonly List<BitratePickerItem> _bitrateItems = [];
     private readonly List<AudioRolePickerItem> _audioRoleItems = [];
+    private readonly List<DownlinkAudioModePickerItem> _downlinkAudioModeItems = [];
     private readonly List<RackPresetPickerItem> _rackPresetItems = [];
     private readonly FontFamily _rackMonospaceFont = new("Cascadia Mono, Consolas");
 
@@ -139,6 +140,12 @@ public sealed partial class PreferencesView : UserControl
     private bool _autoGainControlEnabled = true;
     private AudioRole _audioRole = AudioRole.NonDuckingMedia;
     private AudioRoleStatus _audioRoleStatus = AudioRoleStatus.CreateDefault(AudioRole.NonDuckingMedia);
+    private DownlinkAudioMode _preferredDownlinkAudioMode = DownlinkAudioMode.Mixed;
+    private AudioMixDownlinkStatus _downlinkAudioStatus = AudioMixDownlinkStatus.Disconnected;
+    private bool _isServerConnectedForAudioMix;
+    private bool _isInVoiceChannelForAudioMix;
+    private bool _serverSupportsAudioMix;
+    private bool _isE2eeChannelForAudioMix;
     private bool _isVoiceConnected;
     private float _lastBgLowerThreshold = float.NaN;
     private float _lastBgUpperThreshold = float.NaN;
@@ -188,11 +195,13 @@ public sealed partial class PreferencesView : UserControl
         PopulateAudioProfilePicker(_audioQualityProfile);
         PopulateAudioBitratePicker(_audioBitrateBps);
         PopulateAudioRolePicker(_audioRole);
+        PopulateDownlinkAudioModePicker(_preferredDownlinkAudioMode);
         PopulateRackPresetPicker(_rackState.ActivePresetId);
         SelectRackBufferSize(_rackState.BufferSizeFrames);
         RebuildRackSlotsUi();
         UpdateAudioQualityVisuals();
         UpdateAudioRoleVisuals();
+        UpdateDownlinkAudioVisuals();
         UpdateTabSelectionVisuals();
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
@@ -299,6 +308,9 @@ public sealed partial class PreferencesView : UserControl
 
     /// <summary>Raised when the user changes the desktop audio session role (<c>NonDuckingMedia</c> / <c>SystemCallMode</c>).</summary>
     public event EventHandler<AudioRole>? AudioRoleChanged;
+
+    /// <summary>Raised when the user changes the preferred downlink audio mode (<c>Mixed</c> / <c>Direct</c>) for live hot-switching.</summary>
+    public event EventHandler<DownlinkAudioMode>? DownlinkAudioModeChanged;
 
     /// <summary>Raised when the user removes a friend from the inline Social Lists card.</summary>
     public event EventHandler<string>? SocialRemoveFriendRequested;
@@ -1658,6 +1670,7 @@ public sealed partial class PreferencesView : UserControl
         UpdateTransmitModeVisuals();
         UpdateVadDetectionModeVisuals();
         UpdateAudioRoleVisuals();
+        UpdateDownlinkAudioVisuals();
         UpdateProfileBioTabVisuals();
         RebuildRackSlotsUi();
     }
@@ -1915,6 +1928,132 @@ public sealed partial class PreferencesView : UserControl
             EndpointPinBadge.Background = ResolveBrush("PrefSubCardBrush", BrushFromArgb(0x66, 0x26, 0x26, 0x2B));
             EndpointPinBadge.BorderBrush = ResolveBrush("PrefCardBorderBrush", BrushFromArgb(0x1F, 0xFF, 0xFF, 0xFF));
             EndpointPinBadgeText.Foreground = ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93));
+        }
+    }
+
+    /// <summary>Updates the Downlink Audio Mode selector and live-switch notice without firing <see cref="DownlinkAudioModeChanged"/>.</summary>
+    public void SetDownlinkAudioState(
+        DownlinkAudioMode preferredMode,
+        AudioMixDownlinkStatus status,
+        bool isConnectedToServer,
+        bool isInVoiceChannel,
+        bool serverSupportsAudioMix,
+        bool isE2eeChannel)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        _isUpdatingControls = true;
+        try
+        {
+            _preferredDownlinkAudioMode = preferredMode;
+            _downlinkAudioStatus = status;
+            _isServerConnectedForAudioMix = isConnectedToServer;
+            _isInVoiceChannelForAudioMix = isInVoiceChannel;
+            _serverSupportsAudioMix = serverSupportsAudioMix;
+            _isE2eeChannelForAudioMix = isE2eeChannel;
+            UpdateDownlinkAudioVisuals();
+        }
+        finally
+        {
+            _isUpdatingControls = false;
+        }
+    }
+
+    private void PopulateDownlinkAudioModePicker(DownlinkAudioMode selectedMode)
+    {
+        _downlinkAudioModeItems.Clear();
+        _downlinkAudioModeItems.Add(new DownlinkAudioModePickerItem(
+            DownlinkAudioMode.Mixed,
+            AudioMixLocalization.Get("AudioMixModeMixedDefault")));
+        _downlinkAudioModeItems.Add(new DownlinkAudioModePickerItem(
+            DownlinkAudioMode.Direct,
+            AudioMixLocalization.Get("AudioMixModeDirectPerUser")));
+
+        DownlinkAudioModeComboBox.ItemsSource = null;
+        DownlinkAudioModeComboBox.ItemsSource = _downlinkAudioModeItems;
+        SelectDownlinkAudioMode(selectedMode);
+    }
+
+    private void SelectDownlinkAudioMode(DownlinkAudioMode mode)
+    {
+        if (_downlinkAudioModeItems.Count == 0)
+        {
+            PopulateDownlinkAudioModePicker(mode);
+            return;
+        }
+
+        for (int i = 0; i < _downlinkAudioModeItems.Count; i++)
+        {
+            if (_downlinkAudioModeItems[i].Mode == mode)
+            {
+                DownlinkAudioModeComboBox.SelectedIndex = i;
+                return;
+            }
+        }
+    }
+
+    private void UpdateDownlinkAudioVisuals()
+    {
+        DownlinkAudioSectionTitleText.Text = AudioMixLocalization.Get("AudioMixSectionTitle");
+        DownlinkAudioModeLabelText.Text = $"{AudioMixLocalization.Get("AudioMixModeLabel")}:";
+        DownlinkModeSwitchingText.Text = AudioMixLocalization.Get("AudioMixSwitchingMode");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(
+            DownlinkAudioModeComboBox,
+            AudioMixLocalization.Get("AudioMixModeLabel"));
+
+        DownlinkAudioPickerState pickerState = DownlinkAudioPickerState.Resolve(
+            preferredMode: _preferredDownlinkAudioMode,
+            status: _downlinkAudioStatus,
+            isConnectedToServer: _isServerConnectedForAudioMix,
+            isInVoiceChannel: _isInVoiceChannelForAudioMix,
+            serverSupportsAudioMix: _serverSupportsAudioMix,
+            isE2eeChannel: _isE2eeChannelForAudioMix);
+
+        SelectDownlinkAudioMode(pickerState.EffectiveSelectedMode);
+        DownlinkAudioModeComboBox.IsEnabled = !pickerState.IsDisabled && !pickerState.IsModeSwitchInFlight;
+
+        DownlinkModeSwitchingRow.Visibility = pickerState.IsModeSwitchInFlight
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        DownlinkModeSwitchingRing.IsActive = pickerState.IsModeSwitchInFlight;
+
+        if (pickerState.DisabledReason is DownlinkAudioDisabledReason reason)
+        {
+            DownlinkAudioModeReasonIcon.Glyph = AudioMixLocalization.GetDisabledReasonGlyph(reason);
+            DownlinkAudioModeReasonIcon.Foreground = reason == DownlinkAudioDisabledReason.E2ee
+                ? ResolveBrush("PrefSecondaryTextBrush", BrushFromArgb(0xA6, 0x8E, 0x8E, 0x93))
+                : ResolveBrush("PrefOrangeBrush", BrushFromArgb(0xFF, 0xFF, 0x9F, 0x0A));
+            DownlinkAudioModeReasonIcon.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            DownlinkAudioModeReasonIcon.Visibility = Visibility.Collapsed;
+        }
+
+        DownlinkAudioModeFootnoteText.Text = AudioMixLocalization.Get(pickerState.FootnoteKey);
+    }
+
+    private void DownlinkAudioModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_isUpdatingControls)
+        {
+            return;
+        }
+
+        if (DownlinkAudioModeComboBox.SelectedItem is DownlinkAudioModePickerItem item
+            && item.Mode != _preferredDownlinkAudioMode)
+        {
+            _isUpdatingControls = true;
+            try
+            {
+                _preferredDownlinkAudioMode = item.Mode;
+                UpdateDownlinkAudioVisuals();
+            }
+            finally
+            {
+                _isUpdatingControls = false;
+            }
+
+            DownlinkAudioModeChanged?.Invoke(this, item.Mode);
         }
     }
 
@@ -3553,6 +3692,11 @@ public sealed partial class PreferencesView : UserControl
     }
 
     private sealed record AudioRolePickerItem(AudioRole Role, string DisplayName)
+    {
+        public override string ToString() => DisplayName;
+    }
+
+    private sealed record DownlinkAudioModePickerItem(DownlinkAudioMode Mode, string DisplayName)
     {
         public override string ToString() => DisplayName;
     }

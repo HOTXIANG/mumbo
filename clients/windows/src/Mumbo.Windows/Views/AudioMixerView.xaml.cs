@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Services;
 
 namespace Mumbo.Windows.Views;
 
@@ -18,7 +19,9 @@ public sealed record AudioMixerRemoteUser(
     double GainPercent = 100.0,
     bool IsMuted = false,
     float Level = 0f,
-    string SendRouteLabel = "USR → M1 (AUD)");
+    string SendRouteLabel = "USR → M1 (AUD)",
+    PerUserAudioMixControlState? AudioMixControlState = null,
+    int EnabledPluginCount = 0);
 
 /// <summary>
 /// Event arguments raised when a mixer track's gain, mute/bypass state, or send route changes.
@@ -71,6 +74,7 @@ public sealed partial class AudioMixerView : UserControl
 
     private const double MinGainPercent = VolumeSliderMath.DefaultMinPercent;
     private const double MaxGainPercent = VolumeSliderMath.DefaultMaxPercent;
+    private const double RemoteMaxGainPercent = VolumeSliderMath.ParticipantMaxPercent;
     private const double DefaultGainPercent = VolumeSliderMath.DefaultUnityPercent;
     private const int MaxUndoHistory = 20;
 
@@ -104,6 +108,14 @@ public sealed partial class AudioMixerView : UserControl
     private TrackStripVisual? _splitDetailVisual;
     private string? _splitDetailTrackKey;
     private int _activeRackSlotCount;
+    private AudioPluginRackState _rackState = AudioPluginRackState.CreateDefault();
+    private DownlinkAudioMode _preferredDownlinkAudioMode = DownlinkAudioMode.Mixed;
+    private AudioMixDownlinkStatus _downlinkAudioStatus = AudioMixDownlinkStatus.Disconnected;
+    private bool _isConnectedToServer;
+    private bool _isInVoiceChannel;
+    private bool _serverSupportsAudioMix;
+    private bool _isE2eeChannel;
+    private Func<string, bool>? _isManualSplitLookup;
     private readonly Stack<Dictionary<string, TrackSnapshot>> _undoStack = new();
 
     private string _selectedTrackKey = InputTrackKey;
@@ -149,6 +161,12 @@ public sealed partial class AudioMixerView : UserControl
     public event EventHandler? BackRequested;
 
     public event EventHandler? EditRackRequested;
+
+    public event EventHandler<UserManualSplitChangedEventArgs>? RemoteManualSplitChanged;
+
+    public event EventHandler? SwitchToServerMixedRequested;
+
+    public event EventHandler<AudioPluginRackState>? AudioRackChanged;
 
     public int BufferSizeFrames => _bufferSizeFrames;
 
@@ -249,7 +267,8 @@ public sealed partial class AudioMixerView : UserControl
 
         foreach (var user in users)
         {
-            if (string.IsNullOrWhiteSpace(user.Identity))
+            if (string.IsNullOrWhiteSpace(user.Identity)
+                || AudioMixConstants.IsMixerIdentity(user.Identity, _downlinkAudioStatus.MixerIdentity))
             {
                 continue;
             }
@@ -262,10 +281,15 @@ public sealed partial class AudioMixerView : UserControl
 
             _remoteOrder.Add(trackKey);
 
-            double clampedGain = ClampGain(user.GainPercent);
+            double clampedGain = ClampGain(user.GainPercent, isFixed: false);
             float clampedLevel = Math.Clamp(user.Level, 0f, 1f);
             string displayName = string.IsNullOrWhiteSpace(user.DisplayName) ? user.Identity : user.DisplayName;
             string routeLabel = string.IsNullOrWhiteSpace(user.SendRouteLabel) ? "USR → M1 (AUD)" : user.SendRouteLabel;
+            int enabledPluginCount = user.EnabledPluginCount > 0
+                ? user.EnabledPluginCount
+                : _rackState.GetEnabledTrackSlotCount(trackKey);
+            PerUserAudioMixControlState? mixControlState = user.AudioMixControlState
+                ?? ResolveRemoteControlState(user.Identity, trackKey, enabledPluginCount);
 
             if (_tracks.TryGetValue(trackKey, out var existing))
             {
@@ -274,6 +298,9 @@ public sealed partial class AudioMixerView : UserControl
                 existing.IsMutedOrBypassed = user.IsMuted;
                 existing.Level = clampedLevel;
                 existing.SendRouteLabel = routeLabel;
+                existing.RemoteIdentity = user.Identity;
+                existing.AudioMixControlState = mixControlState;
+                existing.EnabledPluginCount = enabledPluginCount;
             }
             else
             {
@@ -290,6 +317,9 @@ public sealed partial class AudioMixerView : UserControl
                     GainPercent = clampedGain,
                     IsMutedOrBypassed = user.IsMuted,
                     Level = clampedLevel,
+                    RemoteIdentity = user.Identity,
+                    AudioMixControlState = mixControlState,
+                    EnabledPluginCount = enabledPluginCount,
                 };
             }
         }
@@ -324,16 +354,110 @@ public sealed partial class AudioMixerView : UserControl
         ArgumentNullException.ThrowIfNull(participants);
 
         var mapped = participants
-            .Where(p => !p.IsLocal)
-            .Select(p => new AudioMixerRemoteUser(
-                Identity: p.Identity,
-                DisplayName: p.DisplayName,
-                GainPercent: Math.Clamp(p.LocalVolume * 100.0, MinGainPercent, MaxGainPercent),
-                IsMuted: p.IsLocalMuted,
-                Level: p.AudioLevel));
+            .Where(p => !p.IsLocal && !AudioMixConstants.IsMixerIdentity(p.Identity, _downlinkAudioStatus.MixerIdentity))
+            .Select(p =>
+            {
+                string trackKey = FormatRemoteTrackKey(p.Identity);
+                int enabledPlugins = _rackState.GetEnabledTrackSlotCount(trackKey);
+                return new AudioMixerRemoteUser(
+                    Identity: p.Identity,
+                    DisplayName: p.DisplayName,
+                    GainPercent: Math.Clamp(p.LocalVolume * 100.0, MinGainPercent, RemoteMaxGainPercent),
+                    IsMuted: p.IsLocalMuted,
+                    Level: p.AudioLevel,
+                    AudioMixControlState: ResolveRemoteControlState(p.Identity, trackKey, enabledPlugins),
+                    EnabledPluginCount: enabledPlugins);
+            });
 
         SetRemoteUsers(mapped);
     }
+
+    /// <summary>
+    /// Synchronizes the full <see cref="AudioPluginRackState"/> (including per-track remote user FX slots)
+    /// without raising <see cref="AudioRackChanged"/>.
+    /// </summary>
+    public void SetAudioPluginRackState(AudioPluginRackState? state)
+    {
+        _rackState = (state ?? AudioPluginRackState.CreateDefault()).Clone().Normalize();
+        SetActiveRackPreset(_rackState.ActivePresetId, _rackState.ActiveSlotCount);
+        RefreshRemoteAudioMixStates();
+    }
+
+    /// <summary>
+    /// Updates ADR-0009 downlink audio-mix status and context for remote user route badges,
+    /// split/re-fold controls, and non-E2EE Direct quick-switch CTAs.
+    /// </summary>
+    public void SetAudioMixContext(
+        DownlinkAudioMode preferredMode,
+        AudioMixDownlinkStatus status,
+        bool isConnectedToServer,
+        bool isInVoiceChannel,
+        bool serverSupportsAudioMix,
+        bool isE2eeChannel,
+        Func<string, bool>? isManualSplitLookup = null)
+    {
+        ArgumentNullException.ThrowIfNull(status);
+        _preferredDownlinkAudioMode = preferredMode;
+        _downlinkAudioStatus = status;
+        _isConnectedToServer = isConnectedToServer;
+        _isInVoiceChannel = isInVoiceChannel;
+        _serverSupportsAudioMix = serverSupportsAudioMix;
+        _isE2eeChannel = isE2eeChannel;
+        if (isManualSplitLookup is not null)
+        {
+            _isManualSplitLookup = isManualSplitLookup;
+        }
+
+        RefreshRemoteAudioMixStates();
+    }
+
+    private void RefreshRemoteAudioMixStates()
+    {
+        foreach (string key in _remoteOrder)
+        {
+            if (!_tracks.TryGetValue(key, out TrackStripState? state))
+            {
+                continue;
+            }
+
+            string identity = !string.IsNullOrWhiteSpace(state.RemoteIdentity)
+                ? state.RemoteIdentity
+                : ExtractRemoteIdentity(key);
+            state.EnabledPluginCount = _rackState.GetEnabledTrackSlotCount(key);
+            state.AudioMixControlState = ResolveRemoteControlState(identity, key, state.EnabledPluginCount);
+        }
+
+        if (_isInitialized)
+        {
+            RebuildRemoteTrackStrips();
+            RebuildSplitSidebar();
+            RebuildSplitDetailPane();
+        }
+    }
+
+    private PerUserAudioMixControlState ResolveRemoteControlState(
+        string participantIdentity,
+        string trackKey,
+        int enabledPluginCount)
+    {
+        bool manualSplit = _isManualSplitLookup?.Invoke(participantIdentity) ?? false;
+        bool hasEnabledPlugins = enabledPluginCount > 0 || _rackState.HasEnabledTrackPlugins(trackKey);
+        return PerUserAudioMixControlState.Resolve(
+            participantIdentity: participantIdentity,
+            userPreferredMode: _preferredDownlinkAudioMode,
+            status: _downlinkAudioStatus,
+            isManualSplitPinned: manualSplit,
+            hasEnabledLocalPlugins: hasEnabledPlugins,
+            isConnectedToServer: _isConnectedToServer,
+            isInVoiceChannel: _isInVoiceChannel,
+            serverSupportsAudioMix: _serverSupportsAudioMix,
+            isE2eeChannel: _isE2eeChannel);
+    }
+
+    private static string ExtractRemoteIdentity(string trackKey) =>
+        trackKey.StartsWith("remoteUser:", StringComparison.Ordinal)
+            ? trackKey["remoteUser:".Length..]
+            : trackKey;
 
     /// <summary>
     /// Updates the live level meter (0.0 to 1.0) for a single track without rebuilding UI elements.
@@ -685,7 +809,18 @@ public sealed partial class AudioMixerView : UserControl
             MaxLines = 1,
         };
         nameStack.Children.Add(nameText);
-        nameStack.Children.Add(subtitleText);
+        if (!state.IsFixed && state.AudioMixControlState is { } legacyMixState)
+        {
+            nameStack.Children.Add(AudioMixBadgeFactory.CreateBadge(
+                legacyMixState.BadgeKind,
+                ActualTheme,
+                isPending: legacyMixState.IsBadgePending,
+                isOnAccentBackground: false));
+        }
+        else
+        {
+            nameStack.Children.Add(subtitleText);
+        }
         Grid.SetColumn(nameStack, 1);
         grid.Children.Add(nameStack);
 
@@ -770,7 +905,7 @@ public sealed partial class AudioMixerView : UserControl
         var gainSlider = new Slider
         {
             Minimum = MinGainPercent,
-            Maximum = MaxGainPercent,
+            Maximum = MaxGainFor(state),
             StepFrequency = 1,
             TickPlacement = TickPlacement.None,
             Value = state.GainPercent,
@@ -784,7 +919,7 @@ public sealed partial class AudioMixerView : UserControl
                 return;
             }
 
-            double snapped = SnapGainPercent(args.NewValue);
+            double snapped = SnapGainPercent(args.NewValue, state.IsFixed);
             if (Math.Abs(snapped - state.GainPercent) < 0.01)
             {
                 return;
@@ -1206,7 +1341,7 @@ public sealed partial class AudioMixerView : UserControl
         var gainSlider = new Slider
         {
             Minimum = MinGainPercent,
-            Maximum = MaxGainPercent,
+            Maximum = MaxGainFor(state),
             StepFrequency = 1,
             TickPlacement = TickPlacement.None,
             Value = state.GainPercent,
@@ -1220,7 +1355,7 @@ public sealed partial class AudioMixerView : UserControl
                 return;
             }
 
-            double snapped = SnapGainPercent(args.NewValue);
+            double snapped = SnapGainPercent(args.NewValue, state.IsFixed);
             if (Math.Abs(snapped - state.GainPercent) < 0.01)
             {
                 return;
@@ -1682,6 +1817,11 @@ public sealed partial class AudioMixerView : UserControl
         {
             SplitRemoteSection.Visibility = _remoteOrder.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
+
+        if (SplitRemoteHeaderText is not null)
+        {
+            SplitRemoteHeaderText.Text = AudioMixLocalization.Get("AudioMixRemoteUsersHeading");
+        }
     }
 
     private SidebarRowVisual CreateSidebarRowVisual(TrackStripState state)
@@ -1737,23 +1877,24 @@ public sealed partial class AudioMixerView : UserControl
             ScaleX = state.IsMutedOrBypassed ? 0f : state.Level,
             ScaleY = 1.0,
         };
+        var miniMeterFill = new Border
+        {
+            Height = 2,
+            CornerRadius = new CornerRadius(1),
+            Background = isSelected ? CreateBrush(global::Windows.UI.Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF)) : CreateBrush(ColorAppleGreen),
+            RenderTransformOrigin = new global::Windows.Foundation.Point(0, 0.5),
+            RenderTransform = levelScale,
+        };
         var miniMeter = new Border
         {
             Height = 2,
             CornerRadius = new CornerRadius(1),
             Background = ResolveThemeBrush("MixerMeterTrackBrush"),
             Margin = new Thickness(0, 3, 0, 0),
-            Child = new Border
-            {
-                Height = 2,
-                CornerRadius = new CornerRadius(1),
-                Background = isSelected ? CreateBrush(global::Windows.UI.Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF)) : CreateBrush(ColorAppleGreen),
-                RenderTransformOrigin = new global::Windows.Foundation.Point(0, 0.5),
-                RenderTransform = levelScale,
-            },
+            Child = miniMeterFill,
         };
 
-        var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        var infoStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
         var topRow = new Grid { ColumnSpacing = 6 };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1762,6 +1903,64 @@ public sealed partial class AudioMixerView : UserControl
         topRow.Children.Add(nameText);
         topRow.Children.Add(muteDot);
         infoStack.Children.Add(topRow);
+
+        ContentPresenter? routeBadgeHost = null;
+        Border? pluginCountPill = null;
+        TextBlock? pluginCountText = null;
+        if (!state.IsFixed)
+        {
+            PerUserAudioMixControlState controlState = state.AudioMixControlState
+                ?? ResolveRemoteControlState(
+                    state.RemoteIdentity ?? ExtractRemoteIdentity(state.TrackKey),
+                    state.TrackKey,
+                    state.EnabledPluginCount);
+            routeBadgeHost = new ContentPresenter
+            {
+                Content = AudioMixBadgeFactory.CreateBadge(
+                    controlState.BadgeKind,
+                    ActualTheme,
+                    isPending: controlState.IsBadgePending,
+                    isOnAccentBackground: isSelected),
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+
+            var badgeMetaRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                Margin = new Thickness(0, 1, 0, 0),
+            };
+            badgeMetaRow.Children.Add(routeBadgeHost);
+
+            if (state.EnabledPluginCount > 0)
+            {
+                pluginCountText = new TextBlock
+                {
+                    Text = string.Create(CultureInfo.InvariantCulture, $"{state.EnabledPluginCount} FX"),
+                    FontSize = 9.5,
+                    FontWeight = FontWeights.SemiBold,
+                    FontFamily = _monospaceFont,
+                    Foreground = isSelected
+                        ? CreateBrush(Colors.White)
+                        : AudioMixBadgeFactory.CreateAccentBrush(ActualTheme),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                pluginCountPill = new Border
+                {
+                    CornerRadius = new CornerRadius(999),
+                    Padding = new Thickness(6, 2, 6, 2),
+                    Background = isSelected
+                        ? CreateBrush(global::Windows.UI.Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
+                        : CreateBrush(ColorAppleBlueTint),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = pluginCountText,
+                };
+                badgeMetaRow.Children.Add(pluginCountPill);
+            }
+
+            infoStack.Children.Add(badgeMetaRow);
+        }
+
         infoStack.Children.Add(miniMeter);
 
         var rowGrid = new Grid { ColumnSpacing = 10 };
@@ -1791,7 +1990,19 @@ public sealed partial class AudioMixerView : UserControl
             RebuildSplitDetailPane();
         };
 
-        return new SidebarRowVisual(state.TrackKey, state.Badge, rowBorder, badgeBorder, badgeText, nameText, muteDot, levelScale);
+        return new SidebarRowVisual(
+            state.TrackKey,
+            state.Badge,
+            rowBorder,
+            badgeBorder,
+            badgeText,
+            nameText,
+            muteDot,
+            levelScale,
+            miniMeterFill,
+            routeBadgeHost,
+            pluginCountPill,
+            pluginCountText);
     }
 
     private void ApplySidebarRowSelection(SidebarRowVisual row, bool selected)
@@ -1803,9 +2014,36 @@ public sealed partial class AudioMixerView : UserControl
             : defaultBg;
         row.BadgeText.Foreground = selected ? ResolveThemeBrush("MixerAccentBrush") : defaultFg;
         row.NameText.Foreground = selected ? CreateBrush(Colors.White) : ResolveThemeBrush("MixerPrimaryTextBrush");
+        row.MiniMeterFill.Background = selected
+            ? CreateBrush(global::Windows.UI.Color.FromArgb(0xCC, 0xFF, 0xFF, 0xFF))
+            : CreateBrush(ColorAppleGreen);
+
         if (_tracks.TryGetValue(row.TrackKey, out var state))
         {
             row.MuteDot.Visibility = state.IsMutedOrBypassed ? Visibility.Visible : Visibility.Collapsed;
+            if (!state.IsFixed && row.RouteBadgeHost is not null)
+            {
+                PerUserAudioMixControlState controlState = state.AudioMixControlState
+                    ?? ResolveRemoteControlState(
+                        state.RemoteIdentity ?? ExtractRemoteIdentity(state.TrackKey),
+                        state.TrackKey,
+                        state.EnabledPluginCount);
+                row.RouteBadgeHost.Content = AudioMixBadgeFactory.CreateBadge(
+                    controlState.BadgeKind,
+                    ActualTheme,
+                    isPending: controlState.IsBadgePending,
+                    isOnAccentBackground: selected);
+            }
+        }
+
+        if (row.PluginCountPill is not null && row.PluginCountText is not null)
+        {
+            row.PluginCountPill.Background = selected
+                ? CreateBrush(global::Windows.UI.Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF))
+                : CreateBrush(ColorAppleBlueTint);
+            row.PluginCountText.Foreground = selected
+                ? CreateBrush(Colors.White)
+                : AudioMixBadgeFactory.CreateAccentBrush(ActualTheme);
         }
     }
 
@@ -1828,6 +2066,23 @@ public sealed partial class AudioMixerView : UserControl
         if (SplitDetailTrackTitleText is not null)
         {
             SplitDetailTrackTitleText.Text = state.TrackName;
+        }
+
+        if (!state.IsFixed)
+        {
+            string identity = state.RemoteIdentity ?? ExtractRemoteIdentity(state.TrackKey);
+            PerUserAudioMixControlState controlState = state.AudioMixControlState
+                ?? ResolveRemoteControlState(identity, state.TrackKey, state.EnabledPluginCount);
+
+            SplitDetailContentPanel.Children.Add(CreateRemoteTrackMixHeaderCard(state, identity, controlState));
+
+            TrackStripVisual remoteDetailCard = CreateSplitDetailTrackCard(state);
+            _splitDetailVisual = remoteDetailCard;
+            _splitDetailTrackKey = state.TrackKey;
+            SplitDetailContentPanel.Children.Add(remoteDetailCard.CardBorder);
+
+            SplitDetailContentPanel.Children.Add(CreateRemoteTrackPluginChainCard(state, controlState));
+            return;
         }
 
         TrackStripVisual detailCard = CreateSplitDetailTrackCard(state);
@@ -1891,6 +2146,555 @@ public sealed partial class AudioMixerView : UserControl
         rackGrid.Children.Add(inlineEditButton);
         rackCard.Child = rackGrid;
         SplitDetailContentPanel.Children.Add(rackCard);
+    }
+
+    /// <summary>
+    /// Replicates Apple's <c>MumboRemoteTrackMixHeaderCard</c> at the top of the remote-user detail pane.
+    /// </summary>
+    private Border CreateRemoteTrackMixHeaderCard(
+        TrackStripState state,
+        string remoteIdentity,
+        PerUserAudioMixControlState controlState)
+    {
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 12, 14, 12),
+            Background = ResolveThemeBrush("MixerCardBgBrush"),
+            BorderBrush = ResolveThemeBrush("MixerCardBorderBrush"),
+        };
+
+        var root = new StackPanel { Spacing = 10 };
+
+        // Title + live route badge row
+        var topRow = new Grid { ColumnSpacing = 8 };
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var userIcon = new FontIcon
+        {
+            Glyph = "\uE77B",
+            FontSize = 14,
+            Foreground = AudioMixBadgeFactory.CreateAccentBrush(ActualTheme),
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var titleStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = state.TrackName,
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = ResolveThemeBrush("MixerPrimaryTextBrush"),
+            MaxLines = 1,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        titleStack.Children.Add(new TextBlock
+        {
+            Text = AudioMixLocalization.Get("AudioMixSectionTitle"),
+            FontSize = 11,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+        });
+
+        Border routeBadge = AudioMixBadgeFactory.CreateBadge(
+            controlState.BadgeKind,
+            ActualTheme,
+            isPending: controlState.IsBadgePending,
+            isOnAccentBackground: false);
+
+        Grid.SetColumn(userIcon, 0);
+        Grid.SetColumn(titleStack, 1);
+        Grid.SetColumn(routeBadge, 2);
+        topRow.Children.Add(userIcon);
+        topRow.Children.Add(titleStack);
+        topRow.Children.Add(routeBadge);
+        root.Children.Add(topRow);
+
+        if (controlState.InteractionMode == PerUserAudioMixInteractionMode.DirectClientOverride)
+        {
+            root.Children.Add(new TextBlock
+            {
+                Text = AudioMixLocalization.Get("AudioMixPerUserRoutingLabel"),
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+            });
+
+            var segGrid = new Grid { ColumnSpacing = 4 };
+            segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            SolidColorBrush accentBrush = AudioMixBadgeFactory.CreateAccentBrush(ActualTheme);
+            SolidColorBrush transparentBrush = CreateBrush(Colors.Transparent);
+            SolidColorBrush whiteBrush = CreateBrush(Colors.White);
+            Brush primaryBrush = ResolveThemeBrush("MixerPrimaryTextBrush");
+            bool independentSelected = controlState.IsManualSplitPinned;
+
+            var serverMixBtn = new Button
+            {
+                Content = AudioMixLocalization.Get("AudioMixBadgeServerMix"),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontSize = 11.5,
+                Padding = new Thickness(8, 5, 8, 5),
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(0),
+                Background = independentSelected ? transparentBrush : accentBrush,
+                Foreground = independentSelected ? primaryBrush : whiteBrush,
+            };
+            serverMixBtn.Click += (_, _) =>
+                RemoteManualSplitChanged?.Invoke(this, new UserManualSplitChangedEventArgs(remoteIdentity, false));
+
+            var independentBtn = new Button
+            {
+                Content = AudioMixLocalization.Get("AudioMixOptionIndependentTrack"),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontSize = 11.5,
+                Padding = new Thickness(8, 5, 8, 5),
+                CornerRadius = new CornerRadius(6),
+                BorderThickness = new Thickness(0),
+                Background = independentSelected ? accentBrush : transparentBrush,
+                Foreground = independentSelected ? whiteBrush : primaryBrush,
+            };
+            independentBtn.Click += (_, _) =>
+                RemoteManualSplitChanged?.Invoke(this, new UserManualSplitChangedEventArgs(remoteIdentity, true));
+
+            Grid.SetColumn(serverMixBtn, 0);
+            Grid.SetColumn(independentBtn, 1);
+            segGrid.Children.Add(serverMixBtn);
+            segGrid.Children.Add(independentBtn);
+
+            root.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(3),
+                Background = ResolveThemeBrush("MixerPillBgBrush"),
+                Child = segGrid,
+            });
+
+            root.Children.Add(new TextBlock
+            {
+                Text = AudioMixLocalization.Get("AudioMixDirectOverrideHint"),
+                FontSize = 11,
+                Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+
+            var switchContent = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            if (controlState.IsModeSwitchInFlight)
+            {
+                switchContent.Children.Add(new ProgressRing
+                {
+                    Width = 12,
+                    Height = 12,
+                    IsActive = true,
+                    Foreground = whiteBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+            }
+            else
+            {
+                switchContent.Children.Add(new FontIcon
+                {
+                    Glyph = AudioMixBadgeFactory.ServerMixGlyph,
+                    FontSize = 12,
+                    Foreground = whiteBrush,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+            }
+
+            switchContent.Children.Add(new TextBlock
+            {
+                Text = AudioMixLocalization.Get("AudioMixActionSwitchToServerMixed"),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = whiteBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+
+            var switchBtn = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(12, 7, 12, 7),
+                CornerRadius = new CornerRadius(8),
+                Background = accentBrush,
+                BorderThickness = new Thickness(0),
+                IsEnabled = !controlState.IsModeSwitchInFlight,
+                Content = switchContent,
+            };
+            switchBtn.Click += (_, _) => SwitchToServerMixedRequested?.Invoke(this, EventArgs.Empty);
+            root.Children.Add(switchBtn);
+        }
+        else if (controlState.InteractionMode == PerUserAudioMixInteractionMode.Disabled)
+        {
+            DownlinkAudioDisabledReason reason = controlState.DisabledReason ?? DownlinkAudioDisabledReason.MixerUnavailable;
+            string reasonCopy = AudioMixLocalization.GetDisabledReasonFootnote(reason);
+
+            var disabledBtn = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(12, 7, 12, 7),
+                CornerRadius = new CornerRadius(8),
+                IsEnabled = false,
+                Content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children =
+                    {
+                        new FontIcon { Glyph = AudioMixBadgeFactory.SplitTrackGlyph, FontSize = 12, VerticalAlignment = VerticalAlignment.Center },
+                        new TextBlock { Text = AudioMixLocalization.Get("AudioMixActionSplitTrack"), FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center },
+                    },
+                },
+            };
+            ToolTipService.SetToolTip(disabledBtn, reasonCopy);
+            root.Children.Add(disabledBtn);
+
+            var noteRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            noteRow.Children.Add(new FontIcon
+            {
+                Glyph = AudioMixLocalization.GetDisabledReasonGlyph(reason),
+                FontSize = 11,
+                Foreground = reason == DownlinkAudioDisabledReason.E2ee
+                    ? ResolveThemeBrush("MixerMutedTextBrush")
+                    : AudioMixBadgeFactory.CreateOrangeWarningBrush(),
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, 2, 0, 0),
+            });
+            noteRow.Children.Add(new TextBlock
+            {
+                Text = reasonCopy,
+                FontSize = 11,
+                Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            root.Children.Add(noteRow);
+        }
+        else
+        {
+            bool isSplit = controlState.IsEffectiveSplit;
+            bool nextManualSplit = !isSplit;
+            var actionBtn = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(12, 7, 12, 7),
+                CornerRadius = new CornerRadius(8),
+                IsEnabled = controlState.IsToggleEnabled,
+                Content = new StackPanel
+                {
+                    Orientation = Orientation.Horizontal,
+                    Spacing = 6,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Children =
+                    {
+                        new FontIcon
+                        {
+                            Glyph = isSplit ? AudioMixBadgeFactory.ServerMixGlyph : AudioMixBadgeFactory.SplitTrackGlyph,
+                            FontSize = 12,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                        new TextBlock
+                        {
+                            Text = isSplit
+                                ? AudioMixLocalization.Get("AudioMixActionReturnToServerMix")
+                                : AudioMixLocalization.Get("AudioMixActionSplitTrack"),
+                            FontSize = 12,
+                            FontWeight = FontWeights.Medium,
+                            VerticalAlignment = VerticalAlignment.Center,
+                        },
+                    },
+                },
+            };
+            if (controlState.IsLockedByActivePlugins || (isSplit && controlState.HasEnabledLocalPlugins))
+            {
+                ToolTipService.SetToolTip(actionBtn, AudioMixLocalization.Get("AudioMixDisableFxToReturnHint"));
+            }
+
+            actionBtn.Click += (_, _) =>
+                RemoteManualSplitChanged?.Invoke(this, new UserManualSplitChangedEventArgs(remoteIdentity, nextManualSplit));
+            root.Children.Add(actionBtn);
+
+            string? inlineNote = controlState.IsLockedByActivePlugins
+                ? AudioMixLocalization.Get("AudioMixDisableFxToReturnHint")
+                : (controlState.HasEnabledLocalPlugins
+                    ? AudioMixLocalization.Get(isSplit
+                        ? "AudioMixSplitForLocalFxNote"
+                        : "AudioMixTrackInServerMixFxHint")
+                    : null);
+            if (!string.IsNullOrWhiteSpace(inlineNote))
+            {
+                root.Children.Add(new TextBlock
+                {
+                    Text = inlineNote,
+                    FontSize = 11,
+                    Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+
+            if (!string.IsNullOrWhiteSpace(controlState.ScopedErrorMessage))
+            {
+                var errRow = new Grid { ColumnSpacing = 6 };
+                errRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                errRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var errIcon = new FontIcon
+                {
+                    Glyph = AudioMixBadgeFactory.WarningGlyph,
+                    FontSize = 11,
+                    Foreground = AudioMixBadgeFactory.CreateOrangeWarningBrush(),
+                    VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(0, 2, 0, 0),
+                };
+                var errText = new TextBlock
+                {
+                    Text = controlState.ScopedErrorMessage,
+                    FontSize = 11,
+                    Foreground = AudioMixBadgeFactory.CreateOrangeWarningBrush(),
+                    TextWrapping = TextWrapping.Wrap,
+                };
+                Grid.SetColumn(errIcon, 0);
+                Grid.SetColumn(errText, 1);
+                errRow.Children.Add(errIcon);
+                errRow.Children.Add(errText);
+                root.Children.Add(errRow);
+            }
+        }
+
+        card.Child = root;
+        return card;
+    }
+
+    /// <summary>
+    /// Per-user local DSP plugin chain card for a selected remote speaker.
+    /// Adding an enabled effect automatically requests track split-out; removing or bypassing the last
+    /// enabled effect automatically re-folds when not manually pinned.
+    /// </summary>
+    private Border CreateRemoteTrackPluginChainCard(
+        TrackStripState state,
+        PerUserAudioMixControlState controlState)
+    {
+        var card = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 12, 14, 12),
+            Background = ResolveThemeBrush("MixerCardBgBrush"),
+            BorderBrush = ResolveThemeBrush("MixerCardBorderBrush"),
+        };
+
+        var root = new StackPanel { Spacing = 10 };
+        IReadOnlyList<AudioPluginSlot> slots = _rackState.GetTrackSlots(state.TrackKey);
+
+        var headerGrid = new Grid { ColumnSpacing = 8 };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var headerInfo = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        headerInfo.Children.Add(new TextBlock
+        {
+            Text = "PLUGIN CHAIN",
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            CharacterSpacing = 60,
+            Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+        });
+        headerInfo.Children.Add(new TextBlock
+        {
+            Text = slots.Count == 0
+                ? $"No per-user effects on {state.TrackName}. Adding an effect automatically splits this track."
+                : $"{_rackState.GetEnabledTrackSlotCount(state.TrackKey)} active · {slots.Count} slot{(slots.Count == 1 ? string.Empty : "s")} on {state.TrackName}",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = ResolveThemeBrush("MixerPrimaryTextBrush"),
+        });
+
+        var addFlyout = new MenuFlyout();
+        foreach (AudioPluginKind kind in AudioPluginCatalog.AllKinds)
+        {
+            AudioPluginKind capturedKind = kind;
+            var item = new MenuFlyoutItem
+            {
+                Text = AudioPluginCatalog.DisplayName(capturedKind),
+                Icon = new FontIcon { Glyph = AudioPluginCatalog.Glyph(capturedKind) },
+            };
+            item.Click += (_, _) =>
+            {
+                if (_rackState.AddTrackSlot(state.TrackKey, capturedKind))
+                {
+                    SetStatusFooter($"Added {AudioPluginCatalog.DisplayName(capturedKind)} to {state.TrackName}.");
+                    RefreshRemoteAudioMixStates();
+                    AudioRackChanged?.Invoke(this, _rackState.Clone().Normalize());
+                }
+            };
+            addFlyout.Items.Add(item);
+        }
+
+        var addButton = new Button
+        {
+            Padding = new Thickness(10, 6, 10, 6),
+            CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Center,
+            IsEnabled = slots.Count < AudioPluginRackState.MaxSlots,
+            Flyout = addFlyout,
+            Content = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 6,
+                Children =
+                {
+                    new FontIcon { Glyph = "\uE710", FontSize = 11, VerticalAlignment = VerticalAlignment.Center },
+                    new TextBlock { Text = "Add FX", FontSize = 12, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center },
+                },
+            },
+        };
+
+        var openRackBtn = new Button
+        {
+            Padding = new Thickness(10, 6, 10, 6),
+            CornerRadius = new CornerRadius(8),
+            VerticalAlignment = VerticalAlignment.Center,
+            Content = new TextBlock { Text = "Open Rack…", FontSize = 12, FontWeight = FontWeights.Medium },
+        };
+        openRackBtn.Click += EditRackButton_Click;
+
+        Grid.SetColumn(headerInfo, 0);
+        Grid.SetColumn(addButton, 1);
+        Grid.SetColumn(openRackBtn, 2);
+        headerGrid.Children.Add(headerInfo);
+        headerGrid.Children.Add(addButton);
+        headerGrid.Children.Add(openRackBtn);
+        root.Children.Add(headerGrid);
+
+        if (!controlState.IsEffectiveSplit)
+        {
+            root.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 7, 10, 7),
+                Background = ResolveThemeBrush("MixerPillBgBrush"),
+                Child = new TextBlock
+                {
+                    Text = AudioMixLocalization.Get("AudioMixTrackInServerMixFxHint"),
+                    FontSize = 11.5,
+                    Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+                    TextWrapping = TextWrapping.Wrap,
+                },
+            });
+        }
+
+        if (slots.Count > 0)
+        {
+            var slotsStack = new StackPanel { Spacing = 6 };
+            foreach (AudioPluginSlot slot in slots)
+            {
+                string capturedSlotId = slot.Id;
+                var rowGrid = new Grid { ColumnSpacing = 8 };
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var slotIcon = new FontIcon
+                {
+                    Glyph = AudioPluginCatalog.Glyph(slot.Kind),
+                    FontSize = 13,
+                    Foreground = slot.Bypassed || !controlState.IsEffectiveSplit
+                        ? ResolveThemeBrush("MixerMutedTextBrush")
+                        : AudioMixBadgeFactory.CreateAccentBrush(ActualTheme),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+
+                var slotTextStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+                slotTextStack.Children.Add(new TextBlock
+                {
+                    Text = slot.Name,
+                    FontSize = 12,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = slot.Bypassed ? ResolveThemeBrush("MixerMutedTextBrush") : ResolveThemeBrush("MixerPrimaryTextBrush"),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+                slotTextStack.Children.Add(new TextBlock
+                {
+                    Text = slot.FormatParameterSummary(),
+                    FontSize = 10.5,
+                    FontFamily = _monospaceFont,
+                    Foreground = ResolveThemeBrush("MixerMutedTextBrush"),
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                });
+
+                var bypassToggle = new ToggleButton
+                {
+                    Content = slot.Bypassed ? "Bypassed" : "Active",
+                    IsChecked = !slot.Bypassed,
+                    FontSize = 11,
+                    Padding = new Thickness(8, 4, 8, 4),
+                    CornerRadius = new CornerRadius(6),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                bypassToggle.Click += (_, _) =>
+                {
+                    if (_rackState.ToggleTrackSlotBypass(state.TrackKey, capturedSlotId))
+                    {
+                        RefreshRemoteAudioMixStates();
+                        AudioRackChanged?.Invoke(this, _rackState.Clone().Normalize());
+                    }
+                };
+
+                var removeBtn = new Button
+                {
+                    Padding = new Thickness(6, 4, 6, 4),
+                    CornerRadius = new CornerRadius(6),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Content = new FontIcon
+                    {
+                        Glyph = "\uE74D",
+                        FontSize = 11,
+                        Foreground = CreateBrush(ColorAppleRed),
+                    },
+                };
+                ToolTipService.SetToolTip(removeBtn, $"Remove {slot.Name} from {state.TrackName}");
+                removeBtn.Click += (_, _) =>
+                {
+                    if (_rackState.RemoveTrackSlot(state.TrackKey, capturedSlotId))
+                    {
+                        SetStatusFooter($"Removed {slot.Name} from {state.TrackName}.");
+                        RefreshRemoteAudioMixStates();
+                        AudioRackChanged?.Invoke(this, _rackState.Clone().Normalize());
+                    }
+                };
+
+                Grid.SetColumn(slotIcon, 0);
+                Grid.SetColumn(slotTextStack, 1);
+                Grid.SetColumn(bypassToggle, 2);
+                Grid.SetColumn(removeBtn, 3);
+                rowGrid.Children.Add(slotIcon);
+                rowGrid.Children.Add(slotTextStack);
+                rowGrid.Children.Add(bypassToggle);
+                rowGrid.Children.Add(removeBtn);
+
+                slotsStack.Children.Add(new Border
+                {
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(10, 7, 10, 7),
+                    Background = ResolveThemeBrush("MixerPillBgBrush"),
+                    Opacity = slot.Bypassed || !controlState.IsEffectiveSplit ? 0.65 : 1.0,
+                    Child = rowGrid,
+                });
+            }
+
+            root.Children.Add(slotsStack);
+        }
+
+        card.Child = root;
+        return card;
     }
 
     private void SyncPeerVisuals(TrackStripState state)
@@ -1990,6 +2794,11 @@ public sealed partial class AudioMixerView : UserControl
             ApplySidebarRowSelection(pair.Value, string.Equals(pair.Key, _selectedTrackKey, StringComparison.Ordinal));
         }
 
+        if (_showsBackButton && _remoteOrder.Count > 0)
+        {
+            RebuildRemoteTrackStrips();
+        }
+
         if (!_showsBackButton)
         {
             RebuildSplitDetailPane();
@@ -2035,11 +2844,14 @@ public sealed partial class AudioMixerView : UserControl
             ? (state.IsFixed ? "Bypassed" : "Muted")
             : (state.IsFixed ? "Active" : "Mute");
 
-    private static double ClampGain(double gainPercent) =>
-        Math.Clamp(gainPercent, MinGainPercent, MaxGainPercent);
+    private static double MaxGainFor(TrackStripState state) =>
+        state.IsFixed ? MaxGainPercent : RemoteMaxGainPercent;
 
-    private static double SnapGainPercent(double rawPercent) =>
-        VolumeSliderMath.SnapPercent(rawPercent, MinGainPercent, MaxGainPercent, DefaultGainPercent);
+    private static double ClampGain(double gainPercent, bool isFixed = true) =>
+        Math.Clamp(gainPercent, MinGainPercent, isFixed ? MaxGainPercent : RemoteMaxGainPercent);
+
+    private static double SnapGainPercent(double rawPercent, bool isFixed = true) =>
+        VolumeSliderMath.SnapPercent(rawPercent, MinGainPercent, isFixed ? MaxGainPercent : RemoteMaxGainPercent, DefaultGainPercent);
 
     private static string FormatGainPercent(double gainPercent) =>
         VolumeSliderMath.FormatPercent(gainPercent);
@@ -2099,6 +2911,12 @@ public sealed partial class AudioMixerView : UserControl
         public float Level { get; set; }
 
         public string SendRouteLabel { get; set; }
+
+        public string? RemoteIdentity { get; set; }
+
+        public PerUserAudioMixControlState? AudioMixControlState { get; set; }
+
+        public int EnabledPluginCount { get; set; }
     }
 
     private sealed record TrackSnapshot(double GainPercent, bool IsMutedOrBypassed, string SendRouteLabel);
@@ -2111,7 +2929,11 @@ public sealed partial class AudioMixerView : UserControl
         TextBlock BadgeText,
         TextBlock NameText,
         Border MuteDot,
-        ScaleTransform LevelScale);
+        ScaleTransform LevelScale,
+        Border MiniMeterFill,
+        ContentPresenter? RouteBadgeHost,
+        Border? PluginCountPill,
+        TextBlock? PluginCountText);
 
     private sealed class TrackStripVisual
     {

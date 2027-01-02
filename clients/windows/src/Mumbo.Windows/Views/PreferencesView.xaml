@@ -2021,6 +2021,87 @@
                                        Foreground="{ThemeResource PrefSecondaryTextBrush}" />
                         </Grid>
                     </Border>
+
+                    <!-- Downlink Audio Mode (ADR-0009, Apple server-mixed-audio-splitout parity) -->
+                    <Border x:Name="DownlinkAudioCard"
+                            CornerRadius="12"
+                            Padding="20,16"
+                            Background="{ThemeResource PrefCardBrush}"
+                            BorderBrush="{ThemeResource PrefCardBorderBrush}"
+                            BorderThickness="1">
+                        <StackPanel Spacing="10">
+                            <TextBlock x:Name="DownlinkAudioSectionTitleText"
+                                       Text="Downlink Audio"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+
+                            <Grid ColumnSpacing="16" RowSpacing="6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="160" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                    <RowDefinition Height="Auto" />
+                                </Grid.RowDefinitions>
+
+                                <TextBlock x:Name="DownlinkAudioModeLabelText"
+                                           Grid.Row="0" Grid.Column="0"
+                                           Text="Downlink Audio Mode:"
+                                           FontSize="13"
+                                           HorizontalAlignment="Right"
+                                           VerticalAlignment="Center"
+                                           Foreground="{ThemeResource PrefPrimaryTextBrush}" />
+                                <ComboBox x:Name="DownlinkAudioModeComboBox"
+                                          Grid.Row="0" Grid.Column="1"
+                                          MinWidth="240"
+                                          HorizontalAlignment="Left"
+                                          AutomationProperties.Name="Downlink Audio Mode"
+                                          SelectionChanged="DownlinkAudioModeComboBox_SelectionChanged" />
+
+                                <StackPanel x:Name="DownlinkModeSwitchingRow"
+                                            Grid.Row="1" Grid.Column="1"
+                                            Orientation="Horizontal"
+                                            Spacing="6"
+                                            Visibility="Collapsed"
+                                            VerticalAlignment="Center">
+                                    <ProgressRing x:Name="DownlinkModeSwitchingRing"
+                                                  Width="14"
+                                                  Height="14"
+                                                  IsActive="False"
+                                                  VerticalAlignment="Center" />
+                                    <TextBlock x:Name="DownlinkModeSwitchingText"
+                                               Text="Switching downlink mode…"
+                                               FontSize="11"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+
+                                <Grid Grid.Row="2" Grid.Column="1" ColumnSpacing="6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon x:Name="DownlinkAudioModeReasonIcon"
+                                              Grid.Column="0"
+                                              Glyph="&#xE72E;"
+                                              FontSize="12"
+                                              Visibility="Collapsed"
+                                              VerticalAlignment="Top"
+                                              Margin="0,1,0,0"
+                                              AutomationProperties.AccessibilityView="Raw" />
+                                    <TextBlock x:Name="DownlinkAudioModeFootnoteText"
+                                               Grid.Column="1"
+                                               Text="Receives a single 48 kHz stereo server mix to reduce bandwidth and CPU. Per-user FX automatically splits that speaker out."
+                                               FontSize="11"
+                                               TextWrapping="Wrap"
+                                               Foreground="{ThemeResource PrefSecondaryTextBrush}" />
+                                </Grid>
+                            </Grid>
+                        </StackPanel>
+                    </Border>
                 </StackPanel>
 
                 <!-- 3. AUDIO RACK TAB (Built-in DSP Plugin Chain) -->

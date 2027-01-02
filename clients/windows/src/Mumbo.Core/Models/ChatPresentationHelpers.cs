@@ -1073,6 +1073,7 @@ public static class VolumeSliderMath
 {
     public const double DefaultMinPercent = 0.0;
     public const double DefaultMaxPercent = 200.0;
+    public const double ParticipantMaxPercent = ParticipantAudioPreference.MaxVolume * 100.0;
     public const double DefaultUnityPercent = 100.0;
     public const double DefaultUnitySnapDeltaPercent = 2.5;
 
