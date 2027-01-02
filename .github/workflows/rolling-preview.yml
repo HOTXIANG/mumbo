@@ -1,13 +1,15 @@
 name: Rolling Preview Release
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     paths:
       - ".github/workflows/rolling-preview.yml"
       - "scripts/rolling_preview_gate.py"
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "13,43 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -21,8 +23,10 @@ jobs:
   should-release:
     name: Check Rolling Preview Eligibility
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
       contents: read
+      actions: read
     outputs:
       should_build: ${{ steps.gate.outputs.should_build }}
       last_published_sha: ${{ steps.gate.outputs.last_published_sha }}
@@ -41,6 +45,7 @@ jobs:
           REPO: ${{ github.repository }}
           REF_NAME: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           python3 -B scripts/rolling_preview_gate.py \
             --event-name "$EVENT_NAME" \
@@ -48,6 +53,10 @@ jobs:
             --head-sha "$HEAD_SHA" \
             --repo "$REPO" \
             --release-tag preview \
+            --cooldown-seconds 1800 \
+            --poll-interval-seconds 30 \
+            --current-run-id "$RUN_ID" \
+            --workflow-file rolling-preview.yml \
             --github-output "$GITHUB_OUTPUT"
 
   build-windows:
@@ -653,7 +662,7 @@ jobs:
           } > release-notes.md
 
       - name: Update rolling preview GitHub Release
-        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: preview

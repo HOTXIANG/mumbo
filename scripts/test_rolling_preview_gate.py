@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import sys
@@ -41,6 +42,22 @@ class ParsePublishedCommitShaTests(unittest.TestCase):
         self.assertIsNone(gate.parse_published_commit_sha(""))
         self.assertIsNone(gate.parse_published_commit_sha("from commit `e80d94f`."))
         self.assertIsNone(gate.parse_published_commit_sha("no sha here"))
+
+    def test_parse_published_at_live_format(self) -> None:
+        body = (
+            "## Mumbo Rolling Preview (`fd9e2a6`)\n\n"
+            "Built automatically at `2027-01-02T03:23:10Z` from commit "
+            "`fd9e2a6ff4befdedd27913747313fb6602493e2f`.\n"
+        )
+        self.assertEqual(
+            gate.parse_published_at(body),
+            datetime(2027, 1, 2, 3, 23, 10, tzinfo=timezone.utc),
+        )
+
+    def test_parse_published_at_missing_or_malformed(self) -> None:
+        self.assertIsNone(gate.parse_published_at(""))
+        self.assertIsNone(gate.parse_published_at("Built automatically at `not-a-time`."))
+        self.assertIsNone(gate.parse_published_at("Built automatically at `2027-99-99T00:00:00Z`."))
 
 
 class PackagedPreviewPathTests(unittest.TestCase):
@@ -206,6 +223,187 @@ class EvaluateGateTests(unittest.TestCase):
             ),
             [".github/workflows/rolling-preview.yml"],
         )
+
+
+class PushAndCooldownTests(unittest.TestCase):
+    def _body(self, sha: str = SHA_A, ts: str = "2027-01-02T03:00:00Z") -> str:
+        return f"Built automatically at `{ts}` from commit `{sha}`."
+
+    def test_push_non_main_ref_skips(self) -> None:
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/feature",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(status="error"),
+        )
+        self.assertFalse(d.should_build)
+        self.assertIn("non-main", d.reason)
+
+    def test_push_non_packaged_skips_immediately_without_sleep(self) -> None:
+        sleeps: list[float] = []
+        now = datetime(2027, 1, 2, 3, 1, 0, tzinfo=timezone.utc)
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            poll_interval_seconds=30,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(status="ok", body=self._body()),
+            commit_exists=lambda _s: True,
+            is_ancestor=lambda o, n: (o, n) == (SHA_A, SHA_B),
+            changed_files=lambda _a, _b: ["docs/RELEASE_DISTRIBUTION.md", "clients/web/src/main.ts"],
+            newer_active_run=lambda _r, _w, _id: None,
+            now_fn=lambda: now,
+            sleep_fn=sleeps.append,
+        )
+        self.assertFalse(d.should_build)
+        self.assertEqual(sleeps, [])
+
+    def test_push_packaged_after_cooldown_builds_without_sleep(self) -> None:
+        sleeps: list[float] = []
+        now = datetime(2027, 1, 2, 3, 31, 0, tzinfo=timezone.utc)
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            poll_interval_seconds=30,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(status="ok", body=self._body()),
+            commit_exists=lambda _s: True,
+            is_ancestor=lambda o, n: (o, n) == (SHA_A, SHA_B),
+            changed_files=lambda _a, _b: ["server/internal/api/audio_mix.go"],
+            newer_active_run=lambda _r, _w, _id: None,
+            now_fn=lambda: now,
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(d.should_build)
+        self.assertEqual(sleeps, [])
+
+    def test_push_waits_cooldown_polls_then_builds(self) -> None:
+        clock = [datetime(2027, 1, 2, 3, 29, 0, tzinfo=timezone.utc)]
+        sleeps: list[float] = []
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            clock[0] = clock[0] + timedelta(seconds=sec)
+
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            poll_interval_seconds=30,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(status="ok", body=self._body()),
+            commit_exists=lambda _s: True,
+            is_ancestor=lambda o, n: (o, n) == (SHA_A, SHA_B),
+            changed_files=lambda _a, _b: ["core/Cargo.toml"],
+            newer_active_run=lambda _r, _w, _id: None,
+            now_fn=lambda: clock[0],
+            sleep_fn=fake_sleep,
+        )
+        self.assertTrue(d.should_build)
+        self.assertEqual(sleeps, [30.0, 30.0])
+
+    def test_push_yields_mid_cooldown_to_newer_run(self) -> None:
+        clock = [datetime(2027, 1, 2, 3, 20, 0, tzinfo=timezone.utc)]
+        sleeps: list[float] = []
+        checks = [0]
+
+        def fake_newer(_r: str, _w: str, _id: int) -> int | None:
+            checks[0] += 1
+            return 205 if checks[0] >= 2 else None
+
+        def fake_sleep(sec: float) -> None:
+            sleeps.append(sec)
+            clock[0] = clock[0] + timedelta(seconds=sec)
+
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            poll_interval_seconds=30,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(status="ok", body=self._body()),
+            commit_exists=lambda _s: True,
+            is_ancestor=lambda o, n: (o, n) == (SHA_A, SHA_B),
+            changed_files=lambda _a, _b: ["clients/linux/src/main.rs"],
+            newer_active_run=fake_newer,
+            now_fn=lambda: clock[0],
+            sleep_fn=fake_sleep,
+        )
+        self.assertFalse(d.should_build)
+        self.assertIn("superseded", d.reason)
+        self.assertIn("205", d.reason)
+        self.assertEqual(sleeps, [30.0])
+
+    def test_push_yields_immediately_when_newer_run_queued_after_cooldown(self) -> None:
+        sleeps: list[float] = []
+        now = datetime(2027, 1, 2, 4, 0, 0, tzinfo=timezone.utc)
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            poll_interval_seconds=30,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(status="ok", body=self._body()),
+            commit_exists=lambda _s: True,
+            is_ancestor=lambda o, n: (o, n) == (SHA_A, SHA_B),
+            changed_files=lambda _a, _b: ["clients/windows/src/Mumbo.Windows/MainWindow.xaml.cs"],
+            newer_active_run=lambda _r, _w, _id: 999,
+            now_fn=lambda: now,
+            sleep_fn=sleeps.append,
+        )
+        self.assertFalse(d.should_build)
+        self.assertIn("superseded", d.reason)
+        self.assertEqual(sleeps, [])
+
+    def test_push_missing_timestamp_builds_without_sleep(self) -> None:
+        sleeps: list[float] = []
+        d = gate.evaluate_gate(
+            event_name="push",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: gate.ReleaseLookupResult(
+                status="ok", body=f"from commit `{SHA_A}`."
+            ),
+            commit_exists=lambda _s: True,
+            is_ancestor=lambda o, n: (o, n) == (SHA_A, SHA_B),
+            changed_files=lambda _a, _b: ["server/cmd/mumbo-server/main.go"],
+            newer_active_run=lambda _r, _w, _id: None,
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(d.should_build)
+        self.assertEqual(sleeps, [])
+
+    def test_workflow_dispatch_bypasses_cooldown_and_lookup(self) -> None:
+        sleeps: list[float] = []
+        d = gate.evaluate_gate(
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            head_sha=SHA_B,
+            repo="mumbo-org/mumbo",
+            cooldown_seconds=1800,
+            current_run_id=100,
+            lookup_release=lambda _r, _t: (_ for _ in ()).throw(AssertionError("should not lookup")),
+            newer_active_run=lambda _r, _w, _id: 999,
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(d.should_build)
+        self.assertEqual(sleeps, [])
 
 
 class OutputAndCliTests(unittest.TestCase):
