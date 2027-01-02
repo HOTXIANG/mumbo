@@ -806,5 +806,199 @@ class AudioMixCoordinatorAndViewModelTest {
         )
         assertFalse(unavailablePicker.isEnabled)
         assertEquals(DownlinkAudioDisabledReason.MIXER_UNAVAILABLE, unavailablePicker.disabledReason)
+
+        // Disconnected per-user resolver reflects persisted manual split accurately.
+        val disconnectedPersistedSplit = PerUserAudioMixControlState.resolve(
+            userId = "bob",
+            override = UserAudioOverride(isSplit = true),
+            status = mixedStatus.copy(splitIdentities = emptySet(), splitCount = 0),
+            preferredMode = DownlinkAudioMode.Mixed,
+            isConnectedToServer = true,
+            serverSupportsAudioMix = true,
+            isInVoiceChannel = false,
+            isE2EEChannel = false,
+        )
+        assertTrue(disconnectedPersistedSplit.isSplitActive)
+        assertEquals(AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX, disconnectedPersistedSplit.badgeKind)
+        assertTrue(disconnectedPersistedSplit.isManualSplitPersisted)
+        assertFalse(disconnectedPersistedSplit.isPending)
+
+        // Both manual split + local FX active: FX note shows independently of lock hint.
+        val manualAndFx = PerUserAudioMixControlState.resolve(
+            userId = "bob",
+            override = UserAudioOverride(isSplit = true, hasLocalFx = true),
+            status = mixedStatus,
+            preferredMode = DownlinkAudioMode.Mixed,
+            isConnectedToServer = true,
+            serverSupportsAudioMix = true,
+            isInVoiceChannel = true,
+            isE2EEChannel = false,
+        )
+        assertTrue(manualAndFx.isAutoSplitForFx)
+        assertFalse(manualAndFx.isLockedByActiveLocalFx)
+
+        // Auto-split by local FX only (manual split false): both FX note and lock hint apply.
+        val autoFxOnly = PerUserAudioMixControlState.resolve(
+            userId = "bob",
+            override = UserAudioOverride(isSplit = false, hasLocalFx = true),
+            status = mixedStatus,
+            preferredMode = DownlinkAudioMode.Mixed,
+            isConnectedToServer = true,
+            serverSupportsAudioMix = true,
+            isInVoiceChannel = true,
+            isE2EEChannel = false,
+        )
+        assertTrue(autoFxOnly.isAutoSplitForFx)
+        assertTrue(autoFxOnly.isLockedByActiveLocalFx)
+    }
+
+    @Test
+    fun `warm switch from locally-configured E2EE room to non-E2EE room clears E2EE and skips outgoing reconcile`() = runTest {
+        val api = AudioMixFakeApiClient(
+            channels = listOf(generalChannel, loungeChannel),
+            tokenTtlSeconds = null,
+        )
+        val voice = FakeVoiceTransport()
+        val vm = createViewModel(api, voice)
+
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+        vm.joinChannel(generalChannel)
+        advanceUntilIdle()
+        assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
+
+        // Enable local E2EE inside room A -> immediate fail-closed Direct (E2EE).
+        vm.configureE2EE(E2EEConfig(passphrase = "room-a-secret-key-1234"))
+        runCurrent()
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.E2EE, vm.uiState.value.downlinkAudioStatus.reason)
+
+        // Warm-switch to non-E2EE room B: must NOT inherit room A's E2EE and must stage routing
+        // with reconcileActiveRoom = false so room A subscriptions are untouched before connect().
+        voice.appliedDownlinkRoutings.clear()
+        voice.appliedDownlinkRoutingReconcileFlags.clear()
+        vm.joinChannel(loungeChannel)
+        advanceUntilIdle()
+
+        assertTrue(voice.appliedDownlinkRoutingReconcileFlags.isNotEmpty())
+        assertFalse(
+            "Pre-connect routing staging must pass reconcileActiveRoom = false",
+            voice.appliedDownlinkRoutingReconcileFlags.first(),
+        )
+        assertEquals("lounge", vm.uiState.value.activeChannelId)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.Default, vm.uiState.value.downlinkAudioStatus.reason)
+
+        vm.leaveChannel()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `pre-join configureE2EE with deferred transport e2eeEnabled fails closed before connect`() = runTest {
+        val api = AudioMixFakeApiClient(
+            channels = listOf(generalChannel),
+            tokenTtlSeconds = null,
+        )
+        val voice = FakeVoiceTransport().apply {
+            mimicDeferredPreJoinE2EEState = true
+        }
+        val vm = createViewModel(api, voice)
+
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+
+        // Mirrors LiveKitVoiceTransport: configureE2EE while disconnected keeps e2eeEnabled=false
+        // until connect() creates the Room, yet joinChannel must still stage Direct (E2EE) upfront!
+        vm.configureE2EE(E2EEConfig(passphrase = "pre-join-secret-key-1234"))
+        runCurrent()
+        assertFalse(voice.state.value.e2eeEnabled)
+        assertTrue(voice.hasPendingE2EEConfig)
+
+        voice.appliedDownlinkRoutings.clear()
+        voice.appliedDownlinkRoutingReconcileFlags.clear()
+        vm.joinChannel(generalChannel)
+        advanceUntilIdle()
+
+        assertTrue(voice.appliedDownlinkRoutings.isNotEmpty())
+        val stagedRouting = voice.appliedDownlinkRoutings.first()
+        assertFalse("Pre-connect staging must pass reconcileActiveRoom = false", voice.appliedDownlinkRoutingReconcileFlags.first())
+        assertFalse("Pre-join E2EE must never subscribe mumbo-mix track", stagedRouting.subscribeMixTrack)
+        assertEquals(DownlinkAudioMode.Direct, stagedRouting.status.mode)
+        assertEquals(AudioMixReason.E2EE, stagedRouting.status.reason)
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.E2EE, vm.uiState.value.downlinkAudioStatus.reason)
+
+        vm.leaveChannel()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `direct connectToServer switch and deleteChannel cleanly reset stale E2EE and audio-mix state`() = runTest {
+        val apiA = AudioMixFakeApiClient(
+            channels = listOf(e2eeChannel, generalChannel),
+            tokenTtlSeconds = 60L,
+        )
+        val apiB = AudioMixFakeApiClient(
+            channels = listOf(loungeChannel),
+            tokenTtlSeconds = null,
+        )
+        val serverBBookmark = ServerBookmark(
+            id = "srv-mix-b",
+            name = "Mix Server B",
+            baseUrl = "https://mix-b.example.invalid",
+            identity = "alice",
+            displayName = "Alice",
+        )
+        val voice = FakeVoiceTransport()
+        val vm = ChannelSessionViewModel(
+            voiceTransport = voice,
+            apiClientFactory = { bookmark ->
+                if (bookmark.id == serverBBookmark.id) apiB else apiA
+            },
+            ioDispatcher = testDispatcher,
+            audioMixPreferencesStore = InMemoryAudioMixPreferencesStore(),
+        )
+
+        // Connect to Server A and enter an E2EE room.
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+        vm.joinChannel(e2eeChannel)
+        runCurrent()
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+
+        // Directly connect to Server B without disconnectFromServer() -> must clear E2EE & refresh timer!
+        vm.connectToServer(serverBBookmark)
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.activeChannelId)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertTrue(vm.uiState.value.serverSupportsAudioMix)
+        assertTrue("Stale Server A refresh timer must be cancelled on server switch", apiA.refreshRequests.isEmpty())
+
+        // Join Mixed channel on Server B, split bob, then verify local volume tweak on split bob skips server PUT.
+        vm.joinChannel(loungeChannel)
+        advanceUntilIdle()
+        assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
+        vm.setUserSplitTrack("bob", true)
+        runCurrent()
+        apiB.putUpdates.clear()
+        val playoutBefore = voice.localPlayoutUpdateCount
+        vm.setUserVolume("bob", 1.75f)
+        advanceTimeBy(100L)
+        runCurrent()
+        assertEquals(playoutBefore + 1, voice.localPlayoutUpdateCount)
+        assertTrue("Already-split LOCAL_TRACK speaker volume tweak must not trigger server PUT", apiB.putUpdates.isEmpty())
+
+        // Deleting the active channel resets E2EE / coordinator state cleanly.
+        vm.configureE2EE(E2EEConfig(passphrase = "temp-e2ee-before-delete"))
+        runCurrent()
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        vm.deleteChannel("lounge")
+        advanceUntilIdle()
+        assertNull(vm.uiState.value.activeChannelId)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
     }
 }

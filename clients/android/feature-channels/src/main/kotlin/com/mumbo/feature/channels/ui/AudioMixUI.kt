@@ -183,9 +183,14 @@ data class PerUserAudioMixControlState(
             }
 
             if (status.mode == DownlinkAudioMode.Mixed) {
-                val isSplitActive = userId in status.splitIdentities
-                val isPending = userId in status.pendingSplitIdentities
-                val isAutoSplitForFx = override.hasLocalFx && !override.isSplit
+                val isSplitActive = if (isInVoiceChannel) {
+                    userId in status.splitIdentities
+                } else {
+                    override.isSplit || override.hasLocalFx
+                }
+                val isPending = isInVoiceChannel && userId in status.pendingSplitIdentities
+                val isAutoSplitForFx = override.hasLocalFx
+                val isLockedByActiveLocalFx = override.hasLocalFx && !override.isSplit
                 return PerUserAudioMixControlState(
                     badgeKind = if (isSplitActive) {
                         AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX
@@ -196,7 +201,7 @@ data class PerUserAudioMixControlState(
                     isSplitActive = isSplitActive,
                     isManualSplitPersisted = override.isSplit,
                     isPending = isPending,
-                    isLockedByActiveLocalFx = isAutoSplitForFx,
+                    isLockedByActiveLocalFx = isLockedByActiveLocalFx,
                     isAutoSplitForFx = isAutoSplitForFx,
                     scopedError = status.failedSplitIdentities[userId],
                     isModeSwitchInFlight = status.isModeSwitchInFlight,
@@ -617,15 +622,16 @@ fun PerUserAudioMixSection(
                     Text(buttonLabel)
                 }
 
-                if (state.isLockedByActiveLocalFx) {
+                if (state.isAutoSplitForFx) {
                     Text(
-                        text = AudioMixCopy.disableLocalFxHint(isChinese),
+                        text = AudioMixCopy.autoSplitForFxNote(isChinese),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.labelSecondary,
                     )
-                } else if (state.isAutoSplitForFx) {
+                }
+                if (state.isLockedByActiveLocalFx) {
                     Text(
-                        text = AudioMixCopy.autoSplitForFxNote(isChinese),
+                        text = AudioMixCopy.disableLocalFxHint(isChinese),
                         style = MaterialTheme.typography.bodySmall,
                         color = palette.labelSecondary,
                     )
@@ -841,7 +847,7 @@ private fun <T> AudioMixSegmentedControl(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .heightIn(min = 38.dp)
+                    .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight)
                     .clip(CircleShape)
                     .background(if (isSelected) palette.glassElevated else Color.Transparent)
                     .clickable(enabled = enabled) { onSelect(value) }

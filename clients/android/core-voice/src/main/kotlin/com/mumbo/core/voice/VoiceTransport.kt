@@ -41,6 +41,12 @@ interface VoiceTransport {
     fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? = null
     fun releaseVideoRendererView(rendererView: View) {}
     fun configureE2EE(config: E2EEConfig?) {}
+    /**
+     * Returns true when local E2EE key material is currently configured on the transport,
+     * including pre-join configuration staged before [connect] creates a room.
+     */
+    val hasPendingE2EEConfig: Boolean
+        get() = state.value.e2eeEnabled
     fun rotateE2EEKey(): Int? = null
     fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {}
     fun setChannelSwitchHandler(handler: ((ChannelSwitchCommand) -> ChannelSwitchAck)?) {}
@@ -49,8 +55,15 @@ interface VoiceTransport {
      * inside Preferences). Implementations must never publish captured PCM to LiveKit SFU.
      */
     fun setLocalInputMonitorEnabled(enabled: Boolean) {}
-    /** Applies a declarative ADR-0009 downlink audio routing directive to the transport. */
-    fun applyDownlinkAudioRouting(routing: DownlinkAudioRouting) {}
+    /**
+     * Applies a declarative ADR-0009 downlink audio routing directive to the transport.
+     * Pass [reconcileActiveRoom] = `false` when staging an incoming channel's initial routing
+     * immediately before [connect] so no subscription reconciliation runs against the outgoing room.
+     */
+    fun applyDownlinkAudioRouting(
+        routing: DownlinkAudioRouting,
+        reconcileActiveRoom: Boolean = true,
+    ) {}
     /** Registers a callback receiving transport-originated downlink audio-mix lifecycle events. */
     fun setDownlinkAudioEventListener(listener: ((DownlinkAudioTransportEvent) -> Unit)?) {}
     /**
@@ -135,9 +148,14 @@ class FakeVoiceTransport(
     var currentDownlinkAudioRouting: DownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
         private set
     val appliedDownlinkRoutings: MutableList<DownlinkAudioRouting> = mutableListOf()
+    val appliedDownlinkRoutingReconcileFlags: MutableList<Boolean> = mutableListOf()
     val preparedFoldUnsubscribeIdentities: MutableList<String> = mutableListOf()
     var deferFoldUnsubscribeCompletions: Boolean = false
+    var mimicDeferredPreJoinE2EEState: Boolean = false
     private val pendingFoldCompletions: MutableMap<String, MutableList<() -> Unit>> = linkedMapOf()
+
+    override val hasPendingE2EEConfig: Boolean
+        get() = currentE2EEConfig != null
     val participantAudioPreferences: MutableMap<String, ParticipantLocalAudioPref> = linkedMapOf()
     var localPlayoutUpdateCount: Int = 0
         private set
@@ -221,7 +239,9 @@ class FakeVoiceTransport(
 
         if (isWarmSwitch) {
             warmSwitchCallCount += 1
-            // Never share E2EE key material across rooms on a warm switch.
+        }
+        if (lastJoinToken != null) {
+            // Never share E2EE key material across rooms when replacing an active connection.
             currentE2EEConfig?.zeroize()
             currentE2EEConfig = null
             currentE2EEKeyIndex = 0
@@ -458,7 +478,8 @@ class FakeVoiceTransport(
         config?.validate()
         currentE2EEConfig = config
         currentE2EEKeyIndex = 0
-        _state.update { it.copy(e2eeEnabled = config != null) }
+        val effectiveActive = config != null && (!mimicDeferredPreJoinE2EEState || lastJoinToken != null)
+        _state.update { it.copy(e2eeEnabled = effectiveActive) }
     }
 
     override fun rotateE2EEKey(): Int? {
@@ -518,9 +539,13 @@ class FakeVoiceTransport(
         }
     }
 
-    override fun applyDownlinkAudioRouting(routing: DownlinkAudioRouting) {
+    override fun applyDownlinkAudioRouting(
+        routing: DownlinkAudioRouting,
+        reconcileActiveRoom: Boolean,
+    ) {
         currentDownlinkAudioRouting = routing
         appliedDownlinkRoutings += routing
+        appliedDownlinkRoutingReconcileFlags += reconcileActiveRoom
         _state.update { it.copy(downlinkAudioStatus = routing.status) }
     }
 

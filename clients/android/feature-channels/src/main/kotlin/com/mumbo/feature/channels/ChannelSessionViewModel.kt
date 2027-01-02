@@ -323,6 +323,7 @@ class ChannelSessionViewModel(
 
     // Proactive join token refresh & ADR-0009 downlink audio-mix coordinator.
     private var joinTokenRefreshJob: Job? = null
+    private var hasPendingPreJoinE2EEConfig: Boolean = false
     internal val audioMixCoordinator: AudioMixCoordinator = AudioMixCoordinator(
         scope = viewModelScope,
         transportDriver = object : AudioMixTransportDriver {
@@ -485,9 +486,7 @@ class ChannelSessionViewModel(
                 if (disconnectedFromActive) {
                     whipRequestGen += 1L
                     activeVoiceNodeUrl = null
-                    cancelJoinTokenRefresh()
-                    audioMixCoordinator.setServerSync(null)
-                    audioMixCoordinator.handleRoomDisconnected()
+                    resetAudioMixSessionState(resetServerCapabilities = false)
                     clearSplitStreamSessionState()
                     viewModelScope.launch {
                         runCatching { voiceTransport.disconnectSplitStreamRoom() }
@@ -1438,6 +1437,7 @@ class ChannelSessionViewModel(
         activeJoinTokenIdentity = null
         stopEventSync()
         cancelActiveSwitch(resetStatus = true)
+        resetAudioMixSessionState(resetServerCapabilities = true)
         adminBearerToken = null
         activeVoiceNodeUrl = null
         _localInputMonitor.value = LocalInputMonitorState()
@@ -1472,6 +1472,9 @@ class ChannelSessionViewModel(
                         activeBookmark = if (isAccountMode) pendingBookmark else bookmark,
                         recentBookmarks = if (isAccountMode) it.recentBookmarks else appendRecentBookmark(it.recentBookmarks, bookmark),
                         activeChannelId = null,
+                        isActiveChannelE2EE = false,
+                        downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+                        userAudioOverrides = emptyMap(),
                         canModerateParticipants = false,
                         isMovingParticipant = false,
                         pendingMovePasswordPrompt = null,
@@ -1927,6 +1930,9 @@ class ChannelSessionViewModel(
         if (shouldRestorePrevious && previous != null) {
             apiClient = previous.apiClient
             activeAuthSession = previous.activeAuthSession
+            audioMixCoordinator.updateServerCapabilities(
+                previous.serverInfo?.supportsServerAudioMix == true,
+            )
             _uiState.update {
                 it.copy(
                     activeBookmark = previous.bookmark,
@@ -2091,10 +2097,7 @@ class ChannelSessionViewModel(
         activeAuthSession = null
         activeJoinTokenIdentity = null
         cancelActiveSwitch(resetStatus = true)
-        cancelJoinTokenRefresh()
-        audioMixCoordinator.setServerSync(null)
-        audioMixCoordinator.updateServerCapabilities(false)
-        audioMixCoordinator.handleRoomDisconnected()
+        resetAudioMixSessionState(resetServerCapabilities = true)
         stopEventSync()
         releasePtt()
         adminBearerToken = null
@@ -2705,9 +2708,14 @@ class ChannelSessionViewModel(
                         )
                     },
                 )
-                val channelIsE2EE = joinToken.isE2EEChannel ||
+                val isReplacingActiveRoom = _uiState.value.activeChannelId != null ||
+                    voiceTransport.state.value.connectionState is VoiceConnectionState.Connected
+                val preConnectLocalE2EE = !isReplacingActiveRoom &&
+                    (hasPendingPreJoinE2EEConfig || voiceTransport.hasPendingE2EEConfig)
+                hasPendingPreJoinE2EEConfig = false
+                var channelIsE2EE = joinToken.isE2EEChannel ||
                     channel.isE2EEChannel ||
-                    _uiState.value.e2eeEnabled
+                    preConnectLocalE2EE
                 val listenerId = joinToken.identity.ifBlank { mintIdentity }
                 val initialRouting = audioMixCoordinator.configureForChannelJoin(
                     channelId = channel.id,
@@ -2722,7 +2730,7 @@ class ChannelSessionViewModel(
                     enabledFxIdentities = hydratedOverrides.filterValues { it.hasLocalFx }.keys,
                     emitStatus = false,
                 )
-                voiceTransport.applyDownlinkAudioRouting(initialRouting)
+                voiceTransport.applyDownlinkAudioRouting(initialRouting, reconcileActiveRoom = false)
 
                 advanceChannelSwitch(
                     generation = gen,
@@ -2744,6 +2752,10 @@ class ChannelSessionViewModel(
                     progressTicker.cancel()
                 }
                 if (gen != channelSwitchGen || sessionScopeGeneration != scopeGenAtJoin || authSessionGeneration != authGenAtJoin) return@launch
+                if (!channelIsE2EE && voiceTransport.state.value.e2eeEnabled) {
+                    channelIsE2EE = true
+                    audioMixCoordinator.handleE2EEActivated()
+                }
                 val transportTiming = voiceTransport.state.value.switchStatus.timing
                 val timeToEnterMs = elapsedMsSince(joinStartNs)
                 val mergedTiming = mergeJoinTiming(
@@ -2900,8 +2912,7 @@ class ChannelSessionViewModel(
                     return@launch
                 }
                 if (_uiState.value.activeChannelId == null) {
-                    audioMixCoordinator.setServerSync(null)
-                    audioMixCoordinator.handleRoomDisconnected()
+                    resetAudioMixSessionState(resetServerCapabilities = false)
                     voiceTransport.applyDownlinkAudioRouting(DownlinkAudioRouting.DEFAULT_DIRECT)
                 }
                 throw cancel
@@ -2913,8 +2924,7 @@ class ChannelSessionViewModel(
                 if (_uiState.value.activeChannelId == null ||
                     voiceTransport.state.value.connectionState !is VoiceConnectionState.Connected
                 ) {
-                    audioMixCoordinator.setServerSync(null)
-                    audioMixCoordinator.handleRoomDisconnected()
+                    resetAudioMixSessionState(resetServerCapabilities = false)
                     voiceTransport.applyDownlinkAudioRouting(DownlinkAudioRouting.DEFAULT_DIRECT)
                     _uiState.update { it.copy(isActiveChannelE2EE = false) }
                 }
@@ -2945,9 +2955,7 @@ class ChannelSessionViewModel(
         val prevChannel = _uiState.value.activeChannel
         speculativeTokenEntry = null
         cancelActiveSwitch(resetStatus = true)
-        cancelJoinTokenRefresh()
-        audioMixCoordinator.setServerSync(null)
-        audioMixCoordinator.handleRoomDisconnected()
+        resetAudioMixSessionState(resetServerCapabilities = false)
         releasePtt()
         clearLiveStageState(clearCatalog = false, teardownSplit = false)
         clearSplitStreamSessionState()
@@ -3051,6 +3059,7 @@ class ChannelSessionViewModel(
                 }
                 if (isDeletingActive) {
                     activeVoiceNodeUrl = null
+                    resetAudioMixSessionState(resetServerCapabilities = false)
                     releasePtt()
                     clearLiveStageState(clearCatalog = false)
                     cancelAllAttachmentUploads()
@@ -3059,6 +3068,8 @@ class ChannelSessionViewModel(
                     _uiState.update {
                         it.copy(
                             activeChannelId = null,
+                            isActiveChannelE2EE = false,
+                            downlinkAudioStatus = audioMixCoordinator.currentStatus,
                             mediaQoS = null,
                             pendingAttachments = emptyList(),
                             liveStreamsByChannel = it.liveStreamsByChannel - channelId,
@@ -4913,6 +4924,16 @@ class ChannelSessionViewModel(
         joinTokenRefreshJob = null
     }
 
+    private fun resetAudioMixSessionState(resetServerCapabilities: Boolean = false) {
+        cancelJoinTokenRefresh()
+        hasPendingPreJoinE2EEConfig = false
+        audioMixCoordinator.setServerSync(null)
+        if (resetServerCapabilities) {
+            audioMixCoordinator.updateServerCapabilities(false)
+        }
+        audioMixCoordinator.handleRoomDisconnected()
+    }
+
     private fun computeJoinTokenRefreshDelayMs(joinToken: JoinTokenResponse): Long? {
         val ttlSeconds = joinToken.tokenTtlSeconds?.takeIf { it > 0L } ?: return null
         val ttlMs = ttlSeconds * 1_000L
@@ -5549,9 +5570,21 @@ class ChannelSessionViewModel(
     fun configureE2EE(config: E2EEConfig?) {
         runCatching { voiceTransport.configureE2EE(config) }
             .onSuccess {
+                val isInActiveRoom = _uiState.value.activeChannelId != null ||
+                    voiceTransport.state.value.connectionState is VoiceConnectionState.Connected
                 if (config != null) {
-                    _uiState.update { it.copy(isActiveChannelE2EE = true) }
-                    audioMixCoordinator.handleE2EEActivated()
+                    if (isInActiveRoom) {
+                        hasPendingPreJoinE2EEConfig = false
+                        _uiState.update { it.copy(isActiveChannelE2EE = true) }
+                        audioMixCoordinator.handleE2EEActivated()
+                    } else {
+                        hasPendingPreJoinE2EEConfig = true
+                    }
+                } else {
+                    hasPendingPreJoinE2EEConfig = false
+                    if (!isInActiveRoom) {
+                        _uiState.update { it.copy(isActiveChannelE2EE = false) }
+                    }
                 }
             }
             .onFailure { err ->
@@ -5569,9 +5602,7 @@ class ChannelSessionViewModel(
         cancelServerStatusProbing()
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = false)
-        cancelJoinTokenRefresh()
-        audioMixCoordinator.setServerSync(null)
-        audioMixCoordinator.handleRoomDisconnected()
+        resetAudioMixSessionState(resetServerCapabilities = false)
         voiceTransport.setDownlinkAudioEventListener(null)
         stopEventSync()
         activeVoiceNodeUrl = null
@@ -6313,6 +6344,7 @@ class ChannelSessionViewModel(
                 val isDeletingActive = _uiState.value.activeChannelId == deletedId
                 if (isDeletingActive) {
                     cancelActiveSwitch(resetStatus = true)
+                    resetAudioMixSessionState(resetServerCapabilities = false)
                     releasePtt()
                     clearLiveStageState(clearCatalog = false)
                     clearDirectReadState()
@@ -6338,6 +6370,8 @@ class ChannelSessionViewModel(
                         activeDirectPeerDisplayName = if (isDeletingActive) null else current.activeDirectPeerDisplayName,
                         mentionUnreadCountsByChannel = current.mentionUnreadCountsByChannel - deletedId,
                         activeChannelId = if (isDeletingActive) null else current.activeChannelId,
+                        isActiveChannelE2EE = if (isDeletingActive) false else current.isActiveChannelE2EE,
+                        downlinkAudioStatus = if (isDeletingActive) audioMixCoordinator.currentStatus else current.downlinkAudioStatus,
                         mediaQoS = if (isDeletingActive) null else current.mediaQoS,
                         pendingAttachments = if (isDeletingActive) emptyList() else current.pendingAttachments,
                     )
@@ -7534,6 +7568,7 @@ class ChannelSessionViewModel(
         activeAuthSession = null
         speculativeTokenEntry = null
         cancelActiveSwitch(resetStatus = true)
+        resetAudioMixSessionState(resetServerCapabilities = false)
         clearDirectReadState()
         cancelAllAttachmentUploads()
         clearSensitiveAttachmentState()
@@ -7578,6 +7613,8 @@ class ChannelSessionViewModel(
                 _uiState.update {
                     it.copy(
                         activeChannelId = null,
+                        isActiveChannelE2EE = false,
+                        downlinkAudioStatus = audioMixCoordinator.currentStatus,
                         mediaQoS = null,
                         isScreenSharing = false,
                     )
@@ -8111,9 +8148,8 @@ class ChannelSessionViewModel(
                 val hydratedOverrides = _uiState.value.activeBookmark?.baseUrl?.let {
                     mergePersistedOverridesForServer(it)
                 } ?: _uiState.value.userAudioOverrides
-                val channelIsE2EE = joinToken.isE2EEChannel ||
-                    channel.isE2EEChannel ||
-                    _uiState.value.e2eeEnabled
+                hasPendingPreJoinE2EEConfig = false
+                var channelIsE2EE = joinToken.isE2EEChannel || channel.isE2EEChannel
                 val initialRouting = audioMixCoordinator.configureForChannelJoin(
                     channelId = channel.id,
                     listenerIdentity = confirmedIdentity,
@@ -8125,13 +8161,40 @@ class ChannelSessionViewModel(
                     persistedManualSplits = hydratedOverrides.filterValues { it.isSplit }.keys,
                     persistedAudioPreferences = hydratedOverrides,
                     enabledFxIdentities = hydratedOverrides.filterValues { it.hasLocalFx }.keys,
+                    emitStatus = false,
                 )
-                voiceTransport.applyDownlinkAudioRouting(initialRouting)
+                voiceTransport.applyDownlinkAudioRouting(initialRouting, reconcileActiveRoom = false)
                 voiceTransport.connect(joinToken)
                 if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, expectedServerKey)) return
                 if (_uiState.value.activeChannelId != channel.id) return
+                if (!channelIsE2EE && voiceTransport.state.value.e2eeEnabled) {
+                    channelIsE2EE = true
+                    audioMixCoordinator.handleE2EEActivated()
+                }
+                _uiState.update {
+                    it.copy(
+                        isActiveChannelE2EE = channelIsE2EE,
+                        userAudioOverrides = hydratedOverrides,
+                        downlinkAudioStatus = audioMixCoordinator.currentStatus,
+                    )
+                }
                 audioMixCoordinator.setServerSync(createAudioMixServerSync(client))
-                audioMixCoordinator.hydrateAfterChannelJoin()
+                val initialRemoteIds = voiceTransport.state.value.participants
+                    .asSequence()
+                    .map { it.id }
+                    .filter { id ->
+                        id.isNotBlank() &&
+                            id != confirmedIdentity &&
+                            !AudioMixSubscriptionRouter.isMixerServiceParticipant(
+                                id,
+                                audioMixCoordinator.currentStatus.mixerIdentity,
+                            )
+                    }
+                    .toSet()
+                audioMixCoordinator.hydrateAfterChannelJoin(remoteIdentities = initialRemoteIds)
+            } else if (joinToken.isE2EEChannel || joinToken.audioMix?.reason == AudioMixReason.E2EE) {
+                _uiState.update { it.copy(isActiveChannelE2EE = true) }
+                audioMixCoordinator.handleE2EEActivated()
             }
             scheduleJoinTokenRefresh(
                 channel = channel,
@@ -8160,9 +8223,7 @@ class ChannelSessionViewModel(
             // Critical invariant: NEVER reuse a stale Guest join token after re-mint fails.
             clearActiveJoinTokenBinding()
             activeVoiceNodeUrl = null
-            cancelJoinTokenRefresh()
-            audioMixCoordinator.setServerSync(null)
-            audioMixCoordinator.handleRoomDisconnected()
+            resetAudioMixSessionState(resetServerCapabilities = false)
             runCatching { voiceTransport.disconnectSplitStreamRoom() }
             runCatching { voiceTransport.disconnect() }
             _uiState.update {

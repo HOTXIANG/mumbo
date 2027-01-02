@@ -36,6 +36,7 @@ import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.AudioTrackPublishOptions
 import io.livekit.android.room.participant.ConnectionQuality
+import io.livekit.android.room.participant.Participant
 import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteAudioTrack
@@ -345,10 +346,14 @@ class LiveKitVoiceTransport(
     private val participantAudioPreferences: MutableMap<String, ParticipantLocalAudioPref> =
         java.util.concurrent.ConcurrentHashMap()
 
-    override fun applyDownlinkAudioRouting(routing: DownlinkAudioRouting) {
+    override fun applyDownlinkAudioRouting(
+        routing: DownlinkAudioRouting,
+        reconcileActiveRoom: Boolean,
+    ) {
         val previous = downlinkAudioRouting
         downlinkAudioRouting = routing
         _state.update { it.copy(downlinkAudioStatus = routing.status) }
+        if (!reconcileActiveRoom) return
         val activeRoom = room ?: return
 
         val needsReconcile = AudioMixSubscriptionRouter.needsSubscriptionReconciliation(previous, routing)
@@ -749,6 +754,7 @@ class LiveKitVoiceTransport(
                 downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
             )
         }
+        downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
     }
 
     override fun cancelChannelSwitch(generation: Long?) {
@@ -757,6 +763,9 @@ class LiveKitVoiceTransport(
         val nextGen = switchGeneration
         micPublishJob?.cancel()
         micPublishJob = null
+        audioSubscriptionReconcileJob?.cancel()
+        audioSubscriptionReconcileJob = null
+        audioSubscriptionReconcileState.reset()
         _state.update { current ->
             if (current.switchStatus.isActive) {
                 current.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
@@ -1040,6 +1049,9 @@ class LiveKitVoiceTransport(
         VoiceForegroundService.screenShareGuard.reset()
         _state.update { it.copy(isScreenSharing = false) }
     }
+
+    override val hasPendingE2EEConfig: Boolean
+        get() = activeE2EEConfig != null
 
     override fun configureE2EE(config: E2EEConfig?) {
         activeE2EEConfig?.zeroize()
@@ -1644,11 +1656,11 @@ class LiveKitVoiceTransport(
 
             is RoomEvent.TrackPublished -> {
                 val publication = event.publication as? RemoteTrackPublication
-                val participant = event.participant
-                val remoteId = participant.identity?.value
-                if (publication != null) {
+                val remoteParticipant = event.participant as? RemoteParticipant
+                val remoteId = event.participant.identity?.value
+                if (publication != null && remoteParticipant != null) {
                     if (publication.kind == Track.Kind.AUDIO) {
-                        val isStreamAudio = isStreamAudioPublication(participant, publication)
+                        val isStreamAudio = isStreamAudioPublication(remoteParticipant, publication)
                         val shouldSubscribe = AudioMixSubscriptionRouter.shouldSubscribeAudioPublication(
                             participantIdentity = remoteId,
                             publicationName = publication.name,
@@ -1849,7 +1861,7 @@ class LiveKitVoiceTransport(
     }
 
     private fun isStreamAudioPublication(
-        participant: RemoteParticipant,
+        participant: Participant,
         pub: TrackPublication,
     ): Boolean {
         val remoteId = participant.identity?.value
@@ -1865,7 +1877,7 @@ class LiveKitVoiceTransport(
     }
 
     private fun hasSubscribedSameNameReplacement(
-        participant: RemoteParticipant,
+        participant: Participant,
         targetPub: TrackPublication,
     ): Boolean {
         if (targetPub.name.isEmpty()) return false
@@ -1949,8 +1961,26 @@ class LiveKitVoiceTransport(
                             isStreamAudio = isStream,
                             routing = routing,
                         )
-                        if (shouldSub && !remotePub.subscribed) {
-                            runCatching { remotePub.setSubscribed(true) }
+                        if (shouldSub) {
+                            if (!remotePub.subscribed) {
+                                runCatching { remotePub.setSubscribed(true) }
+                            } else if (
+                                remotePub.track != null &&
+                                (routing.muteMixTrackPlayout || !routing.status.isMixerHealthy) &&
+                                AudioMixSubscriptionRouter.isMixerServiceParticipant(
+                                    identity = remoteId,
+                                    mixerIdentity = routing.mixerIdentity,
+                                ) &&
+                                pub.name.isNotEmpty() &&
+                                pub.name == routing.mixTrackName
+                            ) {
+                                // Fast Mixed -> Direct -> Mixed switch where the mix track is still
+                                // subscribed: re-emit so the coordinator completes switch-over without
+                                // waiting for the 3 s grace timeout.
+                                downlinkAudioEventListener?.invoke(
+                                    DownlinkAudioTransportEvent.MixTrackSubscribed(pub.name),
+                                )
+                            }
                         }
                     }
                 }

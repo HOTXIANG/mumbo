@@ -611,7 +611,10 @@ class AudioMixCoordinator(
         val existing = speakerPreferences[identity] ?: UserAudioOverride()
         storeLocalSpeakerPreference(identity, existing.copy(volume = snapped))
         if (activeChannelId != null &&
-            (effectiveMode == DownlinkAudioMode.Mixed || roomTransition == AudioMixRoomTransition.SWITCHING_TO_MIXED)
+            (
+                roomTransition == AudioMixRoomTransition.SWITCHING_TO_MIXED ||
+                    (effectiveMode == DownlinkAudioMode.Mixed && routingFor(identity) == AudioMixParticipantRoute.SERVER)
+            )
         ) {
             scheduleVolumeSyncDebounce(resetAllIfEmpty = false)
         }
@@ -622,7 +625,10 @@ class AudioMixCoordinator(
         val existing = speakerPreferences[identity] ?: UserAudioOverride()
         storeLocalSpeakerPreference(identity, existing.copy(isLocallyMuted = muted))
         if (activeChannelId != null &&
-            (effectiveMode == DownlinkAudioMode.Mixed || roomTransition == AudioMixRoomTransition.SWITCHING_TO_MIXED)
+            (
+                roomTransition == AudioMixRoomTransition.SWITCHING_TO_MIXED ||
+                    (effectiveMode == DownlinkAudioMode.Mixed && routingFor(identity) == AudioMixParticipantRoute.SERVER)
+            )
         ) {
             scheduleVolumeSyncDebounce(resetAllIfEmpty = false)
         }
@@ -1449,11 +1455,21 @@ class AudioMixCoordinator(
     private fun buildSpeakerPayloadMap(
         desiredSplitIdentities: Set<String>,
     ): Map<String, SpeakerMixPreference> {
+        // Priority order when capping at SpeakerMixPreference.MAX_SPEAKERS (128):
+        // 1. Currently in-room split speakers, 2. Other persisted split speakers,
+        // 3. Active in-room speakers with custom gain/mute, 4. Remaining persisted overrides.
         val keys = linkedSetOf<String>()
-        keys.addAll(speakerPreferences.keys)
+        for (id in desiredSplitIdentities) {
+            if (id in knownRemoteIdentities) keys += id
+        }
         keys.addAll(desiredSplitIdentities)
+        for (id in knownRemoteIdentities) {
+            if (id in speakerPreferences) keys += id
+        }
+        keys.addAll(speakerPreferences.keys)
         val map = linkedMapOf<String, SpeakerMixPreference>()
         for (key in keys) {
+            if (map.size >= SpeakerMixPreference.MAX_SPEAKERS) break
             if (!isValidHumanSpeaker(key)) continue
             val pref = speakerPreferences[key] ?: UserAudioOverride()
             val isSplit = key in desiredSplitIdentities
