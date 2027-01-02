@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -113,7 +114,22 @@ func (s *Server) resolveAudioMixMode(ch channel.Channel, voiceNodeID, requested 
 	}
 }
 
+// storedPreferredMode returns the listener's stored explicit mode ("" when none).
+func (s *Server) storedPreferredMode(ch channel.Channel, identity string) string {
+	if s.audioMix == nil || strings.TrimSpace(identity) == "" {
+		return ""
+	}
+	return s.audioMix.Get(ch.RoomName(), identity).Mode
+}
+
+// buildAudioMixDescriptor resolves the effective audio_mix for identity. When the
+// caller omits preferred_audio_mix_mode, the listener's stored preferred mode
+// (set by an earlier token request or PUT) is used so the token, GET
+// preferences, and mixer assignments never disagree.
 func (s *Server) buildAudioMixDescriptor(ch channel.Channel, voiceNodeID, identity, requested string) *audioMixDescriptor {
+	if requested == "" {
+		requested = s.storedPreferredMode(ch, identity)
+	}
 	mode, reason := s.resolveAudioMixMode(ch, voiceNodeID, requested)
 	return &audioMixDescriptor{
 		Mode:          mode,
@@ -169,6 +185,9 @@ func (s *Server) wireAudioMixListeners() {
 			if ev.Type == channel.EventDeleted && ev.Channel != nil {
 				mgr.DeleteRoom(ev.Channel.RoomName())
 			}
+			if ev.Type == channel.EventUpdated && ev.Channel != nil && channelIsE2EE(*ev.Channel) {
+				s.evictMixerFromRoom(*ev.Channel)
+			}
 			mgr.Bump()
 		})
 	}
@@ -177,6 +196,31 @@ func (s *Server) wireAudioMixListeners() {
 			mgr.Bump()
 		})
 	}
+}
+
+// evictMixerFromRoom fail-closes a channel that switched to E2EE while live by
+// removing any hidden mumbo-mixer participant from its voice room. It runs
+// asynchronously so channel updates never block on LiveKit; "not found" is ignored.
+func (s *Server) evictMixerFromRoom(ch channel.Channel) {
+	voiceRT, _, _, err := s.resolveChannelNodes(ch)
+	if err != nil || voiceRT.Rooms == nil {
+		return
+	}
+	rooms := voiceRT.Rooms
+	room := ch.RoomName()
+	channelID := ch.ID
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), roomCallTimeout)
+		defer cancel()
+		err := rooms.RemoveParticipant(ctx, room, livekit.MixerIdentity)
+		if err != nil && !errors.Is(err, livekit.ErrParticipantNotFound) && !livekit.IsUncreatedRoomError(err) && !errors.Is(err, livekit.ErrRoomNotFound) {
+			s.logger.Warn("evict server mixer from E2EE channel failed", "channel_id", channelID, "room_name", room, "error", err)
+			return
+		}
+		if err == nil {
+			s.eventLog.Record("mixer_evicted_e2ee", channelID, map[string]any{"channel_id": channelID, "room_name": room})
+		}
+	}()
 }
 
 // authorizeAudioMixRequest authenticates the caller's unexpired join JWT for the

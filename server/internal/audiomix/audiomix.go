@@ -58,6 +58,9 @@ const (
 	DefaultMaxPreferences   = 100_000
 	DefaultMaxWorkers       = 1024
 	workerRetentionMultiple = 10
+	// DefaultEvictAfter is the minimum idle age before a preference record may
+	// be evicted (least-recently-updated first) when the store is full.
+	DefaultEvictAfter = 10 * time.Minute
 )
 
 var (
@@ -166,7 +169,9 @@ type Options struct {
 	HeartbeatTTL   time.Duration
 	MaxPreferences int
 	MaxWorkers     int
-	Now            func() time.Time
+	// EvictAfter overrides DefaultEvictAfter (tests only when positive).
+	EvictAfter time.Duration
+	Now        func() time.Time
 }
 
 type prefKey struct {
@@ -180,6 +185,7 @@ type Manager struct {
 	ttl        time.Duration
 	maxPrefs   int
 	maxWorkers int
+	evictAfter time.Duration
 	now        func() time.Time
 	workers    map[string]Worker
 	prefs      map[prefKey]*Preference
@@ -205,10 +211,15 @@ func NewManager(opts Options) *Manager {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
+	evictAfter := opts.EvictAfter
+	if evictAfter <= 0 {
+		evictAfter = DefaultEvictAfter
+	}
 	return &Manager{
 		ttl:        ttl,
 		maxPrefs:   maxPrefs,
 		maxWorkers: maxWorkers,
+		evictAfter: evictAfter,
 		now:        now,
 		workers:    make(map[string]Worker),
 		prefs:      make(map[prefKey]*Preference),
@@ -456,12 +467,36 @@ func (m *Manager) recordLocked(key prefKey) (*Preference, error) {
 	if p, ok := m.prefs[key]; ok {
 		return p, nil
 	}
-	if len(m.prefs) >= m.maxPrefs {
+	if len(m.prefs) >= m.maxPrefs && !m.evictIdleLocked() {
 		return nil, ErrStoreFull
 	}
 	p := &Preference{RoomName: key.room, ListenerIdentity: key.identity, Speakers: map[string]SpeakerPreference{}}
 	m.prefs[key] = p
 	return p, nil
+}
+
+// evictIdleLocked drops the least-recently-updated record that has been idle
+// for at least evictAfter, so a flood of new listeners cannot permanently lock
+// everyone else out of the store. It reports whether a record was evicted.
+func (m *Manager) evictIdleLocked() bool {
+	cutoff := m.now().UTC().Add(-m.evictAfter)
+	var (
+		victim prefKey
+		oldest time.Time
+		found  bool
+	)
+	for key, p := range m.prefs {
+		if p.UpdatedAt.After(cutoff) {
+			continue
+		}
+		if !found || p.UpdatedAt.Before(oldest) {
+			victim, oldest, found = key, p.UpdatedAt, true
+		}
+	}
+	if found {
+		delete(m.prefs, victim)
+	}
+	return found
 }
 
 // Update applies a preference mutation and atomically increments revision.
@@ -537,6 +572,8 @@ func (m *Manager) SetPreferredMode(room, identity, mode string) (Preference, boo
 
 // Reset clears a listener's mode and speaker preferences back to defaults while
 // still incrementing revision so split-out speakers re-fold deterministically.
+// When no preferences are stored it is a no-op that never allocates a record
+// (so DELETE cannot be used to exhaust the store) and returns the defaults.
 func (m *Manager) Reset(room, identity string) (Preference, error) {
 	if m == nil {
 		return Preference{}, ErrInvalidInput
@@ -547,9 +584,9 @@ func (m *Manager) Reset(room, identity string) (Preference, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, err := m.recordLocked(key)
-	if err != nil {
-		return Preference{}, err
+	p, ok := m.prefs[key]
+	if !ok {
+		return Preference{RoomName: key.room, ListenerIdentity: key.identity, Speakers: map[string]SpeakerPreference{}}, nil
 	}
 	p.Mode = ""
 	p.Speakers = map[string]SpeakerPreference{}

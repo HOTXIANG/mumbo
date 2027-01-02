@@ -250,8 +250,8 @@ func TestStoreFull(t *testing.T) {
 	if _, err := m.Update("room", "bob", nil, nil); !errors.Is(err, ErrStoreFull) {
 		t.Fatalf("err = %v, want ErrStoreFull", err)
 	}
-	if _, err := m.Reset("room", "bob"); !errors.Is(err, ErrStoreFull) {
-		t.Fatalf("reset err = %v, want ErrStoreFull", err)
+	if p, err := m.Reset("room", "bob"); err != nil || p.Revision != 0 || len(m.ListRoom("room")) != 1 {
+		t.Fatalf("reset of unknown listener must be an allocation-free no-op: %+v err=%v", p, err)
 	}
 	if _, err := m.Update("room", "alice", nil, nil); err != nil {
 		t.Fatalf("existing record must still update: %v", err)
@@ -347,5 +347,22 @@ func TestNilManagerIsSafe(t *testing.T) {
 	m.DeleteRoom("r")
 	if p := m.Get("r", "a"); p.Revision != 0 {
 		t.Fatal("nil Get must return defaults")
+	}
+}
+
+func TestStoreFullEvictsLeastRecentlyUpdatedIdleRecord(t *testing.T) {
+	m, clk := newTestManager(Options{MaxPreferences: 2, EvictAfter: time.Minute})
+	_, _ = m.Update("room", "old", nil, nil)
+	clk.advance(30 * time.Second)
+	_, _ = m.Update("room", "newer", nil, nil)
+	if _, err := m.Update("room", "third", nil, nil); !errors.Is(err, ErrStoreFull) {
+		t.Fatalf("records younger than EvictAfter must not be evicted: %v", err)
+	}
+	clk.advance(45 * time.Second) // old idle 75s, newer idle 45s
+	if _, err := m.Update("room", "third", nil, nil); err != nil {
+		t.Fatalf("idle record should be evicted: %v", err)
+	}
+	if m.Get("room", "old").Revision != 0 || m.Get("room", "newer").Revision != 1 || m.Get("room", "third").Revision != 1 {
+		t.Fatal("least-recently-updated idle record must be the one evicted")
 	}
 }

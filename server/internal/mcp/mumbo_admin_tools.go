@@ -200,6 +200,9 @@ func registerMumboAdminTools(
 		if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {
 			return ToolErrorResult("identity is required and must be at most 128 characters"), nil
 		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: identity is reserved for the server audio mixer"), nil
+		}
 		if utf8.RuneCountInString(strings.TrimSpace(in.DisplayName)) > maxDisplayNameLen {
 			return ToolErrorResult("display_name exceeds maximum length"), nil
 		}
@@ -426,6 +429,9 @@ func registerMumboAdminTools(
 				usedLive = true
 				source = "livekit_poll"
 				for _, p := range live {
+					if livekit.IsMixerIdentity(p.Identity) {
+						continue
+					}
 					mod := resolveMCPModeration(deps.PresenceTracker, roomName, p.Identity, p.IsMuted)
 					canSub, canPub := p.CanSubscribe, p.CanPublish
 					items = append(items, participantSummary{
@@ -730,6 +736,9 @@ func registerMumboAdminTools(
 		roomName, identity := strings.TrimSpace(in.RoomName), strings.TrimSpace(in.Identity)
 		if roomName == "" || identity == "" {
 			return ToolErrorResult("room_name and identity are required"), nil
+		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: the server audio mixer cannot be moved"), nil
 		}
 		target, err := store.Get(in.TargetChannelID)
 		if err != nil {

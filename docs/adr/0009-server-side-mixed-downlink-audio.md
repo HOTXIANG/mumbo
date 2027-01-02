@@ -38,7 +38,7 @@ Token mint/refresh (`POST /api/v1/channels/{id}/token`, `/token/refresh`) accept
 3. **Client override:** a `preferred_audio_mix_mode: "direct"` request yields `direct` with `reason: "client_override"`.
 4. **Default:** otherwise `mixed` with `reason: "default"`.
 
-A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferred mode (bumping the listener's `revision` only when it changes) so the mixer learns it.
+A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferred mode (bumping the listener's `revision` only when it changes) so the mixer learns it. When the field is **omitted**, step 3 uses the listener's previously **stored** preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`), so a refresh never silently flips a `direct` listener back to `mixed` while the mixer keeps treating it as `direct`. The token, `GET .../audio-mix/preferences`, and mixer assignments therefore always agree.
 
 `GET /api/v1/server` exposes a non-sensitive `capabilities` object: `server_audio_mix` is `true` only when the mixer is enabled, the shared secret is configured, and at least one worker heartbeat is healthy, and `default_downlink_audio_mode` is `mixed` if and only if `server_audio_mix` is `true`. The MCP `server_info` tool mirrors these fields plus a `mixer_healthy_workers` count. It never exposes worker IDs, addresses, secrets, or tokens.
 
@@ -46,6 +46,7 @@ A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferre
 
 - The mixer **never** joins an E2EE room: E2EE channels are excluded from assignments, and `POST /api/v1/internal/mixer/room-token` rejects them with `409 e2ee_room_forbidden`.
 - `PUT .../audio-mix/preferences` with an explicit `mode: "mixed"` on an E2EE channel returns `409 e2ee_mix_forbidden`. `direct` and per-speaker preferences are still stored, but the effective mode stays `direct` / `e2ee`.
+- When a live channel is switched to E2EE, the control plane immediately (asynchronously, fail-closed) calls LiveKit `RemoveParticipant` for `mumbo-mixer` in that voice room; "not found" is ignored and the channel update is never blocked.
 - The control plane never receives, stores, or handles plaintext E2EE keys for mixing purposes.
 
 ### 5. Per-Listener Preferences & Anti-Double-Audio Handshake
@@ -54,7 +55,8 @@ A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferre
 
 - `401 unauthorized` for a missing, invalid, or expired token; `403 forbidden` when the token room does not match the channel (or is a loopback token); `403 identity_mismatch` when an `identity` query parameter, `X-Mumbo-Identity` header, or body `identity` names someone other than the token identity; `403 reserved_identity` for `mumbo-mixer`; `404 channel_not_found`.
 - `PUT` accepts `mode?` and `speakers?` (which, when present, **replaces** the whole map). It allows at most 128 speakers, keys of 1..128 bytes with no leading or trailing whitespace, no control characters, and never `mumbo-mixer`, and `volume` values that are finite and within `[0.0, 3.0]`. Violations return `400 invalid_audio_mix_preference`, and an exhausted store returns `503 audio_mix_store_full`.
-- `DELETE` resets mode and speakers to defaults and returns `200` with the reset state.
+- `DELETE` resets mode and speakers to defaults and returns `200` with the reset state. When the caller has no stored preferences it is an allocation-free no-op (revision unchanged, no record created, no mixer wakeup), so it cannot be used to exhaust the store.
+- The preference store is bounded; when full, the least-recently-updated record idle for at least 10 minutes is evicted (its listener falls back to defaults), otherwise writes return `503 audio_mix_store_full`.
 - Every `PUT`/`DELETE` atomically increments a **monotonic** per-`(room_name, listener_identity)` `revision` (never decreasing) and wakes assignment long-polls. The owning mixer acknowledges applied state via `applied_revision`. `sync_state` is `unavailable` when the mode is forced `direct` by `e2ee` / `mixer_unavailable`, `applied` when `applied_revision >= revision`, and otherwise `pending`.
 
 Split-out and re-fold use the revision/ack handshake so a speaker is never heard twice:
@@ -73,7 +75,7 @@ All `/api/v1/internal/mixer/*` routes require `Authorization: Bearer <MUMBO_MIXE
 | `POST /api/v1/internal/mixer/room-token` | Mints a `mumbo-mixer` join token on the channel's voice node: `Hidden: true`, `canPublish`, `canSubscribe`, `canPublishData: false`, `canPublishSources: [microphone]`, TTL `MUMBO_MIXER_TOKEN_TTL`. |
 | `POST /api/v1/internal/mixer/ack` | Idempotently and monotonically advances `applied_revision`. Stale acks are ignored (still `200`), and `applied_revision > revision` returns `400 invalid_revision`. |
 
-Unregistered or expired workers receive `409 worker_not_registered`. A worker that requests a token for a channel whose voice node it does not cover receives `409 node_not_served`. Split live rooms (`mumbo-live-*`), loopback rooms (`mumbo-loopback-*`), and mismatched room names are rejected with `400 invalid_room` and never appear in assignments.
+Unregistered or expired workers receive `409 worker_not_registered`. A worker that requests a token for a channel whose voice node it does not cover receives `409 node_not_served`. `room-token` and `ack` also enforce rendezvous **ownership**: a healthy worker that covers the node but does not own the room receives `409 room_not_owned`, so two `mumbo-mixer` sessions can never displace each other on the SFU. `ack` for a `room_name` that maps to no channel returns `404 channel_not_found`. Split live rooms (`mumbo-live-*`), loopback rooms (`mumbo-loopback-*`), and mismatched room names are rejected with `400 invalid_room` and never appear in assignments.
 
 ### 7. ADR-0008 Multi-Node Routing
 
@@ -86,7 +88,9 @@ Unregistered or expired workers receive `409 worker_not_registered`. A worker th
 
 The mixer identity is invisible to product-level accounting. It is excluded from:
 
-- `GET /api/v1/presence` and admin live participant lists.
+- `GET /api/v1/presence` and admin / MCP live participant lists.
+- Live ACL / RBAC permission sync (`syncChannelACLs`, `syncIdentityPermissions`, `applyParticipantPermissions`): the mixer is never kicked, re-granted, or track-muted by channel ACL or role changes.
+- Public, admin, and MCP participant move, admin grant tokens, and MCP `mint_token` tools (`reserved_identity`).
 - Channel `max_users` capacity checks (token mint/refresh, participant move, and admin room operations).
 - `TempChannelReaper`: a temporary channel is never kept alive by the mixer alone.
 - `operationalCounts` / `active_users`.

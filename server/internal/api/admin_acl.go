@@ -322,6 +322,11 @@ func (s *Server) removeLiveParticipant(ctx context.Context, ch channel.Channel, 
 }
 
 func (s *Server) applyParticipantPermissions(ctx context.Context, ch channel.Channel, p livekit.ParticipantSnapshot, perms acl.EffectivePermissions) []aclSyncError {
+	// The hidden ADR-0009 server mixer is a trusted media-plane service, not an
+	// ACL subject: never kick it, rewrite its grants, or mute its mumbo-mix:* tracks.
+	if livekit.IsMixerIdentity(p.Identity) {
+		return nil
+	}
 	if !perms.Enter {
 		if syncErr := s.removeLiveParticipant(ctx, ch, p.Identity, "enter_denied_by_acl"); syncErr != nil {
 			return []aclSyncError{*syncErr}
@@ -463,6 +468,9 @@ func (s *Server) syncChannelACLs(ctx context.Context, rootID string) ([]string, 
 		}
 
 		for _, p := range participants {
+			if livekit.IsMixerIdentity(p.Identity) {
+				continue
+			}
 			subj, deactivated := s.resolveRBACSubject(ctx, p.Identity, nil, false)
 			if deactivated {
 				if rmErr := s.removeLiveParticipant(ctx, ch, p.Identity, "user_deactivated"); rmErr != nil {

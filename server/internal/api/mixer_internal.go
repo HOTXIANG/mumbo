@@ -493,6 +493,12 @@ func (s *Server) handleMixerRoomToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "node_not_served", "mixer worker does not serve the channel's voice media node")
 		return
 	}
+	// Exactly one worker owns a room; a second mumbo-mixer session with the same
+	// identity would displace the owner on the SFU.
+	if s.audioMix.OwnerForRoom(voiceRT.Node.ID, ch.RoomName()) != worker.WorkerID {
+		writeError(w, http.StatusConflict, "room_not_owned", "room is assigned to a different mixer worker")
+		return
+	}
 	if voiceRT.Minter == nil {
 		writeError(w, http.StatusServiceUnavailable, "token_mint_failed", "token minter is not configured")
 		return
@@ -575,8 +581,23 @@ func (s *Server) handleMixerAck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "applied_revision is required")
 		return
 	}
-	if _, ok := s.audioMix.HealthyWorker(workerID); !ok {
+	worker, ok := s.audioMix.HealthyWorker(workerID)
+	if !ok {
 		writeError(w, http.StatusConflict, "worker_not_registered", "mixer worker has no live heartbeat; POST /api/v1/internal/mixer/heartbeat first")
+		return
+	}
+	ch, found := s.channels.GetByRoomName(roomName)
+	if !found {
+		writeError(w, http.StatusNotFound, "channel_not_found", "no channel maps to room_name")
+		return
+	}
+	voiceRT, _, _, err := s.resolveChannelNodes(ch)
+	if err != nil {
+		writeNodeRegistryError(w, err)
+		return
+	}
+	if !worker.Covers(voiceRT.Node.ID) || s.audioMix.OwnerForRoom(voiceRT.Node.ID, ch.RoomName()) != worker.WorkerID {
+		writeError(w, http.StatusConflict, "room_not_owned", "room is assigned to a different mixer worker")
 		return
 	}
 	pref, err := s.audioMix.Ack(roomName, listener, *req.AppliedRevision)

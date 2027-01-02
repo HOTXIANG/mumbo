@@ -763,7 +763,19 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Channel not found (`error.code=channel_not_found`)
+          description: Channel not found (`error.code=channel_not_found`) or the channel's ADR-0008 voice media node is not registered (`error.code=node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: The channel's ADR-0008 voice media node is disabled (`error.code=node_disabled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Join token verifier is not configured for the channel's voice media node (`error.code=auth_unavailable`)
           content:
             application/json:
               schema:
@@ -776,7 +788,9 @@ paths:
         Updates the caller's preferred mode and/or replaces the whole per-speaker map
         (when `speakers` is present). Each successful PUT atomically increments the
         monotonic per-`(room_name, listener_identity)` `revision` and wakes mixer
-        assignment long-polls.
+        assignment long-polls. When the bounded preference store is full, the
+        least-recently-updated record idle for at least 10 minutes is evicted to make room
+        (its listener falls back to defaults); otherwise `503 audio_mix_store_full`.
 
         Anti-double-audio handshake:
         - Split-out (`split: false -> true`): PUT `split: true`, wait until
@@ -842,13 +856,13 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Channel not found (`error.code=channel_not_found`)
+          description: Channel not found (`error.code=channel_not_found`) or the channel's ADR-0008 voice media node is not registered (`error.code=node_not_found`)
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: "Explicit `mode: mixed` requested on an E2EE channel (`error.code=e2ee_mix_forbidden`)"
+          description: "Explicit `mode: mixed` requested on an E2EE channel (`error.code=e2ee_mix_forbidden`), or the channel's voice media node is disabled (`error.code=node_disabled`)"
           content:
             application/json:
               schema:
@@ -872,7 +886,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "503":
-          description: Audio mix preference store capacity exhausted (`error.code=audio_mix_store_full`)
+          description: |
+            Audio mix preference store capacity exhausted and no record has been idle long enough
+            to evict (`error.code=audio_mix_store_full`), or the join token verifier is not
+            configured for the channel's voice media node (`error.code=auth_unavailable`).
           content:
             application/json:
               schema:
@@ -885,7 +902,9 @@ paths:
         Clears the caller's preferred mode and per-speaker map back to defaults, increments
         `revision` (it never goes backwards), and wakes the owning mixer so any split-out
         speakers re-fold cleanly. Returns `200` with the reset state so clients can track
-        re-fold confirmation via `applied_revision` / `sync_state`.
+        re-fold confirmation via `applied_revision` / `sync_state`. When the caller has no
+        stored preferences, DELETE is an allocation-free no-op that returns the default state
+        with `revision` unchanged (it never creates a record or wakes mixers).
       security:
         - joinBearerAuth: []
       responses:
@@ -908,7 +927,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "404":
-          description: Channel not found (`error.code=channel_not_found`)
+          description: Channel not found (`error.code=channel_not_found`) or the channel's ADR-0008 voice media node is not registered (`error.code=node_not_found`)
           content:
             application/json:
               schema:
@@ -921,6 +940,18 @@ paths:
               schema:
                 type: integer
                 minimum: 1
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: The channel's ADR-0008 voice media node is disabled (`error.code=node_disabled`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "503":
+          description: Join token verifier is not configured for the channel's voice media node (`error.code=auth_unavailable`)
           content:
             application/json:
               schema:
@@ -3955,7 +3986,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: Channel is E2EE (`error.code=e2ee_room_forbidden`), the worker has no healthy heartbeat (`error.code=worker_not_registered`), or the worker does not cover the channel's voice node (`error.code=node_not_served`)
+          description: Channel is E2EE (`error.code=e2ee_room_forbidden`), the worker has no healthy heartbeat (`error.code=worker_not_registered`), the worker does not cover the channel's voice node (`error.code=node_not_served`), the room is deterministically owned by a different healthy worker (`error.code=room_not_owned`; prevents duplicate `mumbo-mixer` sessions displacing each other on the SFU), or the voice media node is disabled (`error.code=node_disabled`)
           content:
             application/json:
               schema:
@@ -4022,8 +4053,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+        "404":
+          description: No channel maps to `room_name` (`error.code=channel_not_found`) or its voice media node is not registered (`error.code=node_not_found`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: No healthy heartbeat registered for `worker_id` (`error.code=worker_not_registered`)
+          description: No healthy heartbeat registered for `worker_id` (`error.code=worker_not_registered`), the room is owned by a different healthy worker or the worker does not serve its voice node (`error.code=room_not_owned`), or the voice media node is disabled (`error.code=node_disabled`)
           content:
             application/json:
               schema:
@@ -8948,7 +8985,7 @@ components:
             `camera` when `allow_video` is `true`.
         preferred_audio_mix_mode:
           $ref: "#/components/schemas/AudioMixMode"
-          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. E2EE channels always resolve to `direct`.
+          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. When omitted, the listener's previously stored preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`) is used, so the token, preferences, and mixer assignments never disagree; with no stored mode the default applies. E2EE channels always resolve to `direct`.
 
     RefreshTokenRequest:
       type: object
@@ -8986,7 +9023,7 @@ components:
           description: Optional previously issued join JWT bound to the same `identity` and channel room (never logged, audited, or echoed)
         preferred_audio_mix_mode:
           $ref: "#/components/schemas/AudioMixMode"
-          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. E2EE channels always resolve to `direct`.
+          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. When omitted, the listener's previously stored preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`) is used, so the token, preferences, and mixer assignments never disagree; with no stored mode the default applies. E2EE channels always resolve to `direct`.
 
     JoinTokenResponse:
       type: object
