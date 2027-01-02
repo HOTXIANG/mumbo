@@ -180,13 +180,51 @@ public enum LiveKitAudioMixPolicy {
             || next.muteMixTrackPlayout
     }
 
-    /// Distinguishes `didUnpublishTrack` (`isUnpublish == true`, always emits) from `didUnsubscribeTrack`
-    /// (`isUnpublish == false`, emits ONLY when `!isCurrentlySubscribed` so a stale delayed unsubscribe callback
-    /// during rapid `Mixed -> Direct -> Mixed` hot-switching never corrupts an already re-subscribed mix track).
+    /// Distinguishes `didUnpublishTrack` (`isUnpublish == true`, emits unless a same-name replacement track with a
+    /// different SID is already subscribed) from `didUnsubscribeTrack` (`isUnpublish == false`, emits ONLY when
+    /// `!isCurrentlySubscribed` so a stale delayed unsubscribe callback during rapid `Mixed -> Direct -> Mixed`
+    /// hot-switching never corrupts an already re-subscribed mix track).
     public static func shouldEmitTrackUnsubscribedEvent(
         isUnpublish: Bool,
-        isCurrentlySubscribed: Bool
+        isCurrentlySubscribed: Bool,
+        hasSubscribedReplacementTrack: Bool = false
     ) -> Bool {
-        isUnpublish || !isCurrentlySubscribed
+        if hasSubscribedReplacementTrack {
+            return false
+        }
+        return isUnpublish || !isCurrentlySubscribed
+    }
+}
+
+/// Generation-guarded state tracking whether `mumbo-mix:<self>` playout must remain muted
+/// while an asynchronous audio subscription reconciliation is unsubscribing non-split raw tracks.
+/// Explicitly reset across `connect()`, connect error rollbacks, `disconnect()`, and room disconnects
+/// so a superseded reconciliation task on a previous room can never leak a permanent mute into a new channel.
+public struct MumboAudioSubscriptionReconcileState: Equatable, Sendable {
+    public private(set) var generation: UInt64 = 0
+    public private(set) var holdMixTrackMuted: Bool = false
+
+    public init() {}
+
+    /// Advances the reconciliation generation and optionally engages `holdMixTrackMuted`.
+    @discardableResult
+    public mutating func beginReconciliation(holdMixTrackMuted shouldHold: Bool) -> UInt64 {
+        generation &+= 1
+        if shouldHold {
+            holdMixTrackMuted = true
+        }
+        return generation
+    }
+
+    /// Clears `holdMixTrackMuted` iff `token` matches the active generation (safe in `defer` on every exit path).
+    public mutating func finishReconciliation(generation token: UInt64) {
+        guard generation == token else { return }
+        holdMixTrackMuted = false
+    }
+
+    /// Invalidates any in-flight reconciliation generation and clears `holdMixTrackMuted` immediately.
+    public mutating func reset() {
+        generation &+= 1
+        holdMixTrackMuted = false
     }
 }

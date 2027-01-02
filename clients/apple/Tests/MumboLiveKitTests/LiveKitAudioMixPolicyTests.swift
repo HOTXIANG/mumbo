@@ -367,5 +367,49 @@ final class LiveKitAudioMixPolicyTests: XCTestCase {
                 isCurrentlySubscribed: true
             )
         )
+        // Out-of-order didUnpublishTrack for an old SID while a same-name replacement track is already subscribed -> ignored!
+        XCTAssertFalse(
+            LiveKitAudioMixPolicy.shouldEmitTrackUnsubscribedEvent(
+                isUnpublish: true,
+                isCurrentlySubscribed: false,
+                hasSubscribedReplacementTrack: true
+            )
+        )
+    }
+
+    func testReconcileStateResetAndGenerationGuardedDeferNeverLeakMutedMixTrackAcrossChannelSwitches() {
+        var state = MumboAudioSubscriptionReconcileState()
+        XCTAssertFalse(state.holdMixTrackMuted)
+
+        // 1. Direct -> Mixed on old room engages holdMixTrackMuted under gen1.
+        let gen1 = state.beginReconciliation(holdMixTrackMuted: true)
+        XCTAssertTrue(state.holdMixTrackMuted)
+
+        // 2. Channel switch connect()/disconnect()/rollback calls reset() -> immediately clears holdMixTrackMuted!
+        state.reset()
+        XCTAssertFalse(state.holdMixTrackMuted)
+        XCTAssertNotEqual(state.generation, gen1)
+
+        // 3. New room starts a fresh Direct -> Mixed reconciliation under gen2.
+        let gen2 = state.beginReconciliation(holdMixTrackMuted: true)
+        XCTAssertTrue(state.holdMixTrackMuted)
+
+        // 4. Stale gen1 task exiting early via defer MUST NOT clear gen2's active holdMixTrackMuted!
+        state.finishReconciliation(generation: gen1)
+        XCTAssertTrue(state.holdMixTrackMuted)
+
+        // 5. gen2 exiting (either normally or via early-return defer) clears holdMixTrackMuted cleanly.
+        state.finishReconciliation(generation: gen2)
+        XCTAssertFalse(state.holdMixTrackMuted)
+
+        // 6. Single-speaker fold in steady Mixed mode MUST NOT hold mumbo-mix:<self> muted (zero dip for other speakers).
+        let mixedWithBobSplit = mixedRouting(mixTrackName: "mumbo-mix:alice", splitIdentities: ["bob"])
+        let mixedNoSplits = mixedRouting(mixTrackName: "mumbo-mix:alice", splitIdentities: [])
+        XCTAssertFalse(
+            LiveKitAudioMixPolicy.shouldHoldMixTrackMutedDuringReconciliation(
+                from: mixedWithBobSplit,
+                to: mixedNoSplits
+            )
+        )
     }
 }
