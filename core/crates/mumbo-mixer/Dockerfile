@@ -6,14 +6,30 @@
 # Pinned Rust toolchain tag (satisfies core/Cargo.lock MSRV >= 1.89; never use :latest).
 FROM rust:1.92-bookworm AS builder
 
+# Install clang-21 (required by core/vendor/webrtc-sys/build.rs for Chromium's
+# hermetic libc++ on Linux, matching .github/workflows/release.yml) plus GLib
+# headers and pkg-config.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        clang \
-        g++ \
+        curl \
+        gnupg \
         libglib2.0-dev \
         pkg-config \
+    && install -m 0755 -d /usr/share/keyrings \
+    && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+        | gpg --dearmor --yes -o /usr/share/keyrings/llvm-archive-keyring.gpg \
+    && chmod a+r /usr/share/keyrings/llvm-archive-keyring.gpg \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
+        > /etc/apt/sources.list.d/llvm-21.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends clang-21 \
+    && clang-21 --version \
+    && clang++-21 --version \
     && rm -rf /var/lib/apt/lists/*
+
+ENV CC=clang-21 \
+    CXX=clang++-21
 
 WORKDIR /src
 

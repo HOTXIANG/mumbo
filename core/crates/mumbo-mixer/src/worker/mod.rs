@@ -193,6 +193,7 @@ pub fn jittered_backoff(attempt: u32) -> Duration {
 
 struct RoomHandle {
     cmd_tx: mpsc::Sender<RoomCommand>,
+    latest_generation: Arc<AtomicU64>,
     join: JoinHandle<()>,
 }
 
@@ -508,6 +509,9 @@ async fn reconcile_assignments(
     // Update existing rooms or spawn new rooms.
     for (room_name, assign) in assigned_by_name {
         if let Some(handle) = sessions.get(&room_name) {
+            handle
+                .latest_generation
+                .store(generation, Ordering::Relaxed);
             // Forward even E2EE or all-direct assignments so the running room
             // tears down, acks transitioning direct listeners, and exits cleanly.
             let _ = handle.cmd_tx.send(RoomCommand::Assignment(assign)).await;
@@ -540,6 +544,8 @@ async fn reconcile_assignments(
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let latest_generation = Arc::new(AtomicU64::new(generation));
+        let task_generation = latest_generation.clone();
         let worker_id = config.worker_id.clone();
         let client_clone = client.clone();
         let hb_clone = heartbeat_now.clone();
@@ -553,12 +559,19 @@ async fn reconcile_assignments(
             let _ = done_tx
                 .send(RoomDone {
                     room_name: room_name_clone,
-                    assignment_generation: generation,
+                    assignment_generation: task_generation.load(Ordering::Relaxed),
                     reason,
                 })
                 .await;
         });
-        sessions.insert(room_name, RoomHandle { cmd_tx, join });
+        sessions.insert(
+            room_name,
+            RoomHandle {
+                cmd_tx,
+                latest_generation,
+                join,
+            },
+        );
     }
 }
 

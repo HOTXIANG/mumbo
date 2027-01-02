@@ -291,4 +291,46 @@ mod tests {
         );
         assert!(dbg.contains("[REDACTED]"));
     }
+
+    #[test]
+    fn control_error_classifies_e2ee_ownership_and_transient_codes() {
+        let mk = |status: u16, code: &str| ControlError::Http {
+            status,
+            code: Some(code.to_string()),
+            message: "msg".to_string(),
+        };
+
+        let e2ee = mk(409, "e2ee_room_forbidden");
+        assert!(e2ee.is_e2ee_forbidden());
+        assert!(e2ee.is_non_retryable_room_error());
+        assert!(!e2ee.is_worker_not_registered());
+
+        for code in ["room_not_owned", "node_not_served", "node_disabled"] {
+            let err = mk(409, code);
+            assert!(!err.is_e2ee_forbidden());
+            assert!(err.is_non_retryable_room_error());
+            assert!(err.is_non_retryable_ack_error());
+            assert!(!err.is_worker_not_registered());
+        }
+
+        let unreg = mk(409, "worker_not_registered");
+        assert!(unreg.is_worker_not_registered());
+        assert!(!unreg.is_non_retryable_room_error());
+        assert!(!unreg.is_non_retryable_ack_error());
+
+        let invalid_rev = mk(400, "invalid_revision");
+        assert!(invalid_rev.is_non_retryable_ack_error());
+
+        let not_found = mk(404, "channel_not_found");
+        assert!(not_found.is_non_retryable_room_error());
+        assert!(not_found.is_non_retryable_ack_error());
+
+        let disabled = mk(503, "mixer_disabled");
+        assert!(!disabled.is_non_retryable_room_error());
+        assert!(!disabled.is_non_retryable_ack_error());
+
+        let transport = ControlError::Transport("connection failed".to_string());
+        assert!(!transport.is_non_retryable_room_error());
+        assert!(!transport.is_non_retryable_ack_error());
+    }
 }

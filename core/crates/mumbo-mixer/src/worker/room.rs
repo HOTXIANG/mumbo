@@ -168,6 +168,7 @@ pub async fn run_room_session(
     let mut published_outputs: BTreeMap<String, PublishedMixOutput> = BTreeMap::new();
     let mut speaker_queues: BTreeMap<String, Arc<Mutex<SpeakerJitterQueue>>> = BTreeMap::new();
     let mut active_streams: BTreeMap<String, SubscribedSpeakerStream> = BTreeMap::new();
+    let (ack_fail_tx, mut ack_fail_rx) = mpsc::channel::<(String, u64)>(64);
 
     // 4. Inspect existing remote participants: fail closed on E2EE and
     //    subscribe to all eligible human microphone tracks (including direct listeners).
@@ -197,6 +198,7 @@ pub async fn run_room_session(
         &room_name,
         &client,
         &heartbeat_now,
+        &ack_fail_tx,
         &mut state,
         &mut published_outputs,
         initial_actions,
@@ -295,6 +297,7 @@ pub async fn run_room_session(
                         spawn_ack(
                             client.clone(),
                             heartbeat_now.clone(),
+                            ack_fail_tx.clone(),
                             worker_id.clone(),
                             room_name.clone(),
                             listener_identity,
@@ -302,6 +305,10 @@ pub async fn run_room_session(
                         );
                     }
                 }
+            }
+
+            Some((listener_identity, failed_revision)) = ack_fail_rx.recv() => {
+                state.on_ack_transient_failure(&listener_identity, failed_revision);
             }
 
             maybe_event = room_events.recv() => {
@@ -319,6 +326,7 @@ pub async fn run_room_session(
                                 &room_name,
                                 &client,
                                 &heartbeat_now,
+                                &ack_fail_tx,
                                 &mut state,
                                 &mut published_outputs,
                                 actions,
@@ -342,6 +350,7 @@ pub async fn run_room_session(
                                 &room_name,
                                 &client,
                                 &heartbeat_now,
+                                &ack_fail_tx,
                                 &mut state,
                                 &mut published_outputs,
                                 actions,
@@ -369,6 +378,7 @@ pub async fn run_room_session(
                                 &room_name,
                                 &client,
                                 &heartbeat_now,
+                                &ack_fail_tx,
                                 &mut state,
                                 &mut published_outputs,
                                 actions,
@@ -443,6 +453,7 @@ pub async fn run_room_session(
                             &room_name,
                             &client,
                             &heartbeat_now,
+                            &ack_fail_tx,
                             &mut state,
                             &mut published_outputs,
                             actions,
@@ -465,6 +476,7 @@ pub async fn run_room_session(
                                 &room_name,
                                 &client,
                                 &heartbeat_now,
+                                &ack_fail_tx,
                                 &mut state,
                                 &mut published_outputs,
                                 teardown,
@@ -492,6 +504,7 @@ pub async fn run_room_session(
                             &room_name,
                             &client,
                             &heartbeat_now,
+                            &ack_fail_tx,
                             &mut state,
                             &mut published_outputs,
                             actions,
@@ -516,6 +529,7 @@ pub async fn run_room_session(
                                 &room_name,
                                 &client,
                                 &heartbeat_now,
+                                &ack_fail_tx,
                                 &mut state,
                                 &mut published_outputs,
                                 teardown,
@@ -530,6 +544,7 @@ pub async fn run_room_session(
                             &room_name,
                             &client,
                             &heartbeat_now,
+                            &ack_fail_tx,
                             &mut state,
                             &mut published_outputs,
                             actions,
@@ -547,6 +562,7 @@ pub async fn run_room_session(
                             &room_name,
                             &client,
                             &heartbeat_now,
+                            &ack_fail_tx,
                             &mut state,
                             &mut published_outputs,
                             teardown,
@@ -562,6 +578,7 @@ pub async fn run_room_session(
                             &room_name,
                             &client,
                             &heartbeat_now,
+                            &ack_fail_tx,
                             &mut state,
                             &mut published_outputs,
                             teardown,
@@ -585,6 +602,7 @@ async fn execute_actions(
     room_name: &str,
     client: &ControlClient,
     heartbeat_now: &Arc<Notify>,
+    ack_fail_tx: &mpsc::Sender<(String, u64)>,
     state: &mut RoomSessionState,
     published_outputs: &mut BTreeMap<String, PublishedMixOutput>,
     actions: Vec<RoomAction>,
@@ -679,6 +697,7 @@ async fn execute_actions(
                 spawn_ack(
                     client.clone(),
                     heartbeat_now.clone(),
+                    ack_fail_tx.clone(),
                     worker_id.to_string(),
                     room_name.to_string(),
                     listener_identity,
@@ -744,6 +763,7 @@ async fn cleanup_room(
 fn spawn_ack(
     client: ControlClient,
     heartbeat_now: Arc<Notify>,
+    ack_fail_tx: mpsc::Sender<(String, u64)>,
     worker_id: String,
     room_name: String,
     listener_identity: String,
@@ -763,10 +783,18 @@ fn spawn_ack(
                     if err.is_worker_not_registered() {
                         heartbeat_now.notify_one();
                     }
-                    if err.is_non_retryable_ack_error() || attempt == 2 {
+                    if err.is_non_retryable_ack_error() {
                         eprintln!(
-                            "mumbo-mixer: ack failed room={room_name} listener={listener_identity} rev={applied_revision}: {err}"
+                            "mumbo-mixer: ack rejected room={room_name} listener={listener_identity} rev={applied_revision}: {err}"
                         );
+                        return;
+                    }
+                    if attempt == 2 {
+                        eprintln!(
+                            "mumbo-mixer: ack transiently failed room={room_name} listener={listener_identity} rev={applied_revision}: {err}"
+                        );
+                        // Re-arm revision ack so subsequent ticks retry after transient outages.
+                        let _ = ack_fail_tx.try_send((listener_identity, applied_revision));
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;

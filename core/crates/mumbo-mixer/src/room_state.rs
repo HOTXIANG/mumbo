@@ -529,19 +529,18 @@ impl RoomSessionState {
             return Vec::new();
         }
         let mut actions = Vec::new();
-        let published: Vec<String> = self.published_tracks.keys().cloned().collect();
-        for listener_id in published {
-            let Some(applied) = self.engine.applied_revision(&listener_id) else {
+        for listener_id in self.published_tracks.keys() {
+            let Some(applied) = self.engine.applied_revision(listener_id) else {
                 continue;
             };
             if applied == 0 {
                 continue;
             }
-            let last_acked = self.acked_revisions.get(&listener_id).copied().unwrap_or(0);
+            let last_acked = self.acked_revisions.get(listener_id).copied().unwrap_or(0);
             if applied > last_acked {
                 self.acked_revisions.insert(listener_id.clone(), applied);
                 actions.push(RoomAction::SendAck {
-                    listener_identity: listener_id,
+                    listener_identity: listener_id.clone(),
                     applied_revision: applied,
                 });
             }
