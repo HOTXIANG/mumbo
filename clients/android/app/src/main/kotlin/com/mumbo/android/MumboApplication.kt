@@ -15,7 +15,9 @@ import com.mumbo.core.network.StartupCrashGuard
 import com.mumbo.core.network.StartupCrashGuardSnapshot
 import com.mumbo.core.voice.LiveKitVoiceTransport
 import com.mumbo.core.voice.VoiceTransport
+import com.mumbo.feature.channels.AudioMixPreferencesStore
 import com.mumbo.feature.channels.SharedBitmapCacheRegistry
+import com.mumbo.feature.channels.SharedPreferencesAudioMixPreferencesStore
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,6 +60,10 @@ class MumboApplication : Application() {
 
     val sessionCredentialStore: SessionCredentialStore by lazy {
         AndroidKeyStoreSessionCredentialStore.fromContext(applicationContext)
+    }
+
+    val audioMixPreferencesStore: AudioMixPreferencesStore by lazy {
+        SharedPreferencesAudioMixPreferencesStore(applicationContext)
     }
 
     /** Dedicated no-backup directory strictly separate from `noBackupFilesDir/auth/`. */

@@ -607,4 +607,5 @@ data class VoiceSessionSnapshot(
     val micPublishError: String? = null,
     val localInputMonitorLevel: Float = 0f,
     val localInputMonitorDbfs: Float = -60f,
+    val downlinkAudioStatus: DownlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
 )

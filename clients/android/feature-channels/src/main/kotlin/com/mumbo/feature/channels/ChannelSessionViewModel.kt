@@ -16,6 +16,9 @@ import com.mumbo.core.network.AttachmentCache
 import com.mumbo.core.network.AttachmentDownloadResult
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
+import com.mumbo.core.network.AudioMixPreferences
+import com.mumbo.core.network.AudioMixPreferencesUpdate
+import com.mumbo.core.network.AudioMixReason
 import com.mumbo.core.network.AuthRefreshRequest
 import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.BookmarkAuthMode
@@ -26,7 +29,9 @@ import com.mumbo.core.network.CreateTokenRequest
 import com.mumbo.core.network.CreateWhipIngressRequest
 import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectReadCursor
+import com.mumbo.core.network.DownlinkAudioMode
 import com.mumbo.core.network.InMemorySessionCredentialStore
+import com.mumbo.core.network.JoinTokenResponse
 import com.mumbo.core.network.JoinTokenResult
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
@@ -44,6 +49,7 @@ import com.mumbo.core.network.PresenceParticipant
 import com.mumbo.core.network.PublicEvent
 import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.ReadCursorUpdatedPayload
+import com.mumbo.core.network.RefreshTokenRequest
 import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerInfo
@@ -68,11 +74,15 @@ import com.mumbo.feature.channels.camera.MobileCameraTokens
 import com.mumbo.feature.channels.ui.UpdateInstallPhase
 import com.mumbo.feature.channels.ui.UpdateSheetPolicy
 import com.mumbo.feature.channels.ui.UpdateUiState
+import com.mumbo.core.voice.AudioMixSubscriptionRouter
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchProgress
 import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.voice.DownlinkAudioRouting
+import com.mumbo.core.voice.DownlinkAudioStatus
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.JoinTimingDiagnostics
+import com.mumbo.core.voice.ParticipantLocalAudioPref
 import com.mumbo.core.voice.ScreenSharePreset
 import com.mumbo.core.voice.SplitStreamRoomState
 import com.mumbo.core.voice.SplitStreamRoutingDecision
@@ -142,6 +152,12 @@ class ChannelSessionViewModel(
     private val authWallClockMs: () -> Long = { System.currentTimeMillis() },
     private val updateAutoCheckIntervalMs: Long = AppUpdateDefaults.DEFAULT_AUTO_CHECK_INTERVAL_MS,
     private val updateClockMs: () -> Long = { System.currentTimeMillis() },
+    private val audioMixPreferencesStore: AudioMixPreferencesStore = InMemoryAudioMixPreferencesStore(),
+    audioMixVolumeDebounceMs: Long = AudioMixCoordinator.DEFAULT_VOLUME_DEBOUNCE_MS,
+    audioMixSpeakerAckTimeoutMs: Long = AudioMixCoordinator.DEFAULT_SPEAKER_ACK_TIMEOUT_MS,
+    audioMixModeSwitchTimeoutMs: Long = AudioMixCoordinator.DEFAULT_MODE_SWITCH_TIMEOUT_MS,
+    audioMixTrackMissingGraceMs: Long = AudioMixCoordinator.DEFAULT_MIX_TRACK_MISSING_GRACE_MS,
+    audioMixAckPollIntervalMs: Long = AudioMixCoordinator.DEFAULT_ACK_POLL_INTERVAL_MS,
 ) : ViewModel() {
 
     private sealed interface AuthRestoreOutcome {
@@ -176,6 +192,7 @@ class ChannelSessionViewModel(
         val serverScopeGeneration: Long,
         val channelId: String,
         val identity: String,
+        val preferredAudioMixMode: DownlinkAudioMode,
         val result: JoinTokenResult,
         val fetchedAtNanoTime: Long,
     )
@@ -199,6 +216,9 @@ class ChannelSessionViewModel(
     private val _uiState = MutableStateFlow(
         ChannelSessionUiState(
             bookmarks = initialBookmarks,
+            audioSettings = AudioSettingsState(
+                downlinkAudioMode = audioMixPreferencesStore.loadPreferredDownlinkMode(),
+            ),
             updateState = UpdateUiState(
                 currentVersion = currentVersionName,
                 currentVersionCode = currentVersionCode,
@@ -301,7 +321,33 @@ class ChannelSessionViewModel(
     private var inChannelRttJob: Job? = null
     private var inChannelRttPollGeneration: Long = 0L
 
+    // Proactive join token refresh & ADR-0009 downlink audio-mix coordinator.
+    private var joinTokenRefreshJob: Job? = null
+    internal val audioMixCoordinator: AudioMixCoordinator = AudioMixCoordinator(
+        scope = viewModelScope,
+        transportDriver = object : AudioMixTransportDriver {
+            override fun applyDownlinkAudioRouting(routing: DownlinkAudioRouting) {
+                voiceTransport.applyDownlinkAudioRouting(routing)
+            }
+
+            override fun prepareLocalFoldUnsubscribe(identity: String, onComplete: () -> Unit) {
+                voiceTransport.prepareLocalFoldUnsubscribe(identity, onComplete)
+            }
+        },
+        volumeDebounceMs = audioMixVolumeDebounceMs,
+        speakerAckTimeoutMs = audioMixSpeakerAckTimeoutMs,
+        modeSwitchTimeoutMs = audioMixModeSwitchTimeoutMs,
+        mixTrackMissingGraceMs = audioMixTrackMissingGraceMs,
+        ackPollIntervalMs = audioMixAckPollIntervalMs,
+    )
+
     init {
+        audioMixCoordinator.onStatusChange = { status ->
+            syncDownlinkAudioStatusToUiState(status)
+        }
+        voiceTransport.setDownlinkAudioEventListener { event ->
+            audioMixCoordinator.handleTransportEvent(event)
+        }
         hydrateSavedIdentities()
         viewModelScope.launch {
             voiceTransport.state.collect { snapshot ->
@@ -375,7 +421,12 @@ class ChannelSessionViewModel(
                         e2eeEnabled = normalizedSnapshot.e2eeEnabled,
                         availableAudioDevices = normalizedSnapshot.availableAudioDevices,
                         selectedAudioDeviceId = normalizedSnapshot.selectedAudioDeviceId,
-                        voiceParticipants = normalizedSnapshot.participants,
+                        voiceParticipants = normalizedSnapshot.participants.filterNot { p ->
+                            AudioMixSubscriptionRouter.isMixerServiceParticipant(
+                                identity = p.id,
+                                mixerIdentity = current.downlinkAudioStatus.mixerIdentity,
+                            )
+                        },
                         liveVideoTracks = normalizedSnapshot.liveVideoTracks,
                         videoQoSByTrackSid = normalizedSnapshot.videoQoSByTrackSid,
                         screenSharePreset = normalizedSnapshot.screenSharePreset,
@@ -388,6 +439,7 @@ class ChannelSessionViewModel(
                         activeLiveRoomName = if (disconnectedFromActive) null else current.activeLiveRoomName,
                         isStreamRoomSplit = if (disconnectedFromActive) false else current.isStreamRoomSplit,
                         activeChannelId = nextActiveChannelId,
+                        isActiveChannelE2EE = if (disconnectedFromActive) false else current.isActiveChannelE2EE,
                         pendingAttachments = if (disconnectedFromActive) {
                             emptyList()
                         } else {
@@ -433,6 +485,9 @@ class ChannelSessionViewModel(
                 if (disconnectedFromActive) {
                     whipRequestGen += 1L
                     activeVoiceNodeUrl = null
+                    cancelJoinTokenRefresh()
+                    audioMixCoordinator.setServerSync(null)
+                    audioMixCoordinator.handleRoomDisconnected()
                     clearSplitStreamSessionState()
                     viewModelScope.launch {
                         runCatching { voiceTransport.disconnectSplitStreamRoom() }
@@ -1632,15 +1687,17 @@ class ChannelSessionViewModel(
                                 )
                             }
                             val specBearer = restoredSession?.accessToken
+                            val specPreferredMode = currentPreferredDownlinkAudioMode()
                             try {
                                 client.createChannelTokenWithTiming(
                                     channelId = cleanAutoJoinId,
                                     request = CreateTokenRequest(
                                         identity = specIdentity,
                                         displayName = specDisplayName,
+                                        preferredAudioMixMode = specPreferredMode,
                                     ),
                                     bearerToken = specBearer,
-                                )
+                                ) to specPreferredMode
                             } catch (cancel: CancellationException) {
                                 throw cancel
                             } catch (_: Throwable) {
@@ -1661,8 +1718,9 @@ class ChannelSessionViewModel(
                                 serverInfo = info,
                                 channels = loadedChannels,
                                 presence = loadedPresence,
-                                speculativeToken = specToken,
+                                speculativeToken = specToken?.first,
                                 speculativeIdentity = specIdentity,
+                                speculativePreferredAudioMixMode = specToken?.second,
                                 authRestore = authRestore,
                                 initialHealthRttMs = initialHealthRttMs,
                             ),
@@ -1703,7 +1761,9 @@ class ChannelSessionViewModel(
                             val fanOut = outcome.result
                             val serverInfo = fanOut.serverInfo
                             val channels = fanOut.channels
-                            val presence = fanOut.presence
+                            val presence = fanOut.presence.filterNot {
+                                AudioMixSubscriptionRouter.isMixerServiceParticipant(it.identity)
+                            }
                             lastServerConnectMs = serverConnectMs
                             val restoredOutcome = fanOut.authRestore as? AuthRestoreOutcome.Restored
                             val restoredSession = restoredOutcome?.session
@@ -1712,19 +1772,42 @@ class ChannelSessionViewModel(
                             val validSpeculative = fanOut.speculativeToken?.takeIf {
                                 cleanAutoJoinId != null &&
                                     fanOut.speculativeIdentity != null &&
+                                    fanOut.speculativePreferredAudioMixMode != null &&
                                     channels.any { ch -> ch.id == cleanAutoJoinId }
                             }
-                            speculativeTokenEntry = if (validSpeculative != null && cleanAutoJoinId != null && fanOut.speculativeIdentity != null) {
+                            speculativeTokenEntry = if (
+                                validSpeculative != null &&
+                                cleanAutoJoinId != null &&
+                                fanOut.speculativeIdentity != null &&
+                                fanOut.speculativePreferredAudioMixMode != null
+                            ) {
                                 SpeculativeTokenEntry(
                                     serverScopeGeneration = connectGen,
                                     channelId = cleanAutoJoinId,
                                     identity = fanOut.speculativeIdentity,
+                                    preferredAudioMixMode = fanOut.speculativePreferredAudioMixMode,
                                     result = validSpeculative,
                                     fetchedAtNanoTime = System.nanoTime(),
                                 )
                             } else {
                                 null
                             }
+                            val persistedOverrides = audioMixPreferencesStore.loadUserAudioOverrides(bookmark.baseUrl)
+                            audioMixCoordinator.updateServerCapabilities(serverInfo.supportsServerAudioMix)
+                            audioMixCoordinator.setDisconnectedPreferenceState(
+                                userPreferredMode = currentPreferredDownlinkAudioMode(),
+                                manualSplitIdentities = persistedOverrides
+                                    .filterValues { it.isSplit }
+                                    .keys,
+                            )
+                            voiceTransport.setParticipantAudioPreferences(
+                                persistedOverrides.mapValues { (_, pref) ->
+                                    ParticipantLocalAudioPref(
+                                        volume = pref.volume,
+                                        isLocallyMuted = pref.isLocallyMuted,
+                                    )
+                                },
+                            )
                             var initialChannelId: String? = null
                             _uiState.update { current ->
                                 val selected = current.selectedChannelId?.takeIf { id ->
@@ -1761,6 +1844,9 @@ class ChannelSessionViewModel(
                                     channels = channels,
                                     presenceParticipants = presence,
                                     selectedChannelId = selected,
+                                    userAudioOverrides = persistedOverrides,
+                                    downlinkAudioStatus = audioMixCoordinator.currentStatus,
+                                    isActiveChannelE2EE = false,
                                     chatMessagesByChannel = nextMessages,
                                     unreadCountsByChannel = nextUnread,
                                     activeAuthAccount = restoredSession?.let { authSummaryFrom(it) },
@@ -2005,6 +2091,10 @@ class ChannelSessionViewModel(
         activeAuthSession = null
         activeJoinTokenIdentity = null
         cancelActiveSwitch(resetStatus = true)
+        cancelJoinTokenRefresh()
+        audioMixCoordinator.setServerSync(null)
+        audioMixCoordinator.updateServerCapabilities(false)
+        audioMixCoordinator.handleRoomDisconnected()
         stopEventSync()
         releasePtt()
         adminBearerToken = null
@@ -2061,6 +2151,9 @@ class ChannelSessionViewModel(
                     isScreenSharing = false,
                     isRecording = false,
                     e2eeEnabled = false,
+                    isActiveChannelE2EE = false,
+                    downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+                    userAudioOverrides = emptyMap(),
                     isRefreshingChannels = false,
                     availableAudioDevices = emptyList(),
                     selectedAudioDeviceId = null,
@@ -2522,6 +2615,7 @@ class ChannelSessionViewModel(
         val gen = channelSwitchGen
         channelSwitchJob?.cancel()
         channelSwitchJob = null
+        cancelJoinTokenRefresh()
         cancelPostJoinRefresh()
         voiceTransport.cancelChannelSwitch()
 
@@ -2569,15 +2663,19 @@ class ChannelSessionViewModel(
             val serverConnectMsForJoin = lastServerConnectMs
             var pendingToken: String? = null
             try {
+                // Always read the latest persisted downlink audio preference right before token mint.
+                val requestedDownlinkMode = currentPreferredDownlinkAudioMode()
                 val tokenResult = consumeSpeculativeToken(
                     serverScopeGeneration = scopeGenAtJoin,
                     channelId = channel.id,
                     identity = mintIdentity,
+                    expectedPreferredMode = requestedDownlinkMode,
                 ) ?: client.createChannelTokenWithTiming(
                     channelId = channel.id,
                     request = CreateTokenRequest(
                         identity = mintIdentity,
                         displayName = mintDisplayName,
+                        preferredAudioMixMode = requestedDownlinkMode,
                     ),
                     bearerToken = mintBearerToken,
                 )
@@ -2594,6 +2692,38 @@ class ChannelSessionViewModel(
                     serverMintMs = tokenResult.serverTiming?.mintMs,
                 )
                 advanceChannelSwitch(gen, ChannelSwitchPhase.REQUESTING_TOKEN, ChannelSwitchProgress.TRANSPORT_READY)
+
+                // Hydrate persisted per-(server, remote_user) overrides and configure selective
+                // subscription routing BEFORE voiceTransport.connect so autoSubscribe=false only
+                // subscribes the listener's own mix track (and never raw tracks) in Mixed mode.
+                val hydratedOverrides = mergePersistedOverridesForServer(bookmark.baseUrl)
+                voiceTransport.setParticipantAudioPreferences(
+                    hydratedOverrides.mapValues { (_, pref) ->
+                        ParticipantLocalAudioPref(
+                            volume = pref.volume,
+                            isLocallyMuted = pref.isLocallyMuted,
+                        )
+                    },
+                )
+                val channelIsE2EE = joinToken.isE2EEChannel ||
+                    channel.isE2EEChannel ||
+                    _uiState.value.e2eeEnabled
+                val listenerId = joinToken.identity.ifBlank { mintIdentity }
+                val initialRouting = audioMixCoordinator.configureForChannelJoin(
+                    channelId = channel.id,
+                    listenerIdentity = listenerId,
+                    audioMix = joinToken.audioMix,
+                    isE2EE = channelIsE2EE,
+                    serverSupportsAudioMix = _uiState.value.serverInfo?.supportsServerAudioMix == true ||
+                        joinToken.audioMix != null,
+                    userPreferredMode = currentPreferredDownlinkAudioMode(),
+                    persistedManualSplits = hydratedOverrides.filterValues { it.isSplit }.keys,
+                    persistedAudioPreferences = hydratedOverrides,
+                    enabledFxIdentities = hydratedOverrides.filterValues { it.hasLocalFx }.keys,
+                    emitStatus = false,
+                )
+                voiceTransport.applyDownlinkAudioRouting(initialRouting)
+
                 advanceChannelSwitch(
                     generation = gen,
                     phase = ChannelSwitchPhase.CONNECTING_MEDIA,
@@ -2678,6 +2808,9 @@ class ChannelSessionViewModel(
                     current.copy(
                         activeChannelId = channel.id,
                         selectedChannelId = channel.id,
+                        isActiveChannelE2EE = channelIsE2EE,
+                        userAudioOverrides = hydratedOverrides,
+                        downlinkAudioStatus = audioMixCoordinator.currentStatus,
                         activeVoiceNodeId = joinToken.voiceNodeId,
                         activeVoiceNodeRegion = joinToken.voiceNodeRegion,
                         activeStreamNodeId = joinToken.streamNodeId,
@@ -2729,6 +2862,28 @@ class ChannelSessionViewModel(
                     teardownSplitStreamRoom()
                 }
                 val dmMutationGenAtJoin = directConversationsMutationGeneration
+                // Wire authenticated audio-mix preference sync and hydrate persisted overrides/splits.
+                audioMixCoordinator.setServerSync(createAudioMixServerSync(client))
+                val initialRemoteIds = voiceTransport.state.value.participants
+                    .asSequence()
+                    .map { it.id }
+                    .filter { id ->
+                        id.isNotBlank() &&
+                            id != listenerId &&
+                            !AudioMixSubscriptionRouter.isMixerServiceParticipant(
+                                id,
+                                audioMixCoordinator.currentStatus.mixerIdentity,
+                            )
+                    }
+                    .toSet()
+                audioMixCoordinator.hydrateAfterChannelJoin(remoteIdentities = initialRemoteIds)
+                scheduleJoinTokenRefresh(
+                    channel = channel,
+                    joinToken = joinToken,
+                    expectedSwitchGen = gen,
+                    expectedScopeGen = scopeGenAtJoin,
+                    expectedAuthGen = authGenAtJoin,
+                )
                 // Restart SSE with rotated join token via Authorization: Bearer header only.
                 startEventSync(client)
                 loadChannelHistory(channel.id)
@@ -2744,11 +2899,24 @@ class ChannelSessionViewModel(
                 if (gen != channelSwitchGen) {
                     return@launch
                 }
+                if (_uiState.value.activeChannelId == null) {
+                    audioMixCoordinator.setServerSync(null)
+                    audioMixCoordinator.handleRoomDisconnected()
+                    voiceTransport.applyDownlinkAudioRouting(DownlinkAudioRouting.DEFAULT_DIRECT)
+                }
                 throw cancel
             } catch (err: Throwable) {
                 if (gen != channelSwitchGen) return@launch
                 if (_uiState.value.activeChannelId == null) {
                     clearSensitiveAttachmentState()
+                }
+                if (_uiState.value.activeChannelId == null ||
+                    voiceTransport.state.value.connectionState !is VoiceConnectionState.Connected
+                ) {
+                    audioMixCoordinator.setServerSync(null)
+                    audioMixCoordinator.handleRoomDisconnected()
+                    voiceTransport.applyDownlinkAudioRouting(DownlinkAudioRouting.DEFAULT_DIRECT)
+                    _uiState.update { it.copy(isActiveChannelE2EE = false) }
                 }
                 val safeMessage = redactToken(
                     err.message ?: "Failed to join ${channel.name}",
@@ -2777,6 +2945,9 @@ class ChannelSessionViewModel(
         val prevChannel = _uiState.value.activeChannel
         speculativeTokenEntry = null
         cancelActiveSwitch(resetStatus = true)
+        cancelJoinTokenRefresh()
+        audioMixCoordinator.setServerSync(null)
+        audioMixCoordinator.handleRoomDisconnected()
         releasePtt()
         clearLiveStageState(clearCatalog = false, teardownSplit = false)
         clearSplitStreamSessionState()
@@ -2804,6 +2975,8 @@ class ChannelSessionViewModel(
                 }
                 current.copy(
                     activeChannelId = null,
+                    isActiveChannelE2EE = false,
+                    downlinkAudioStatus = audioMixCoordinator.currentStatus,
                     isPttPressed = false,
                     isMovingParticipant = false,
                     pendingMovePasswordPrompt = null,
@@ -4485,38 +4658,379 @@ class ChannelSessionViewModel(
         _uiState.update { it.copy(audioSettings = it.audioSettings.copy(stereoInput = enabled)) }
     }
 
-    fun setUserVolume(userId: String, rawVolume: Float) {
-        if (userId.isBlank()) return
-        val snapped = UserAudioOverride.snapVolume(rawVolume)
+    /**
+     * Updates the user's persisted downlink audio mode preference (`Server Mixed (Default)` vs
+     * `Direct Per-User`) and performs a live in-room hot-switch via
+     * `PUT /api/v1/channels/{id}/audio-mix/preferences` without reconnecting or re-minting tokens.
+     */
+    fun setDownlinkAudioMode(mode: DownlinkAudioMode) {
+        audioMixPreferencesStore.savePreferredDownlinkMode(mode)
+        speculativeTokenEntry = null
         _uiState.update { current ->
-            val existing = current.userAudioOverride(userId)
-            val next = existing.copy(volume = snapped)
-            val nextMap = if (next.isDefault) {
-                current.userAudioOverrides - userId
+            if (current.audioSettings.downlinkAudioMode == mode) {
+                current
             } else {
-                current.userAudioOverrides + (userId to next)
+                current.copy(audioSettings = current.audioSettings.copy(downlinkAudioMode = mode))
+            }
+        }
+        audioMixCoordinator.requestModeSwitch(mode)
+    }
+
+    fun setUserVolume(userId: String, rawVolume: Float) {
+        val cleanId = userId.trim()
+        if (cleanId.isEmpty() || AudioMixSubscriptionRouter.isMixerServiceParticipant(cleanId)) return
+        val snapped = UserAudioOverride.snapVolume(rawVolume)
+        var updatedOverride = UserAudioOverride(volume = snapped)
+        _uiState.update { current ->
+            val existing = current.userAudioOverride(cleanId)
+            val next = existing.copy(volume = snapped)
+            updatedOverride = next
+            val nextMap = if (next.isDefault) {
+                current.userAudioOverrides - cleanId
+            } else {
+                current.userAudioOverrides + (cleanId to next)
             }
             current.copy(userAudioOverrides = nextMap)
         }
+        persistUserAudioOverride(cleanId, updatedOverride)
+        voiceTransport.setParticipantAudioPreference(
+            participantId = cleanId,
+            volume = updatedOverride.volume,
+            isLocallyMuted = updatedOverride.isLocallyMuted,
+        )
+        audioMixCoordinator.setSpeakerVolume(cleanId, updatedOverride.volume)
     }
 
     fun setUserLocallyMuted(userId: String, muted: Boolean) {
-        if (userId.isBlank()) return
+        val cleanId = userId.trim()
+        if (cleanId.isEmpty() || AudioMixSubscriptionRouter.isMixerServiceParticipant(cleanId)) return
+        var updatedOverride = UserAudioOverride(isLocallyMuted = muted)
         _uiState.update { current ->
-            val existing = current.userAudioOverride(userId)
+            val existing = current.userAudioOverride(cleanId)
             val next = existing.copy(isLocallyMuted = muted)
+            updatedOverride = next
             val nextMap = if (next.isDefault) {
-                current.userAudioOverrides - userId
+                current.userAudioOverrides - cleanId
             } else {
-                current.userAudioOverrides + (userId to next)
+                current.userAudioOverrides + (cleanId to next)
             }
             current.copy(userAudioOverrides = nextMap)
         }
+        persistUserAudioOverride(cleanId, updatedOverride)
+        voiceTransport.setParticipantAudioPreference(
+            participantId = cleanId,
+            volume = updatedOverride.volume,
+            isLocallyMuted = updatedOverride.isLocallyMuted,
+        )
+        audioMixCoordinator.setSpeakerMuted(cleanId, updatedOverride.isLocallyMuted)
     }
 
     fun resetUserAudio(userId: String) {
+        val cleanId = userId.trim()
+        if (cleanId.isEmpty()) return
+        var updatedOverride = UserAudioOverride()
         _uiState.update { current ->
-            current.copy(userAudioOverrides = current.userAudioOverrides - userId)
+            val existing = current.userAudioOverride(cleanId)
+            val next = existing.copy(
+                volume = UserAudioOverride.DEFAULT_VOLUME,
+                isLocallyMuted = false,
+            )
+            updatedOverride = next
+            val nextMap = if (next.isDefault) {
+                current.userAudioOverrides - cleanId
+            } else {
+                current.userAudioOverrides + (cleanId to next)
+            }
+            current.copy(userAudioOverrides = nextMap)
+        }
+        persistUserAudioOverride(cleanId, updatedOverride)
+        voiceTransport.setParticipantAudioPreference(
+            participantId = cleanId,
+            volume = UserAudioOverride.DEFAULT_VOLUME,
+            isLocallyMuted = false,
+        )
+        audioMixCoordinator.resetSpeakerAudio(cleanId)
+    }
+
+    /**
+     * Toggles per-`(server, remote_user)` manual split-out (`Independent Track` vs `Server Mix`).
+     * Persists across channels/reconnects, stays editable even while in non-E2EE `Direct Per-User`
+     * mode, and enforces anti-double-audio split/re-fold sequencing when in `Mixed` mode.
+     */
+    fun setUserSplitTrack(userId: String, split: Boolean) {
+        val cleanId = userId.trim()
+        if (cleanId.isEmpty() || AudioMixSubscriptionRouter.isMixerServiceParticipant(cleanId)) return
+        var updatedOverride = UserAudioOverride(isSplit = split)
+        _uiState.update { current ->
+            val existing = current.userAudioOverride(cleanId)
+            val effectiveSplit = split || existing.hasLocalFx
+            val next = existing.copy(
+                isSplit = split,
+                routingStatus = if (effectiveSplit || current.downlinkAudioStatus.mode == DownlinkAudioMode.Direct) {
+                    UserAudioRoutingStatus.SplitLocalFx
+                } else {
+                    UserAudioRoutingStatus.ServerMix
+                },
+            )
+            updatedOverride = next
+            val nextMap = if (next.isDefault) {
+                current.userAudioOverrides - cleanId
+            } else {
+                current.userAudioOverrides + (cleanId to next)
+            }
+            current.copy(userAudioOverrides = nextMap)
+        }
+        persistUserAudioOverride(cleanId, updatedOverride)
+        audioMixCoordinator.setManualSplit(cleanId, split)
+    }
+
+    /**
+     * Extensible per-user local FX auto-split hook: enabling local FX on [userId] automatically
+     * splits that speaker out of the server mix; clearing FX automatically re-folds them when
+     * manual split is off.
+     */
+    fun setUserLocalFxActive(userId: String, hasLocalFx: Boolean) {
+        val cleanId = userId.trim()
+        if (cleanId.isEmpty() || AudioMixSubscriptionRouter.isMixerServiceParticipant(cleanId)) return
+        _uiState.update { current ->
+            val existing = current.userAudioOverride(cleanId)
+            val next = existing.copy(
+                hasLocalFx = hasLocalFx,
+                routingStatus = if (hasLocalFx || existing.isSplit || current.downlinkAudioStatus.mode == DownlinkAudioMode.Direct) {
+                    UserAudioRoutingStatus.SplitLocalFx
+                } else {
+                    UserAudioRoutingStatus.ServerMix
+                },
+            )
+            val nextMap = if (next.isDefault) {
+                current.userAudioOverrides - cleanId
+            } else {
+                current.userAudioOverrides + (cleanId to next)
+            }
+            current.copy(userAudioOverrides = nextMap)
+        }
+        audioMixCoordinator.setUserLocalFxEnabled(cleanId, hasLocalFx)
+    }
+
+    fun resetAllServerAudioMixPreferences() {
+        audioMixCoordinator.resetServerPreferences()
+    }
+
+    private fun currentPreferredDownlinkAudioMode(): DownlinkAudioMode =
+        _uiState.value.audioSettings.downlinkAudioMode
+
+    private fun persistUserAudioOverride(userId: String, override: UserAudioOverride) {
+        val serverUrl = _uiState.value.activeBookmark?.baseUrl ?: return
+        if (override.volume == UserAudioOverride.DEFAULT_VOLUME &&
+            !override.isLocallyMuted &&
+            !override.isSplit
+        ) {
+            audioMixPreferencesStore.clearUserAudioOverride(serverUrl, userId)
+        } else {
+            audioMixPreferencesStore.saveUserAudioOverride(serverUrl, userId, override)
+        }
+    }
+
+    private fun mergePersistedOverridesForServer(serverUrl: String): Map<String, UserAudioOverride> {
+        val persisted = audioMixPreferencesStore.loadUserAudioOverrides(serverUrl)
+        val current = _uiState.value.userAudioOverrides
+        val merged = LinkedHashMap<String, UserAudioOverride>(persisted)
+        for ((id, cur) in current) {
+            val base = merged[id]
+            val combined = if (base != null) {
+                base.copy(hasLocalFx = cur.hasLocalFx)
+            } else if (cur.hasLocalFx) {
+                cur
+            } else {
+                null
+            }
+            if (combined != null && !combined.isDefault) {
+                merged[id] = combined
+            }
+        }
+        return merged
+    }
+
+    private fun syncDownlinkAudioStatusToUiState(status: DownlinkAudioStatus) {
+        _uiState.update { current ->
+            val updatedOverrides = if (current.userAudioOverrides.isEmpty()) {
+                current.userAudioOverrides
+            } else {
+                current.userAudioOverrides.mapValues { (userId, override) ->
+                    val nextRoute = when {
+                        status.mode == DownlinkAudioMode.Direct -> UserAudioRoutingStatus.SplitLocalFx
+                        userId in status.splitIdentities -> UserAudioRoutingStatus.SplitLocalFx
+                        else -> UserAudioRoutingStatus.ServerMix
+                    }
+                    if (override.routingStatus == nextRoute) override else override.copy(routingStatus = nextRoute)
+                }
+            }
+            if (current.downlinkAudioStatus == status &&
+                current.userAudioOverrides == updatedOverrides &&
+                (current.isActiveChannelE2EE == status.isE2EEChannel || !status.isE2EEChannel)
+            ) {
+                current
+            } else {
+                current.copy(
+                    downlinkAudioStatus = status,
+                    userAudioOverrides = updatedOverrides,
+                    isActiveChannelE2EE = if (status.isE2EEChannel) true else current.isActiveChannelE2EE,
+                )
+            }
+        }
+    }
+
+    private fun createAudioMixServerSync(client: MumboControlPlaneClient): AudioMixServerSync =
+        object : AudioMixServerSync {
+            override suspend fun getPreferences(channelId: String): AudioMixPreferences? {
+                val token = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw MumboApiException.HttpError(401, "unauthorized", "Missing join token")
+                return client.getAudioMixPreferences(channelId = channelId, joinToken = token)
+            }
+
+            override suspend fun putPreferences(
+                channelId: String,
+                update: AudioMixPreferencesUpdate,
+            ): AudioMixPreferences? {
+                val token = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw MumboApiException.HttpError(401, "unauthorized", "Missing join token")
+                return client.putAudioMixPreferences(
+                    channelId = channelId,
+                    joinToken = token,
+                    request = update,
+                )
+            }
+
+            override suspend fun deletePreferences(channelId: String): AudioMixPreferences? {
+                val token = activeJoinToken?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: throw MumboApiException.HttpError(401, "unauthorized", "Missing join token")
+                return client.deleteAudioMixPreferences(channelId = channelId, joinToken = token)
+            }
+        }
+
+    private fun cancelJoinTokenRefresh() {
+        joinTokenRefreshJob?.cancel()
+        joinTokenRefreshJob = null
+    }
+
+    private fun computeJoinTokenRefreshDelayMs(joinToken: JoinTokenResponse): Long? {
+        val ttlSeconds = joinToken.tokenTtlSeconds?.takeIf { it > 0L } ?: return null
+        val ttlMs = ttlSeconds * 1_000L
+        val targetMs = (ttlMs * 4L) / 5L
+        return targetMs.coerceAtLeast(MIN_JOIN_TOKEN_REFRESH_DELAY_MS)
+    }
+
+    private fun scheduleJoinTokenRefresh(
+        channel: Channel,
+        joinToken: JoinTokenResponse,
+        expectedSwitchGen: Long,
+        expectedScopeGen: Long,
+        expectedAuthGen: Long,
+    ) {
+        cancelJoinTokenRefresh()
+        val delayMs = computeJoinTokenRefreshDelayMs(joinToken) ?: return
+        joinTokenRefreshJob = viewModelScope.launch {
+            delay(delayMs)
+            if (channelSwitchGen != expectedSwitchGen ||
+                sessionScopeGeneration != expectedScopeGen ||
+                authSessionGeneration != expectedAuthGen ||
+                _uiState.value.activeChannelId != channel.id
+            ) {
+                return@launch
+            }
+            val refreshed = performActiveJoinTokenRefresh(
+                channel = channel,
+                expectedSwitchGen = expectedSwitchGen,
+                expectedScopeGen = expectedScopeGen,
+                expectedAuthGen = expectedAuthGen,
+            )
+            if (refreshed != null &&
+                channelSwitchGen == expectedSwitchGen &&
+                sessionScopeGeneration == expectedScopeGen &&
+                authSessionGeneration == expectedAuthGen &&
+                _uiState.value.activeChannelId == channel.id
+            ) {
+                scheduleJoinTokenRefresh(
+                    channel = channel,
+                    joinToken = refreshed,
+                    expectedSwitchGen = expectedSwitchGen,
+                    expectedScopeGen = expectedScopeGen,
+                    expectedAuthGen = expectedAuthGen,
+                )
+            }
+        }
+    }
+
+    /**
+     * Refreshes the active channel's join token, ALWAYS reading the latest user
+     * `preferred_audio_mix_mode` dynamically at request time (never frozen before `delay`).
+     */
+    internal suspend fun refreshActiveJoinTokenNow(): JoinTokenResponse? {
+        val channel = _uiState.value.activeChannel ?: return null
+        return performActiveJoinTokenRefresh(
+            channel = channel,
+            expectedSwitchGen = channelSwitchGen,
+            expectedScopeGen = sessionScopeGeneration,
+            expectedAuthGen = authSessionGeneration,
+        )
+    }
+
+    private suspend fun performActiveJoinTokenRefresh(
+        channel: Channel,
+        expectedSwitchGen: Long,
+        expectedScopeGen: Long,
+        expectedAuthGen: Long,
+    ): JoinTokenResponse? {
+        val client = apiClient ?: return null
+        val bookmark = _uiState.value.activeBookmark ?: return null
+        val signedIn = activeAuthSession?.takeIf { it.isSignedInAccount }
+        val identity = activeJoinTokenIdentity ?: signedIn?.user?.userId ?: bookmark.identity
+        val displayName = signedIn?.let {
+            preferredDisplayLabel(
+                displayName = it.user.displayName,
+                username = it.user.username,
+                userId = it.user.userId,
+                isGuest = false,
+            )
+        } ?: preferredDisplayLabel(
+            displayName = bookmark.displayName,
+            username = bookmark.savedUsername,
+            userId = bookmark.identity,
+            isGuest = true,
+        )
+        // CRITICAL: read the latest preference dynamically right before dispatching the refresh request.
+        val latestPreferredMode = currentPreferredDownlinkAudioMode()
+        val currentToken = activeJoinToken
+        return try {
+            val refreshed = client.refreshChannelToken(
+                channelId = channel.id,
+                request = RefreshTokenRequest(
+                    identity = identity,
+                    displayName = displayName,
+                    previousToken = currentToken,
+                    preferredAudioMixMode = latestPreferredMode,
+                ),
+                bearerToken = signedIn?.accessToken,
+            )
+            if (channelSwitchGen != expectedSwitchGen ||
+                sessionScopeGeneration != expectedScopeGen ||
+                authSessionGeneration != expectedAuthGen ||
+                _uiState.value.activeChannelId != channel.id
+            ) {
+                return null
+            }
+            setActiveJoinTokenBinding(
+                token = refreshed.token,
+                identity = refreshed.identity.ifBlank { identity },
+            )
+            if (refreshed.isE2EEChannel || refreshed.audioMix?.reason == AudioMixReason.E2EE) {
+                audioMixCoordinator.handleE2EEActivated()
+            }
+            refreshed
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -5034,6 +5548,12 @@ class ChannelSessionViewModel(
 
     fun configureE2EE(config: E2EEConfig?) {
         runCatching { voiceTransport.configureE2EE(config) }
+            .onSuccess {
+                if (config != null) {
+                    _uiState.update { it.copy(isActiveChannelE2EE = true) }
+                    audioMixCoordinator.handleE2EEActivated()
+                }
+            }
             .onFailure { err ->
                 showFeedback(FeedbackType.Error, err.message ?: "Invalid E2EE configuration")
             }
@@ -5049,6 +5569,10 @@ class ChannelSessionViewModel(
         cancelServerStatusProbing()
         advanceSessionScope()
         cancelActiveSwitch(resetStatus = false)
+        cancelJoinTokenRefresh()
+        audioMixCoordinator.setServerSync(null)
+        audioMixCoordinator.handleRoomDisconnected()
+        voiceTransport.setDownlinkAudioEventListener(null)
         stopEventSync()
         activeVoiceNodeUrl = null
         voiceTransport.setLocalInputMonitorEnabled(false)
@@ -5303,6 +5827,7 @@ class ChannelSessionViewModel(
         val nextGen = channelSwitchGen
         channelSwitchJob?.cancel()
         channelSwitchJob = null
+        cancelJoinTokenRefresh()
         cancelPostJoinRefresh()
         voiceTransport.cancelChannelSwitch()
         if (resetStatus) {
@@ -5826,7 +6351,13 @@ class ChannelSessionViewModel(
             }
 
             PublicEvent.TYPE_PRESENCE_UPDATED -> {
-                val nextParticipants = event.participants ?: return
+                val rawParticipants = event.participants ?: return
+                val nextParticipants = rawParticipants.filterNot {
+                    AudioMixSubscriptionRouter.isMixerServiceParticipant(
+                        identity = it.identity,
+                        mixerIdentity = _uiState.value.downlinkAudioStatus.mixerIdentity,
+                    )
+                }
                 eventSequenceApplied += 1L
                 val targetChannelId = event.channelId
                 _uiState.update { current ->
@@ -6140,12 +6671,14 @@ class ChannelSessionViewModel(
         serverScopeGeneration: Long,
         channelId: String,
         identity: String,
+        expectedPreferredMode: DownlinkAudioMode,
     ): JoinTokenResult? {
         val entry = speculativeTokenEntry
         speculativeTokenEntry = null
         if (entry == null) return null
         if (entry.serverScopeGeneration != serverScopeGeneration) return null
         if (entry.channelId != channelId || entry.identity != identity) return null
+        if (entry.preferredAudioMixMode != expectedPreferredMode) return null
         val ageNs = (System.nanoTime() - entry.fetchedAtNanoTime).coerceAtLeast(0L)
         if (ageNs > SPECULATIVE_TOKEN_MAX_AGE_NS) return null
         return entry.result
@@ -6157,6 +6690,7 @@ class ChannelSessionViewModel(
         val presence: List<com.mumbo.core.network.PresenceParticipant>,
         val speculativeToken: JoinTokenResult?,
         val speculativeIdentity: String? = null,
+        val speculativePreferredAudioMixMode: DownlinkAudioMode? = null,
         val authRestore: AuthRestoreOutcome = AuthRestoreOutcome.None,
         val initialHealthRttMs: Long,
     )
@@ -7563,6 +8097,7 @@ class ChannelSessionViewModel(
                 request = CreateTokenRequest(
                     identity = session.user.userId,
                     displayName = safeDisplayName,
+                    preferredAudioMixMode = currentPreferredDownlinkAudioMode(),
                 ),
                 bearerToken = session.accessToken,
             )
@@ -7573,10 +8108,38 @@ class ChannelSessionViewModel(
             setActiveJoinTokenBinding(joinToken.token, confirmedIdentity)
             activeVoiceNodeUrl = joinToken.url
             if (previousIdentity != confirmedIdentity) {
+                val hydratedOverrides = _uiState.value.activeBookmark?.baseUrl?.let {
+                    mergePersistedOverridesForServer(it)
+                } ?: _uiState.value.userAudioOverrides
+                val channelIsE2EE = joinToken.isE2EEChannel ||
+                    channel.isE2EEChannel ||
+                    _uiState.value.e2eeEnabled
+                val initialRouting = audioMixCoordinator.configureForChannelJoin(
+                    channelId = channel.id,
+                    listenerIdentity = confirmedIdentity,
+                    audioMix = joinToken.audioMix,
+                    isE2EE = channelIsE2EE,
+                    serverSupportsAudioMix = _uiState.value.serverInfo?.supportsServerAudioMix == true ||
+                        joinToken.audioMix != null,
+                    userPreferredMode = currentPreferredDownlinkAudioMode(),
+                    persistedManualSplits = hydratedOverrides.filterValues { it.isSplit }.keys,
+                    persistedAudioPreferences = hydratedOverrides,
+                    enabledFxIdentities = hydratedOverrides.filterValues { it.hasLocalFx }.keys,
+                )
+                voiceTransport.applyDownlinkAudioRouting(initialRouting)
                 voiceTransport.connect(joinToken)
                 if (!isAuthGuardValid(expectedAuthGen, expectedScopeGen, expectedServerKey)) return
                 if (_uiState.value.activeChannelId != channel.id) return
+                audioMixCoordinator.setServerSync(createAudioMixServerSync(client))
+                audioMixCoordinator.hydrateAfterChannelJoin()
             }
+            scheduleJoinTokenRefresh(
+                channel = channel,
+                joinToken = joinToken,
+                expectedSwitchGen = channelSwitchGen,
+                expectedScopeGen = expectedScopeGen,
+                expectedAuthGen = expectedAuthGen,
+            )
             startEventSync(client)
             loadChannelHistory(channel.id)
             refreshChannelReadCursors(channel.id)
@@ -7597,11 +8160,16 @@ class ChannelSessionViewModel(
             // Critical invariant: NEVER reuse a stale Guest join token after re-mint fails.
             clearActiveJoinTokenBinding()
             activeVoiceNodeUrl = null
+            cancelJoinTokenRefresh()
+            audioMixCoordinator.setServerSync(null)
+            audioMixCoordinator.handleRoomDisconnected()
             runCatching { voiceTransport.disconnectSplitStreamRoom() }
             runCatching { voiceTransport.disconnect() }
             _uiState.update {
                 it.copy(
                     activeChannelId = null,
+                    isActiveChannelE2EE = false,
+                    downlinkAudioStatus = audioMixCoordinator.currentStatus,
                     mediaQoS = null,
                     isScreenSharing = false,
                 )
@@ -7757,6 +8325,7 @@ class ChannelSessionViewModel(
         internal const val QUICK_CONNECT_DEBOUNCE_MS = 350L
         internal const val STATUS_RATE_LIMIT_BACKOFF_MS = 60_000L
         internal const val PROACTIVE_REFRESH_LEEWAY_MS = 60_000L
+        internal const val MIN_JOIN_TOKEN_REFRESH_DELAY_MS = 10_000L
         private const val MAX_RECENT_BOOKMARKS = 10
 
         private fun elapsedMsSince(startNs: Long): Double =
@@ -7794,6 +8363,7 @@ class ChannelSessionViewModel(
             preferredAbi: String = "arm64-v8a",
             updatesCacheDir: File? = null,
             sessionCredentialStore: SessionCredentialStore = InMemorySessionCredentialStore(),
+            audioMixPreferencesStore: AudioMixPreferencesStore = InMemoryAudioMixPreferencesStore(),
         ): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -7809,6 +8379,7 @@ class ChannelSessionViewModel(
                     preferredAbi = preferredAbi,
                     updatesCacheDir = updatesCacheDir,
                     sessionCredentialStore = sessionCredentialStore,
+                    audioMixPreferencesStore = audioMixPreferencesStore,
                 ) as T
             }
         }

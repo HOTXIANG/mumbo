@@ -11,6 +11,7 @@ import com.mumbo.core.network.ChannelNode
 import com.mumbo.core.network.CreateWhipIngressResponse
 import com.mumbo.core.network.DirectConversation
 import com.mumbo.core.network.DirectReadCursor
+import com.mumbo.core.network.DownlinkAudioMode
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStream
 import com.mumbo.core.network.LiveStreamPreset
@@ -30,6 +31,7 @@ import com.mumbo.core.network.preferredDisplayHandle
 import com.mumbo.core.network.preferredDisplayLabel
 import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.ChannelSwitchStatus
+import com.mumbo.core.voice.DownlinkAudioStatus
 import com.mumbo.core.voice.JoinTimingDiagnostics
 import com.mumbo.core.voice.LiveVideoTrackInfo
 import com.mumbo.core.voice.ScreenSharePreset
@@ -351,6 +353,7 @@ data class AudioSettingsState(
     val silenceHoldMs: Int = 100,
     val micVolume: Float = 1.0f,
     val stereoInput: Boolean = false,
+    val downlinkAudioMode: DownlinkAudioMode = DownlinkAudioMode.Mixed,
 ) {
     fun withClampedThresholds(lower: Float, upper: Float): AudioSettingsState {
         val safeLower = lower.coerceIn(0f, 1f - MIN_THRESHOLD_GAP)
@@ -368,15 +371,27 @@ data class AudioSettingsState(
 }
 
 /**
- * Per-user local audio override (`design-tokens.md` §5: `0.0..3.0`, magnetic snap at `1.0 ± 0.025`).
+ * Per-user downlink audio routing status (`Server Mix` vs `Split Track · Local FX`).
+ */
+enum class UserAudioRoutingStatus {
+    ServerMix,
+    SplitLocalFx,
+}
+
+/**
+ * Per-user local audio override (`design-tokens.md` §5: `0.0..3.0`, magnetic snap at `1.0 ± 0.025`,
+ * plus ADR-0009 per-`(server, remote_user)` split-out preference and local FX hook).
  */
 @Immutable
 data class UserAudioOverride(
     val volume: Float = DEFAULT_VOLUME,
     val isLocallyMuted: Boolean = false,
+    val isSplit: Boolean = false,
+    val hasLocalFx: Boolean = false,
+    val routingStatus: UserAudioRoutingStatus = UserAudioRoutingStatus.ServerMix,
 ) {
     val isDefault: Boolean
-        get() = abs(volume - DEFAULT_VOLUME) <= 0.001f && !isLocallyMuted
+        get() = abs(volume - DEFAULT_VOLUME) <= 0.001f && !isLocallyMuted && !isSplit && !hasLocalFx
 
     companion object {
         const val MIN_VOLUME = 0f
@@ -799,6 +814,9 @@ data class ChannelSessionUiState(
     val selectedAudioDeviceId: String? = null,
     val audioSettings: AudioSettingsState = AudioSettingsState(),
     val userAudioOverrides: Map<String, UserAudioOverride> = emptyMap(),
+    // Live ADR-0009 server-mixed downlink audio status & E2EE lock state.
+    val downlinkAudioStatus: DownlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+    val isActiveChannelE2EE: Boolean = false,
     val chatMessagesByChannel: Map<String, List<ChannelChatMessage>> = emptyMap(),
     val pendingAttachments: List<PendingAttachment> = emptyList(),
     val attachmentMetadataById: Map<String, AttachmentResponse> = emptyMap(),
@@ -1052,6 +1070,18 @@ data class ChannelSessionUiState(
 
     fun userAudioOverride(userId: String): UserAudioOverride =
         userAudioOverrides[userId] ?: UserAudioOverride()
+
+    val serverSupportsAudioMix: Boolean
+        get() = serverInfo?.supportsServerAudioMix == true || downlinkAudioStatus.serverSupportsAudioMix
+
+    val isInVoiceChannel: Boolean
+        get() = activeChannelId != null && connectionState is VoiceConnectionState.Connected
+
+    val effectiveActiveChannelE2EE: Boolean
+        get() = isActiveChannelE2EE ||
+            e2eeEnabled ||
+            downlinkAudioStatus.isE2EEChannel ||
+            activeChannel?.isE2EEChannel == true
 
     fun serverStatusForUrl(rawUrl: String): ServerStatusProbeSnapshot? {
         val normalized = normalizeServerStatusUrl(rawUrl) ?: return null

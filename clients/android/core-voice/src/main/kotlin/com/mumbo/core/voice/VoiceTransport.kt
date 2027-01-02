@@ -49,6 +49,21 @@ interface VoiceTransport {
      * inside Preferences). Implementations must never publish captured PCM to LiveKit SFU.
      */
     fun setLocalInputMonitorEnabled(enabled: Boolean) {}
+    /** Applies a declarative ADR-0009 downlink audio routing directive to the transport. */
+    fun applyDownlinkAudioRouting(routing: DownlinkAudioRouting) {}
+    /** Registers a callback receiving transport-originated downlink audio-mix lifecycle events. */
+    fun setDownlinkAudioEventListener(listener: ((DownlinkAudioTransportEvent) -> Unit)?) {}
+    /**
+     * Anti-double-audio fold step 1: mutes local playout and unsubscribes [identity]'s raw audio
+     * track BEFORE [onComplete] dispatches `PUT { split: false }` to the server.
+     */
+    fun prepareLocalFoldUnsubscribe(identity: String, onComplete: () -> Unit) {
+        onComplete()
+    }
+    /** Updates a remote speaker's local volume/mute preference for Direct and split-out tracks. */
+    fun setParticipantAudioPreference(participantId: String, volume: Float, isLocallyMuted: Boolean) {}
+    /** Bulk-hydrates local volume/mute preferences for Direct and split-out tracks. */
+    fun setParticipantAudioPreferences(preferences: Map<String, ParticipantLocalAudioPref>) {}
     val activeVoiceServerUrl: String?
         get() = null
     val activeStreamServerUrl: String?
@@ -116,6 +131,16 @@ class FakeVoiceTransport(
     var failNextSplitConnectWith: Throwable? = null
     private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null
     private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null
+    private var downlinkAudioEventListener: ((DownlinkAudioTransportEvent) -> Unit)? = null
+    var currentDownlinkAudioRouting: DownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
+        private set
+    val appliedDownlinkRoutings: MutableList<DownlinkAudioRouting> = mutableListOf()
+    val preparedFoldUnsubscribeIdentities: MutableList<String> = mutableListOf()
+    var deferFoldUnsubscribeCompletions: Boolean = false
+    private val pendingFoldCompletions: MutableMap<String, MutableList<() -> Unit>> = linkedMapOf()
+    val participantAudioPreferences: MutableMap<String, ParticipantLocalAudioPref> = linkedMapOf()
+    var localPlayoutUpdateCount: Int = 0
+        private set
 
     override val activeVoiceServerUrl: String?
         get() = lastJoinToken?.url
@@ -274,6 +299,8 @@ class FakeVoiceTransport(
         subscribedVideoTrackSids.clear()
         streamAudioVolumes.clear()
         streamAudioMutedSids.clear()
+        pendingFoldCompletions.clear()
+        currentDownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
         mediaQoSSink?.invoke(null)
         _state.update {
             it.copy(
@@ -289,9 +316,11 @@ class FakeVoiceTransport(
                 splitStreamState = SplitStreamRoomState.DISCONNECTED,
                 localInputMonitorLevel = 0f,
                 localInputMonitorDbfs = -60f,
+                downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
             )
         }
         localInputMonitorEnabled = false
+        downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
     }
 
     override fun cancelChannelSwitch(generation: Long?) {
@@ -487,5 +516,67 @@ class FakeVoiceTransport(
                 localInputMonitorDbfs = safeDbfs,
             )
         }
+    }
+
+    override fun applyDownlinkAudioRouting(routing: DownlinkAudioRouting) {
+        currentDownlinkAudioRouting = routing
+        appliedDownlinkRoutings += routing
+        _state.update { it.copy(downlinkAudioStatus = routing.status) }
+    }
+
+    override fun setDownlinkAudioEventListener(listener: ((DownlinkAudioTransportEvent) -> Unit)?) {
+        downlinkAudioEventListener = listener
+    }
+
+    override fun prepareLocalFoldUnsubscribe(identity: String, onComplete: () -> Unit) {
+        preparedFoldUnsubscribeIdentities += identity
+        if (deferFoldUnsubscribeCompletions) {
+            pendingFoldCompletions.getOrPut(identity) { mutableListOf() }.add(onComplete)
+        } else {
+            onComplete()
+        }
+    }
+
+    fun completePendingFoldUnsubscribe(identity: String) {
+        val callbacks = pendingFoldCompletions.remove(identity) ?: return
+        callbacks.forEach { it() }
+    }
+
+    override fun setParticipantAudioPreference(
+        participantId: String,
+        volume: Float,
+        isLocallyMuted: Boolean,
+    ) {
+        val clean = participantId.trim()
+        if (clean.isEmpty()) return
+        val clamped = if (volume.isFinite()) volume.coerceIn(0f, 3f) else 1.0f
+        participantAudioPreferences[clean] = ParticipantLocalAudioPref(
+            volume = clamped,
+            isLocallyMuted = isLocallyMuted,
+        )
+        if (AudioMixSubscriptionRouter.shouldApplyLocalPlayoutUpdateOnVolumeMutation(
+                participantIdentity = clean,
+                routing = currentDownlinkAudioRouting,
+            )
+        ) {
+            localPlayoutUpdateCount += 1
+        }
+    }
+
+    override fun setParticipantAudioPreferences(preferences: Map<String, ParticipantLocalAudioPref>) {
+        participantAudioPreferences.clear()
+        for ((id, pref) in preferences) {
+            val clean = id.trim()
+            if (clean.isNotEmpty()) {
+                participantAudioPreferences[clean] = ParticipantLocalAudioPref(
+                    volume = if (pref.volume.isFinite()) pref.volume.coerceIn(0f, 3f) else 1.0f,
+                    isLocallyMuted = pref.isLocallyMuted,
+                )
+            }
+        }
+    }
+
+    fun emitDownlinkAudioEvent(event: DownlinkAudioTransportEvent) {
+        downlinkAudioEventListener?.invoke(event)
     }
 }

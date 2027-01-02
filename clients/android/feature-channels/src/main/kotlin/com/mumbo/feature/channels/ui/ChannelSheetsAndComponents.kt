@@ -267,6 +267,7 @@ import com.mumbo.core.network.AttachmentResponse
 import com.mumbo.core.network.AttachmentUploadLimits
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.DownlinkAudioMode
 import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
@@ -274,6 +275,7 @@ import com.mumbo.core.network.flattenChannelTree
 import com.mumbo.core.network.preferredDisplayHandle
 import com.mumbo.core.network.preferredDisplayLabel
 import com.mumbo.core.voice.AudioDeviceKind
+import com.mumbo.core.voice.DownlinkAudioStatus
 import com.mumbo.core.voice.VoiceAudioDevice
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.feature.channels.AudioSettingsState
@@ -5298,6 +5300,12 @@ fun AudioSettingsSheet(
     hasRememberedPassword: Boolean = false,
     onOpenAccountAuth: (() -> Unit)? = null,
     onSignOutAccount: (() -> Unit)? = null,
+    downlinkAudioStatus: DownlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+    isConnectedToServer: Boolean = false,
+    serverSupportsAudioMix: Boolean = false,
+    isInVoiceChannel: Boolean = false,
+    isActiveChannelE2EE: Boolean = false,
+    onDownlinkAudioModeChange: (DownlinkAudioMode) -> Unit = {},
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedTransparency = LocalReducedTransparency.current
@@ -5747,6 +5755,20 @@ fun AudioSettingsSheet(
                     }
                 }
             }
+
+            // Downlink Audio Mode (ADR-0009, docs/ui-reference/server-mixed-audio-splitout/README.md §3.1)
+            val isChineseAudioMix = ReadReceiptPolicy.isChineseLocale()
+            SettingsSectionLabel(AudioMixCopy.downlinkAudio(isChineseAudioMix))
+            DownlinkAudioModeCard(
+                preferredMode = audioSettings.downlinkAudioMode,
+                downlinkAudioStatus = downlinkAudioStatus,
+                isConnectedToServer = isConnectedToServer,
+                serverSupportsAudioMix = serverSupportsAudioMix,
+                isInVoiceChannel = isInVoiceChannel,
+                isE2EEChannel = isActiveChannelE2EE,
+                onSelectMode = onDownlinkAudioModeChange,
+                isChinese = isChineseAudioMix,
+            )
             }
 
             MumboScrollEdgeOverlay(
@@ -5837,6 +5859,15 @@ fun UserAudioSheet(
     onStartDirectMessage: (() -> Unit)? = null,
     isIgnored: Boolean = false,
     onToggleIgnore: (() -> Unit)? = null,
+    showDownlinkAudioMixControls: Boolean = false,
+    downlinkAudioStatus: DownlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+    preferredDownlinkAudioMode: DownlinkAudioMode = DownlinkAudioMode.Mixed,
+    isConnectedToServer: Boolean = false,
+    serverSupportsAudioMix: Boolean = false,
+    isInVoiceChannel: Boolean = false,
+    isActiveChannelE2EE: Boolean = false,
+    onToggleSplitTrack: ((Boolean) -> Unit)? = null,
+    onSwitchToServerMixed: (() -> Unit)? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedTransparency = LocalReducedTransparency.current
@@ -5976,6 +6007,21 @@ fun UserAudioSheet(
                         ),
                     )
                 }
+            }
+
+            if (showDownlinkAudioMixControls && onToggleSplitTrack != null) {
+                PerUserAudioMixSection(
+                    userId = participant.id,
+                    override = override,
+                    downlinkAudioStatus = downlinkAudioStatus,
+                    preferredMode = preferredDownlinkAudioMode,
+                    isConnectedToServer = isConnectedToServer,
+                    serverSupportsAudioMix = serverSupportsAudioMix,
+                    isInVoiceChannel = isInVoiceChannel,
+                    isE2EEChannel = isActiveChannelE2EE,
+                    onSetManualSplit = onToggleSplitTrack,
+                    onSwitchToServerMixed = { onSwitchToServerMixed?.invoke() },
+                )
             }
 
             if (canDirectMessage && onStartDirectMessage != null) {
@@ -6405,6 +6451,7 @@ fun ConnectionStatsSheet(
     roomName: String?,
     qos: MediaQoSSnapshot?,
     onDismiss: () -> Unit,
+    downlinkAudioStatus: DownlinkAudioStatus? = null,
 ) {
     val palette = rememberNeoMumblePalette()
     val reducedTransparency = LocalReducedTransparency.current
@@ -6454,6 +6501,11 @@ fun ConnectionStatsSheet(
             }
 
             if (qos == null) {
+                if (downlinkAudioStatus != null && roomName != null) {
+                    SettingsGlassGroup {
+                        DownlinkAudioStatsRow(status = downlinkAudioStatus)
+                    }
+                }
                 SettingsGlassGroup {
                     Text(
                         text = "No active WebRTC telemetry snapshot yet. Join a voice channel to inspect live RTT, jitter, packet loss, bitrate, and codec.",
@@ -6474,6 +6526,10 @@ fun ConnectionStatsSheet(
                     ?: palette.labelSecondary
 
                 SettingsGlassGroup {
+                    if (downlinkAudioStatus != null) {
+                        DownlinkAudioStatsRow(status = downlinkAudioStatus)
+                        HorizontalDivider(color = palette.glassBorder)
+                    }
                     StatsRow("Quality", qos.connectionQuality.name, valueColor = qualityColor)
                     HorizontalDivider(color = palette.glassBorder)
                     StatsRow(

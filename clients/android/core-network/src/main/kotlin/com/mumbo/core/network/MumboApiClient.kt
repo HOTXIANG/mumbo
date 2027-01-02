@@ -67,6 +67,38 @@ sealed class MumboApiException(message: String, cause: Throwable? = null) :
         val isAccountRequired: Boolean
             get() = statusCode == 403 && code == "account_required"
 
+        /**
+         * True when `/api/v1/channels/{id}/audio-mix/preferences` is missing or feature-disabled
+         * (legacy server or disabled mixer), indicating silent degradation to Direct mode.
+         */
+        val isAudioMixEndpointUnavailable: Boolean
+            get() {
+                if (statusCode == 404 || statusCode == 405 || statusCode == 501) return true
+                val normalized = code.trim().lowercase(java.util.Locale.US)
+                if (statusCode == 503 && normalized in setOf(
+                        "mixer_disabled",
+                        "feature_disabled",
+                        "audio_mix_disabled",
+                        "auth_unavailable",
+                    )
+                ) {
+                    return true
+                }
+                if (statusCode == 409 && normalized == "node_disabled") {
+                    return true
+                }
+                return false
+            }
+
+        val isAudioMixE2EEForbidden: Boolean
+            get() = statusCode == 409 && code == "e2ee_mix_forbidden"
+
+        val isAudioMixStoreFull: Boolean
+            get() = statusCode == 503 && code == "audio_mix_store_full"
+
+        val isAudioMixRateLimited: Boolean
+            get() = statusCode == 429 && code == "rate_limited"
+
         val isAuthSessionInvalid: Boolean
             get() {
                 val normalized = code.trim().lowercase(java.util.Locale.US)
@@ -166,6 +198,56 @@ interface MumboControlPlaneClient {
         request: CreateTokenRequest,
         bearerToken: String?,
     ): JoinTokenResult = createChannelTokenWithTiming(channelId, request)
+
+    /**
+     * Refreshes an active channel join token via `POST /api/v1/channels/{id}/token/refresh`,
+     * sending explicit `preferred_audio_mix_mode` and redacting tokens on all errors.
+     */
+    suspend fun refreshChannelToken(
+        channelId: String,
+        request: RefreshTokenRequest,
+        bearerToken: String? = null,
+    ): JoinTokenResponse = createChannelToken(
+        channelId = channelId,
+        request = CreateTokenRequest(
+            identity = request.identity,
+            displayName = request.displayName,
+            metadata = request.metadata,
+            preferredAudioMixMode = request.preferredAudioMixMode,
+        ),
+        bearerToken = bearerToken,
+    )
+
+    /**
+     * Fetches the caller's effective server-side audio-mix preferences via
+     * `GET /api/v1/channels/{id}/audio-mix/preferences`.
+     * Returns `null` when the endpoint is missing (`404`/`501`) or feature-disabled.
+     */
+    suspend fun getAudioMixPreferences(
+        channelId: String,
+        joinToken: String,
+    ): AudioMixPreferences? = null
+
+    /**
+     * Updates the caller's downlink mode and/or per-speaker mix preferences via
+     * `PUT /api/v1/channels/{id}/audio-mix/preferences`.
+     * Returns `null` when the endpoint is missing (`404`/`501`) or feature-disabled.
+     */
+    suspend fun putAudioMixPreferences(
+        channelId: String,
+        joinToken: String,
+        request: AudioMixPreferencesUpdate,
+    ): AudioMixPreferences? = null
+
+    /**
+     * Resets the caller's server-side audio-mix preferences to defaults via
+     * `DELETE /api/v1/channels/{id}/audio-mix/preferences`.
+     * Returns `null` when the endpoint is missing (`404`/`501`) or feature-disabled.
+     */
+    suspend fun deleteAudioMixPreferences(
+        channelId: String,
+        joinToken: String,
+    ): AudioMixPreferences? = null
 
     /** Creates an authenticated user session via `POST /api/v1/auth/session`. */
     suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {
@@ -693,6 +775,107 @@ class MumboApiClient(
             serverTiming = serverTiming,
             tokenMintMs = elapsedMs,
         )
+    }
+
+    override suspend fun refreshChannelToken(
+        channelId: String,
+        request: RefreshTokenRequest,
+        bearerToken: String?,
+    ): JoinTokenResponse {
+        val cleanChannel = channelId.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        val cleanBearer = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanPrev = request.previousToken?.trim()?.takeIf { it.isNotEmpty() }
+        val sanitizedRequest = request.copy(previousToken = cleanPrev)
+        val encoded = json.encodeToString(RefreshTokenRequest.serializer(), sanitizedRequest)
+        val reqBuilder = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "token", "refresh"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .post(encoded.toRequestBody(JSON_MEDIA_TYPE))
+        cleanBearer?.let { reqBuilder.header("Authorization", "Bearer $it") }
+        val body = execute(
+            request = reqBuilder.build(),
+            redactSecret = cleanBearer,
+            extraSecrets = listOfNotNull(cleanPrev),
+        )
+        return decode(JoinTokenResponse.serializer(), body)
+    }
+
+    override suspend fun getAudioMixPreferences(
+        channelId: String,
+        joinToken: String,
+    ): AudioMixPreferences? {
+        val cleanChannel = channelId.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        val request = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "audio-mix", "preferences"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .get()
+            .build()
+        return try {
+            val body = execute(request, redactSecret = cleanToken)
+            decode(AudioMixPreferences.serializer(), body)
+        } catch (err: MumboApiException.HttpError) {
+            if (err.isAudioMixEndpointUnavailable) null else throw err
+        }
+    }
+
+    override suspend fun putAudioMixPreferences(
+        channelId: String,
+        joinToken: String,
+        request: AudioMixPreferencesUpdate,
+    ): AudioMixPreferences? {
+        val cleanChannel = channelId.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        val sanitizedRequest = AudioMixPreferencesUpdate(
+            identity = request.identity?.trim()?.takeIf { it.isNotEmpty() },
+            mode = request.mode,
+            speakers = request.speakers?.let { SpeakerMixPreference.sanitizedSpeakerMap(it) },
+        )
+        val encoded = json.encodeToString(AudioMixPreferencesUpdate.serializer(), sanitizedRequest)
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "audio-mix", "preferences"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .put(encoded.toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return try {
+            val body = execute(httpRequest, redactSecret = cleanToken)
+            decode(AudioMixPreferences.serializer(), body)
+        } catch (err: MumboApiException.HttpError) {
+            if (err.isAudioMixEndpointUnavailable) null else throw err
+        }
+    }
+
+    override suspend fun deleteAudioMixPreferences(
+        channelId: String,
+        joinToken: String,
+    ): AudioMixPreferences? {
+        val cleanChannel = channelId.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        val cleanToken = joinToken.trim()
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "audio-mix", "preferences"))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .delete()
+            .build()
+        return try {
+            val body = execute(httpRequest, redactSecret = cleanToken)
+            decode(AudioMixPreferences.serializer(), body)
+        } catch (err: MumboApiException.HttpError) {
+            if (err.isAudioMixEndpointUnavailable) null else throw err
+        }
     }
 
     override suspend fun createAuthSession(request: AuthSessionRequest): AuthSessionResponse {

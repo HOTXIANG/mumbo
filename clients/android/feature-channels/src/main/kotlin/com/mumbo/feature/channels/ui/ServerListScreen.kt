@@ -94,6 +94,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mumbo.core.network.AccountAuthValidation
 import com.mumbo.core.network.BookmarkAuthMode
+import com.mumbo.core.network.DownlinkAudioMode
 import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.UpdateChannel
@@ -134,6 +135,7 @@ fun ServerListScreen(
     onSilenceHoldChange: (Int) -> Unit = {},
     onMicVolumeChange: (Float) -> Unit = {},
     onStereoInputChange: (Boolean) -> Unit = {},
+    onDownlinkAudioModeChange: (DownlinkAudioMode) -> Unit = {},
     onSelectAudioDevice: (String) -> Unit = {},
     onLocalInputMonitorEnabledChange: (Boolean) -> Unit = {},
     localInputMonitorFlow: StateFlow<LocalInputMonitorState>? = null,
@@ -507,6 +509,12 @@ fun ServerListScreen(
                     exportAction()
                 }
             },
+            downlinkAudioStatus = state.downlinkAudioStatus,
+            isConnectedToServer = false,
+            serverSupportsAudioMix = false,
+            isInVoiceChannel = false,
+            isActiveChannelE2EE = false,
+            onDownlinkAudioModeChange = onDownlinkAudioModeChange,
             onDismiss = { showAudioSettings = false },
         )
     }
