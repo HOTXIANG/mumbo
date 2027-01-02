@@ -5160,6 +5160,7 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 auth_bearer.as_deref(),
             );
@@ -9673,6 +9674,7 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
                             metadata: String::new(),
                             password: None,
                             passphrase: None,
+                            preferred_audio_mix_mode: None,
                         },
                         Some(&auth_resp.access_token),
                     );

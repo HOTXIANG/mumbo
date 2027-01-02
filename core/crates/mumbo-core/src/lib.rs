@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 pub mod attachments;
+pub mod audio_mix;
 pub mod channel_switch;
 pub mod credentials;
 pub mod mcp;
@@ -18,6 +19,15 @@ pub mod update;
 pub mod vad;
 
 pub use attachments::*;
+pub use audio_mix::{
+    clamp_speaker_volume, is_mixer_identity, mix_track_name_for, validate_speaker_identity,
+    validate_speaker_preferences, AudioMixPreferences, AudioMixPreferencesUpdate, AudioMixReason,
+    AudioMixSyncState, AudioMixValidationError, DownlinkAudioMode, ServerCapabilities,
+    SpeakerMixPreference, TokenAudioMixConfig, DEFAULT_AUDIO_MIX_CHANNELS,
+    DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ, DEFAULT_MIXER_IDENTITY, DEFAULT_SPEAKER_VOLUME,
+    MAX_SPEAKER_IDENTITY_BYTES, MAX_SPEAKER_PREFERENCES, MAX_SPEAKER_VOLUME, MIN_SPEAKER_VOLUME,
+    MIX_TRACK_NAME_PREFIX,
+};
 pub use mentions::*;
 pub use model_registry::{
     constant_time_eq, is_valid_https_mirror_url, is_valid_model_family, is_valid_model_id,
@@ -54,6 +64,8 @@ pub struct ServerInfo {
     pub channel_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<ServerCapabilities>,
 }
 
 /// Response payload from `GET /api/v1/status`.
@@ -228,6 +240,8 @@ pub struct JoinTokenRequest {
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_audio_mix_mode: Option<DownlinkAudioMode>,
 }
 
 /// Encoding policy delivered alongside a join token. Capture preferences stay local.
@@ -264,6 +278,8 @@ pub struct JoinTokenResponse {
     #[serde(default = "default_e2ee_mode")]
     pub e2ee_mode: String,
     pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mix: Option<TokenAudioMixConfig>,
 }
 
 /// Active participant entry from `GET /api/v1/presence`.

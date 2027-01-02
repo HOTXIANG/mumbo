@@ -532,6 +532,7 @@ char *mumbo_voice_stream_room_status_json(MumboVoiceHandle *handle);
  * mumbo_voice_list_audio_devices_json, mumbo_voice_poll_channel_switch_json,
  * mumbo_voice_switch_status_json, mumbo_voice_handle_channel_switch_rpc,
  * mumbo_voice_live_tracks_json, mumbo_voice_stream_room_status_json,
+ * mumbo_voice_audio_mix_poll_actions_json, mumbo_voice_audio_mix_status_json,
  * mumbo_voice_bvc_voiceprint_status_json, or mumbo_voice_bvc_runtime_status_json.
  * Safe to call with NULL.
  */
@@ -635,6 +636,65 @@ int32_t mumbo_voice_bvc_set_tier(
  * Returns NULL if handle is NULL or serialization fails.
  */
 char *mumbo_voice_bvc_runtime_status_json(MumboVoiceHandle *handle);
+
+/**
+ * Configures server-side mixed downlink audio (ADR-0009) from a UTF-8 JSON
+ * object containing TokenAudioMixConfig fields (`mode`, `reason`,
+ * `mixer_identity`, `mix_track_name`, `sample_rate_hz`, `channels`),
+ * `e2ee_active`, optional `has_e2ee_key`, optional `own_identity`, optional
+ * `server_audio_mix_supported`, and an optional initial `speakers` map
+ * (`{ "<identity>": { "volume": 0.0..3.0, "muted": bool, "split": bool } }`)
+ * for persisted per-user preference hydration on join.
+ * Never accepts or logs tokens or join secrets.
+ * Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_NULL (-1) on NULL,
+ * MUMBO_VOICE_ERR_UTF8 (-2) on invalid UTF-8, MUMBO_VOICE_ERR_JSON (-3) on
+ * malformed JSON, MUMBO_VOICE_ERR_INVALID_ARG (-6) on validation failure, or
+ * negative MUMBO_VOICE_ERR_* on transport/internal failure.
+ */
+int32_t mumbo_voice_audio_mix_configure_json(
+    MumboVoiceHandle *handle,
+    const char *config_json
+);
+
+/**
+ * Feeds an audio-mix coordinator event as a UTF-8 JSON object tagged with
+ * `"type"` (`"set_mode"`, `"hydrate_speaker_preferences"`,
+ * `"remote_participant_joined"`, `"remote_participant_left"`,
+ * `"request_split"`, `"request_refold"`, `"set_speaker_volume"`,
+ * `"set_speaker_muted"`, `"preferences_acked"`, `"mixer_presence"`,
+ * `"mix_track_published"`, `"mix_track_subscribed"`,
+ * `"mix_track_unsubscribed"`, `"direct_track_subscribed"`,
+ * `"direct_track_unsubscribed"`, `"tick"`, or `"configure"`).
+ * Returns MUMBO_VOICE_OK (0) on success, MUMBO_VOICE_ERR_NULL (-1) on NULL,
+ * MUMBO_VOICE_ERR_UTF8 (-2) on invalid UTF-8, MUMBO_VOICE_ERR_JSON (-3) on
+ * malformed JSON, MUMBO_VOICE_ERR_INVALID_ARG (-6) on invalid preferences, or
+ * negative MUMBO_VOICE_ERR_* on transport/internal failure.
+ */
+int32_t mumbo_voice_audio_mix_event_json(
+    MumboVoiceHandle *handle,
+    const char *event_json
+);
+
+/**
+ * Drains pending AudioMixAction items queued by the coordinator and returns a
+ * heap-allocated NUL-terminated JSON array ("[]" when empty).
+ * Never contains JWTs, room join tokens, or secrets.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_audio_mix_poll_actions_json(MumboVoiceHandle *handle);
+
+/**
+ * Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot
+ * matching AudioMixStatus:
+ *   { "requested_mode": "mixed"|"direct", "effective_mode": "mixed"|"direct",
+ *     "reason": string, "split_identities": string[],
+ *     "pending_revision": u64|null, "applied_revision": u64 }
+ * Never contains JWTs, room join tokens, or private URLs.
+ * Caller must release the returned pointer with mumbo_voice_free_string.
+ * Returns NULL if handle is NULL or serialization fails.
+ */
+char *mumbo_voice_audio_mix_status_json(MumboVoiceHandle *handle);
 
 #ifdef __cplusplus
 }

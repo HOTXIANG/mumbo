@@ -2467,6 +2467,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         }
     }
 
@@ -3344,6 +3345,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-28T01:00:00Z".to_string(),
+            audio_mix: None,
         };
         transport.connect(&node_a_tok).expect("connect node a");
         assert!(!transport.is_stream_room_split());
@@ -3432,6 +3434,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-28T01:00:00Z".to_string(),
+            audio_mix: None,
         };
         assert!(transport
             .switch_channel_warm(gen, &node_c_tok)

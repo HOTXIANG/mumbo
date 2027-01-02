@@ -2888,6 +2888,7 @@ pub fn fetch_connect_bundle_with_auth(
                                 metadata: String::new(),
                                 password: None,
                                 passphrase: None,
+                                preferred_audio_mix_mode: None,
                             },
                             auth_bearer,
                         )
@@ -9734,6 +9735,7 @@ impl MumboSessionState {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 auth_bearer.as_deref(),
             ) {
@@ -11822,6 +11824,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         };
         session
             .apply_join_token("ch-1", &token1)
@@ -11951,6 +11954,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         };
 
         // Rapid clicks A -> B -> C: monotonic generation, only C stays current.
@@ -12272,6 +12276,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         };
 
         // 1. leave_channel cancels in-flight switch, clears token, disconnects.
@@ -12364,6 +12369,7 @@ mod tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         };
         session.apply_join_token("studio", &token).expect("join");
 
@@ -12509,6 +12515,7 @@ mod tests {
             root_channel_id: "root".to_string(),
             channel_count: 2,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let channels = vec![
             Channel {
@@ -12766,6 +12773,7 @@ mod tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let channels = vec![Channel {
             id: "root".to_string(),
@@ -12845,6 +12853,7 @@ mod tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let channels = vec![Channel {
             id: "root".to_string(),
@@ -14012,6 +14021,7 @@ mod join_latency_tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         };
 
         let gen = session.begin_channel_switch("ch-1");
@@ -14139,6 +14149,7 @@ mod join_latency_tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-25T00:00:00Z".to_string(),
+            audio_mix: None,
         };
         let gen = session.begin_channel_switch("ch-1");
         let epoch = session.connection_epoch();
@@ -14176,6 +14187,7 @@ mod join_latency_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let root = Channel {
             id: "root".to_string(),
@@ -14348,6 +14360,7 @@ mod join_latency_tests {
             root_channel_id: "root".to_string(),
             channel_count: 2,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let ch = |id: &str, name: &str| Channel {
             id: id.to_string(),
@@ -14551,6 +14564,7 @@ mod join_latency_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let ch = Channel {
             id: "root".to_string(),
@@ -14644,6 +14658,7 @@ mod join_latency_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let root = Channel {
             id: "root".to_string(),
@@ -15913,6 +15928,7 @@ mod message_edit_tests {
                 e2ee_enabled: false,
                 e2ee_mode: "none".to_string(),
                 expires_at: "2026-12-28T01:00:00Z".to_string(),
+                audio_mix: None,
             })
             .expect("connect watch voice");
         watch_transport.seed_remote_video_track(
@@ -16571,6 +16587,7 @@ mod server_status_probe_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let root = Channel {
             id: "root".to_string(),
@@ -16678,6 +16695,7 @@ mod server_status_probe_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let root = Channel {
             id: "root".to_string(),
@@ -16765,6 +16783,7 @@ mod server_status_probe_tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-29T01:00:00Z".to_string(),
+            audio_mix: None,
         };
         assert!(session
             .apply_post_auth_join_token(
@@ -16809,6 +16828,7 @@ mod server_status_probe_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         };
         let root = Channel {
             id: "root".to_string(),
@@ -16852,6 +16872,7 @@ mod server_status_probe_tests {
             e2ee_enabled: false,
             e2ee_mode: "none".to_string(),
             expires_at: "2026-12-29T01:00:00Z".to_string(),
+            audio_mix: None,
         };
         session.apply_join_token("root", &guest_join).unwrap();
         assert_eq!(session.active_join_token(), Some("guest-jwt"));
@@ -16935,6 +16956,7 @@ mod server_status_probe_tests {
             root_channel_id: "root".to_string(),
             channel_count: 1,
             mcp_endpoint: None,
+            capabilities: None,
         }
     }
 
@@ -17604,6 +17626,7 @@ mod server_status_probe_tests {
                         e2ee_enabled: false,
                         e2ee_mode: "none".to_string(),
                         expires_at: "2026-12-29T13:00:00Z".to_string(),
+                        audio_mix: None,
                     };
                     return Ok(crate::api::HttpResponse {
                         status: 200,

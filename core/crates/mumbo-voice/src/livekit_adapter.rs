@@ -59,6 +59,11 @@ use tokio::task::JoinHandle;
 use tokio_stream::Stream;
 use webrtc_sys::capture_post_processor::ffi::set_noise_suppression as set_webrtc_noise_suppression;
 
+use crate::audio_mix::{
+    is_mixer_identity, AudioMixAction, AudioMixCoordinator, AudioMixEvent, AudioMixSessionConfig,
+    AudioMixStatus, AudioMixSubscriptionRouter, DownlinkAudioMode, RemoteAudioPublication,
+    RemoteAudioTrackSource, SubscriptionDecision, DEFAULT_MIXER_IDENTITY,
+};
 use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator, ChannelSwitchPhase,
     ChannelSwitchTransitionSnapshot,
@@ -96,6 +101,150 @@ fn meter_now_ms(origin: Instant) -> u64 {
 const QOS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Longest time WebRTC suppression takes to cover for RNNoise after a fallback.
 const NOISE_SUPPRESSION_SYNC_INTERVAL: Duration = Duration::from_millis(100);
+/// Periodic timer interval driving audio-mix grace / ACK / return-to-mixed timers.
+const AUDIO_MIX_TICK_INTERVAL: Duration = Duration::from_millis(250);
+/// Internal participant key used for the server-side mix track inside
+/// `RemoteAudioRegistry` so deafen gating and playout work while decoded mix
+/// PCM never matches any real `ParticipantState` identity for speaking metering.
+const MIX_TRACK_INTERNAL_PARTICIPANT_KEY: &str = "\0mumbo-mix-bus";
+
+struct AudioMixRuntime {
+    coordinator: AudioMixCoordinator,
+    pending_actions: Vec<AudioMixAction>,
+    origin: Instant,
+}
+
+impl AudioMixRuntime {
+    fn new() -> Self {
+        Self {
+            coordinator: AudioMixCoordinator::default(),
+            pending_actions: Vec::new(),
+            origin: Instant::now(),
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    fn reset(&mut self, own_identity: &str) {
+        self.coordinator = AudioMixCoordinator::new(own_identity);
+        self.pending_actions.clear();
+    }
+
+    fn is_hidden_mixer(&self, identity: &str) -> bool {
+        is_mixer_identity(identity, self.coordinator.mixer_identity())
+            || is_mixer_identity(identity, DEFAULT_MIXER_IDENTITY)
+    }
+
+    fn handle_event(&mut self, event: AudioMixEvent, now_ms: u64) -> Vec<AudioMixAction> {
+        let actions = self.coordinator.handle_event(event, now_ms);
+        self.pending_actions.extend(actions.iter().cloned());
+        actions
+    }
+
+    fn drain_actions(&mut self) -> Vec<AudioMixAction> {
+        std::mem::take(&mut self.pending_actions)
+    }
+}
+
+fn map_livekit_audio_source(source: TrackSource) -> RemoteAudioTrackSource {
+    match source {
+        TrackSource::Microphone => RemoteAudioTrackSource::Microphone,
+        TrackSource::ScreenshareAudio => RemoteAudioTrackSource::ScreenShareAudio,
+        TrackSource::Unknown => RemoteAudioTrackSource::UnknownWhip,
+        _ => RemoteAudioTrackSource::Other,
+    }
+}
+
+fn apply_audio_mix_room_actions(
+    room: &Room,
+    router: &AudioMixSubscriptionRouter,
+    actions: &[AudioMixAction],
+) {
+    if actions.is_empty() {
+        return;
+    }
+    let expected_mix = router.expected_mix_track_name();
+    for action in actions {
+        match action {
+            AudioMixAction::SubscribeMix => {
+                if expected_mix.is_empty() {
+                    continue;
+                }
+                for (_, remote) in room.remote_participants() {
+                    let remote_id = remote.identity().0;
+                    if !(is_mixer_identity(&remote_id, &router.mixer_identity)
+                        || is_mixer_identity(&remote_id, DEFAULT_MIXER_IDENTITY))
+                    {
+                        continue;
+                    }
+                    for (_, pub_track) in remote.track_publications() {
+                        if pub_track.kind() == TrackKind::Audio
+                            && pub_track.name() == expected_mix
+                            && !pub_track.is_subscribed()
+                            && !pub_track.is_desired()
+                        {
+                            pub_track.set_subscribed(true);
+                        }
+                    }
+                }
+            }
+            AudioMixAction::UnsubscribeMix => {
+                for (_, remote) in room.remote_participants() {
+                    let remote_id = remote.identity().0;
+                    if !(is_mixer_identity(&remote_id, &router.mixer_identity)
+                        || is_mixer_identity(&remote_id, DEFAULT_MIXER_IDENTITY))
+                    {
+                        continue;
+                    }
+                    for (_, pub_track) in remote.track_publications() {
+                        if pub_track.kind() == TrackKind::Audio
+                            && (pub_track.is_subscribed() || pub_track.is_desired())
+                        {
+                            pub_track.set_subscribed(false);
+                        }
+                    }
+                }
+            }
+            AudioMixAction::SubscribeDirect { identity } => {
+                for (_, remote) in room.remote_participants() {
+                    if remote.identity().0 != *identity {
+                        continue;
+                    }
+                    for (_, pub_track) in remote.track_publications() {
+                        if pub_track.kind() == TrackKind::Audio
+                            && pub_track.source() == TrackSource::Microphone
+                            && !pub_track.is_subscribed()
+                            && !pub_track.is_desired()
+                        {
+                            pub_track.set_subscribed(true);
+                        }
+                    }
+                }
+            }
+            AudioMixAction::UnsubscribeDirect { identity } => {
+                for (_, remote) in room.remote_participants() {
+                    if remote.identity().0 != *identity {
+                        continue;
+                    }
+                    for (_, pub_track) in remote.track_publications() {
+                        if pub_track.kind() == TrackKind::Audio
+                            && pub_track.source() == TrackSource::Microphone
+                            && (pub_track.is_subscribed() || pub_track.is_desired())
+                        {
+                            pub_track.set_subscribed(false);
+                        }
+                    }
+                }
+            }
+            AudioMixAction::PushPreferences { .. }
+            | AudioMixAction::ApplyLocalGain { .. }
+            | AudioMixAction::FallbackToDirect { .. }
+            | AudioMixAction::ReturnToMixed => {}
+        }
+    }
+}
 
 // The per-track stats include RTCP feedback from the receiver of our audio.
 // Room-level QoS also includes subscriptions and must not drive this decision.
@@ -1094,14 +1243,12 @@ impl RemoteAudioRegistry {
     }
 
     fn set_deafened(&self, deafened: bool) {
+        type TrackControlList = Vec<(String, Arc<dyn RemoteAudioTrackControl>)>;
         let Ok(_gate) = self.track_enable_mu.lock() else {
             return;
         };
         self.deafened.store(deafened, Ordering::Release);
-        let (tracks, meters): (
-            Vec<(String, Arc<dyn RemoteAudioTrackControl>)>,
-            Vec<Arc<AtomicAudioMeter>>,
-        ) = self
+        let (tracks, meters): (TrackControlList, Vec<Arc<AtomicAudioMeter>>) = self
             .inner
             .lock()
             .map(|inner| {
@@ -1212,6 +1359,7 @@ pub struct LiveKitVoiceAdapter {
     noise_suppression_task: Option<JoinHandle<()>>,
     stream_split: Arc<AtomicBool>,
     stream_room: StreamRoomRuntime,
+    audio_mix: Arc<Mutex<AudioMixRuntime>>,
 }
 
 struct StreamRoomStateInner {
@@ -1439,6 +1587,7 @@ impl LiveKitVoiceAdapter {
             noise_suppression_task: None,
             stream_split: Arc::new(AtomicBool::new(false)),
             stream_room: StreamRoomRuntime::new(),
+            audio_mix: Arc::new(Mutex::new(AudioMixRuntime::new())),
         }
     }
 
@@ -2802,8 +2951,17 @@ impl LiveKitVoiceAdapter {
             shared.options = options.clone();
         }
 
+        let mix_auto_subscribe_off = self
+            .audio_mix
+            .lock()
+            .ok()
+            .is_some_and(|am| am.coordinator.effective_mode() == DownlinkAudioMode::Mixed);
         let mut room_options = RoomOptions::default();
-        room_options.auto_subscribe = self.config.auto_subscribe;
+        room_options.auto_subscribe = if mix_auto_subscribe_off {
+            false
+        } else {
+            self.config.auto_subscribe
+        };
         room_options.dynacast = self.config.dynacast;
         room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
         apply_media_options_to_room_options(&mut room_options, &options);
@@ -2845,21 +3003,31 @@ impl LiveKitVoiceAdapter {
         self.disconnect_stream_room_async().await;
 
         let mut initial_remote_audio = Vec::new();
+        let mut initial_mix_actions = Vec::new();
+        let local_p = room.local_participant();
+        let local_id = if !params.identity.is_empty() {
+            params.identity.clone()
+        } else {
+            local_p.identity().0
+        };
+        if let Ok(mut am) = self.audio_mix.lock() {
+            am.coordinator.set_own_identity(local_id.clone());
+            if e2ee_cfg.enabled || options.e2ee_enabled || options.e2ee_mode != "none" {
+                let now_ms = am.now_ms();
+                let actions = am.coordinator.enforce_e2ee_lock(now_ms);
+                am.pending_actions.extend(actions.iter().cloned());
+                initial_mix_actions.extend(actions);
+            }
+        }
 
         // Seed participant roster and already-subscribed remote audio tracks
-        // from the joined room snapshot.
+        // from the joined room snapshot (excluding hidden `mumbo-mixer`).
         {
             let mut shared = self
                 .shared
                 .lock()
                 .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
             shared.participants.clear();
-            let local_p = room.local_participant();
-            let local_id = if !params.identity.is_empty() {
-                params.identity.clone()
-            } else {
-                local_p.identity().0
-            };
             let local_name = if !params.display_name.is_empty() {
                 params.display_name.clone()
             } else {
@@ -2875,6 +3043,75 @@ impl LiveKitVoiceAdapter {
             });
             for (_, remote) in room.remote_participants() {
                 let remote_id = remote.identity().0;
+                let (is_mixer, expected_mix_name, router_snapshot) = self
+                    .audio_mix
+                    .lock()
+                    .ok()
+                    .map(|am| {
+                        (
+                            am.is_hidden_mixer(&remote_id),
+                            am.coordinator.mix_track_name(),
+                            am.coordinator.router(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            is_mixer_identity(&remote_id, DEFAULT_MIXER_IDENTITY),
+                            String::new(),
+                            AudioMixSubscriptionRouter::default(),
+                        )
+                    });
+                if is_mixer {
+                    if let Ok(mut am) = self.audio_mix.lock() {
+                        let now_ms = am.now_ms();
+                        initial_mix_actions.extend(
+                            am.handle_event(AudioMixEvent::MixerPresence { present: true }, now_ms),
+                        );
+                    }
+                    for (sid, publication) in remote.track_publications() {
+                        if publication.kind() != TrackKind::Audio {
+                            continue;
+                        }
+                        if !expected_mix_name.is_empty() && publication.name() == expected_mix_name
+                        {
+                            if let Ok(mut am) = self.audio_mix.lock() {
+                                let now_ms = am.now_ms();
+                                initial_mix_actions.extend(am.handle_event(
+                                    AudioMixEvent::MixTrackPublished {
+                                        sid: sid.to_string(),
+                                    },
+                                    now_ms,
+                                ));
+                            }
+                        }
+                        let remote_pub = RemoteAudioPublication {
+                            participant_identity: remote_id.clone(),
+                            track_name: publication.name(),
+                            source: map_livekit_audio_source(publication.source()),
+                            is_muted: publication.is_muted(),
+                        };
+                        if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
+                            if router_snapshot.decide(&remote_pub).decision
+                                == SubscriptionDecision::Subscribe
+                            {
+                                initial_remote_audio.push((
+                                    sid.to_string(),
+                                    MIX_TRACK_INTERNAL_PARTICIPANT_KEY.to_string(),
+                                    audio_track,
+                                ));
+                                if let Ok(mut am) = self.audio_mix.lock() {
+                                    let now_ms = am.now_ms();
+                                    initial_mix_actions.extend(
+                                        am.handle_event(AudioMixEvent::MixTrackSubscribed, now_ms),
+                                    );
+                                }
+                            } else {
+                                publication.set_subscribed(false);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 shared.upsert_participant(ParticipantState {
                     identity: remote_id.clone(),
                     display_name: remote.name(),
@@ -2883,16 +3120,48 @@ impl LiveKitVoiceAdapter {
                     is_deafened: false,
                     audio_level: remote.audio_level(),
                 });
+                if let Ok(mut am) = self.audio_mix.lock() {
+                    let now_ms = am.now_ms();
+                    initial_mix_actions.extend(am.handle_event(
+                        AudioMixEvent::RemoteParticipantJoined {
+                            identity: remote_id.clone(),
+                        },
+                        now_ms,
+                    ));
+                }
                 for (sid, publication) in remote.track_publications() {
                     if stream_split && publication.source() == TrackSource::ScreenshareAudio {
                         continue;
                     }
                     if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
-                        initial_remote_audio.push((
-                            sid.to_string(),
-                            remote_id.clone(),
-                            audio_track,
-                        ));
+                        let remote_pub = RemoteAudioPublication {
+                            participant_identity: remote_id.clone(),
+                            track_name: publication.name(),
+                            source: map_livekit_audio_source(publication.source()),
+                            is_muted: publication.is_muted(),
+                        };
+                        if router_snapshot.decide(&remote_pub).decision
+                            == SubscriptionDecision::Subscribe
+                        {
+                            initial_remote_audio.push((
+                                sid.to_string(),
+                                remote_id.clone(),
+                                audio_track,
+                            ));
+                            if publication.source() == TrackSource::Microphone {
+                                if let Ok(mut am) = self.audio_mix.lock() {
+                                    let now_ms = am.now_ms();
+                                    initial_mix_actions.extend(am.handle_event(
+                                        AudioMixEvent::DirectTrackSubscribed {
+                                            identity: remote_id.clone(),
+                                        },
+                                        now_ms,
+                                    ));
+                                }
+                            }
+                        } else {
+                            publication.set_subscribed(false);
+                        }
                     }
                 }
             }
@@ -2934,8 +3203,18 @@ impl LiveKitVoiceAdapter {
 
         self.session_active.store(true, Ordering::Release);
         self.remote_audio.reset_for_session(options.deafened);
-        self.video_stage
-            .scan_room_publications_filtered(&room, !stream_split);
+        let initial_router = self
+            .audio_mix
+            .lock()
+            .ok()
+            .map(|am| am.coordinator.router())
+            .unwrap_or_default();
+        self.video_stage.scan_room_publications_filtered_routed(
+            &room,
+            !stream_split,
+            Some(&initial_router),
+        );
+        apply_audio_mix_room_actions(&room, &initial_router, &initial_mix_actions);
         self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
@@ -2965,6 +3244,7 @@ impl LiveKitVoiceAdapter {
         let event_task = tokio::spawn(run_room_event_loop(
             events,
             RoomEventLoopContext {
+                room: Some(Arc::clone(&room)),
                 shared: Arc::clone(&self.shared),
                 session_active: Arc::clone(&self.session_active),
                 platform_audio: Arc::clone(&self.platform_audio),
@@ -2978,6 +3258,7 @@ impl LiveKitVoiceAdapter {
                 video_stage: Arc::clone(&self.video_stage),
                 stream_split: Arc::clone(&self.stream_split),
                 stream_audio_sids: Arc::clone(&self.stream_room.audio_sids),
+                audio_mix: Arc::clone(&self.audio_mix),
             },
         ));
 
@@ -3284,8 +3565,17 @@ impl LiveKitVoiceAdapter {
             }
         }
 
+        let mix_auto_subscribe_off = self
+            .audio_mix
+            .lock()
+            .ok()
+            .is_some_and(|am| am.coordinator.effective_mode() == DownlinkAudioMode::Mixed);
         let mut room_options = RoomOptions::default();
-        room_options.auto_subscribe = self.config.auto_subscribe;
+        room_options.auto_subscribe = if mix_auto_subscribe_off {
+            false
+        } else {
+            self.config.auto_subscribe
+        };
         room_options.dynacast = self.config.dynacast;
         room_options.connect_timeout = Duration::from_millis(self.config.connect_timeout_ms);
         apply_media_options_to_room_options(&mut room_options, &options);
@@ -3377,18 +3667,28 @@ impl LiveKitVoiceAdapter {
         }
 
         let mut initial_remote_audio = Vec::new();
+        let mut initial_mix_actions = Vec::new();
+        let local_p = room.local_participant();
+        let local_id = if !params.identity.is_empty() {
+            params.identity.clone()
+        } else {
+            local_p.identity().0
+        };
+        if let Ok(mut am) = self.audio_mix.lock() {
+            am.reset(&local_id);
+            if e2ee_cfg.enabled || options.e2ee_enabled || options.e2ee_mode != "none" {
+                let now_ms = am.now_ms();
+                let actions = am.coordinator.enforce_e2ee_lock(now_ms);
+                am.pending_actions.extend(actions.iter().cloned());
+                initial_mix_actions.extend(actions);
+            }
+        }
         {
             let mut shared = self
                 .shared
                 .lock()
                 .map_err(|_| VoiceError::Transport("state lock poisoned".to_string()))?;
             shared.participants.clear();
-            let local_p = room.local_participant();
-            let local_id = if !params.identity.is_empty() {
-                params.identity.clone()
-            } else {
-                local_p.identity().0
-            };
             let local_name = if !params.display_name.is_empty() {
                 params.display_name.clone()
             } else {
@@ -3404,6 +3704,75 @@ impl LiveKitVoiceAdapter {
             });
             for (_, remote) in room.remote_participants() {
                 let remote_id = remote.identity().0;
+                let (is_mixer, expected_mix_name, router_snapshot) = self
+                    .audio_mix
+                    .lock()
+                    .ok()
+                    .map(|am| {
+                        (
+                            am.is_hidden_mixer(&remote_id),
+                            am.coordinator.mix_track_name(),
+                            am.coordinator.router(),
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        (
+                            is_mixer_identity(&remote_id, DEFAULT_MIXER_IDENTITY),
+                            String::new(),
+                            AudioMixSubscriptionRouter::default(),
+                        )
+                    });
+                if is_mixer {
+                    if let Ok(mut am) = self.audio_mix.lock() {
+                        let now_ms = am.now_ms();
+                        initial_mix_actions.extend(
+                            am.handle_event(AudioMixEvent::MixerPresence { present: true }, now_ms),
+                        );
+                    }
+                    for (sid, publication) in remote.track_publications() {
+                        if publication.kind() != TrackKind::Audio {
+                            continue;
+                        }
+                        if !expected_mix_name.is_empty() && publication.name() == expected_mix_name
+                        {
+                            if let Ok(mut am) = self.audio_mix.lock() {
+                                let now_ms = am.now_ms();
+                                initial_mix_actions.extend(am.handle_event(
+                                    AudioMixEvent::MixTrackPublished {
+                                        sid: sid.to_string(),
+                                    },
+                                    now_ms,
+                                ));
+                            }
+                        }
+                        let remote_pub = RemoteAudioPublication {
+                            participant_identity: remote_id.clone(),
+                            track_name: publication.name(),
+                            source: map_livekit_audio_source(publication.source()),
+                            is_muted: publication.is_muted(),
+                        };
+                        if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
+                            if router_snapshot.decide(&remote_pub).decision
+                                == SubscriptionDecision::Subscribe
+                            {
+                                initial_remote_audio.push((
+                                    sid.to_string(),
+                                    MIX_TRACK_INTERNAL_PARTICIPANT_KEY.to_string(),
+                                    audio_track,
+                                ));
+                                if let Ok(mut am) = self.audio_mix.lock() {
+                                    let now_ms = am.now_ms();
+                                    initial_mix_actions.extend(
+                                        am.handle_event(AudioMixEvent::MixTrackSubscribed, now_ms),
+                                    );
+                                }
+                            } else {
+                                publication.set_subscribed(false);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 shared.upsert_participant(ParticipantState {
                     identity: remote_id.clone(),
                     display_name: remote.name(),
@@ -3412,17 +3781,38 @@ impl LiveKitVoiceAdapter {
                     is_deafened: false,
                     audio_level: remote.audio_level(),
                 });
+                if let Ok(mut am) = self.audio_mix.lock() {
+                    let now_ms = am.now_ms();
+                    initial_mix_actions.extend(am.handle_event(
+                        AudioMixEvent::RemoteParticipantJoined {
+                            identity: remote_id.clone(),
+                        },
+                        now_ms,
+                    ));
+                }
                 for (sid, publication) in remote.track_publications() {
                     if target_stream_split && publication.source() == TrackSource::ScreenshareAudio
                     {
                         continue;
                     }
                     if let Some(RemoteTrack::Audio(audio_track)) = publication.track() {
-                        initial_remote_audio.push((
-                            sid.to_string(),
-                            remote_id.clone(),
-                            audio_track,
-                        ));
+                        let remote_pub = RemoteAudioPublication {
+                            participant_identity: remote_id.clone(),
+                            track_name: publication.name(),
+                            source: map_livekit_audio_source(publication.source()),
+                            is_muted: publication.is_muted(),
+                        };
+                        if router_snapshot.decide(&remote_pub).decision
+                            == SubscriptionDecision::Subscribe
+                        {
+                            initial_remote_audio.push((
+                                sid.to_string(),
+                                remote_id.clone(),
+                                audio_track,
+                            ));
+                        } else {
+                            publication.set_subscribed(false);
+                        }
                     }
                 }
             }
@@ -3471,8 +3861,18 @@ impl LiveKitVoiceAdapter {
             self.remote_audio
                 .reset_for_session_except(options.deafened, excluded.as_ref());
         }
-        self.video_stage
-            .scan_room_publications_filtered(&room, !target_stream_split);
+        let warm_router = self
+            .audio_mix
+            .lock()
+            .ok()
+            .map(|am| am.coordinator.router())
+            .unwrap_or_default();
+        self.video_stage.scan_room_publications_filtered_routed(
+            &room,
+            !target_stream_split,
+            Some(&warm_router),
+        );
+        apply_audio_mix_room_actions(&room, &warm_router, &initial_mix_actions);
         self.sync_local_meter_suppression();
 
         for (track_sid, participant_id, audio_track) in initial_remote_audio {
@@ -3501,6 +3901,7 @@ impl LiveKitVoiceAdapter {
         let event_task = tokio::spawn(run_room_event_loop(
             events,
             RoomEventLoopContext {
+                room: Some(Arc::clone(&room)),
                 shared: Arc::clone(&self.shared),
                 session_active: Arc::clone(&self.session_active),
                 platform_audio: Arc::clone(&self.platform_audio),
@@ -3514,6 +3915,7 @@ impl LiveKitVoiceAdapter {
                 video_stage: Arc::clone(&self.video_stage),
                 stream_split: Arc::clone(&self.stream_split),
                 stream_audio_sids: Arc::clone(&self.stream_room.audio_sids),
+                audio_mix: Arc::clone(&self.audio_mix),
             },
         ));
 
@@ -3631,6 +4033,9 @@ impl LiveKitVoiceAdapter {
 
         if let Ok(mut shared) = self.shared.lock() {
             shared.clear_session();
+        }
+        if let Ok(mut am) = self.audio_mix.lock() {
+            am.reset("");
         }
         Ok(())
     }
@@ -4841,6 +5246,7 @@ async fn run_remote_audio_stream_task(
 }
 
 struct RoomEventLoopContext {
+    room: Option<Arc<Room>>,
     shared: Arc<Mutex<SharedRoomState>>,
     session_active: Arc<AtomicBool>,
     platform_audio: Arc<Mutex<Option<PlatformAudio>>>,
@@ -4854,6 +5260,7 @@ struct RoomEventLoopContext {
     video_stage: Arc<LiveKitVideoStageRuntime>,
     stream_split: Arc<AtomicBool>,
     stream_audio_sids: Arc<Mutex<HashSet<String>>>,
+    audio_mix: Arc<Mutex<AudioMixRuntime>>,
 }
 
 async fn run_room_event_loop(
@@ -4861,6 +5268,7 @@ async fn run_room_event_loop(
     ctx: RoomEventLoopContext,
 ) {
     let RoomEventLoopContext {
+        room,
         shared,
         session_active,
         platform_audio,
@@ -4874,30 +5282,118 @@ async fn run_room_event_loop(
         video_stage,
         stream_split,
         stream_audio_sids,
+        audio_mix,
     } = ctx;
-    while let Some(event) = events.recv().await {
+    let mut audio_mix_ticker = tokio::time::interval(AUDIO_MIX_TICK_INTERVAL);
+    audio_mix_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        if room_generation.load(Ordering::Acquire) != expected_room_gen {
+            break;
+        }
+        let maybe_event = tokio::select! {
+            biased;
+            ev = events.recv() => ev,
+            _ = audio_mix_ticker.tick() => {
+                if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                    break;
+                }
+                let tick_res = audio_mix.lock().ok().and_then(|mut am| {
+                    if !am.coordinator.is_configured() {
+                        return None;
+                    }
+                    let now_ms = am.now_ms();
+                    let actions = am.handle_event(AudioMixEvent::Tick, now_ms);
+                    Some((am.coordinator.router(), actions))
+                });
+                if let Some((router, actions)) = tick_res {
+                    if let Some(ref room) = room {
+                        apply_audio_mix_room_actions(room, &router, &actions);
+                    }
+                }
+                continue;
+            }
+        };
+        let Some(event) = maybe_event else {
+            break;
+        };
         if room_generation.load(Ordering::Acquire) != expected_room_gen {
             break;
         }
         match event {
             RoomEvent::ParticipantConnected(participant) => {
-                let Ok(mut state) = shared.lock() else {
-                    break;
-                };
-                if room_generation.load(Ordering::Acquire) != expected_room_gen {
-                    break;
+                let id = participant.identity().0;
+                let is_mixer = audio_mix
+                    .lock()
+                    .ok()
+                    .map(|am| am.is_hidden_mixer(&id))
+                    .unwrap_or_else(|| is_mixer_identity(&id, DEFAULT_MIXER_IDENTITY));
+                if is_mixer {
+                    let res = audio_mix.lock().ok().map(|mut am| {
+                        let now_ms = am.now_ms();
+                        let actions =
+                            am.handle_event(AudioMixEvent::MixerPresence { present: true }, now_ms);
+                        (am.coordinator.router(), actions)
+                    });
+                    if let Some((router, actions)) = res {
+                        if let Some(ref room) = room {
+                            apply_audio_mix_room_actions(room, &router, &actions);
+                        }
+                    }
+                    continue;
                 }
-                state.upsert_participant(ParticipantState {
-                    identity: participant.identity().0,
-                    display_name: participant.name(),
-                    is_muted: false,
-                    is_speaking: participant.is_speaking(),
-                    is_deafened: false,
-                    audio_level: participant.audio_level(),
+                {
+                    let Ok(mut state) = shared.lock() else {
+                        break;
+                    };
+                    if room_generation.load(Ordering::Acquire) != expected_room_gen {
+                        break;
+                    }
+                    state.upsert_participant(ParticipantState {
+                        identity: id.clone(),
+                        display_name: participant.name(),
+                        is_muted: false,
+                        is_speaking: participant.is_speaking(),
+                        is_deafened: false,
+                        audio_level: participant.audio_level(),
+                    });
+                }
+                let res = audio_mix.lock().ok().map(|mut am| {
+                    let now_ms = am.now_ms();
+                    let actions = am.handle_event(
+                        AudioMixEvent::RemoteParticipantJoined { identity: id },
+                        now_ms,
+                    );
+                    (am.coordinator.router(), actions)
                 });
+                if let Some((router, actions)) = res {
+                    if let Some(ref room) = room {
+                        apply_audio_mix_room_actions(room, &router, &actions);
+                    }
+                }
             }
             RoomEvent::ParticipantDisconnected(participant) => {
                 let identity = participant.identity().0;
+                let is_mixer = audio_mix
+                    .lock()
+                    .ok()
+                    .map(|am| am.is_hidden_mixer(&identity))
+                    .unwrap_or_else(|| is_mixer_identity(&identity, DEFAULT_MIXER_IDENTITY));
+                if is_mixer {
+                    let res = audio_mix.lock().ok().map(|mut am| {
+                        let now_ms = am.now_ms();
+                        let actions = am
+                            .handle_event(AudioMixEvent::MixerPresence { present: false }, now_ms);
+                        (am.coordinator.router(), actions)
+                    });
+                    let _ =
+                        remote_audio.remove_participant_tracks(MIX_TRACK_INTERNAL_PARTICIPANT_KEY);
+                    if let Some((router, actions)) = res {
+                        if let Some(ref room) = room {
+                            apply_audio_mix_room_actions(room, &router, &actions);
+                        }
+                    }
+                    continue;
+                }
                 {
                     let Ok(mut state) = shared.lock() else {
                         break;
@@ -4909,6 +5405,15 @@ async fn run_room_event_loop(
                 }
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
+                }
+                if let Ok(mut am) = audio_mix.lock() {
+                    let now_ms = am.now_ms();
+                    let _ = am.handle_event(
+                        AudioMixEvent::RemoteParticipantLeft {
+                            identity: identity.clone(),
+                        },
+                        now_ms,
+                    );
                 }
                 if stream_split.load(Ordering::Acquire) {
                     let excluded = stream_audio_sids.lock().ok().map(|s| s.clone());
@@ -4932,9 +5437,40 @@ async fn run_room_event_loop(
                 {
                     continue;
                 }
-                video_stage.handle_remote_publication_discovered(&publication, &participant);
+                let pid = participant.identity().0;
+                let (router, actions) = audio_mix
+                    .lock()
+                    .ok()
+                    .map(|mut am| {
+                        let mut emitted = Vec::new();
+                        if publication.kind() == TrackKind::Audio && am.is_hidden_mixer(&pid) {
+                            let expected = am.coordinator.mix_track_name();
+                            if !expected.is_empty() && publication.name() == expected {
+                                let now_ms = am.now_ms();
+                                emitted = am.handle_event(
+                                    AudioMixEvent::MixTrackPublished {
+                                        sid: publication.sid().to_string(),
+                                    },
+                                    now_ms,
+                                );
+                            }
+                        }
+                        (am.coordinator.router(), emitted)
+                    })
+                    .unwrap_or_else(|| (AudioMixSubscriptionRouter::default(), Vec::new()));
+                video_stage.handle_remote_publication_discovered_routed(
+                    &publication,
+                    &participant,
+                    Some(&router),
+                );
+                if let Some(ref room) = room {
+                    apply_audio_mix_room_actions(room, &router, &actions);
+                }
             }
-            RoomEvent::TrackUnpublished { publication, .. } => {
+            RoomEvent::TrackUnpublished {
+                publication,
+                participant,
+            } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
                 }
@@ -4944,7 +5480,28 @@ async fn run_room_event_loop(
                 {
                     continue;
                 }
-                video_stage.handle_track_unpublished(&publication);
+                let pid = participant.identity().0;
+                let is_mixer = audio_mix
+                    .lock()
+                    .ok()
+                    .map(|mut am| {
+                        if !am.is_hidden_mixer(&pid) {
+                            return false;
+                        }
+                        if publication.kind() == TrackKind::Audio {
+                            let expected = am.coordinator.mix_track_name();
+                            if !expected.is_empty() && publication.name() == expected {
+                                let now_ms = am.now_ms();
+                                let _ =
+                                    am.handle_event(AudioMixEvent::MixTrackUnsubscribed, now_ms);
+                            }
+                        }
+                        true
+                    })
+                    .unwrap_or_else(|| is_mixer_identity(&pid, DEFAULT_MIXER_IDENTITY));
+                if !is_mixer {
+                    video_stage.handle_track_unpublished(&publication);
+                }
             }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Audio(audio_track),
@@ -4959,15 +5516,89 @@ async fn run_room_event_loop(
                 {
                     continue;
                 }
+                let pid = participant.identity().0;
+                let sid = publication.sid().to_string();
+                let (is_mixer, router) = audio_mix
+                    .lock()
+                    .ok()
+                    .map(|am| (am.is_hidden_mixer(&pid), am.coordinator.router()))
+                    .unwrap_or_else(|| {
+                        (
+                            is_mixer_identity(&pid, DEFAULT_MIXER_IDENTITY),
+                            AudioMixSubscriptionRouter::default(),
+                        )
+                    });
+                if is_mixer {
+                    let remote_pub = RemoteAudioPublication {
+                        participant_identity: pid,
+                        track_name: publication.name(),
+                        source: map_livekit_audio_source(publication.source()),
+                        is_muted: publication.is_muted(),
+                    };
+                    let (allow_mix, post_actions, post_router) = audio_mix
+                        .lock()
+                        .ok()
+                        .map(|mut am| {
+                            let expected = am.coordinator.mix_track_name();
+                            let is_own_mix = !expected.is_empty() && publication.name() == expected;
+                            let allow = is_own_mix
+                                && (router.decide(&remote_pub).decision
+                                    == SubscriptionDecision::Subscribe
+                                    || am.coordinator.is_configured());
+                            if allow {
+                                let now_ms = am.now_ms();
+                                let actions =
+                                    am.handle_event(AudioMixEvent::MixTrackSubscribed, now_ms);
+                                let still_wants_mix = !actions
+                                    .iter()
+                                    .any(|a| matches!(a, AudioMixAction::UnsubscribeMix));
+                                (still_wants_mix, actions, am.coordinator.router())
+                            } else {
+                                (false, Vec::new(), am.coordinator.router())
+                            }
+                        })
+                        .unwrap_or_else(|| (false, Vec::new(), router));
+                    if !allow_mix {
+                        publication.set_subscribed(false);
+                        if let Some(ref room) = room {
+                            apply_audio_mix_room_actions(room, &post_router, &post_actions);
+                        }
+                        continue;
+                    }
+                    // Route mix track through playout + deafen gating without
+                    // attributing PCM levels or speaking state to any participant.
+                    subscribe_livekit_audio_track(
+                        sid,
+                        MIX_TRACK_INTERNAL_PARTICIPANT_KEY.to_string(),
+                        audio_track,
+                        &shared,
+                        &session_active,
+                        &platform_audio,
+                        &remote_audio,
+                    );
+                    if let Some(ref room) = room {
+                        apply_audio_mix_room_actions(room, &post_router, &post_actions);
+                    }
+                    continue;
+                }
                 subscribe_livekit_audio_track(
-                    publication.sid().to_string(),
-                    participant.identity().0,
+                    sid,
+                    pid.clone(),
                     audio_track,
                     &shared,
                     &session_active,
                     &platform_audio,
                     &remote_audio,
                 );
+                if publication.source() == TrackSource::Microphone {
+                    if let Ok(mut am) = audio_mix.lock() {
+                        let now_ms = am.now_ms();
+                        let _ = am.handle_event(
+                            AudioMixEvent::DirectTrackSubscribed { identity: pid },
+                            now_ms,
+                        );
+                    }
+                }
             }
             RoomEvent::TrackSubscribed {
                 track: RemoteTrack::Video(video_track),
@@ -4991,7 +5622,7 @@ async fn run_room_event_loop(
             RoomEvent::TrackUnsubscribed {
                 track: RemoteTrack::Audio(_),
                 publication,
-                ..
+                participant,
             } => {
                 if room_generation.load(Ordering::Acquire) != expected_room_gen {
                     break;
@@ -5002,6 +5633,21 @@ async fn run_room_event_loop(
                     continue;
                 }
                 let _ = remote_audio.unsubscribe_track(&publication.sid().to_string());
+                let pid = participant.identity().0;
+                if let Ok(mut am) = audio_mix.lock() {
+                    let now_ms = am.now_ms();
+                    if am.is_hidden_mixer(&pid) {
+                        let expected = am.coordinator.mix_track_name();
+                        if !expected.is_empty() && publication.name() == expected {
+                            let _ = am.handle_event(AudioMixEvent::MixTrackUnsubscribed, now_ms);
+                        }
+                    } else if publication.source() == TrackSource::Microphone {
+                        let _ = am.handle_event(
+                            AudioMixEvent::DirectTrackUnsubscribed { identity: pid },
+                            now_ms,
+                        );
+                    }
+                }
             }
             RoomEvent::TrackUnsubscribed {
                 track: RemoteTrack::Video(_),
@@ -5017,6 +5663,11 @@ async fn run_room_event_loop(
                 video_stage.handle_video_track_unsubscribed(&publication.sid().to_string());
             }
             RoomEvent::ActiveSpeakersChanged { speakers } => {
+                let mixer_id = audio_mix
+                    .lock()
+                    .ok()
+                    .map(|am| am.coordinator.mixer_identity().to_string())
+                    .unwrap_or_else(|| DEFAULT_MIXER_IDENTITY.to_string());
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
@@ -5025,6 +5676,11 @@ async fn run_room_event_loop(
                 }
                 let speaker_map: HashMap<String, f32> = speakers
                     .iter()
+                    .filter(|s| {
+                        let id = s.identity().0;
+                        !(is_mixer_identity(&id, &mixer_id)
+                            || is_mixer_identity(&id, DEFAULT_MIXER_IDENTITY))
+                    })
                     .map(|s| (s.identity().0, sanitize_audio_level(s.audio_level())))
                     .collect();
                 let local_id = state.active_join.as_ref().map(|j| j.identity.clone());
@@ -5171,6 +5827,9 @@ async fn run_room_event_loop(
                 if room_generation.load(Ordering::Acquire) == expected_room_gen {
                     if let Ok(mut coord) = switch_coordinator.lock() {
                         coord.invalidate_for_disconnect();
+                    }
+                    if let Ok(mut am) = audio_mix.lock() {
+                        am.reset("");
                     }
                 }
                 break;
@@ -5679,9 +6338,19 @@ impl VoiceTransport for LiveKitVoiceAdapter {
         });
         let deafened = shared.options.deafened;
 
+        let mixer_id = self
+            .audio_mix
+            .lock()
+            .ok()
+            .map(|am| am.coordinator.mixer_identity().to_string())
+            .unwrap_or_else(|| DEFAULT_MIXER_IDENTITY.to_string());
         shared
             .participants
             .iter()
+            .filter(|p| {
+                !(is_mixer_identity(&p.identity, &mixer_id)
+                    || is_mixer_identity(&p.identity, DEFAULT_MIXER_IDENTITY))
+            })
             .cloned()
             .map(|mut p| {
                 let (server_speaking, server_level) = shared
@@ -6125,6 +6794,104 @@ impl VoiceTransport for LiveKitVoiceAdapter {
         };
         self.local_input_monitor_meter
             .observe_pcm_i16(samples, now_ms);
+    }
+
+    fn configure_audio_mix(&mut self, mut config: AudioMixSessionConfig) -> Result<(), VoiceError> {
+        config
+            .validate()
+            .map_err(|err| VoiceError::InvalidEndpoint(err.to_string()))?;
+        if let Ok(shared) = self.shared.lock() {
+            if config
+                .own_identity
+                .as_deref()
+                .is_none_or(|id| id.is_empty())
+            {
+                if let Some(join) = &shared.active_join {
+                    config.own_identity = Some(join.identity.clone());
+                }
+            }
+            let e2ee_status = shared.e2ee.status();
+            if shared.options.e2ee_enabled
+                || shared.options.e2ee_mode != "none"
+                || shared
+                    .options
+                    .e2ee_config
+                    .as_ref()
+                    .is_some_and(|c| c.enabled)
+                || e2ee_status.state != crate::E2eeRuntimeState::Disabled
+            {
+                config.e2ee_active = true;
+            }
+            if e2ee_status.has_key {
+                config.has_e2ee_key = true;
+            }
+        }
+        let (router, actions) = {
+            let mut am = self
+                .audio_mix
+                .lock()
+                .map_err(|_| VoiceError::Transport("audio mix lock poisoned".to_string()))?;
+            let now_ms = am.now_ms();
+            let actions = am.handle_event(AudioMixEvent::Configure { config }, now_ms);
+            (am.coordinator.router(), actions)
+        };
+        if let Some(room) = &self.room {
+            apply_audio_mix_room_actions(room, &router, &actions);
+            let stream_split = self.stream_split.load(Ordering::Acquire);
+            self.video_stage.scan_room_publications_filtered_routed(
+                room,
+                !stream_split,
+                Some(&router),
+            );
+        }
+        Ok(())
+    }
+
+    fn push_audio_mix_event(&mut self, event: AudioMixEvent) -> Result<(), VoiceError> {
+        let now_ms = self
+            .audio_mix
+            .lock()
+            .map(|am| am.now_ms())
+            .map_err(|_| VoiceError::Transport("audio mix lock poisoned".to_string()))?;
+        self.push_audio_mix_event_at(event, now_ms)
+    }
+
+    fn push_audio_mix_event_at(
+        &mut self,
+        event: AudioMixEvent,
+        now_ms: u64,
+    ) -> Result<(), VoiceError> {
+        if let AudioMixEvent::Configure { ref config } = event {
+            config
+                .validate()
+                .map_err(|err| VoiceError::InvalidEndpoint(err.to_string()))?;
+        }
+        let (router, actions) = {
+            let mut am = self
+                .audio_mix
+                .lock()
+                .map_err(|_| VoiceError::Transport("audio mix lock poisoned".to_string()))?;
+            let actions = am.handle_event(event, now_ms);
+            (am.coordinator.router(), actions)
+        };
+        if let Some(room) = &self.room {
+            apply_audio_mix_room_actions(room, &router, &actions);
+        }
+        Ok(())
+    }
+
+    fn drain_audio_mix_actions(&mut self) -> Vec<AudioMixAction> {
+        self.audio_mix
+            .lock()
+            .map(|mut am| am.drain_actions())
+            .unwrap_or_default()
+    }
+
+    fn audio_mix_status(&self) -> AudioMixStatus {
+        self.audio_mix
+            .lock()
+            .map(|am| am.coordinator.status())
+            .unwrap_or_default()
     }
 }
 
@@ -6888,6 +7655,7 @@ mod tests {
         let loop_task = tokio::spawn(run_room_event_loop(
             events_rx,
             RoomEventLoopContext {
+                room: None,
                 shared: Arc::clone(&shared),
                 session_active: Arc::clone(&session_active),
                 platform_audio: Arc::clone(&platform_audio),
@@ -6901,6 +7669,7 @@ mod tests {
                 video_stage: Arc::new(LiveKitVideoStageRuntime::new()),
                 stream_split: Arc::new(AtomicBool::new(false)),
                 stream_audio_sids: Arc::new(Mutex::new(HashSet::new())),
+                audio_mix: Arc::new(Mutex::new(AudioMixRuntime::new())),
             },
         ));
 
@@ -7028,6 +7797,7 @@ mod tests {
         let loop_task = tokio::spawn(run_room_event_loop(
             events_rx,
             RoomEventLoopContext {
+                room: None,
                 shared,
                 session_active,
                 platform_audio,
@@ -7041,6 +7811,7 @@ mod tests {
                 video_stage: Arc::new(LiveKitVideoStageRuntime::new()),
                 stream_split: Arc::new(AtomicBool::new(false)),
                 stream_audio_sids: Arc::new(Mutex::new(HashSet::new())),
+                audio_mix: Arc::new(Mutex::new(AudioMixRuntime::new())),
             },
         ));
         events_tx
@@ -7596,5 +8367,83 @@ mod tests {
         drop(tx_mic);
         drop(tx_stream);
         let _ = remote_audio.clear_all(true);
+    }
+
+    #[tokio::test]
+    async fn livekit_mix_track_deafen_gating_no_speaking_attribution_and_mixer_filter() {
+        let mut adapter = LiveKitVoiceAdapter::new(LiveKitAdapterConfig::default());
+        adapter.remote_audio.reset_for_session(false);
+
+        let mix_ctrl = FakeRemoteTrack::new();
+        let (tx_mix, rx_mix) = mpsc::unbounded_channel();
+        let dropped_mix = Arc::new(AtomicBool::new(false));
+        assert!(adapter.remote_audio.subscribe_track(
+            "TR_mix_alice".to_string(),
+            MIX_TRACK_INTERNAL_PARTICIPANT_KEY.to_string(),
+            Arc::clone(&mix_ctrl) as Arc<dyn RemoteAudioTrackControl>,
+            spawn_fake_pump(rx_mix, Arc::clone(&dropped_mix)),
+        ));
+        assert!(mix_ctrl.is_enabled());
+
+        // Populate connected room with alice (local), bob (remote, no raw track),
+        // and a stray mumbo-mixer entry to prove participants() always filters mixer out.
+        {
+            let mut s = adapter.shared.lock().expect("shared lock");
+            s.state = VoiceConnectionState::Connected;
+            s.active_join = Some(sample_join("mumbo-general"));
+            s.upsert_participant(ParticipantState {
+                identity: "alice".to_string(),
+                display_name: "Alice".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            });
+            s.upsert_participant(ParticipantState {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            });
+            s.upsert_participant(ParticipantState {
+                identity: "mumbo-mixer".to_string(),
+                display_name: "Mixer".to_string(),
+                is_muted: false,
+                is_speaking: true,
+                is_deafened: false,
+                audio_level: 0.9,
+            });
+        }
+
+        // Send loud PCM through the mix track: must never attribute speaking to bob or alice.
+        tx_mix.send(20_000_i16).expect("send mix pcm");
+        tokio::task::yield_now().await;
+        let roster = adapter.participants();
+        assert_eq!(roster.len(), 2, "mumbo-mixer must be hidden");
+        assert!(roster.iter().all(|p| p.identity != "mumbo-mixer"));
+        let bob = roster.iter().find(|p| p.identity == "bob").unwrap();
+        assert!(!bob.is_speaking);
+        assert_eq!(bob.audio_level, 0.0);
+
+        // SFU ActiveSpeakersChanged sets bob speaking even with zero raw tracks subscribed.
+        {
+            let mut s = adapter.shared.lock().expect("shared lock");
+            s.server_speakers.insert("bob".to_string(), (true, 0.68));
+        }
+        let roster = adapter.participants();
+        let bob = roster.iter().find(|p| p.identity == "bob").unwrap();
+        assert!(bob.is_speaking);
+        assert!((bob.audio_level - 0.68).abs() < 1e-6);
+
+        // Deafen gating disables the mix track immediately and re-enables on undeafen.
+        adapter.set_deafened(true).expect("deafen");
+        assert!(!mix_ctrl.is_enabled());
+        adapter.set_deafened(false).expect("undeafen");
+        assert!(mix_ctrl.is_enabled());
+
+        drop(tx_mix);
+        let _ = adapter.remote_audio.clear_all(true);
     }
 }

@@ -305,6 +305,7 @@ mod tests {
                 root_channel_id: "root".to_string(),
                 channel_count: 1,
                 mcp_endpoint: Some("/mcp".to_string()),
+                capabilities: None,
             }),
             server_capabilities: crate::api::ServerCapabilities::default(),
             latency_ms: Some(12),

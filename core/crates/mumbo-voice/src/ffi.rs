@@ -4,12 +4,17 @@
 //! All functions check for null pointers and never unwind across the FFI
 //! boundary.
 
+use std::collections::BTreeMap;
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_mix::{
+    validate_speaker_preferences, AudioMixEvent, AudioMixSessionConfig, SpeakerMixPreference,
+    TokenAudioMixConfig,
+};
 use crate::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchCoordinator,
 };
@@ -69,7 +74,7 @@ fn map_video_stage_error(err: VideoStageError) -> i32 {
 
 static VERSION_CSTR: &str = concat!(env!("CARGO_PKG_VERSION"), "\0");
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct FfiConnectRequest {
     url: String,
     token: String,
@@ -94,6 +99,10 @@ struct FfiConnectRequest {
     live_room_name: Option<String>,
     #[serde(default)]
     options: Option<VoiceMediaOptions>,
+    #[serde(default)]
+    audio_mix: Option<TokenAudioMixConfig>,
+    #[serde(default)]
+    audio_mix_speakers: BTreeMap<String, SpeakerMixPreference>,
 }
 
 #[derive(Deserialize)]
@@ -464,6 +473,11 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         let channel_id = req.channel_id.clone();
         let identity = req.identity.clone();
         let url = req.url.clone();
+        let audio_mix_cfg = req.audio_mix.take();
+        let audio_mix_speakers = std::mem::take(&mut req.audio_mix_speakers);
+        let e2ee_active_for_mix = options.e2ee_enabled
+            || options.e2ee_mode != "none"
+            || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
         let mut params = VoiceJoinParams {
             url: req.url,
             token: req.token,
@@ -491,13 +505,34 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             Ok(()) => {
                 session.active_room = Some(room_name);
                 session.active_channel_id = Some(channel_id);
-                session.active_identity = Some(identity);
+                session.active_identity = Some(identity.clone());
                 #[cfg(not(feature = "livekit"))]
                 {
                     session.video_stage.reset_session();
                     session.active_url = Some(url.clone());
                     session.channel_switch_validator.reset();
                     session.channel_switch_inbox.clear();
+                }
+                if let Some(token_config) = audio_mix_cfg {
+                    #[cfg(not(feature = "livekit"))]
+                    let has_e2ee_key = session.e2ee.status().has_key;
+                    #[cfg(feature = "livekit")]
+                    let has_e2ee_key = session.transport.e2ee_status().has_key;
+                    let mix_session_cfg = AudioMixSessionConfig {
+                        token_config,
+                        e2ee_active: e2ee_active_for_mix,
+                        has_e2ee_key,
+                        own_identity: if identity.is_empty() {
+                            None
+                        } else {
+                            Some(identity)
+                        },
+                        server_audio_mix_supported: None,
+                        speakers: audio_mix_speakers,
+                    };
+                    if let Err(err) = session.transport.configure_audio_mix(mix_session_cfg) {
+                        session.last_error = Some(err.to_string());
+                    }
                 }
                 session.transmitting = false;
                 session.ptt_active = false;
@@ -1664,7 +1699,9 @@ pub unsafe extern "C" fn mumbo_voice_stream_room_status_json(
 /// [`mumbo_voice_audio_role_status_json`],
 /// [`mumbo_voice_list_audio_devices_json`], [`mumbo_voice_poll_channel_switch_json`],
 /// [`mumbo_voice_switch_status_json`], [`mumbo_voice_live_tracks_json`],
-/// [`mumbo_voice_stream_room_status_json`], or
+/// [`mumbo_voice_stream_room_status_json`],
+/// [`mumbo_voice_audio_mix_poll_actions_json`],
+/// [`mumbo_voice_audio_mix_status_json`], or
 /// `out_ack_json` from [`mumbo_voice_handle_channel_switch_rpc`]. Safe to call with NULL.
 ///
 /// # Safety
@@ -2534,6 +2571,11 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
         let channel_id = req.channel_id.clone();
         let identity = req.identity.clone();
         let url = req.url.clone();
+        let audio_mix_cfg = req.audio_mix.take();
+        let audio_mix_speakers = std::mem::take(&mut req.audio_mix_speakers);
+        let e2ee_active_for_mix = options.e2ee_enabled
+            || options.e2ee_mode != "none"
+            || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
         let params = VoiceJoinParams {
             url: req.url,
             token: req.token,
@@ -2557,7 +2599,7 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
                 let same_server = session.transport.switch_status().same_server;
                 session.active_room = Some(room_name);
                 session.active_channel_id = Some(channel_id);
-                session.active_identity = Some(identity);
+                session.active_identity = Some(identity.clone());
                 #[cfg(not(feature = "livekit"))]
                 {
                     session.active_url = Some(url.clone());
@@ -2566,6 +2608,27 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
                     if !same_server {
                         session.transmitting = false;
                         session.ptt_active = false;
+                    }
+                }
+                if let Some(token_config) = audio_mix_cfg {
+                    #[cfg(not(feature = "livekit"))]
+                    let has_e2ee_key = session.e2ee.status().has_key;
+                    #[cfg(feature = "livekit")]
+                    let has_e2ee_key = session.transport.e2ee_status().has_key;
+                    let mix_session_cfg = AudioMixSessionConfig {
+                        token_config,
+                        e2ee_active: e2ee_active_for_mix,
+                        has_e2ee_key,
+                        own_identity: if identity.is_empty() {
+                            None
+                        } else {
+                            Some(identity)
+                        },
+                        server_audio_mix_supported: None,
+                        speakers: audio_mix_speakers,
+                    };
+                    if let Err(err) = session.transport.configure_audio_mix(mix_session_cfg) {
+                        session.last_error = Some(err.to_string());
                     }
                 }
                 #[cfg(feature = "livekit")]
@@ -3192,6 +3255,267 @@ pub unsafe extern "C" fn mumbo_voice_bvc_runtime_status_json(
         let json = match serde_json::to_string(&status) {
             Ok(j) => j,
             Err(_) => return ptr::null_mut(),
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+fn extract_optional_now_ms(raw: &str) -> Result<(Option<u64>, serde_json::Value), ()> {
+    let mut val: serde_json::Value = serde_json::from_str(raw).map_err(|_| ())?;
+    let obj = val.as_object_mut().ok_or(())?;
+    let now_ms = match obj.remove("now_ms") {
+        Some(serde_json::Value::Number(n)) => Some(n.as_u64().ok_or(())?),
+        Some(serde_json::Value::Null) | None => None,
+        Some(_) => return Err(()),
+    };
+    Ok((now_ms, val))
+}
+
+fn session_e2ee_flags(session: &VoiceSession) -> (bool, bool) {
+    let opts = session.transport.media_options();
+    #[cfg(not(feature = "livekit"))]
+    let (ctrl_enabled, has_key) = {
+        let st = session.e2ee.status();
+        (st.state != crate::E2eeRuntimeState::Disabled, st.has_key)
+    };
+    #[cfg(feature = "livekit")]
+    let (ctrl_enabled, has_key) = {
+        let st = session.transport.e2ee_status();
+        (st.state != crate::E2eeRuntimeState::Disabled, st.has_key)
+    };
+    let e2ee_active = ctrl_enabled
+        || opts.e2ee_enabled
+        || opts.e2ee_mode != "none"
+        || opts.e2ee_config.as_ref().is_some_and(|c| c.enabled);
+    (e2ee_active, has_key)
+}
+
+/// Configures server-side mixed downlink audio for the voice session from a
+/// UTF-8 JSON payload containing `TokenAudioMixConfig` fields plus
+/// `e2ee_active` and an optional initial `speakers` preference map
+/// (`{ volume, muted, split }`) for persisted per-user hydration on join.
+///
+/// Never accepts or logs join tokens or secrets.
+/// Returns [`MUMBO_VOICE_OK`] (0) on success, [`MUMBO_VOICE_ERR_NULL`] (-1)
+/// if `handle` or `config_json` is NULL, [`MUMBO_VOICE_ERR_UTF8`] (-2) on
+/// invalid UTF-8, [`MUMBO_VOICE_ERR_JSON`] (-3) on malformed JSON,
+/// [`MUMBO_VOICE_ERR_INVALID_ARG`] (-6) on preference validation failure, or
+/// [`MUMBO_VOICE_ERR_TRANSPORT`] / [`MUMBO_VOICE_ERR_INTERNAL`] on failure.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `config_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_audio_mix_configure_json(
+    handle: *mut MumboVoiceHandle,
+    config_json: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || config_json.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `config_json` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(config_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        let (now_ms, val) = match extract_optional_now_ms(raw) {
+            Ok(pair) => pair,
+            Err(()) => return MUMBO_VOICE_ERR_JSON,
+        };
+        let mut config: AudioMixSessionConfig = match serde_json::from_value(val) {
+            Ok(cfg) => cfg,
+            Err(_) => return MUMBO_VOICE_ERR_JSON,
+        };
+        if config.validate().is_err() {
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        if config
+            .own_identity
+            .as_deref()
+            .is_none_or(|id| id.is_empty())
+        {
+            if let Some(id) = session.active_identity.as_ref().filter(|id| !id.is_empty()) {
+                config.own_identity = Some(id.clone());
+            }
+        }
+        let (sess_e2ee, sess_has_key) = session_e2ee_flags(&session);
+        config.e2ee_active |= sess_e2ee;
+        config.has_e2ee_key |= sess_has_key;
+
+        let res = match now_ms {
+            Some(ts) => session
+                .transport
+                .push_audio_mix_event_at(AudioMixEvent::Configure { config }, ts),
+            None => session.transport.configure_audio_mix(config),
+        };
+        match res {
+            Ok(()) => MUMBO_VOICE_OK,
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Feeds an audio-mix coordinator event as UTF-8 JSON (`set_mode`,
+/// `hydrate_speaker_preferences`, `remote_participant_joined`,
+/// `remote_participant_left`, `request_split`, `request_refold`,
+/// `set_speaker_volume`, `set_speaker_muted`, `preferences_acked`,
+/// `mixer_presence`, `mix_track_published`, `mix_track_subscribed`,
+/// `mix_track_unsubscribed`, `direct_track_subscribed`,
+/// `direct_track_unsubscribed`, `tick`, or `configure`).
+///
+/// An optional integer `now_ms` field overrides the monotonic clock for
+/// deterministic callers; when omitted the session's monotonic clock is used.
+/// Returns [`MUMBO_VOICE_OK`] (0) on success, [`MUMBO_VOICE_ERR_NULL`] (-1)
+/// if `handle` or `event_json` is NULL, [`MUMBO_VOICE_ERR_UTF8`] (-2) on
+/// invalid UTF-8, [`MUMBO_VOICE_ERR_JSON`] (-3) on malformed JSON,
+/// [`MUMBO_VOICE_ERR_INVALID_ARG`] (-6) on invalid preference maps, or
+/// [`MUMBO_VOICE_ERR_TRANSPORT`] / [`MUMBO_VOICE_ERR_INTERNAL`] on failure.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+/// `event_json` must be NULL or a valid NUL-terminated UTF-8 C string.
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_audio_mix_event_json(
+    handle: *mut MumboVoiceHandle,
+    event_json: *const c_char,
+) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() || event_json.is_null() {
+            return MUMBO_VOICE_ERR_NULL;
+        }
+        // SAFETY: `event_json` is non-null and caller guarantees NUL-termination.
+        let raw = match unsafe { CStr::from_ptr(event_json) }.to_str() {
+            Ok(s) => s,
+            Err(_) => return MUMBO_VOICE_ERR_UTF8,
+        };
+        let (now_ms, val) = match extract_optional_now_ms(raw) {
+            Ok(pair) => pair,
+            Err(()) => return MUMBO_VOICE_ERR_JSON,
+        };
+        let mut event: AudioMixEvent = match serde_json::from_value(val) {
+            Ok(ev) => ev,
+            Err(_) => return MUMBO_VOICE_ERR_JSON,
+        };
+        match &event {
+            AudioMixEvent::Configure { config } if config.validate().is_err() => {
+                return MUMBO_VOICE_ERR_INVALID_ARG;
+            }
+            AudioMixEvent::HydrateSpeakerPreferences { speakers }
+                if validate_speaker_preferences(speakers).is_err() =>
+            {
+                return MUMBO_VOICE_ERR_INVALID_ARG;
+            }
+            _ => {}
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return MUMBO_VOICE_ERR_INTERNAL,
+        };
+        if let AudioMixEvent::Configure { ref mut config } = event {
+            if config
+                .own_identity
+                .as_deref()
+                .is_none_or(|id| id.is_empty())
+            {
+                if let Some(id) = session.active_identity.as_ref().filter(|id| !id.is_empty()) {
+                    config.own_identity = Some(id.clone());
+                }
+            }
+            let (sess_e2ee, sess_has_key) = session_e2ee_flags(&session);
+            config.e2ee_active |= sess_e2ee;
+            config.has_e2ee_key |= sess_has_key;
+        }
+        let res = match now_ms {
+            Some(ts) => session.transport.push_audio_mix_event_at(event, ts),
+            None => session.transport.push_audio_mix_event(event),
+        };
+        match res {
+            Ok(()) => MUMBO_VOICE_OK,
+            Err(err) => {
+                session.last_error = Some(err.to_string());
+                MUMBO_VOICE_ERR_TRANSPORT
+            }
+        }
+    }));
+    result.unwrap_or(MUMBO_VOICE_ERR_INTERNAL)
+}
+
+/// Drains all pending audio-mix actions queued by the coordinator and returns
+/// them as a heap-allocated NUL-terminated JSON array (`"[]"` when empty).
+/// Never contains tokens or join secrets.
+/// Caller must release the returned pointer with [`mumbo_voice_free_string`].
+/// Returns NULL if `handle` is NULL or serialization fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_audio_mix_poll_actions_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let mut session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let actions = session.transport.drain_audio_mix_actions();
+        let Ok(json) = serde_json::to_string(&actions) else {
+            return ptr::null_mut();
+        };
+        CString::new(json)
+            .map(CString::into_raw)
+            .unwrap_or(ptr::null_mut())
+    }));
+    result.unwrap_or(ptr::null_mut())
+}
+
+/// Returns a heap-allocated NUL-terminated strictly redacted JSON snapshot
+/// matching `AudioMixStatus`:
+/// `{ requested_mode, effective_mode, reason, split_identities,
+///    pending_revision, applied_revision }`.
+/// Never contains tokens, join secrets, or private URLs.
+/// Caller must release the returned pointer with [`mumbo_voice_free_string`].
+/// Returns NULL if `handle` is NULL or serialization fails.
+///
+/// # Safety
+///
+/// `handle` must be NULL or a valid handle from [`mumbo_voice_create`].
+#[no_mangle]
+pub unsafe extern "C" fn mumbo_voice_audio_mix_status_json(
+    handle: *mut MumboVoiceHandle,
+) -> *mut c_char {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `handle` is non-null and valid for the duration of this call.
+        let session = match unsafe { &*handle }.session.lock() {
+            Ok(guard) => guard,
+            Err(_) => return ptr::null_mut(),
+        };
+        let status = session.transport.audio_mix_status();
+        let Ok(json) = serde_json::to_string(&status) else {
+            return ptr::null_mut();
         };
         CString::new(json)
             .map(CString::into_raw)
@@ -5640,6 +5964,224 @@ mod tests {
             }
 
             mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_audio_mix_null_utf8_json_validation_and_round_trip() {
+        unsafe {
+            // Null handle checks.
+            let dummy = CString::new("{}").unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_configure_json(ptr::null_mut(), dummy.as_ptr()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(ptr::null_mut(), dummy.as_ptr()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert!(mumbo_voice_audio_mix_poll_actions_json(ptr::null_mut()).is_null());
+            assert!(mumbo_voice_audio_mix_status_json(ptr::null_mut()).is_null());
+
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+
+            // Null string pointer checks.
+            assert_eq!(
+                mumbo_voice_audio_mix_configure_json(handle, ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, ptr::null()),
+                MUMBO_VOICE_ERR_NULL
+            );
+
+            // Invalid UTF-8 checks.
+            let invalid_utf8: [u8; 3] = [0xFF, 0xFE, 0x00];
+            assert_eq!(
+                mumbo_voice_audio_mix_configure_json(handle, invalid_utf8.as_ptr().cast()),
+                MUMBO_VOICE_ERR_UTF8
+            );
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, invalid_utf8.as_ptr().cast()),
+                MUMBO_VOICE_ERR_UTF8
+            );
+
+            // Malformed JSON checks.
+            let bad_json = CString::new("{not valid json").unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_configure_json(handle, bad_json.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, bad_json.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+            let bad_event = CString::new(r#"{"type":"nonexistent_event"}"#).unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, bad_event.as_ptr()),
+                MUMBO_VOICE_ERR_JSON
+            );
+
+            // Optional embedded `audio_mix` on `mumbo_voice_connect` (mock backend offline test).
+            #[cfg(not(feature = "livekit"))]
+            {
+                let secret_token = "eyJhbGciOiJIUzI1NiJ9.super_secret_payload.sig";
+                let connect_json = CString::new(
+                    serde_json::json!({
+                        "url": "ws://127.0.0.1:7880",
+                        "token": secret_token,
+                        "channel_id": "general",
+                        "room_name": "mumbo-general",
+                        "identity": "alice",
+                        "display_name": "Alice",
+                        "audio_mix": {
+                            "mode": "mixed",
+                            "reason": "default",
+                            "mixer_identity": "mumbo-mixer",
+                            "mix_track_name": "mumbo-mix:alice",
+                            "sample_rate_hz": 48000,
+                            "channels": 2
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                assert_eq!(
+                    mumbo_voice_connect(handle, connect_json.as_ptr()),
+                    MUMBO_VOICE_OK
+                );
+            }
+
+            // Re-configure explicitly with persisted initial speaker preferences.
+            let cfg_json = CString::new(
+                serde_json::json!({
+                    "mode": "mixed",
+                    "reason": "default",
+                    "mixer_identity": "mumbo-mixer",
+                    "mix_track_name": "mumbo-mix:alice",
+                    "sample_rate_hz": 48000,
+                    "channels": 2,
+                    "e2ee_active": false,
+                    "own_identity": "alice",
+                    "now_ms": 100,
+                    "speakers": {
+                        "bob": { "volume": 1.5, "muted": false, "split": true }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_configure_json(handle, cfg_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            // Poll actions -> drains PushPreferences and second poll returns empty array.
+            let polled = read_and_free(mumbo_voice_audio_mix_poll_actions_json(handle));
+            let arr = polled.as_array().expect("actions json array");
+            assert_eq!(arr.len(), 1);
+            assert_eq!(arr[0]["type"], "push_preferences");
+            assert_eq!(arr[0]["mode"], "mixed");
+            assert_eq!(arr[0]["speakers"]["bob"]["split"], true);
+
+            let empty_poll = read_and_free(mumbo_voice_audio_mix_poll_actions_json(handle));
+            assert_eq!(empty_poll, serde_json::json!([]));
+
+            // Feed remote_participant_joined + set_mode + preferences_acked + hydrate_speaker_preferences.
+            let join_ev = CString::new(
+                r#"{"type":"remote_participant_joined","identity":"carol","now_ms":120}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, join_ev.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let split_ev =
+                CString::new(r#"{"type":"request_split","identity":"carol","now_ms":150}"#)
+                    .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, split_ev.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let split_actions = read_and_free(mumbo_voice_audio_mix_poll_actions_json(handle));
+            let rev = split_actions[0]["revision"].as_u64().expect("revision");
+            assert_eq!(split_actions[0]["type"], "push_preferences");
+
+            let ack_ev = CString::new(
+                serde_json::json!({
+                    "type": "preferences_acked",
+                    "applied_revision": rev,
+                    "now_ms": 200
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, ack_ev.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let ack_actions = read_and_free(mumbo_voice_audio_mix_poll_actions_json(handle));
+            assert_eq!(ack_actions[0]["type"], "subscribe_direct");
+            assert_eq!(ack_actions[0]["identity"], "carol");
+
+            let set_mode_direct =
+                CString::new(r#"{"type":"set_mode","mode":"direct","now_ms":300}"#).unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, set_mode_direct.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let direct_actions = read_and_free(mumbo_voice_audio_mix_poll_actions_json(handle));
+            assert!(direct_actions
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["type"] == "unsubscribe_mix"));
+            assert!(direct_actions
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["type"] == "push_preferences" && a["mode"] == "direct"));
+
+            let hydrate_ev = CString::new(
+                r#"{"type":"hydrate_speaker_preferences","speakers":{"dave":{"volume":0.9,"muted":false,"split":true}},"now_ms":350}"#,
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_audio_mix_event_json(handle, hydrate_ev.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+
+            // Status snapshot round-trips and never contains tokens or secrets.
+            let status_ptr = mumbo_voice_audio_mix_status_json(handle);
+            assert!(!status_ptr.is_null());
+            let raw_status = CStr::from_ptr(status_ptr).to_str().unwrap().to_owned();
+            mumbo_voice_free_string(status_ptr);
+            assert!(!raw_status.contains("eyJhbGci"));
+            assert!(!raw_status.contains("super_secret_payload"));
+            let status: serde_json::Value = serde_json::from_str(&raw_status).unwrap();
+            assert_eq!(status["requested_mode"], "direct");
+            assert_eq!(status["effective_mode"], "direct");
+            assert_eq!(status["reason"], "client_override");
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[test]
+    fn ffi_audio_mix_exports_are_declared_in_c_header() {
+        let header = include_str!("../include/mumbo_voice.h");
+        let required_exports = [
+            "mumbo_voice_audio_mix_configure_json",
+            "mumbo_voice_audio_mix_event_json",
+            "mumbo_voice_audio_mix_poll_actions_json",
+            "mumbo_voice_audio_mix_status_json",
+        ];
+        for symbol in required_exports {
+            assert!(
+                header.contains(symbol),
+                "expected C header include/mumbo_voice.h to declare {symbol}"
+            );
         }
     }
 }
