@@ -56,7 +56,7 @@ static ZERO_I16_FRAME: [i16; INTERLEAVED_SAMPLES] = [0; INTERLEAVED_SAMPLES];
 /// Commands sent from the worker coordinator to a running room task.
 #[derive(Debug)]
 pub enum RoomCommand {
-    Assignment(MixerRoomAssignment),
+    Assignment(u64, MixerRoomAssignment),
     Unassign,
     Shutdown,
 }
@@ -85,22 +85,35 @@ struct SubscribedSpeakerStream {
 }
 
 /// Runs one independent LiveKit room connection for an assigned voice channel.
+///
+/// Returns `(applied_generation, exit_reason)` where `applied_generation` is
+/// the highest assignment generation actually consumed by this room task
+/// (`initial_generation`, updated only when `RoomCommand::Assignment(gen, ..)`
+/// is received inside the active event loop).
 pub async fn run_room_session(
     worker_id: String,
+    initial_generation: u64,
     initial_assignment: MixerRoomAssignment,
     client: ControlClient,
     heartbeat_now: Arc<Notify>,
     mut cmd_rx: mpsc::Receiver<RoomCommand>,
-) -> RoomExitReason {
+) -> (u64, RoomExitReason) {
+    let mut current_generation = initial_generation;
     let room_name = initial_assignment.room_name.clone();
     let channel_id = initial_assignment.channel_id.clone();
 
     if initial_assignment.is_e2ee() {
         eprintln!("mumbo-mixer: refusing to join E2EE room={room_name}");
-        return RoomExitReason::PermanentRejection { e2ee: true };
+        return (
+            current_generation,
+            RoomExitReason::PermanentRejection { e2ee: true },
+        );
     }
     if !initial_assignment.has_mixed_listener() {
-        return RoomExitReason::Clean(RoomLeaveReason::NoMixedListeners);
+        return (
+            current_generation,
+            RoomExitReason::Clean(RoomLeaveReason::NoMixedListeners),
+        );
     }
 
     // 1. Obtain a short-lived hidden `mumbo-mixer` join JWT from mumbo-server.
@@ -116,21 +129,27 @@ pub async fn run_room_session(
         Err(err) => {
             if err.is_e2ee_forbidden() {
                 eprintln!("mumbo-mixer: server rejected E2EE room={room_name}; will not retry");
-                return RoomExitReason::PermanentRejection { e2ee: true };
+                return (
+                    current_generation,
+                    RoomExitReason::PermanentRejection { e2ee: true },
+                );
             }
             if err.is_worker_not_registered() {
                 heartbeat_now.notify_one();
                 eprintln!(
                     "mumbo-mixer: room-token rejected (worker_not_registered) room={room_name}"
                 );
-                return RoomExitReason::TransientError;
+                return (current_generation, RoomExitReason::TransientError);
             }
             if err.is_non_retryable_room_error() {
                 eprintln!("mumbo-mixer: room-token rejected room={room_name}: {err}");
-                return RoomExitReason::PermanentRejection { e2ee: false };
+                return (
+                    current_generation,
+                    RoomExitReason::PermanentRejection { e2ee: false },
+                );
             }
             eprintln!("mumbo-mixer: room-token transient error room={room_name}: {err}");
-            return RoomExitReason::TransientError;
+            return (current_generation, RoomExitReason::TransientError);
         }
     };
 
@@ -147,7 +166,7 @@ pub async fn run_room_session(
             Ok(pair) => pair,
             Err(err) => {
                 eprintln!("mumbo-mixer: LiveKit connect failed room={room_name}: {err}");
-                return RoomExitReason::TransientError;
+                return (current_generation, RoomExitReason::TransientError);
             }
         };
 
@@ -161,7 +180,7 @@ pub async fn run_room_session(
             "mumbo-mixer: failed to set initial deny-all permissions room={room_name}: {err}"
         );
         let _ = room.close().await;
-        return RoomExitReason::TransientError;
+        return (current_generation, RoomExitReason::TransientError);
     }
 
     let mut state = RoomSessionState::new();
@@ -176,13 +195,19 @@ pub async fn run_room_session(
         if participant.is_encrypted() {
             eprintln!("mumbo-mixer: detected encrypted participant in room={room_name}; leaving fail-closed");
             let _ = room.close().await;
-            return RoomExitReason::PermanentRejection { e2ee: true };
+            return (
+                current_generation,
+                RoomExitReason::PermanentRejection { e2ee: true },
+            );
         }
         for pub_entry in participant.track_publications().values() {
             if pub_entry.encryption_type() != EncryptionType::None {
                 eprintln!("mumbo-mixer: detected encrypted track in room={room_name}; leaving fail-closed");
                 let _ = room.close().await;
-                return RoomExitReason::PermanentRejection { e2ee: true };
+                return (
+                    current_generation,
+                    RoomExitReason::PermanentRejection { e2ee: true },
+                );
             }
             if is_eligible_remote_mic(participant, pub_entry) {
                 pub_entry.set_subscribed(true);
@@ -206,7 +231,7 @@ pub async fn run_room_session(
     .await
     {
         cleanup_room(&room, &mut active_streams, &mut published_outputs).await;
-        return RoomExitReason::Clean(leave_reason);
+        return (current_generation, RoomExitReason::Clean(leave_reason));
     }
 
     // 6. Drive audio mixing on a 20 ms interval (skip missed ticks to prevent burst buildup).
@@ -520,7 +545,8 @@ pub async fn run_room_session(
 
             maybe_cmd = cmd_rx.recv() => {
                 match maybe_cmd {
-                    Some(RoomCommand::Assignment(next_assignment)) => {
+                    Some(RoomCommand::Assignment(gen_num, next_assignment)) => {
+                        current_generation = gen_num;
                         if next_assignment.is_e2ee() {
                             let teardown = state.teardown(RoomLeaveReason::E2eeForbidden);
                             let _ = execute_actions(
@@ -592,7 +618,7 @@ pub async fn run_room_session(
     };
 
     cleanup_room(&room, &mut active_streams, &mut published_outputs).await;
-    exit_reason
+    (current_generation, exit_reason)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -193,7 +193,6 @@ pub fn jittered_backoff(attempt: u32) -> Duration {
 
 struct RoomHandle {
     cmd_tx: mpsc::Sender<RoomCommand>,
-    latest_generation: Arc<AtomicU64>,
     join: JoinHandle<()>,
 }
 
@@ -306,35 +305,52 @@ pub async fn run_worker(
     let mut blocked_rooms: HashMap<String, RoomBlock> = HashMap::new();
     let (room_done_tx, mut room_done_rx) = mpsc::channel::<RoomDone>(64);
     let mut last_generation: Option<u64> = None;
+    let mut immediate_repoll = false;
     let mut poll_failures = 0_u32;
 
     loop {
         // Drain any rooms that have exited.
         while let Ok(done) = room_done_rx.try_recv() {
-            handle_room_done(done, &mut sessions, &mut blocked_rooms, &active_rooms);
+            if handle_room_done(
+                done,
+                last_generation,
+                &mut sessions,
+                &mut blocked_rooms,
+                &active_rooms,
+            ) {
+                immediate_repoll = true;
+            }
         }
 
         if *shutdown_rx.borrow() {
             break;
         }
 
-        let wait_ms = if last_generation.is_some() {
-            ASSIGNMENT_LONG_POLL_WAIT_MS
+        let (wait_ms, since) = if immediate_repoll || last_generation.is_none() {
+            (0, None)
         } else {
-            0
+            (ASSIGNMENT_LONG_POLL_WAIT_MS, last_generation)
         };
         let poll_fut = client.assignments(
             &config.worker_id,
             config.assignment_node_filter(),
             wait_ms,
-            last_generation,
+            since,
         );
 
         let poll_result = tokio::select! {
             res = poll_fut => Some(res),
             maybe_done = room_done_rx.recv() => {
                 if let Some(done) = maybe_done {
-                    handle_room_done(done, &mut sessions, &mut blocked_rooms, &active_rooms);
+                    if handle_room_done(
+                        done,
+                        last_generation,
+                        &mut sessions,
+                        &mut blocked_rooms,
+                        &active_rooms,
+                    ) {
+                        immediate_repoll = true;
+                    }
                 }
                 None
             }
@@ -353,8 +369,9 @@ pub async fn run_worker(
         match poll_result {
             Ok(resp) => {
                 poll_failures = 0;
+                immediate_repoll = false;
                 last_generation = Some(resp.generation);
-                reconcile_assignments(
+                if reconcile_assignments(
                     &config,
                     &client,
                     &heartbeat_now,
@@ -365,7 +382,10 @@ pub async fn run_worker(
                     &active_rooms,
                     &room_done_tx,
                 )
-                .await;
+                .await
+                {
+                    immediate_repoll = true;
+                }
             }
             Err(err) => {
                 if err.is_worker_not_registered() {
@@ -378,7 +398,15 @@ pub async fn run_worker(
                     _ = tokio::time::sleep(delay) => {}
                     maybe_done = room_done_rx.recv() => {
                         if let Some(done) = maybe_done {
-                            handle_room_done(done, &mut sessions, &mut blocked_rooms, &active_rooms);
+                            if handle_room_done(
+                                done,
+                                last_generation,
+                                &mut sessions,
+                                &mut blocked_rooms,
+                                &active_rooms,
+                            ) {
+                                immediate_repoll = true;
+                            }
                         }
                     }
                     _ = shutdown_rx.changed() => {
@@ -430,16 +458,21 @@ fn build_heartbeat_request(
     }
 }
 
+/// Processes a completed room task and returns `true` when the supervisor
+/// should trigger an immediate `wait_ms = 0` repoll (for example when a room
+/// exited on an older generation while a newer generation is already known).
 fn handle_room_done(
     done: RoomDone,
+    last_generation: Option<u64>,
     sessions: &mut HashMap<String, RoomHandle>,
     blocked_rooms: &mut HashMap<String, RoomBlock>,
     active_rooms: &Arc<Mutex<BTreeSet<String>>>,
-) {
+) -> bool {
     sessions.remove(&done.room_name);
     if let Ok(mut guard) = active_rooms.lock() {
         guard.remove(&done.room_name);
     }
+    let behind_latest = last_generation.is_some_and(|latest| done.assignment_generation < latest);
     match done.reason {
         RoomExitReason::PermanentRejection { e2ee } => {
             blocked_rooms.insert(
@@ -449,6 +482,7 @@ fn handle_room_done(
                     e2ee,
                 },
             );
+            !e2ee && behind_latest
         }
         RoomExitReason::Clean(crate::room_state::RoomLeaveReason::NoHumanParticipants) => {
             // Avoid re-joining an empty room on the same generation before the
@@ -460,9 +494,29 @@ fn handle_room_done(
                     e2ee: false,
                 },
             );
+            behind_latest
         }
-        _ => {}
+        RoomExitReason::TransientError => behind_latest,
+        _ => false,
     }
+}
+
+/// Drops room blocks for rooms no longer assigned, or non-E2EE blocks whose
+/// recorded generation is older than `generation`.
+fn prune_blocked_rooms(
+    blocked_rooms: &mut HashMap<String, RoomBlock>,
+    assigned_room_names: &HashMap<String, MixerRoomAssignment>,
+    generation: u64,
+) {
+    blocked_rooms.retain(|room_name, block| {
+        if !assigned_room_names.contains_key(room_name) {
+            return false;
+        }
+        if block.e2ee {
+            return true;
+        }
+        block.generation == generation
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -476,23 +530,15 @@ async fn reconcile_assignments(
     blocked_rooms: &mut HashMap<String, RoomBlock>,
     active_rooms: &Arc<Mutex<BTreeSet<String>>>,
     room_done_tx: &mpsc::Sender<RoomDone>,
-) {
+) -> bool {
+    let mut needs_immediate_repoll = false;
     let mut assigned_by_name: HashMap<String, MixerRoomAssignment> =
         HashMap::with_capacity(assignments.len());
     for assign in assignments {
         assigned_by_name.insert(assign.room_name.clone(), assign);
     }
 
-    // Drop room blocks for rooms no longer assigned, or non-E2EE blocks on a newer generation.
-    blocked_rooms.retain(|room_name, block| {
-        if !assigned_by_name.contains_key(room_name) {
-            return false;
-        }
-        if block.e2ee {
-            return true;
-        }
-        block.generation == generation
-    });
+    prune_blocked_rooms(blocked_rooms, &assigned_by_name, generation);
 
     // Unassign rooms that disappeared from the assignment list.
     let stale_rooms: Vec<String> = sessions
@@ -509,12 +555,18 @@ async fn reconcile_assignments(
     // Update existing rooms or spawn new rooms.
     for (room_name, assign) in assigned_by_name {
         if let Some(handle) = sessions.get(&room_name) {
-            handle
-                .latest_generation
-                .store(generation, Ordering::Relaxed);
             // Forward even E2EE or all-direct assignments so the running room
             // tears down, acks transitioning direct listeners, and exits cleanly.
-            let _ = handle.cmd_tx.send(RoomCommand::Assignment(assign)).await;
+            // If send fails, the room task already closed cmd_rx and is exiting,
+            // so schedule an immediate repoll to reconcile once RoomDone drains.
+            if handle
+                .cmd_tx
+                .send(RoomCommand::Assignment(generation, assign))
+                .await
+                .is_err()
+            {
+                needs_immediate_repoll = true;
+            }
             continue;
         }
 
@@ -544,8 +596,6 @@ async fn reconcile_assignments(
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let latest_generation = Arc::new(AtomicU64::new(generation));
-        let task_generation = latest_generation.clone();
         let worker_id = config.worker_id.clone();
         let client_clone = client.clone();
         let hb_clone = heartbeat_now.clone();
@@ -555,24 +605,27 @@ async fn reconcile_assignments(
             guard.insert(room_name.clone());
         }
         let join = tokio::spawn(async move {
-            let reason = run_room_session(worker_id, assign, client_clone, hb_clone, cmd_rx).await;
+            let (applied_generation, reason) = run_room_session(
+                worker_id,
+                generation,
+                assign,
+                client_clone,
+                hb_clone,
+                cmd_rx,
+            )
+            .await;
             let _ = done_tx
                 .send(RoomDone {
                     room_name: room_name_clone,
-                    assignment_generation: task_generation.load(Ordering::Relaxed),
+                    assignment_generation: applied_generation,
                     reason,
                 })
                 .await;
         });
-        sessions.insert(
-            room_name,
-            RoomHandle {
-                cmd_tx,
-                latest_generation,
-                join,
-            },
-        );
+        sessions.insert(room_name, RoomHandle { cmd_tx, join });
     }
+
+    needs_immediate_repoll
 }
 
 #[cfg(test)]
@@ -619,5 +672,141 @@ mod tests {
     fn generated_worker_id_matches_openapi_pattern() {
         let id = generate_default_worker_id();
         assert!(is_valid_worker_id(&id), "invalid generated worker id: {id}");
+    }
+
+    fn sample_room_assignment(room_name: &str, e2ee_enabled: bool) -> MixerRoomAssignment {
+        MixerRoomAssignment {
+            channel_id: "ch1".to_string(),
+            room_name: room_name.to_string(),
+            node_id: "default".to_string(),
+            ws_url: "ws://127.0.0.1:7880".to_string(),
+            audio_profile: crate::control::ChannelAudioProfile::Voice,
+            max_users: 64,
+            priority_speakers: Vec::new(),
+            listeners: Vec::new(),
+            e2ee_enabled,
+            e2ee_mode: None,
+        }
+    }
+
+    #[test]
+    fn room_exit_on_older_generation_does_not_block_concurrent_newer_generation() {
+        let mut sessions: HashMap<String, RoomHandle> = HashMap::new();
+        let mut blocked_rooms: HashMap<String, RoomBlock> = HashMap::new();
+        let active_rooms: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+        active_rooms.lock().unwrap().insert("mumbo-ch1".to_string());
+
+        // Generation G+1 (11) has already arrived while the room task exiting
+        // from generation G (10) never consumed G+1 and reports G = 10.
+        let should_repoll = handle_room_done(
+            RoomDone {
+                room_name: "mumbo-ch1".to_string(),
+                assignment_generation: 10,
+                reason: RoomExitReason::Clean(
+                    crate::room_state::RoomLeaveReason::NoHumanParticipants,
+                ),
+            },
+            Some(11),
+            &mut sessions,
+            &mut blocked_rooms,
+            &active_rooms,
+        );
+        assert!(
+            should_repoll,
+            "exiting on G=10 while G+1=11 is already active must trigger immediate repoll"
+        );
+        assert_eq!(blocked_rooms["mumbo-ch1"].generation, 10);
+        assert!(!blocked_rooms["mumbo-ch1"].e2ee);
+
+        let mut assigned = HashMap::new();
+        assigned.insert(
+            "mumbo-ch1".to_string(),
+            sample_room_assignment("mumbo-ch1", false),
+        );
+
+        // At generation G=10 the block is preserved (no spin on empty room).
+        let mut blocked_at_g = blocked_rooms.clone();
+        prune_blocked_rooms(&mut blocked_at_g, &assigned, 10);
+        assert!(blocked_at_g.contains_key("mumbo-ch1"));
+
+        // At generation G+1=11 the stale G=10 block is immediately cleared so G+1 is NOT blocked!
+        prune_blocked_rooms(&mut blocked_rooms, &assigned, 11);
+        assert!(
+            !blocked_rooms.contains_key("mumbo-ch1"),
+            "G=10 exit must never keep G+1=11 blocked"
+        );
+
+        // Non-E2EE PermanentRejection on G=10 while G+1=11 is active also repolls and unblocks on G+1.
+        let should_repoll_perm = handle_room_done(
+            RoomDone {
+                room_name: "mumbo-ch1".to_string(),
+                assignment_generation: 10,
+                reason: RoomExitReason::PermanentRejection { e2ee: false },
+            },
+            Some(11),
+            &mut sessions,
+            &mut blocked_rooms,
+            &active_rooms,
+        );
+        assert!(should_repoll_perm);
+        prune_blocked_rooms(&mut blocked_rooms, &assigned, 11);
+        assert!(!blocked_rooms.contains_key("mumbo-ch1"));
+
+        // E2EE PermanentRejection remains fail-closed even on G+1=11 while still assigned.
+        let should_repoll_e2ee = handle_room_done(
+            RoomDone {
+                room_name: "mumbo-ch1".to_string(),
+                assignment_generation: 10,
+                reason: RoomExitReason::PermanentRejection { e2ee: true },
+            },
+            Some(11),
+            &mut sessions,
+            &mut blocked_rooms,
+            &active_rooms,
+        );
+        assert!(!should_repoll_e2ee);
+        prune_blocked_rooms(&mut blocked_rooms, &assigned, 11);
+        assert!(blocked_rooms.contains_key("mumbo-ch1"));
+        assert!(blocked_rooms["mumbo-ch1"].e2ee);
+    }
+
+    #[tokio::test]
+    async fn run_room_session_reports_initial_generation_when_newer_command_unconsumed() {
+        let client = ControlClient::new(
+            "http://127.0.0.1:1",
+            SecretString::new("test-secret-never-sent"),
+        )
+        .unwrap();
+        let heartbeat_now = Arc::new(Notify::new());
+        let (cmd_tx, cmd_rx) = mpsc::channel(4);
+
+        // Queue a newer G+1 (11) command before the session exits early on G (10)
+        // (zero mixed listeners -> exits immediately without network I/O).
+        cmd_tx
+            .send(RoomCommand::Assignment(
+                11,
+                sample_room_assignment("mumbo-ch1", false),
+            ))
+            .await
+            .unwrap();
+
+        let (reported_gen, reason) = run_room_session(
+            "mixer-test-1".to_string(),
+            10,
+            sample_room_assignment("mumbo-ch1", false),
+            client,
+            heartbeat_now,
+            cmd_rx,
+        )
+        .await;
+
+        assert_eq!(
+            reported_gen, 10,
+            "exiting room task must report the generation it actually consumed (10), never unconsumed 11"
+        );
+        assert_eq!(
+            reason,
+            RoomExitReason::Clean(crate::room_state::RoomLeaveReason::NoMixedListeners)
+        );
     }
 }
