@@ -8884,15 +8884,17 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 }
             }
 
-            // Pre-populate hydrated per-speaker preferences before media connect so the native
-            // router configures audio-mix prior to room subscription discovery.
-            _transport.SetMixTrackPlayoutMuted(false);
-            _transport.SetInitialAudioMixSpeakers(
-                _audioMixCoordinator.BuildInitialSpeakerMap(token.Identity, token.AudioMix?.ResolvedMixerIdentity));
+            // Build hydrated per-speaker preferences once so both warm switch and cold switch
+            // (which disconnects first and clears transport initial speakers) pre-configure the
+            // native router right before media connect.
+            Dictionary<string, SpeakerMixPreference> initialAudioMixSpeakers =
+                _audioMixCoordinator.BuildInitialSpeakerMap(token.Identity, token.AudioMix?.ResolvedMixerIdentity);
 
             var mediaSw = Stopwatch.StartNew();
             if (warmSwitchAllowed)
             {
+                _transport.SetMixTrackPlayoutMuted(false);
+                _transport.SetInitialAudioMixSpeakers(initialAudioMixSpeakers);
                 bool committed = await _transport.ConnectChannelSwitchAsync(transportGen, token, switchToken)
                     .ConfigureAwait(false);
                 mediaSw.Stop();
@@ -8920,6 +8922,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         return false;
                     }
                 }
+
+                // Re-apply AFTER DisconnectAsync (which resets transport state) and strictly BEFORE ConnectAsync.
+                _transport.SetMixTrackPlayoutMuted(false);
+                _transport.SetInitialAudioMixSpeakers(initialAudioMixSpeakers);
 
                 mediaSw.Restart();
                 await _transport.ConnectAsync(token, switchToken).ConfigureAwait(false);

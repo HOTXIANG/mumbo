@@ -506,6 +506,9 @@ public sealed class MockVoiceTransport : IVoiceTransport
     /// <summary>Published mix track SID currently tracked by the mock router (for SID race testing).</summary>
     public string? ActiveMixTrackSid => _audioMixTrackSid;
 
+    /// <summary>Snapshot of initial <c>audio_mix_speakers</c> observed during the most recent connect (for cold-switch tests).</summary>
+    public IReadOnlyDictionary<string, SpeakerMixPreference>? LastConnectedInitialAudioMixSpeakers { get; private set; }
+
     /// <summary>
     /// When <see langword="true"/> (default), emitting <see cref="AudioMixNativeActionKind.SubscribeMix"/>
     /// while a published mix track SID is known immediately marks the mix track as subscribed,
@@ -1563,6 +1566,9 @@ public sealed class MockVoiceTransport : IVoiceTransport
 
         ResetAudioMixState();
         _audioMixOwnIdentity = token.Identity ?? string.Empty;
+        LastConnectedInitialAudioMixSpeakers = _initialAudioMixSpeakers is not null
+            ? new Dictionary<string, SpeakerMixPreference>(_initialAudioMixSpeakers, StringComparer.Ordinal)
+            : null;
         if (token.AudioMix is { } mixCfg)
         {
             _ = ApplyAudioMixConfigure(new AudioMixSessionConfigPayload(

@@ -553,12 +553,21 @@ public sealed class MumboApiClient
         try
         {
             token = await ReadJsonOrThrowAsync<JoinTokenResponse>(
-                response, cancellationToken, redactedToken: rawBearer)
+                response,
+                cancellationToken,
+                redactedToken: rawBearer,
+                extraSecret: request.Password)
                 .ConfigureAwait(false);
         }
         catch (MumboApiException ex)
         {
-            throw RedactApiExceptionJwt(ex, secretToken: rawBearer);
+            MumboApiException scrubbed = RedactApiExceptionJwt(ex, secretToken: rawBearer);
+            if (!string.IsNullOrEmpty(request.Password))
+            {
+                scrubbed = RedactApiExceptionJwt(scrubbed, secretToken: request.Password);
+            }
+
+            throw scrubbed;
         }
         return (token, timing);
     }

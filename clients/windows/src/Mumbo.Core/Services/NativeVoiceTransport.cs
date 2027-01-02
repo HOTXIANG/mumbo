@@ -3347,19 +3347,32 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Dictionary<string, SpeakerMixPreference>? sanitizedSpeakers = null;
         if (_initialAudioMixSpeakers is { Count: > 0 } initial)
         {
-            sanitizedSpeakers = new Dictionary<string, SpeakerMixPreference>(initial.Count, StringComparer.Ordinal);
+            var valid = new List<KeyValuePair<string, SpeakerMixPreference>>(initial.Count);
             foreach ((string id, SpeakerMixPreference pref) in initial)
             {
                 if (AudioMixConstants.IsValidSpeakerIdentity(id, token.AudioMix?.ResolvedMixerIdentity)
                     && !string.Equals(id, token.Identity, StringComparison.Ordinal))
                 {
-                    sanitizedSpeakers[id] = pref.Clamped();
+                    valid.Add(new KeyValuePair<string, SpeakerMixPreference>(id, pref.Clamped()));
                 }
             }
 
-            if (sanitizedSpeakers.Count == 0)
+            if (valid.Count > 0)
             {
-                sanitizedSpeakers = null;
+                IEnumerable<KeyValuePair<string, SpeakerMixPreference>> capped =
+                    valid.Count <= AudioMixConstants.MaxSpeakerPreferences
+                        ? valid
+                        : valid
+                            .OrderByDescending(kv => kv.Value.Split)
+                            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+                            .Take(AudioMixConstants.MaxSpeakerPreferences);
+                sanitizedSpeakers = new Dictionary<string, SpeakerMixPreference>(
+                    Math.Min(valid.Count, AudioMixConstants.MaxSpeakerPreferences),
+                    StringComparer.Ordinal);
+                foreach (KeyValuePair<string, SpeakerMixPreference> kv in capped)
+                {
+                    sanitizedSpeakers[kv.Key] = kv.Value;
+                }
             }
         }
 

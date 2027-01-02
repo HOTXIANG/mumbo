@@ -50,6 +50,7 @@ public sealed class AudioMixSessionCoordinator : IDisposable
     private CancellationTokenSource? _debounceCts;
     private CancellationTokenSource? _modeSwitchCts;
     private bool _debouncePendingDelete;
+    private int _suppressNativePushDepth;
 
     public AudioMixSessionCoordinator(
         IVoiceTransport transport,
@@ -345,10 +346,13 @@ public sealed class AudioMixSessionCoordinator : IDisposable
         }
 
         // Mixed mode: hydrate persisted preferences (volume/mute/split + active remote FX) to server.
+        // Only currently present remote participants are tracked as active split targets; absent
+        // persisted split speakers remain out of _confirmedSplitIdentities until they join.
         if (hydratedSpeakers.Count > 0 && apiClient is not null)
         {
+            var initialPresentSet = new HashSet<string>(initialPresentRemotes, StringComparer.Ordinal);
             List<string> splitTargets = hydratedSpeakers
-                .Where(kv => kv.Value.Split)
+                .Where(kv => kv.Value.Split && initialPresentSet.Contains(kv.Key))
                 .Select(kv => kv.Key)
                 .ToList();
             await SyncHydratedPreferencesAsync(
@@ -1061,7 +1065,7 @@ public sealed class AudioMixSessionCoordinator : IDisposable
                 var nextSplits = new HashSet<string>(nativeStatus.SplitIdentities, StringComparer.Ordinal);
                 foreach (string s in nextSplits)
                 {
-                    if (_confirmedSplitIdentities.Add(s))
+                    if (_seenRemoteIdentities.Contains(s) && _confirmedSplitIdentities.Add(s))
                     {
                         _pendingSplitIdentities.Remove(s);
                         changed = true;
@@ -1584,9 +1588,11 @@ public sealed class AudioMixSessionCoordinator : IDisposable
         catch (Exception ex)
         {
             // Strictly scoped to this speaker: keep in Server Mix (zero double audio), NEVER drop room to Direct.
-            await RevertPendingSplitOnTransportSafeAsync(identity).ConfigureAwait(false);
+            // Server rejected the PUT, so record scoped failure (forcing split:false in future PUTs) and
+            // revert local transport without re-pushing a redundant server PUT.
             string safeMessage = ChannelSwitchStatus.SanitizeError(ex.Message);
             FailSingleSpeakerSplit(identity, gen, string.IsNullOrWhiteSpace(safeMessage) ? "Split request failed." : safeMessage);
+            await RevertPendingSplitOnTransportSafeAsync(identity).ConfigureAwait(false);
             return;
         }
 
@@ -1615,8 +1621,11 @@ public sealed class AudioMixSessionCoordinator : IDisposable
         {
             // Stage 2 red line: single-speaker ACK timeout stays strictly scoped to THIS speaker;
             // NEVER drops the whole room to Direct and NEVER subscribes raw track prematurely!
-            await RevertPendingSplitOnTransportSafeAsync(identity).ConfigureAwait(false);
+            // Record scoped failure FIRST (so BuildServerSpeakerMapLocked forces split:false),
+            // revert local router, and align server back to split:false so the speaker is never left muted.
             FailSingleSpeakerSplit(identity, gen, "Mixer acknowledgement timed out; keeping speaker in Server Mix.");
+            await RevertPendingSplitOnTransportSafeAsync(identity).ConfigureAwait(false);
+            await SendCurrentPreferencesSnapshotAsync(gen, useDeleteIfEmpty: false, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
@@ -1873,10 +1882,12 @@ public sealed class AudioMixSessionCoordinator : IDisposable
         {
             foreach (string id in splitTargets)
             {
-                await RevertPendingSplitOnTransportSafeAsync(id).ConfigureAwait(false);
                 FailSingleSpeakerSplit(id, gen, "Mixer acknowledgement timed out; keeping speaker in Server Mix.");
+                await RevertPendingSplitOnTransportSafeAsync(id).ConfigureAwait(false);
             }
 
+            // Re-align server preferences back to split:false for timed-out speakers so they remain audible in Server Mix.
+            await SendCurrentPreferencesSnapshotAsync(gen, useDeleteIfEmpty: false, CancellationToken.None).ConfigureAwait(false);
             return;
         }
 
@@ -1893,6 +1904,7 @@ public sealed class AudioMixSessionCoordinator : IDisposable
             // Best effort.
         }
 
+        List<string> confirmedPresent = [];
         lock (_sync)
         {
             if (_sessionGeneration != gen)
@@ -1905,11 +1917,19 @@ public sealed class AudioMixSessionCoordinator : IDisposable
             {
                 _pendingSplitIdentities.Remove(id);
                 _failedSplitErrors.Remove(id);
-                _confirmedSplitIdentities.Add(id);
+                if (_seenRemoteIdentities.Contains(id))
+                {
+                    _confirmedSplitIdentities.Add(id);
+                    confirmedPresent.Add(id);
+                }
             }
         }
 
-        ApplyLocalGainsForParticipants(splitTargets);
+        if (confirmedPresent.Count > 0)
+        {
+            ApplyLocalGainsForParticipants(confirmedPresent);
+        }
+
         RaiseStatusChanged();
     }
 
@@ -2242,8 +2262,8 @@ public sealed class AudioMixSessionCoordinator : IDisposable
                 return;
             }
 
-            // Avoid double-pushing during explicit C#-driven mode switch or split/refold calls.
-            if (_isModeSwitchInFlight || _pendingSplitIdentities.Count > 0)
+            // Avoid double-pushing during explicit C#-driven mode switch, split/refold, or failure rollback calls.
+            if (_isModeSwitchInFlight || _pendingSplitIdentities.Count > 0 || _suppressNativePushDepth > 0)
             {
                 return;
             }
@@ -2325,6 +2345,11 @@ public sealed class AudioMixSessionCoordinator : IDisposable
 
     private async Task RevertPendingSplitOnTransportSafeAsync(string identity)
     {
+        lock (_sync)
+        {
+            _suppressNativePushDepth++;
+        }
+
         try
         {
             _ = await _transport.PushAudioMixEventAsync(
@@ -2334,6 +2359,16 @@ public sealed class AudioMixSessionCoordinator : IDisposable
         catch
         {
             // Best-effort cleanup.
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (_suppressNativePushDepth > 0)
+                {
+                    _suppressNativePushDepth--;
+                }
+            }
         }
     }
 
@@ -2409,7 +2444,10 @@ public sealed class AudioMixSessionCoordinator : IDisposable
                 continue;
             }
 
-            bool split = pref.IsManualSplit || _remoteIdentitiesWithEnabledPlugins.Contains(id);
+            // Never push split:true for a speaker whose split failed/timed out until explicitly retried,
+            // otherwise server would remove them from Server Mix while client has no raw subscription.
+            bool splitFailed = _failedSplitErrors.ContainsKey(id);
+            bool split = !splitFailed && (pref.IsManualSplit || _remoteIdentitiesWithEnabledPlugins.Contains(id));
             var entry = new SpeakerMixPreference(
                 Volume: AudioMixConstants.ClampSpeakerVolume(pref.Volume),
                 Muted: pref.IsLocalMuted,
@@ -2423,6 +2461,7 @@ public sealed class AudioMixSessionCoordinator : IDisposable
         foreach (string fxIdentity in _remoteIdentitiesWithEnabledPlugins)
         {
             if (candidates.ContainsKey(fxIdentity)
+                || _failedSplitErrors.ContainsKey(fxIdentity)
                 || !AudioMixConstants.IsValidSpeakerIdentity(fxIdentity, mixerIdentity)
                 || (!string.IsNullOrEmpty(ownIdentity) && string.Equals(fxIdentity, ownIdentity, StringComparison.Ordinal)))
             {
