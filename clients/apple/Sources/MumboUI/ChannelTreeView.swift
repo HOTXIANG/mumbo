@@ -35,6 +35,48 @@ public enum MumboTalkingAvatarStyle {
     public static let glowRadius: CGFloat = 5.0
 }
 
+/// Pure, unit-testable resolver for sidebar participant talking indicators.
+///
+/// In live mode (whenever an `audioTelemetry` store is supplied or `allowStaticPreviewTalkingState`
+/// is `false`), `audioTelemetry.isSpeaking(participant.id)` gated by mute/deafen/local-mute flags
+/// is the sole source of truth — stale baked `participant.talkingState == .talking` is never OR-ed in.
+/// Static `participant.talkingState` is honored only behind an explicit `allowStaticPreviewTalkingState`
+/// flag for stateless preview renders that have no `MumboAudioTelemetryStore`.
+public enum ChannelTreeTalkingStateResolver {
+    public static func canSpeak(_ participant: MumboParticipant) -> Bool {
+        !participant.isLocalMuted
+            && !participant.isMuted
+            && !participant.isDeafened
+            && !participant.isServerMuted
+            && !participant.isServerDeafened
+    }
+
+    public static func isTalking(
+        participant: MumboParticipant,
+        isTelemetrySpeaking: Bool?,
+        allowStaticPreviewTalkingState: Bool = false
+    ) -> Bool {
+        guard canSpeak(participant) else { return false }
+        if let isTelemetrySpeaking {
+            return isTelemetrySpeaking
+        }
+        return allowStaticPreviewTalkingState && participant.talkingState == .talking
+    }
+
+    @MainActor
+    public static func isTalking(
+        participant: MumboParticipant,
+        audioTelemetry: MumboAudioTelemetryStore?,
+        allowStaticPreviewTalkingState: Bool = false
+    ) -> Bool {
+        isTalking(
+            participant: participant,
+            isTelemetrySpeaking: audioTelemetry.map { $0.isSpeaking(participant.id) },
+            allowStaticPreviewTalkingState: allowStaticPreviewTalkingState
+        )
+    }
+}
+
 /// Tap outcome emitted by `ChannelRowView` after applying presentation-kind interaction gating.
 public enum MumboChannelRowTapAction: Equatable, Sendable {
     case select
@@ -1501,11 +1543,20 @@ private struct UserRowView: View {
             : socialPreference.resolvedDisplayLabel(serverDisplayName: participant.displayName)
     }
 
+    private var isStaticPreviewTalking: Bool {
+        guard audioTelemetry == nil else { return false }
+        return ChannelTreeTalkingStateResolver.isTalking(
+            participant: participant,
+            audioTelemetry: nil,
+            allowStaticPreviewTalkingState: true
+        )
+    }
+
     private var nameForegroundColor: Color {
         if participant.isSelf {
             return Color.mumboSelfAccent(for: colorScheme)
         }
-        if participant.effectiveIsTalking {
+        if isStaticPreviewTalking {
             return Color.green
         }
         if socialPreference.isIgnored {
@@ -1518,14 +1569,14 @@ private struct UserRowView: View {
     }
 
     private var rowBackgroundFill: Color {
-        if isFriendHighlighted && !participant.effectiveIsTalking {
+        if isFriendHighlighted && !isStaticPreviewTalking {
             return Color.pink.opacity(0.08)
         }
         return .clear
     }
 
     private var rowBorderStroke: Color {
-        if isFriendHighlighted && !participant.effectiveIsTalking {
+        if isFriendHighlighted && !isStaticPreviewTalking {
             return Color.pink.opacity(0.24)
         }
         return .clear
@@ -1549,7 +1600,7 @@ private struct UserRowView: View {
                 TalkingAvatarView(
                     userID: participant.id,
                     displayName: participant.displayName,
-                    isTalking: participant.effectiveIsTalking,
+                    isTalking: isStaticPreviewTalking,
                     serverKey: avatarServerKey,
                     identity: avatarIdentity,
                     sessionScopeGeneration: sessionScopeGeneration,
@@ -1560,7 +1611,7 @@ private struct UserRowView: View {
             }
 
             Text(displayLabel)
-                .font(.system(size: MumboChannelMetrics.fontSize, weight: participant.effectiveIsTalking ? .semibold : .medium))
+                .font(.system(size: MumboChannelMetrics.fontSize, weight: isStaticPreviewTalking ? .semibold : .medium))
                 .foregroundStyle(nameForegroundColor)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -1621,7 +1672,6 @@ private struct UserRowView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .strokeBorder(rowBorderStroke, lineWidth: 1)
         )
-        .animation(.easeOut(duration: 0.10), value: participant.effectiveIsTalking)
         .contentShape(Rectangle())
         .modifier(
             ConditionalParticipantDragModifier(
@@ -1979,12 +2029,10 @@ private struct LiveTalkingAvatarRowView: View {
     let loadAvatar: ((String, String?) async throws -> Data?)?
 
     private var isTalking: Bool {
-        let canSpeak = !participant.isLocalMuted
-            && !participant.isMuted
-            && !participant.isDeafened
-            && !participant.isServerMuted
-            && !participant.isServerDeafened
-        return canSpeak && (participant.talkingState == .talking || audioTelemetry.isSpeaking(participant.id))
+        ChannelTreeTalkingStateResolver.isTalking(
+            participant: participant,
+            audioTelemetry: audioTelemetry
+        )
     }
 
     var body: some View {

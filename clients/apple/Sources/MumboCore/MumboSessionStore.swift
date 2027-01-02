@@ -1454,7 +1454,21 @@ public final class MumboSessionStore: ObservableObject {
 
     // MARK: - Computed Channel Tree & Presence Merging
 
+    /// Structural participant map for SwiftUI sidebar rendering.
+    ///
+    /// Keeps every `MumboParticipant` stripped of volatile 30 Hz talking/level telemetry
+    /// (`talkingState == .passive`, `audioLevel == 0.0`) via `MumboAudioTelemetryStore.stripTelemetry(from:)`
+    /// so sidebar snapshots never bake stale green speaking highlights when `MumboAudioTelemetryStore`
+    /// updates independently of `MumboSessionStore.objectWillChange`.
+    public var structuralParticipantsByChannel: [String: [MumboParticipant]] {
+        buildParticipantsByChannel(includeAudioTelemetry: false)
+    }
+
     public var participantsByChannel: [String: [MumboParticipant]] {
+        buildParticipantsByChannel(includeAudioTelemetry: true)
+    }
+
+    private func buildParticipantsByChannel(includeAudioTelemetry: Bool) -> [String: [MumboParticipant]] {
         var grouped: [String: [MumboParticipant]] = [:]
         let localIdentity = effectiveLocalIdentity
 
@@ -1482,26 +1496,27 @@ public final class MumboSessionStore: ObservableObject {
             let isSelf = (participant.identity == localIdentity)
             let serverDeafened = participant.isServerDeafened
             let serverMuted = participant.isServerMuted || serverDeafened
+            let built = MumboParticipant(
+                id: participant.identity,
+                displayName: participant.displayName,
+                channelID: participant.channelID,
+                isMuted: participant.isMuted || serverMuted,
+                isDeafened: serverDeafened,
+                isServerMuted: serverMuted,
+                isServerDeafened: serverDeafened,
+                talkingState: .passive,
+                isSelf: isSelf,
+                isLocalMuted: isSelf ? false : locallyMutedParticipantIDs.contains(participant.identity),
+                localVolume: isSelf ? 1.0 : (participantVolumes[participant.identity] ?? 1.0),
+                audioLevel: 0.0,
+                attributes: participant.attributes,
+                isHidden: participant.hidden,
+                isAgent: participant.agent,
+                isRecorder: participant.recorder,
+                isPrioritySpeaker: moderatorPrioritySpeakerOverrides[participant.identity] ?? participant.isPrioritySpeaker
+            )
             grouped[participant.channelID, default: []].append(
-                MumboParticipant(
-                    id: participant.identity,
-                    displayName: participant.displayName,
-                    channelID: participant.channelID,
-                    isMuted: participant.isMuted || serverMuted,
-                    isDeafened: serverDeafened,
-                    isServerMuted: serverMuted,
-                    isServerDeafened: serverDeafened,
-                    talkingState: .passive,
-                    isSelf: isSelf,
-                    isLocalMuted: isSelf ? false : locallyMutedParticipantIDs.contains(participant.identity),
-                    localVolume: isSelf ? 1.0 : (participantVolumes[participant.identity] ?? 1.0),
-                    audioLevel: 0.0,
-                    attributes: participant.attributes,
-                    isHidden: participant.hidden,
-                    isAgent: participant.agent,
-                    isRecorder: participant.recorder,
-                    isPrioritySpeaker: moderatorPrioritySpeakerOverrides[participant.identity] ?? participant.isPrioritySpeaker
-                )
+                includeAudioTelemetry ? built : MumboAudioTelemetryStore.stripTelemetry(from: built)
             )
         }
 
@@ -1520,15 +1535,23 @@ public final class MumboSessionStore: ObservableObject {
                 let serverMuted = participant.isServerMuted || (serverEntry?.isServerMuted ?? false) || serverDeafened
                 let effectiveMuted = participant.isMuted || serverMuted
                 let effectiveDeafened = participant.isDeafened || serverDeafened
-                let effectiveTalking: MumboTalkingState = (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
-                    ? .passive
-                    : (audioTelemetry.isSpeaking(participant.id) ? .talking : .passive)
-                let effectiveAudioLevel: Float = (effectiveTalking == .passive && effectiveMuted)
-                    ? 0.0
-                    : audioTelemetry.audioLevel(for: participant.id)
+                let effectiveTalking: MumboTalkingState = if includeAudioTelemetry {
+                    (effectiveMuted || effectiveDeafened || serverMuted || serverDeafened)
+                        ? .passive
+                        : (audioTelemetry.isSpeaking(participant.id) ? .talking : .passive)
+                } else {
+                    .passive
+                }
+                let effectiveAudioLevel: Float = if includeAudioTelemetry {
+                    (effectiveTalking == .passive && effectiveMuted)
+                        ? 0.0
+                        : audioTelemetry.audioLevel(for: participant.id)
+                } else {
+                    0.0
+                }
                 let isPriority = moderatorPrioritySpeakerOverrides[participant.id]
                     ?? (participant.isPrioritySpeaker || (presencePriorityByID[participant.id] ?? false))
-                return MumboParticipant(
+                let built = MumboParticipant(
                     id: participant.id,
                     displayName: participant.displayName,
                     channelID: resolvedChannelID,
@@ -1547,6 +1570,7 @@ public final class MumboSessionStore: ObservableObject {
                     isRecorder: participant.isRecorder,
                     isPrioritySpeaker: isPriority
                 )
+                return includeAudioTelemetry ? built : MumboAudioTelemetryStore.stripTelemetry(from: built)
             }
         }
 

@@ -121,6 +121,10 @@ public enum MumboChatHeaderMetrics {
     public static let defaultAvatarInset: CGFloat = 3.0
     public static let defaultCapsuleHeight: CGFloat = 30.0
     public static let defaultTrailingPadding: CGFloat = 12.0
+    /// Sticky sender ID pills render borderless (zero extra `.strokeBorder` overlay on OS 26+ and fallback).
+    public static let showsPillBorderStroke: Bool = false
+    /// Sticky sender ID pills omit inline timestamps (covered by centered 15-minute separators and swipe timestamps).
+    public static let showsPillTimestamp: Bool = false
 
     /// Computes exact concentric pill geometry:
     /// - Outer capsule height `H = max(contentHeight, 2 * p + 12)`
@@ -142,6 +146,103 @@ public enum MumboChatHeaderMetrics {
             avatarInset: p,
             avatarCenter: CGPoint(x: rOuter, y: rOuter)
         )
+    }
+}
+
+/// Pure, unit-testable hysteresis policy governing visibility of the chat jump-to-bottom button
+/// and bottom-lock state across macOS 15+ / iOS 18+ (`onScrollGeometryChange`) and
+/// macOS 14 / iOS 17 (`BottomAnchorOffsetKey` fallback).
+public enum MumboScrollBottomPolicy {
+    public static let defaultShowThreshold: CGFloat = MumboChatStyle.scrollToBottomRevealThreshold
+    public static let defaultHideThreshold: CGFloat = MumboChatStyle.bottomLockThreshold
+    public static let defaultBottomLockThreshold: CGFloat = MumboChatStyle.bottomLockThreshold
+    public static let defaultQuantizationQuantum: CGFloat = 1.0
+
+    public struct State: Equatable, Sendable {
+        public let showsJumpToBottom: Bool
+        public let isLockedToBottom: Bool
+
+        public init(showsJumpToBottom: Bool, isLockedToBottom: Bool) {
+            self.showsJumpToBottom = showsJumpToBottom
+            self.isLockedToBottom = isLockedToBottom
+        }
+
+        public static let atBottom = State(showsJumpToBottom: false, isLockedToBottom: true)
+    }
+
+    /// Quantizes a raw distance from bottom to whole points (`1 pt` by default) to avoid subpixel churn.
+    public static func quantizedDistance(
+        _ rawDistance: CGFloat,
+        quantum: CGFloat = defaultQuantizationQuantum
+    ) -> CGFloat {
+        guard rawDistance.isFinite else { return 0 }
+        let clamped = max(0, rawDistance)
+        guard quantum.isFinite, quantum > 0 else { return clamped }
+        let quantized = (clamped / quantum).rounded() * quantum
+        return quantized == 0 ? 0 : quantized
+    }
+
+    /// Computes quantized distance from bottom from `ScrollGeometry` dimensions.
+    /// Returns `0` when content fits within the usable viewport or has not yet laid out.
+    public static func distanceFromBottom(
+        contentHeight: CGFloat,
+        visibleMaxY: CGFloat,
+        containerHeight: CGFloat,
+        topInset: CGFloat = 0,
+        bottomInset: CGFloat = 0,
+        quantum: CGFloat = defaultQuantizationQuantum
+    ) -> CGFloat {
+        guard contentHeight.isFinite,
+              visibleMaxY.isFinite,
+              containerHeight.isFinite,
+              contentHeight > 0,
+              containerHeight > 0 else {
+            return 0
+        }
+        let safeTop = topInset.isFinite ? max(0, topInset) : 0
+        let safeBottom = bottomInset.isFinite ? max(0, bottomInset) : 0
+        let usableViewportHeight = max(0, containerHeight - safeTop - safeBottom)
+        if usableViewportHeight > 0 && contentHeight <= usableViewportHeight + 1.0 {
+            return 0
+        }
+        let raw = (contentHeight + safeBottom) - visibleMaxY
+        return quantizedDistance(raw, quantum: quantum)
+    }
+
+    /// Evaluates jump-to-bottom button visibility and bottom-lock state with hysteresis.
+    ///
+    /// - Empty timelines or content shorter than the viewport always resolve to `.atBottom` (hidden).
+    /// - `distanceFromBottom <= hideThreshold` hides immediately.
+    /// - `distanceFromBottom > showThreshold` reveals the button.
+    /// - Distances inside `(hideThreshold, showThreshold]` preserve `currentlyShowingButton`.
+    public static func evaluate(
+        distanceFromBottom: CGFloat,
+        hasVisibleMessages: Bool,
+        contentFitsInViewport: Bool = false,
+        currentlyShowingButton: Bool,
+        showThreshold: CGFloat = defaultShowThreshold,
+        hideThreshold: CGFloat = defaultHideThreshold,
+        bottomLockThreshold: CGFloat = defaultBottomLockThreshold
+    ) -> State {
+        guard hasVisibleMessages, !contentFitsInViewport else {
+            return .atBottom
+        }
+        let safeDistance = distanceFromBottom.isFinite ? max(0, distanceFromBottom) : 0
+        let isLocked = safeDistance <= bottomLockThreshold
+        let showsButton: Bool
+        if safeDistance <= hideThreshold {
+            showsButton = false
+        } else if safeDistance > showThreshold {
+            showsButton = true
+        } else {
+            showsButton = currentlyShowingButton
+        }
+        return State(showsJumpToBottom: showsButton, isLockedToBottom: isLocked)
+    }
+
+    /// Canonical state applied immediately on a programmatic jump to bottom.
+    public static func stateAfterProgrammaticJumpToBottom() -> State {
+        .atBottom
     }
 }
 
@@ -617,26 +718,18 @@ public struct MessagesView: View {
         autoFoldTask = nil
     }
 
-    private func recomputeScrollVisibility() {
-        let visibleBottomY = interactionStore.composerTopY > 0
-            ? interactionStore.composerTopY
-            : max(0, interactionStore.scrollViewportHeight - interactionStore.scrollBottomSafeAreaInset)
-        guard visibleBottomY > 0, interactionStore.lastBottomAnchorY > 0 else { return }
-        let distanceFromBottom = interactionStore.lastBottomAnchorY - visibleBottomY
-        let latestHeight: CGFloat = 32
-        let latestVisible = visibleMessages.isEmpty || (distanceFromBottom < latestHeight + MumboChatStyle.scrollToBottomRevealThreshold)
-        if latestVisible != isLatestMessageVisible {
-            isLatestMessageVisible = latestVisible
+    private func applyScrollBottomPolicyState(_ state: MumboScrollBottomPolicy.State) {
+        let nextLatestVisible = !state.showsJumpToBottom
+        if nextLatestVisible != isLatestMessageVisible {
+            isLatestMessageVisible = nextLatestVisible
         }
-        let locked = distanceFromBottom <= MumboChatStyle.bottomLockThreshold
-        let scrolledUp = distanceFromBottom > MumboChatStyle.scrollToBottomRevealThreshold
-        if scrolledUp != isScrolledUpFarEnough {
-            isScrolledUpFarEnough = scrolledUp
+        if state.showsJumpToBottom != isScrolledUpFarEnough {
+            isScrolledUpFarEnough = state.showsJumpToBottom
         }
-        if locked != isLockedToBottom {
-            isLockedToBottom = locked
-            onBottomLockChanged?(locked)
-            if locked {
+        if state.isLockedToBottom != isLockedToBottom {
+            isLockedToBottom = state.isLockedToBottom
+            onBottomLockChanged?(state.isLockedToBottom)
+            if state.isLockedToBottom {
                 hasUnseenBelow = false
                 unseenCount = 0
                 reportLatestReadIfVisible()
@@ -645,6 +738,55 @@ public struct MessagesView: View {
                 cancelAutoFold()
             }
         }
+    }
+
+    private func applyScrollBottomDistance(
+        _ distance: CGFloat,
+        contentFitsInViewport: Bool = false
+    ) {
+        let quantized = MumboScrollBottomPolicy.quantizedDistance(distance)
+        interactionStore.lastScrollDistanceFromBottom = quantized
+        if interactionStore.isProgrammaticBottomJumpActive {
+            if quantized <= MumboScrollBottomPolicy.defaultHideThreshold
+                || contentFitsInViewport
+                || visibleMessages.isEmpty {
+                interactionStore.clearProgrammaticBottomJump()
+            } else if quantized > interactionStore.programmaticJumpLastDistance + 8.0 {
+                interactionStore.clearProgrammaticBottomJump()
+            } else {
+                interactionStore.programmaticJumpLastDistance = quantized
+                applyScrollBottomPolicyState(MumboScrollBottomPolicy.stateAfterProgrammaticJumpToBottom())
+                return
+            }
+        }
+        let next = MumboScrollBottomPolicy.evaluate(
+            distanceFromBottom: quantized,
+            hasVisibleMessages: !visibleMessages.isEmpty,
+            contentFitsInViewport: contentFitsInViewport,
+            currentlyShowingButton: !isLatestMessageVisible
+        )
+        applyScrollBottomPolicyState(next)
+    }
+
+    private func recomputeScrollVisibility() {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            applyScrollBottomDistance(interactionStore.lastScrollDistanceFromBottom)
+            return
+        }
+        guard !visibleMessages.isEmpty else {
+            applyScrollBottomPolicyState(.atBottom)
+            return
+        }
+        let visibleBottomY = interactionStore.composerTopY > 0
+            ? interactionStore.composerTopY
+            : max(0, interactionStore.scrollViewportHeight - interactionStore.scrollBottomSafeAreaInset)
+        guard visibleBottomY > 0, interactionStore.lastBottomAnchorY > 0 else {
+            applyScrollBottomPolicyState(.atBottom)
+            return
+        }
+        let rawDistance = interactionStore.lastBottomAnchorY - visibleBottomY
+        let contentFits = interactionStore.lastBottomAnchorY <= visibleBottomY + 1.0
+        applyScrollBottomDistance(rawDistance, contentFitsInViewport: contentFits)
     }
 
     private var timelineAttachmentIDs: [String] {
@@ -1010,12 +1152,17 @@ public struct MessagesView: View {
                         onJumpToBottom: { proxy in
                             jumpToBottom(proxy: proxy)
                         },
+                        onScrollDistanceFromBottomChanged: { distance in
+                            applyScrollBottomDistance(distance)
+                        },
                         onBottomAnchorChanged: { bottomMaxY in
-                            interactionStore.lastBottomAnchorY = bottomMaxY
-                            recomputeScrollVisibility()
+                            if #unavailable(macOS 15.0, iOS 18.0) {
+                                interactionStore.lastBottomAnchorY = bottomMaxY
+                                recomputeScrollVisibility()
+                            }
                         },
                         onComposerTopChanged: { topY in
-                            if topY > 0 {
+                            if #unavailable(macOS 15.0, iOS 18.0), topY > 0 {
                                 interactionStore.composerTopY = topY
                                 recomputeScrollVisibility()
                             }
@@ -1142,7 +1289,12 @@ public struct MessagesView: View {
     }
 
     private func handleFilteredMessageCountChange(oldCount: Int, newCount: Int, proxy: ScrollViewProxy) {
-        guard let last = filteredMessages.last else { return }
+        guard let last = filteredMessages.last else {
+            interactionStore.clearProgrammaticBottomJump()
+            interactionStore.lastScrollDistanceFromBottom = 0
+            applyScrollBottomPolicyState(.atBottom)
+            return
+        }
         let isMine = (last.senderID == localIdentity)
         let delta = newCount - oldCount
         if oldCount == 0 && newCount > 0 {
@@ -1185,15 +1337,21 @@ public struct MessagesView: View {
     private func jumpToBottom(proxy: ScrollViewProxy) {
         hasUnseenBelow = false
         unseenCount = 0
-        isLockedToBottom = true
-        isScrolledUpFarEnough = false
-        isLatestMessageVisible = true
-        onBottomLockChanged?(true)
+        interactionStore.beginProgrammaticBottomJump(
+            fromDistance: interactionStore.lastScrollDistanceFromBottom
+        ) {
+            applyScrollBottomDistance(interactionStore.lastScrollDistanceFromBottom)
+        }
+        let wasLocked = isLockedToBottom
+        applyScrollBottomPolicyState(MumboScrollBottomPolicy.stateAfterProgrammaticJumpToBottom())
+        if wasLocked {
+            onBottomLockChanged?(true)
+            reportLatestReadIfVisible()
+            scheduleAutoFoldIfNeeded()
+        }
         withAnimation(IMessageMotionTokens.scrollToBottomAnimation(reduceMotion: reduceMotion)) {
             proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
-        reportLatestReadIfVisible()
-        scheduleAutoFoldIfNeeded()
     }
 
     private func makeAttachmentPickersModifier() -> MessagesAttachmentPickersModifier {
@@ -1636,10 +1794,6 @@ public struct MessagesView: View {
                         .background(Color.primary.opacity(0.08), in: Capsule())
                         .accessibilityLabel("Note: \(customNote)")
                     }
-                    Text(group.startedAt, style: .time)
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
                 }
                 .padding(.leading, isLegacyPMCard ? MumboChatStyle.headerHorizontalPadding : headerMetrics.avatarInset)
                 .padding(.trailing, MumboChatStyle.headerHorizontalPadding)
@@ -2152,6 +2306,7 @@ public struct MessagesView: View {
         let onStackStateChange: ((IMessagePhotoStackState) -> Void)? = nil
         #endif
 
+        let bubbleMenu = makeBubbleMenuDescriptor(for: message)
         return ZStack(alignment: .trailing) {
             HStack(alignment: .bottom, spacing: isHoveredWithTimestamp ? 4 : 6) {
                 if isOutgoingSide {
@@ -2238,6 +2393,7 @@ public struct MessagesView: View {
                             isVoiceCallActive: isVoiceCallActive,
                             isAudioOutputMuted: isAudioOutputMuted,
                             retentionPolicy: retentionPolicy,
+                            bubbleMenu: bubbleMenu,
                             onOpenQuickLook: { groupIDs, tappedIndex in
                                 if groupIDs.indices.contains(tappedIndex) {
                                     let selectedID = groupIDs[tappedIndex]
@@ -2299,7 +2455,7 @@ public struct MessagesView: View {
                                     )
                                 },
                                 messageID: message.id,
-                                bubbleMenu: makeBubbleMenuDescriptor(for: message)
+                                bubbleMenu: bubbleMenu
                             )
                             #if os(iOS)
                             .modifier(MaxWidthCapModifier(maxWidth: isHoveredWithTimestamp ? hoverMaxBubbleWidth : nil))
@@ -2402,7 +2558,7 @@ public struct MessagesView: View {
                 )
                 .modifier(
                     MumboUnifiedBubbleContextMenuModifier(
-                        descriptor: makeBubbleMenuDescriptor(for: message)
+                        descriptor: bubbleMenu
                     )
                 )
                 .popover(
@@ -4367,22 +4523,6 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
             : Color(red: 44.0 / 255.0, green: 44.0 / 255.0, blue: 46.0 / 255.0).opacity(0.55)
     }
 
-    private var strokeStyle: AnyShapeStyle {
-        if isElevated {
-            if colorScheme == .light {
-                return AnyShapeStyle(Color.black.opacity(0.14))
-            }
-            return AnyShapeStyle(
-                LinearGradient(
-                    colors: [Color.white.opacity(0.28), Color.white.opacity(0.16)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-        }
-        return AnyShapeStyle(colorScheme == .light ? Color.black.opacity(0.08) : Color.white.opacity(0.12))
-    }
-
     func body(content: Content) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
@@ -4390,10 +4530,6 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
                 content
                     .background(elevatedBackingColor, in: Capsule())
                     .glassEffect(.regular.tint(elevatedGlassTint).interactive(), in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(strokeStyle, lineWidth: 1)
-                    )
                     .modifier(
                         ConditionalShadowModifier(
                             color: colorScheme == .light ? .black.opacity(0.12) : nil,
@@ -4424,10 +4560,6 @@ private struct ChatGlassCapsuleModifier: ViewModifier {
         content
             .background(isElevated ? elevatedBackingColor : .clear, in: Capsule())
             .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(strokeStyle, lineWidth: 1)
-            )
             .modifier(
                 ConditionalShadowModifier(
                     color: colorScheme == .light ? .black.opacity(isElevated ? 0.12 : 0.05) : nil,
@@ -4887,6 +5019,10 @@ private final class ChatTimelineInteractionStore: ObservableObject {
     var scrollBottomSafeAreaInset: CGFloat = 0
     var lastBottomAnchorY: CGFloat = 0
     var composerTopY: CGFloat = 0
+    var lastScrollDistanceFromBottom: CGFloat = 0
+    var isProgrammaticBottomJumpActive: Bool = false
+    var programmaticJumpLastDistance: CGFloat = 0
+    private var programmaticJumpClearTask: Task<Void, Never>?
     #if os(macOS)
     var stickyHeaderTopInset: Double = 0
     var stickyHeaderHeights: [String: Double] = [:]
@@ -4897,6 +5033,28 @@ private final class ChatTimelineInteractionStore: ObservableObject {
     var isDraggingPhotoStack: Bool = false
     var hoveredPhotoStackIDs: Set<UUID> = []
     var hoveredBubbleIDs: Set<UUID> = []
+
+    func beginProgrammaticBottomJump(
+        fromDistance distance: CGFloat,
+        onTimeout: @escaping @MainActor () -> Void
+    ) {
+        programmaticJumpClearTask?.cancel()
+        isProgrammaticBottomJumpActive = true
+        programmaticJumpLastDistance = max(0, distance)
+        programmaticJumpClearTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 550_000_000)
+            guard !Task.isCancelled, let self, self.isProgrammaticBottomJumpActive else { return }
+            self.clearProgrammaticBottomJump()
+            onTimeout()
+        }
+    }
+
+    func clearProgrammaticBottomJump() {
+        programmaticJumpClearTask?.cancel()
+        programmaticJumpClearTask = nil
+        isProgrammaticBottomJumpActive = false
+        programmaticJumpLastDistance = 0
+    }
 
     func setPhotoStackHovered(_ id: UUID, _ hovered: Bool) {
         if hovered {
@@ -4919,6 +5077,9 @@ private final class ChatTimelineInteractionStore: ObservableObject {
     }
 
     func resetForConversationChange() {
+        clearProgrammaticBottomJump()
+        lastScrollDistanceFromBottom = 0
+        lastBottomAnchorY = 0
         activeDragSwipeAllowed = nil
         isTrackpadSwipeActive = false
         isDraggingPhotoStack = false
@@ -5533,6 +5694,7 @@ private struct MessagesScrollProxyConfig {
     let onHighlightMessage: (UUID) -> Void
     let onHandleMessageCountChange: (Int, Int, ScrollViewProxy) -> Void
     let onJumpToBottom: (ScrollViewProxy) -> Void
+    let onScrollDistanceFromBottomChanged: (CGFloat) -> Void
     let onBottomAnchorChanged: (CGFloat) -> Void
     let onComposerTopChanged: (CGFloat) -> Void
     #if os(macOS)
@@ -5600,14 +5762,7 @@ private struct MessagesScrollContentHost<
                                 .frame(height: 1)
                                 .id(bottomAnchorID)
                                 .padding(.bottom, MumboChatStyle.timelineVerticalPadding - 4)
-                                .background(
-                                    GeometryReader { geo in
-                                        Color.clear.preference(
-                                            key: BottomAnchorOffsetKey.self,
-                                            value: geo.frame(in: .named("mumbo-chat-scroll")).maxY
-                                        )
-                                    }
-                                )
+                                .modifier(ChatLegacyBottomAnchorProbeModifier())
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background {
@@ -5621,6 +5776,11 @@ private struct MessagesScrollContentHost<
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
+                    .modifier(
+                        ChatScrollBottomObserverModifier(
+                            onDistanceFromBottomChanged: proxyConfig.onScrollDistanceFromBottomChanged
+                        )
+                    )
                     .mumboScrollEdgeEffect(edges: [.top, .bottom], style: .soft, hasContent: !isTimelineEmpty)
                     .frame(minWidth: 0, maxWidth: .infinity)
                     .defaultScrollAnchor(.bottom)
@@ -5699,6 +5859,45 @@ private struct MessagesScrollContentHost<
                     )
                 )
             }
+        }
+    }
+}
+
+private struct ChatScrollBottomObserverModifier: ViewModifier {
+    let onDistanceFromBottomChanged: (CGFloat) -> Void
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            content.onScrollGeometryChange(for: CGFloat.self) { geo in
+                MumboScrollBottomPolicy.distanceFromBottom(
+                    contentHeight: geo.contentSize.height,
+                    visibleMaxY: geo.visibleRect.maxY,
+                    containerHeight: geo.containerSize.height,
+                    topInset: geo.contentInsets.top,
+                    bottomInset: geo.contentInsets.bottom
+                )
+            } action: { _, distance in
+                onDistanceFromBottomChanged(distance)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct ChatLegacyBottomAnchorProbeModifier: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, iOS 18.0, *) {
+            content
+        } else {
+            content.background(
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: BottomAnchorOffsetKey.self,
+                        value: geo.frame(in: .named("mumbo-chat-scroll")).maxY
+                    )
+                }
+            )
         }
     }
 }

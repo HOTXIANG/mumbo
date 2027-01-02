@@ -222,6 +222,72 @@ public struct IMessagePhotoStackState: Equatable, Sendable {
     }
 }
 
+/// Pure, unit-testable inventory of menu items rendered by `IMessagePhotoStackView`'s
+/// unified context menu across single images, stacked photo decks, and photo grid tiles.
+public struct IMessagePhotoContextMenuItems: Equatable, Sendable {
+    public enum LayoutToggleAction: Equatable, Sendable {
+        case showAsGrid
+        case showAsStack
+    }
+
+    public let showsCopyImage: Bool
+    public let showsOpenInQuickLook: Bool
+    public let layoutToggle: LayoutToggleAction?
+    public let copyTextAction: MumboMessageCopyAction
+    public let quickReactionEmojis: [String]
+    public let showsMoreEmoji: Bool
+    public let showsReply: Bool
+    public let showsEdit: Bool
+    public let showsReadBy: Bool
+    public let showsDelete: Bool
+
+    public var hasImageActions: Bool {
+        showsCopyImage || showsOpenInQuickLook || layoutToggle != nil
+    }
+
+    public var hasMessageActions: Bool {
+        copyTextAction != .none
+            || !quickReactionEmojis.isEmpty
+            || showsMoreEmoji
+            || showsReply
+            || showsEdit
+            || showsReadBy
+            || showsDelete
+    }
+
+    public static func resolve(
+        isExpired: Bool,
+        canOpenQuickLook: Bool,
+        layoutToggle: LayoutToggleAction?,
+        bubbleMenu: MumboMessageBubbleMenuDescriptor?
+    ) -> IMessagePhotoContextMenuItems {
+        let showsCopyImage = !isExpired
+        let showsOpenInQuickLook = !isExpired && canOpenQuickLook
+        let copyTextAction = bubbleMenu?.resolveCopyAction(selectedText: nil) ?? .none
+        let showsActions = bubbleMenu?.showsMessageActions == true
+        let quickReactionEmojis = (showsActions && bubbleMenu?.onToggleReaction != nil)
+            ? MumboReactionPolicy.quickEmojis
+            : []
+        let showsMoreEmoji = showsActions && bubbleMenu?.onToggleReaction != nil && bubbleMenu?.onMoreEmoji != nil
+        let showsReply = showsActions && bubbleMenu?.onReply != nil
+        let showsEdit = showsActions && bubbleMenu?.onEdit != nil
+        let showsReadBy = showsActions && bubbleMenu?.onShowReadBy != nil
+        let showsDelete = showsActions && bubbleMenu?.onDelete != nil
+        return IMessagePhotoContextMenuItems(
+            showsCopyImage: showsCopyImage,
+            showsOpenInQuickLook: showsOpenInQuickLook,
+            layoutToggle: layoutToggle,
+            copyTextAction: copyTextAction,
+            quickReactionEmojis: quickReactionEmojis,
+            showsMoreEmoji: showsMoreEmoji,
+            showsReply: showsReply,
+            showsEdit: showsEdit,
+            showsReadBy: showsReadBy,
+            showsDelete: showsDelete
+        )
+    }
+}
+
 // MARK: - iMessage Photo Stack & Frameless Single-Image View
 
 /// Renders a single image framelessly at its true aspect ratio, or 2+ images as an
@@ -246,6 +312,7 @@ public struct IMessagePhotoStackView: View {
     public let isVoiceCallActive: Bool
     public let isAudioOutputMuted: Bool
     public let retentionPolicy: MumboRetentionPolicy?
+    public let bubbleMenu: MumboMessageBubbleMenuDescriptor?
     public let onOpenQuickLook: (([String], Int) -> Void)?
 
     @State private var stackState: IMessagePhotoStackState
@@ -291,6 +358,7 @@ public struct IMessagePhotoStackView: View {
         isVoiceCallActive: Bool = false,
         isAudioOutputMuted: Bool = false,
         retentionPolicy: MumboRetentionPolicy? = nil,
+        bubbleMenu: MumboMessageBubbleMenuDescriptor? = nil,
         onOpenQuickLook: (([String], Int) -> Void)? = nil
     ) {
         self.attachmentIDs = attachmentIDs
@@ -311,6 +379,7 @@ public struct IMessagePhotoStackView: View {
         self.isVoiceCallActive = isVoiceCallActive
         self.isAudioOutputMuted = isAudioOutputMuted
         self.retentionPolicy = retentionPolicy
+        self.bubbleMenu = bubbleMenu
         self.onOpenQuickLook = onOpenQuickLook
         self._stackState = State(
             initialValue: IMessagePhotoStackState(
@@ -583,23 +652,128 @@ public struct IMessagePhotoStackView: View {
             await loadThumbnailIfNeeded(attachmentID, logicalSize: cardSize)
         }
         .contextMenu {
-            if !expired {
+            photoContextMenuContent(
+                attachmentID: attachmentID,
+                index: 0,
+                layoutToggle: nil
+            )
+        }
+        .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata, state: origState))
+        .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
+    }
+
+    // MARK: - Unified Photo + Message Context Menu
+
+    @ViewBuilder
+    private func photoContextMenuContent(
+        attachmentID: String,
+        index: Int,
+        layoutToggle: IMessagePhotoContextMenuItems.LayoutToggleAction?
+    ) -> some View {
+        let expired = isExpired(for: attachmentID)
+        let isOpening = (openingAttachmentID == attachmentID)
+        let isBlocked = isOpenBlockedByDownload(for: attachmentID) || expired
+        let items = IMessagePhotoContextMenuItems.resolve(
+            isExpired: expired,
+            canOpenQuickLook: !isOpening && !isBlocked,
+            layoutToggle: layoutToggle,
+            bubbleMenu: bubbleMenu
+        )
+
+        if let descriptor = bubbleMenu {
+            if !items.quickReactionEmojis.isEmpty, let onToggleReaction = descriptor.onToggleReaction {
+                Menu {
+                    ForEach(items.quickReactionEmojis, id: \.self) { emoji in
+                        Button(emoji) {
+                            onToggleReaction(emoji)
+                        }
+                    }
+                    if items.showsMoreEmoji, let onMoreEmoji = descriptor.onMoreEmoji {
+                        Divider()
+                        Button {
+                            onMoreEmoji()
+                        } label: {
+                            Label(MumboBubbleContextMenuLabels.localized("More Emoji…"), systemImage: "plus.circle")
+                        }
+                    }
+                } label: {
+                    Label(MumboBubbleContextMenuLabels.localized("Add Reaction"), systemImage: "face.smiling")
+                }
+            }
+            if items.showsReply, let onReply = descriptor.onReply {
+                Button {
+                    onReply()
+                } label: {
+                    Label(MumboBubbleContextMenuLabels.localized("Reply"), systemImage: "arrowshape.turn.up.left")
+                }
+            }
+            if items.showsEdit, let onEdit = descriptor.onEdit {
+                Button {
+                    onEdit()
+                } label: {
+                    Label(MumboBubbleContextMenuLabels.localized("Edit"), systemImage: "pencil")
+                }
+            }
+            if items.showsReadBy, let onShowReadBy = descriptor.onShowReadBy {
+                Button {
+                    onShowReadBy()
+                } label: {
+                    Label(MumboBubbleContextMenuLabels.localized("Read by…"), systemImage: "eye")
+                }
+            }
+            if let payload = items.copyTextAction.payload {
+                Button {
+                    descriptor.onCopy(payload)
+                } label: {
+                    Label(MumboBubbleContextMenuLabels.localized("Copy Text"), systemImage: "doc.on.doc")
+                }
+            }
+        }
+
+        if items.hasImageActions {
+            if items.hasMessageActions {
+                Divider()
+            }
+            if items.showsCopyImage {
                 Button {
                     copyImageToPasteboard(attachmentID: attachmentID)
                 } label: {
                     Label("Copy Image", systemImage: "doc.on.doc")
                 }
-                if !isOpening && !isBlocked {
+            }
+            if items.showsOpenInQuickLook {
+                Button {
+                    openQuickLook(at: index)
+                } label: {
+                    Label("Open in Quick Look", systemImage: "eye")
+                }
+            }
+            if let layoutToggle = items.layoutToggle {
+                switch layoutToggle {
+                case .showAsGrid:
                     Button {
-                        openQuickLook(at: 0)
+                        toggleLayoutMode()
                     } label: {
-                        Label("Open in Quick Look", systemImage: "eye")
+                        Label("Show as Grid", systemImage: "square.grid.2x2")
+                    }
+                case .showAsStack:
+                    Button {
+                        toggleLayoutMode()
+                    } label: {
+                        Label("Show as Stack", systemImage: "square.stack.3d.down.right")
                     }
                 }
             }
         }
-        .accessibilityLabel(singleImageAccessibilityLabel(metadata: metadata, state: origState))
-        .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
+
+        if items.showsDelete, let onDelete = bubbleMenu?.onDelete {
+            Divider()
+            Button(role: .destructive) {
+                onDelete()
+            } label: {
+                Label(MumboBubbleContextMenuLabels.localized("Delete"), systemImage: "trash")
+            }
+        }
     }
 
     // MARK: - Multi-Image Photo Stack & Grid
@@ -613,6 +787,15 @@ public struct IMessagePhotoStackView: View {
             Group {
                 if current.mode == .stack {
                     fannedStackDeck
+                        .contextMenu {
+                            if let activeID {
+                                photoContextMenuContent(
+                                    attachmentID: activeID,
+                                    index: current.activeIndex,
+                                    layoutToggle: .showAsGrid
+                                )
+                            }
+                        }
                         .transition(.opacity)
                 } else {
                     twoColumnGrid
@@ -623,28 +806,6 @@ public struct IMessagePhotoStackView: View {
         .accessibilityElement(children: current.mode == .stack ? .ignore : .contain)
         .accessibilityLabel(current.mode == .stack ? stackAccessibilitySummary(current: current, activeID: activeID) : "Photo grid, \(attachmentIDs.count) images")
         .accessibilityHint(current.mode == .stack ? (activeID.map { quickLookAccessibilityHint(for: $0) } ?? "") : "")
-        .contextMenu {
-            if current.mode == .stack, let activeID {
-                Button {
-                    copyImageToPasteboard(attachmentID: activeID)
-                } label: {
-                    Label("Copy Image", systemImage: "doc.on.doc")
-                }
-                if !isOpenBlockedByDownload(for: activeID) {
-                    Button {
-                        openQuickLook(at: current.activeIndex)
-                    } label: {
-                        Label("Open in Quick Look", systemImage: "eye")
-                    }
-                }
-                Divider()
-                Button {
-                    toggleLayoutMode()
-                } label: {
-                    Label("Show as Grid", systemImage: "square.grid.2x2")
-                }
-            }
-        }
         .accessibilityActions {
             if current.mode == .stack {
                 Button("Next photo") { cycleForward() }
@@ -1134,26 +1295,11 @@ public struct IMessagePhotoStackView: View {
         .accessibilityLabel(gridTileAccessibilityLabel(index: index, state: origState))
         .accessibilityHint(quickLookAccessibilityHint(for: attachmentID))
         .contextMenu {
-            if !expired {
-                Button {
-                    copyImageToPasteboard(attachmentID: attachmentID)
-                } label: {
-                    Label("Copy Image", systemImage: "doc.on.doc")
-                }
-                if !isOpening && !isBlocked {
-                    Button {
-                        openQuickLook(at: index)
-                    } label: {
-                        Label("Open in Quick Look", systemImage: "eye")
-                    }
-                }
-                Divider()
-            }
-            Button {
-                toggleLayoutMode()
-            } label: {
-                Label("Show as Stack", systemImage: "square.stack.3d.down.right")
-            }
+            photoContextMenuContent(
+                attachmentID: attachmentID,
+                index: index,
+                layoutToggle: .showAsStack
+            )
         }
     }
 
