@@ -22,6 +22,7 @@ public enum LiveStageVisualTokens {
 /// Compact semantic `LIVE` capsule badge rendered inside `ChannelTreeView` rows.
 public struct LiveStreamChannelBadge: View {
     public let count: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(count: Int) {
         self.count = count
@@ -36,12 +37,14 @@ public struct LiveStreamChannelBadge: View {
                 .font(.system(size: 9, weight: .bold))
                 .tracking(0.3)
                 .lineLimit(1)
+                .contentTransition(.numericText())
         }
         .foregroundStyle(.white)
         .padding(.horizontal, 6)
         .padding(.vertical, 2)
         .background(LiveStageVisualTokens.liveRedColor, in: Capsule())
         .fixedSize(horizontal: true, vertical: false)
+        .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: count)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(count == 1 ? "1 live stream active" : "\(count) live streams active")
     }
@@ -247,6 +250,7 @@ public struct LiveStageView: View {
                 if let errorText = splitStreamErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !errorText.isEmpty {
                     splitStreamErrorBanner(message: errorText)
+                        .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                 }
                 if !items.isEmpty {
                     Group {
@@ -258,12 +262,14 @@ public struct LiveStageView: View {
                             onDemandWatchShelf(items: items)
                         }
                     }
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                 }
             }
             .padding(.horizontal, LiveStageVisualTokens.outerPadding)
             .padding(.vertical, 8)
-            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.86), value: layoutMode)
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: focusedTrackID)
+            .animation(MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion), value: layoutMode)
+            .animation(MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion), value: hasSplitError)
+            .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: focusedTrackID)
             #if os(macOS)
             .sheet(isPresented: $isFullscreenPresented) {
                 if let focused = activeFocusedItem {

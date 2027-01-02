@@ -90,6 +90,7 @@ public struct PreferencesView: View {
     private let onOpenAudioMixer: (() -> Void)?
 
     @Environment(\.openURL) private var openURL
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.mumboUpdateService) private var environmentUpdateService
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
@@ -718,13 +719,20 @@ public struct PreferencesView: View {
                         Slider(value: $preferences.prioritySpeakerDuckFactor, in: 0.0...1.0, step: 0.05)
                         Text("\(Int((preferences.prioritySpeakerDuckFactor * 100).rounded()))%")
                             .font(.caption.monospacedDigit())
+                            .contentTransition(.numericText())
                             .frame(width: 40, alignment: .trailing)
                     }
+                    .transition(MumboMotionTokens.disclosureTransition(reduceMotion: reduceMotion))
                     Text(duckingDescription)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .transition(.opacity)
                 }
             }
+            .animation(
+                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                value: preferences.prioritySpeakerDuckingEnabled
+            )
 
             Section("Sidetone") {
                 Toggle("Enable Sidetone", isOn: $preferences.sidetoneEnabled)
@@ -735,13 +743,19 @@ public struct PreferencesView: View {
                         Slider(value: $preferences.sidetoneVolumePercent, in: 0.0...100.0, step: 5.0)
                         Text("\(Int(preferences.sidetoneVolumePercent.rounded()))%")
                             .font(.caption.monospacedDigit())
+                            .contentTransition(.numericText())
                             .frame(width: 40, alignment: .trailing)
                     }
+                    .transition(MumboMotionTokens.disclosureTransition(reduceMotion: reduceMotion))
                 }
                 Text("Preference is persisted for your local monitor level. Audible AU sidetone DSP bus routing is scheduled separately.")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            .animation(
+                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                value: preferences.sidetoneEnabled
+            )
 
             Section(l10n("Voice Processing")) {
                 Picker("Audio Bitrate", selection: $preferences.audioBitrateBps) {
@@ -759,6 +773,7 @@ public struct PreferencesView: View {
                     Text("Enables stereo 48 kHz, DTX off (TF_NO_DTX), RED & in-band FEC on, and bypasses voice AEC/NS/AGC. Pair with 256–510 kbps for full fidelity.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .transition(MumboMotionTokens.disclosureTransition(reduceMotion: reduceMotion))
                 }
 
                 Toggle(l10n("Echo Cancellation / Noise Suppression"), isOn: $preferences.voiceProcessingEnabled)
@@ -767,6 +782,7 @@ public struct PreferencesView: View {
                     Text("Bypassed automatically while Hi-Res Audio is enabled.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .transition(.opacity)
                 }
 
                 #if os(macOS)
@@ -776,12 +792,16 @@ public struct PreferencesView: View {
                 Text(l10n(nonDuckingVoiceModeDescription))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .id(nonDuckingVoiceModeDescription)
+                    .transition(.opacity)
 
                 LabeledContent(l10n("Voice Processing Backend")) {
                     Text(l10n(audioProcessingBackendStatusLabel))
                         .font(.caption2)
                         .foregroundStyle(isUnexpectedPlatformVPIOActive ? Color.orange : Color.secondary)
                         .multilineTextAlignment(.trailing)
+                        .id(audioProcessingBackendStatusLabel)
+                        .transition(.opacity)
                 }
                 #endif
 
@@ -790,7 +810,21 @@ public struct PreferencesView: View {
                 Text(autoGainControlDescription)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .id(autoGainControlDescription)
+                    .transition(.opacity)
             }
+            .animation(
+                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                value: preferences.hiResAudioEnabled
+            )
+            .animation(
+                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                value: preferences.nonDuckingVoiceModeEnabled
+            )
+            .animation(
+                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                value: audioProcessingBackendStatusLabel
+            )
 
             VoiceEnhancementSettingsSection(store: store, preferences: preferences)
 

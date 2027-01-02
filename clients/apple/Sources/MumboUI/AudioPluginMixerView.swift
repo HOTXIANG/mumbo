@@ -34,6 +34,7 @@ public struct AudioPluginMixerView: View {
     public let showsBackButton: Bool
     public let onBack: (() -> Void)?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var selectedTrack: MumboTrackKey = .input
     @State private var meterSnapshot: MumboAudioRackMeterSnapshot = .empty
@@ -645,6 +646,7 @@ public struct AudioPluginMixerView: View {
                         if count > 0 {
                             Text("\(count)")
                                 .font(.caption2.monospacedDigit())
+                                .contentTransition(.numericText())
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(
@@ -652,8 +654,10 @@ public struct AudioPluginMixerView: View {
                                         isSelected ? Color.white.opacity(0.24) : Color.primary.opacity(0.14)
                                     )
                                 )
+                                .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                         }
                     }
+                    .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: count)
                     if let remoteMixState {
                         MumboAudioMixRouteBadge(
                             kind: remoteMixState.badgeKind,
@@ -676,6 +680,10 @@ public struct AudioPluginMixerView: View {
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .fill(isSelected ? Color.accentColor : Color.clear)
+            )
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isSelected
             )
             .contentShape(Rectangle())
         }
@@ -705,6 +713,10 @@ public struct AudioPluginMixerView: View {
                             Capsule().fill(isSelected ? Color.accentColor : Color.primary.opacity(0.1))
                         )
                         .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .animation(
+                            MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                            value: isSelected
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -721,6 +733,7 @@ public struct AudioPluginMixerView: View {
                                 .font(.caption.weight(.medium))
                             Image(systemName: state.badgeKind.systemImage)
                                 .font(.caption2)
+                                .contentTransition(.symbolEffect(.replace))
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
@@ -731,6 +744,14 @@ public struct AudioPluginMixerView: View {
                             Capsule().fill(isSelected ? Color.accentColor : Color.primary.opacity(0.1))
                         )
                         .foregroundStyle(isSelected ? Color.white : Color.primary)
+                        .animation(
+                            MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                            value: isSelected
+                        )
+                        .animation(
+                            MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                            value: state.badgeKind
+                        )
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(item.displayName)
@@ -767,6 +788,7 @@ public struct AudioPluginMixerView: View {
         VStack(spacing: 0) {
             if rackManager.isSafeModeActive {
                 safeModeBanner
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
             }
 
             ScrollView {
@@ -782,11 +804,16 @@ public struct AudioPluginMixerView: View {
                                 store.setDownlinkAudioMode(.mixed)
                             }
                         )
+                        .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                     }
                     trackSendsCard
                     meterStrip
                     pluginChainCard
                 }
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: selectedTrack
+                )
                 .padding(16)
             }
             #if os(iOS)
@@ -798,6 +825,10 @@ public struct AudioPluginMixerView: View {
 
             presetBar
         }
+        .animation(
+            MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion),
+            value: rackManager.isSafeModeActive
+        )
     }
 
     private var safeModeBanner: some View {
@@ -870,6 +901,12 @@ public struct AudioPluginMixerView: View {
                 )
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .id(isSelectedRemoteTrackInServerMix)
+                .transition(.opacity)
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: isSelectedRemoteTrackInServerMix
+                )
             } else {
                 Label(
                     "\(selectedTrack.displayTitle) is a post-mix output bus. It cannot emit sends and never double-mixes upstream audio sends.",
@@ -1248,6 +1285,7 @@ public struct AudioPluginMixerView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.primary.opacity(0.05)))
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
             }
 
             if slots.isEmpty {
@@ -1275,6 +1313,10 @@ public struct AudioPluginMixerView: View {
             }
         }
         .padding(14)
+        .animation(
+            MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+            value: isSelectedRemoteTrackInServerMix
+        )
         .background(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .fill(Color.primary.opacity(0.045))
@@ -1304,8 +1346,13 @@ public struct AudioPluginMixerView: View {
                 Image(systemName: plugin.bypassed ? "power.circle" : "power.circle.fill")
                     .font(.title3)
                     .foregroundStyle(isEffectivelyProcessing ? Color.green : Color.secondary)
+                    .contentTransition(.symbolEffect(.replace))
+                    .animation(
+                        MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                        value: isEffectivelyProcessing
+                    )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(MumboInteractivePressButtonStyle())
             .help(plugin.bypassed ? "Enable plugin" : "Bypass plugin")
 
             VStack(alignment: .leading, spacing: 2) {
@@ -1317,12 +1364,26 @@ public struct AudioPluginMixerView: View {
                         Text("AUTO-BYPASSED")
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(.orange)
+                            .transition(.opacity)
                     } else if isSelectedRemoteTrackInServerMix && !plugin.bypassed {
                         Text(MumboAudioMixLocalization.l10n("Server Mix"))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .transition(.opacity)
                     }
                 }
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: isAutoBypassed
+                )
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: isSelectedRemoteTrackInServerMix
+                )
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: plugin.bypassed
+                )
                 HStack(spacing: 6) {
                     Text(plugin.subtitle)
                         .font(.caption)

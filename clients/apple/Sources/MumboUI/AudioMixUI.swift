@@ -153,6 +153,7 @@ public struct MumboAudioMixRouteBadge: View {
     public let isPending: Bool
     public let isOnAccentBackground: Bool
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         kind: MumboAudioMixBadgeKind,
@@ -195,13 +196,18 @@ public struct MumboAudioMixRouteBadge: View {
                 ProgressView()
                     .controlSize(.mini)
                     .tint(isOnAccentBackground ? Color.white : nil)
+                    .transition(.opacity)
             } else {
                 Image(systemName: kind.systemImage)
                     .font(.caption2.weight(.semibold))
+                    .contentTransition(.symbolEffect(.replace))
+                    .transition(.opacity)
             }
             Text(MumboAudioMixLocalization.l10n(kind.titleKey))
                 .font(.caption2.weight(.semibold))
                 .lineLimit(1)
+                .id(kind)
+                .transition(.opacity)
         }
         .foregroundStyle(foregroundColor)
         .padding(.horizontal, MumboAudioMixStyle.badgeHorizontalPadding)
@@ -217,6 +223,9 @@ public struct MumboAudioMixRouteBadge: View {
                     lineWidth: MumboAudioMixStyle.badgeBorderWidth
                 )
         )
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: kind)
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: isPending)
+        .animation(MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion), value: isOnAccentBackground)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(MumboAudioMixLocalization.l10n("Downlink Audio"))
         .accessibilityValue(kind.accessibilityValue)
@@ -309,6 +318,7 @@ public struct MumboDownlinkAudioPickerState: Equatable, Sendable {
 public struct DownlinkAudioModeSection: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(store: MumboSessionStore, preferences: MumboPreferencesStore) {
         self.store = store
@@ -365,6 +375,7 @@ public struct DownlinkAudioModeSection: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
             }
 
             HStack(alignment: .top, spacing: 6) {
@@ -373,13 +384,20 @@ public struct DownlinkAudioModeSection: View {
                         .font(.caption)
                         .foregroundStyle(disabledReason == .e2ee ? Color.secondary : Color.orange)
                         .accessibilityHidden(true)
+                        .transition(.opacity)
                 }
                 Text(MumboAudioMixLocalization.l10n(state.footnoteKey))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .id(state.footnoteKey)
+                    .transition(.opacity)
             }
+            .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.footnoteKey)
+            .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.disabledReason)
         }
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.isModeSwitchInFlight)
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.effectiveSelectedMode)
     }
 }
 
@@ -578,6 +596,7 @@ public struct MumboPerUserAudioMixSection: View {
     public let state: MumboPerUserAudioMixControlState
     public let onSetManualSplit: (Bool) -> Void
     public let onSwitchToServerMixed: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         state: MumboPerUserAudioMixControlState,
@@ -627,6 +646,8 @@ public struct MumboPerUserAudioMixSection: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
+                        .id(noteKey)
+                        .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                 }
 
                 if let scopedError = state.scopedErrorMessage {
@@ -640,6 +661,7 @@ public struct MumboPerUserAudioMixSection: View {
                             .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                 }
 
             case let .directClientOverride(persistedManualSplit, hasEnabledPlugins, isModeSwitchInFlight):
@@ -718,8 +740,12 @@ public struct MumboPerUserAudioMixSection: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .transition(.opacity)
             }
         }
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.interactionMode)
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.inlineNoteKey)
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: state.scopedErrorMessage)
     }
 
     private func announceStateChange(_ announcement: String) {
@@ -772,6 +798,7 @@ public enum MumboAudioMixStatsFormatter {
 /// Concrete stats row for `UserStatsView` `Section("Media")`.
 public struct DownlinkAudioStatsRow: View {
     public let status: MumboAudioMixStatus
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(status: MumboAudioMixStatus) {
         self.status = status
@@ -785,12 +812,15 @@ public struct DownlinkAudioStatsRow: View {
             VStack(alignment: .trailing, spacing: 2) {
                 Text(primary)
                     .monospacedDigit()
+                    .contentTransition(.numericText())
                 if let reasonLabel {
                     Text(reasonLabel)
                         .font(.caption2)
                         .foregroundStyle(status.reason == .mixerUnavailable ? Color.orange : Color.secondary)
+                        .transition(.opacity)
                 }
             }
+            .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: status)
         }
         .accessibilityElement(children: .combine)
         .accessibilityLabel(MumboAudioMixLocalization.l10n("Downlink Audio"))

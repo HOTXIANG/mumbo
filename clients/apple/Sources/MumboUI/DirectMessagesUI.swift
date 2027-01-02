@@ -251,6 +251,7 @@ public struct MumboDirectMessageCandidate: Identifiable, Equatable, Sendable {
 /// High-contrast capsule badge for unread DM counts (`99+` cap).
 public struct MumboDirectMessageBadgeView: View {
     public let count: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(count: Int) {
         self.count = count
@@ -268,12 +269,14 @@ public struct MumboDirectMessageBadgeView: View {
             Text(MumboDirectMessagePolicy.cappedBadgeText(for: count))
                 .font(.system(size: MumboDirectMessageUIStyle.badgeFontSize, weight: .bold).monospacedDigit())
                 .foregroundStyle(MumboDirectMessageUIStyle.unreadBadgeForeground)
+                .contentTransition(.numericText())
                 .padding(.horizontal, MumboDirectMessageUIStyle.badgeHorizontalPadding(for: count))
                 .frame(
                     minWidth: MumboDirectMessageUIStyle.badgeMinWidth,
                     minHeight: MumboDirectMessageUIStyle.badgeHeight
                 )
                 .background(MumboDirectMessageUIStyle.unreadBadgeFill, in: Capsule())
+                .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: count)
                 .accessibilityLabel(Text(accessibilityText))
         }
     }
@@ -281,6 +284,7 @@ public struct MumboDirectMessageBadgeView: View {
 
 /// Circular user avatar with optional bottom-trailing online status dot.
 public struct MumboDirectAvatarWithPresenceView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let userID: String
     public let displayName: String
     public let size: CGFloat
@@ -341,9 +345,11 @@ public struct MumboDirectAvatarWithPresenceView: View {
                             )
                     }
                     .offset(x: 1, y: 1)
+                    .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                     .accessibilityHidden(true)
             }
         }
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: isOnline)
         .frame(width: size, height: size)
     }
 }
@@ -410,21 +416,24 @@ public struct MumboDirectMessageSectionView: View {
             HStack(spacing: 6) {
                 Button {
                     let next = !isExpanded
-                    if reduceMotion {
+                    withAnimation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion)) {
                         isExpanded = next
-                    } else {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            isExpanded = next
-                        }
                     }
                     if next {
                         onExpandSection?()
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        Image(systemName: "chevron.right")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(.secondary)
+                            .rotationEffect(
+                                .degrees(MumboMotionTokens.disclosureChevronDegrees(isExpanded: isExpanded))
+                            )
+                            .animation(
+                                MumboMotionTokens.interactivePress(reduceMotion: reduceMotion),
+                                value: isExpanded
+                            )
                             .frame(width: 10)
                         Text(String(localized: "Direct Messages"))
                             .font(.caption2.weight(.semibold))
@@ -446,6 +455,7 @@ public struct MumboDirectMessageSectionView: View {
 
                 if !isExpanded && totalUnread > 0 {
                     MumboDirectMessageBadgeView(count: totalUnread)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                 }
 
                 Button {
@@ -479,47 +489,54 @@ public struct MumboDirectMessageSectionView: View {
                     )
                 }
             }
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: !isExpanded && totalUnread > 0)
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: totalUnread)
             .padding(.horizontal, MumboDirectMessageUIStyle.rowHorizontalPadding)
             .frame(minHeight: MumboDirectMessageUIStyle.sectionHeaderHeight)
 
             if isExpanded {
-                if conversations.isEmpty {
-                    Text(String(localized: "No direct messages yet"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, MumboDirectMessageUIStyle.rowHorizontalPadding + 4)
-                        .padding(.vertical, 6)
-                } else {
-                    ForEach(conversations) { conversation in
-                        let isSelected = (selectedPeerIdentity == conversation.peerIdentity)
-                        let isOnline = onlineParticipantIDs.contains(conversation.peerIdentity)
-                        let customNote = socialPreferences[conversation.peerIdentity]?.note
-                        let knownName = candidateParticipants.first(where: { $0.identity == conversation.peerIdentity })?.displayName
-                        MumboDirectConversationRowView(
-                            conversation: conversation,
-                            resolvedDisplayNameOverride: knownName,
-                            isOnline: isOnline,
-                            isSelected: isSelected,
-                            localIdentity: localIdentity,
-                            customNote: customNote,
-                            serverKey: serverKey,
-                            sessionScopeGeneration: sessionScopeGeneration,
-                            avatarVersionKey: avatarVersionsByID[conversation.peerIdentity] ?? conversation.peerAvatarETag,
-                            onLoadAvatar: onLoadUserAvatar,
-                            onSelect: {
-                                onSelectConversation(conversation)
-                            }
-                        )
+                VStack(alignment: .leading, spacing: 2) {
+                    if conversations.isEmpty {
+                        Text(String(localized: "No direct messages yet"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, MumboDirectMessageUIStyle.rowHorizontalPadding + 4)
+                            .padding(.vertical, 6)
+                    } else {
+                        ForEach(conversations) { conversation in
+                            let isSelected = (selectedPeerIdentity == conversation.peerIdentity)
+                            let isOnline = onlineParticipantIDs.contains(conversation.peerIdentity)
+                            let customNote = socialPreferences[conversation.peerIdentity]?.note
+                            let knownName = candidateParticipants.first(where: { $0.identity == conversation.peerIdentity })?.displayName
+                            MumboDirectConversationRowView(
+                                conversation: conversation,
+                                resolvedDisplayNameOverride: knownName,
+                                isOnline: isOnline,
+                                isSelected: isSelected,
+                                localIdentity: localIdentity,
+                                customNote: customNote,
+                                serverKey: serverKey,
+                                sessionScopeGeneration: sessionScopeGeneration,
+                                avatarVersionKey: avatarVersionsByID[conversation.peerIdentity] ?? conversation.peerAvatarETag,
+                                onLoadAvatar: onLoadUserAvatar,
+                                onSelect: {
+                                    onSelectConversation(conversation)
+                                }
+                            )
+                        }
                     }
                 }
+                .transition(MumboMotionTokens.disclosureTransition(reduceMotion: reduceMotion))
             }
         }
+        .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: isExpanded)
     }
 }
 
 /// Single sidebar DM inbox conversation row.
 public struct MumboDirectConversationRowView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let conversation: MumboDirectConversation
     public let resolvedDisplayNameOverride: String?
@@ -646,8 +663,13 @@ public struct MumboDirectConversationRowView: View {
 
                         if conversation.unreadCount > 0 {
                             MumboDirectMessageBadgeView(count: conversation.unreadCount)
+                                .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                         }
                     }
+                    .animation(
+                        MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                        value: conversation.unreadCount
+                    )
                 }
             }
             .padding(.horizontal, MumboDirectMessageUIStyle.rowHorizontalPadding)
@@ -655,6 +677,10 @@ public struct MumboDirectConversationRowView: View {
             .background(
                 RoundedRectangle(cornerRadius: MumboDirectMessageUIStyle.rowCornerRadius, style: .continuous)
                     .fill(isSelected ? MumboDirectMessageUIStyle.selectedRowFill(for: colorScheme) : Color.clear)
+            )
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isSelected
             )
             .contentShape(RoundedRectangle(cornerRadius: MumboDirectMessageUIStyle.rowCornerRadius, style: .continuous))
         }

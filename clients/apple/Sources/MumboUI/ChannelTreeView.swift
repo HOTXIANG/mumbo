@@ -369,6 +369,7 @@ public struct ChannelTreeView: View {
     public let onBlankAreaTap: (() -> Void)?
     public let audioMixContext: MumboChannelTreeAudioMixContext?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var collapsedChannelIDs: Set<String> = []
     @State private var isDirectMessagesExpanded: Bool = true
     @State private var activeUserPopover: UserPopoverTarget?
@@ -613,10 +614,10 @@ public struct ChannelTreeView: View {
                 )
                 .padding(.horizontal, 10)
                 .padding(.bottom, 10)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .bottom, reduceMotion: reduceMotion))
             }
         }
-        .animation(.spring(response: 0.25, dampingFraction: 0.86), value: movingParticipant?.id)
+        .animation(MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion), value: movingParticipant?.id)
     }
 
     private static let scrollCoordinateSpaceName = "mumbo-channel-tree-scroll"
@@ -816,7 +817,7 @@ public struct ChannelTreeView: View {
                             deletable: deletable,
                             activeUserPopover: $activeUserPopover,
                             onToggleCollapse: {
-                                withAnimation(.easeInOut(duration: 0.16)) {
+                                withAnimation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion)) {
                                     toggleCollapse(entry.node.id)
                                 }
                             },
@@ -900,8 +901,17 @@ public struct ChannelTreeView: View {
                             onResetUserBio: onResetUserBio,
                             audioMixContext: audioMixContext
                         )
+                        .transition(
+                            entry.depth > 0
+                                ? MumboMotionTokens.disclosureTransition(reduceMotion: reduceMotion)
+                                : .identity
+                        )
                     }
                 }
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: collapsedChannelIDs
+                )
                 .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
                 .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
                 .padding(.bottom, movingParticipant == nil ? 0 : 64)
@@ -1110,7 +1120,13 @@ private struct ChannelRowView: View {
                         Image(systemName: "chevron.right")
                             .font(.system(size: MumboChannelMetrics.arrowSize, weight: .bold))
                             .foregroundStyle(.secondary.opacity(presentation.kind.isCategoryFolder ? 0.85 : 1.0))
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                            .rotationEffect(
+                                .degrees(MumboMotionTokens.disclosureChevronDegrees(isExpanded: !isCollapsed))
+                            )
+                            .animation(
+                                MumboMotionTokens.interactivePress(reduceMotion: reduceMotion),
+                                value: isCollapsed
+                            )
                             .frame(width: MumboChannelMetrics.arrowWidth, height: MumboChannelMetrics.contentHeight)
                     }
                     .buttonStyle(.plain)
@@ -1210,10 +1226,12 @@ private struct ChannelRowView: View {
 
                 if liveStreamCount > 0 {
                     LiveStreamChannelBadge(count: liveStreamCount)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                 }
 
                 if unreadMentionCount > 0 {
                     MumboMentionBadgeView(count: unreadMentionCount)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                 }
 
                 if unreadCount > 0 {
@@ -1221,10 +1239,12 @@ private struct ChannelRowView: View {
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundStyle(.white)
                         .lineLimit(1)
+                        .contentTransition(.numericText())
                         .padding(.horizontal, unreadCount < 10 ? 0 : 5)
                         .frame(minWidth: 18, minHeight: 18)
                         .background(Color.red, in: Capsule())
                         .fixedSize(horizontal: true, vertical: false)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                         .accessibilityLabel("\(unreadCount) unread messages")
                 }
 
@@ -1248,6 +1268,9 @@ private struct ChannelRowView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: liveStreamCount)
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: unreadMentionCount)
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: unreadCount)
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
             .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
             .frame(minHeight: MumboChannelMetrics.contentHeight)
@@ -1278,6 +1301,18 @@ private struct ChannelRowView: View {
                         isDropTargeted ? Color.accentColor : (isMoveTarget ? Color.accentColor.opacity(0.65) : .clear),
                         style: StrokeStyle(lineWidth: isDropTargeted ? 1.75 : 1.25, dash: isDropTargeted ? [] : [5, 3])
                     )
+            )
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isDropTargeted
+            )
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isMoveTarget
+            )
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isSelected
             )
             .contentShape(Rectangle())
             .opacity(rowOpacity)
