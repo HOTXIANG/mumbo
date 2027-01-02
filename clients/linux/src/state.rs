@@ -678,6 +678,7 @@ impl PerUserAudioMixControlState {
         status: &DownlinkAudioStatusSnapshot,
         user_preferred_mode: DownlinkAudioMode,
         is_connected_to_server: bool,
+        is_in_voice_channel: bool,
         server_supports_audio_mix: bool,
         is_e2ee_channel: bool,
         is_manually_split: bool,
@@ -774,7 +775,13 @@ impl PerUserAudioMixControlState {
         }
 
         // Active Mixed mode: live per-speaker split / re-fold controls.
-        let is_split = status.split_identities.contains(participant_id);
+        // When not currently in a voice channel, reflect persisted split/FX
+        // state so pre-join Popover badges match what will hydrate on join.
+        let is_split = if is_in_voice_channel {
+            status.split_identities.contains(participant_id)
+        } else {
+            is_manually_split || has_enabled_plugins
+        };
         let is_pending = status.pending_split_identities.contains(participant_id);
         let scoped_error = status.failed_split_errors.get(participant_id).cloned();
         let is_auto_split_by_plugins = has_enabled_plugins && !is_manually_split;
@@ -4725,6 +4732,8 @@ impl SessionSnapshot {
 
     /// Resolves per-user `Server Mix` / `Split Track · Local FX` control state from this snapshot.
     pub fn per_user_audio_mix_control_state(&self, identity: &str) -> PerUserAudioMixControlState {
+        let in_voice = matches!(self.voice_state, VoiceConnectionState::Connected { .. })
+            && self.active_channel_id.is_some();
         let server_supports = self.server_capabilities.supports_server_audio_mix()
             || self
                 .server_info
@@ -4743,6 +4752,7 @@ impl SessionSnapshot {
             &self.downlink_audio,
             self.audio_settings.preferred_downlink_audio_mode,
             self.is_connected,
+            in_voice,
             server_supports,
             is_e2ee,
             setting.manual_split,
@@ -7149,6 +7159,8 @@ impl MumboSessionState {
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
         self.invalidate_switch_for_teardown();
+        self.reset_audio_mix_room_state();
+        self.voice.reset_audio_mix();
         let _ = self.voice.disconnect();
         self.clear_read_receipt_state();
         self.clear_direct_and_mention_state();
@@ -8720,6 +8732,14 @@ impl MumboSessionState {
         own_identity: &str,
     ) -> BTreeMap<String, SpeakerMixPreference> {
         let mut out = BTreeMap::new();
+        let active_room_ids: BTreeSet<String> = self
+            .voice
+            .participants()
+            .iter()
+            .filter(|p| !p.is_local)
+            .map(|p| p.identity.clone())
+            .collect();
+
         let mut candidate_ids = BTreeSet::new();
         for id in self.user_audio_settings.keys() {
             candidate_ids.insert(id.clone());
@@ -8731,10 +8751,13 @@ impl MumboSessionState {
                 }
             }
         }
+
+        // Prioritize active-room participants first (split before non-split),
+        // then remaining split speakers, then remaining non-default speakers so
+        // cross-channel persisted entries beyond MAX_SPEAKER_PREFERENCES never
+        // evict speakers in the current room.
+        let mut prioritized: Vec<(u8, String, SpeakerMixPreference)> = Vec::new();
         for id in candidate_ids {
-            if out.len() >= MAX_SPEAKER_PREFERENCES {
-                break;
-            }
             if id == own_identity
                 || validate_speaker_identity(&id).is_err()
                 || is_hidden_mixer_participant(&id, DEFAULT_MIXER_IDENTITY)
@@ -8743,14 +8766,26 @@ impl MumboSessionState {
             }
             let setting = self.user_audio_setting(&id);
             let split = setting.manual_split || self.has_enabled_remote_user_effects(&id);
+            if setting.is_default() && !split {
+                continue;
+            }
             let pref = SpeakerMixPreference {
                 volume: clamp_speaker_volume(setting.volume as f32),
                 muted: setting.muted,
                 split,
             };
-            if !setting.is_default() || split {
-                out.insert(id, pref);
-            }
+            let in_room = active_room_ids.contains(&id);
+            let tier = match (in_room, split) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            };
+            prioritized.push((tier, id, pref));
+        }
+        prioritized.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, id, pref) in prioritized.into_iter().take(MAX_SPEAKER_PREFERENCES) {
+            out.insert(id, pref);
         }
         out
     }
@@ -9539,6 +9574,7 @@ impl MumboSessionState {
             &status,
             self.audio_settings.preferred_downlink_audio_mode,
             self.is_connected,
+            self.is_voice_connected(),
             status.server_supports_audio_mix,
             status.is_e2ee_channel,
             setting.manual_split,
@@ -11043,6 +11079,8 @@ impl MumboSessionState {
                     self.force_stop_local_mic_preview();
                     let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
                     self.invalidate_switch_for_teardown();
+                    self.reset_audio_mix_room_state();
+                    self.voice.reset_audio_mix();
                     let _ = self.voice.disconnect();
                 } else if self.switch_status.phase.is_in_flight()
                     && self.switch_status.target_channel_id.as_deref() == Some(channel_id.as_str())
@@ -11458,17 +11496,28 @@ impl MumboSessionState {
     /// [`VoiceTransport`] (such as `LiveKitVoiceAdapter` room events).
     pub fn sync_voice_state(&mut self) {
         self.voice.sync_from_backend();
+        let voice_disconnected = matches!(
+            self.voice.connection_state(),
+            VoiceConnectionState::Disconnected | VoiceConnectionState::Failed { .. }
+        );
+        if voice_disconnected
+            && (self.audio_mix_is_e2ee_channel
+                || self.audio_mix_pending_push.is_some()
+                || self.audio_mix_pending_delete
+                || self.audio_mix_next_ack_poll_ms.is_some()
+                || !self.audio_mix_pending_splits.is_empty()
+                || self.audio_mix_mode_switch_in_flight
+                || !self.audio_mix_mixer_healthy)
+        {
+            self.reset_audio_mix_room_state();
+            self.voice.reset_audio_mix();
+        }
         self.tick_audio_mix();
         let has_active_live = self.ephemeral_whip_session.is_some()
             || self.watched_stream_id.is_some()
             || !self.subscribed_stream_ids.is_empty()
             || self.voice.live_tracks_snapshot().local_screen_share.enabled;
-        if has_active_live
-            && matches!(
-                self.voice.connection_state(),
-                VoiceConnectionState::Disconnected | VoiceConnectionState::Failed { .. }
-            )
-        {
+        if has_active_live && voice_disconnected {
             self.stop_live_media_and_wipe_whip();
         }
         if self.switch_status.phase.is_in_flight() && self.active_switch_transport_gen != 0 {
@@ -21021,6 +21070,65 @@ mod audio_mix_tests {
             .expect("refresh POST recorded");
         let refresh_body = String::from_utf8(refresh_req.body.clone().unwrap()).unwrap();
         assert!(refresh_body.contains("\"preferred_audio_mix_mode\":\"direct\""));
+        assert!(refresh_body.contains("\"identity\":\"alice\""));
+        assert!(refresh_body.contains(&format!("\"previous_token\":\"{}\"", tok.token)));
+        assert!(
+            !refresh_req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "unauthenticated token/refresh must never place join JWT in Authorization: Bearer"
+        );
+    }
+
+    #[test]
+    fn audio_mix_logout_channel_delete_and_over_cap_speaker_prioritization() {
+        let http = ScriptedHttp::new(vec![]);
+        let mut session = connected_session_with_http(http, "http://127.0.0.1:8080", true);
+        let e2ee_tok = make_mixed_token(
+            "secret",
+            DownlinkAudioMode::Direct,
+            AudioMixReason::E2ee,
+            true,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("secret", &e2ee_tok).unwrap();
+        assert!(session.downlink_audio_status().is_e2ee_channel);
+
+        // Explicit Sign Out must clear room E2EE audio-mix state & pending timers.
+        let scope = session.capture_auth_scope();
+        assert!(session.apply_logout(&scope).unwrap());
+        assert!(!session.downlink_audio_status().is_e2ee_channel);
+        assert!(session.take_due_audio_mix_network_work().is_none());
+
+        // Rejoin E2EE room, then delete active channel via SSE -> must reset E2EE state.
+        session.apply_join_token("secret", &e2ee_tok).unwrap();
+        assert!(session.downlink_audio_status().is_e2ee_channel);
+        assert!(session.apply_sse_event(&DecodedSseEvent::ChannelDeleted {
+            channel_id: "secret".to_string(),
+        }));
+        assert!(!session.downlink_audio_status().is_e2ee_channel);
+
+        // Pre-join Popover badge reflects persisted manual split when not in voice.
+        session.set_user_manual_split_at("bob", true, 10);
+        let prejoin_ctrl = session.per_user_audio_mix_control_state("bob");
+        assert_eq!(
+            prejoin_ctrl.badge_kind,
+            AudioMixBadgeKind::SplitTrackLocalFx
+        );
+
+        // > 128 persisted speakers across rooms: active-room & split speakers are prioritized.
+        for i in 0..140 {
+            let id = format!("aaa-{i:03}");
+            session.set_user_volume_at(&id, 1.5, 20);
+        }
+        session.set_user_manual_split_at("zzz-split", true, 25);
+        let payload = session.build_hydrated_speaker_preferences("alice");
+        assert_eq!(payload.len(), MAX_SPEAKER_PREFERENCES);
+        assert!(
+            payload.contains_key("zzz-split"),
+            "split speaker must survive >128 cap truncation"
+        );
     }
 
     #[test]
