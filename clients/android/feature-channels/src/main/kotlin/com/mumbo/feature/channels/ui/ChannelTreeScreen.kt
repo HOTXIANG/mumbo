@@ -166,6 +166,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.AuthSessionRequest
 import com.mumbo.core.network.Channel
+import com.mumbo.core.network.DownlinkAudioMode
 import com.mumbo.core.network.FlatChannelRow
 import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.MediaNodeCapability
@@ -555,8 +556,10 @@ fun ChannelTreeScreen(
     onSilenceHoldChange: (Int) -> Unit = {},
     onMicVolumeChange: (Float) -> Unit = {},
     onStereoInputChange: (Boolean) -> Unit = {},
+    onDownlinkAudioModeChange: (DownlinkAudioMode) -> Unit = {},
     onUserVolumeChange: (userId: String, volume: Float) -> Unit = { _, _ -> },
     onUserLocalMuteChange: (userId: String, muted: Boolean) -> Unit = { _, _ -> },
+    onUserSplitTrackChange: (userId: String, split: Boolean) -> Unit = { _, _ -> },
     onResetUserAudio: (userId: String) -> Unit = {},
     onRetryChannelSwitch: () -> Unit = {},
     onDismissChannelSwitch: () -> Unit = {},
@@ -1369,6 +1372,12 @@ fun ChannelTreeScreen(
                 showAudioSettings = false
                 onSignOutAccount()
             },
+            downlinkAudioStatus = state.downlinkAudioStatus,
+            isConnectedToServer = state.activeBookmark != null,
+            serverSupportsAudioMix = state.serverSupportsAudioMix,
+            isInVoiceChannel = state.isInVoiceChannel,
+            isActiveChannelE2EE = state.effectiveActiveChannelE2EE,
+            onDownlinkAudioModeChange = onDownlinkAudioModeChange,
             onDismiss = { showAudioSettings = false },
         )
     }
@@ -1411,6 +1420,7 @@ fun ChannelTreeScreen(
         ConnectionStatsSheet(
             roomName = state.activeChannel?.name ?: (state.connectionState as? VoiceConnectionState.Connected)?.roomName,
             qos = state.mediaQoS,
+            downlinkAudioStatus = state.downlinkAudioStatus,
             onDismiss = { showStatsSheet = false },
         )
     }
@@ -1418,6 +1428,7 @@ fun ChannelTreeScreen(
     selectedUserForAudio?.let { participant ->
         val participantCounts = state.participantsByChannel.mapValues { it.value.size }
         val canMoveAny = state.canMoveParticipant(participant)
+        val isRemoteUser = participant.id.isNotBlank() && participant.id.trim() != localIdentity
         UserAudioSheet(
             participant = participant,
             override = state.userAudioOverride(participant.id),
@@ -1438,14 +1449,21 @@ fun ChannelTreeScreen(
             onMoveParticipant = { target ->
                 onMoveParticipant(participant.channelId, target.id, participant.id)
             },
-            canDirectMessage = onOpenDirectConversation != null &&
-                participant.id.isNotBlank() &&
-                participant.id.trim() != localIdentity,
+            canDirectMessage = onOpenDirectConversation != null && isRemoteUser,
             onStartDirectMessage = {
                 onOpenDirectConversation?.invoke(participant.id, participant.displayName)
             },
             isIgnored = participant.id.trim() in state.ignoredIdentities,
             onToggleIgnore = onToggleIgnoreUser?.let { toggle -> { toggle(participant.id) } },
+            showDownlinkAudioMixControls = isRemoteUser,
+            downlinkAudioStatus = state.downlinkAudioStatus,
+            preferredDownlinkAudioMode = state.audioSettings.downlinkAudioMode,
+            isConnectedToServer = state.activeBookmark != null,
+            serverSupportsAudioMix = state.serverSupportsAudioMix,
+            isInVoiceChannel = state.isInVoiceChannel,
+            isActiveChannelE2EE = state.effectiveActiveChannelE2EE,
+            onToggleSplitTrack = { split -> onUserSplitTrackChange(participant.id, split) },
+            onSwitchToServerMixed = { onDownlinkAudioModeChange(DownlinkAudioMode.Mixed) },
         )
     }
 

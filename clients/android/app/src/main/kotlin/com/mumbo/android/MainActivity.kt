@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
             preferredAbi = preferredAbi,
             updatesCacheDir = app.apkInstallHelper.updatesCacheDir,
             sessionCredentialStore = app.sessionCredentialStore,
+            audioMixPreferencesStore = app.audioMixPreferencesStore,
         )
     }
 
@@ -341,6 +342,7 @@ class MainActivity : ComponentActivity() {
                             onSilenceHoldChange = viewModel::updateSilenceHoldMs,
                             onMicVolumeChange = viewModel::updateMicVolume,
                             onStereoInputChange = viewModel::setStereoInput,
+                            onDownlinkAudioModeChange = viewModel::setDownlinkAudioMode,
                             onSelectAudioDevice = viewModel::selectAudioDevice,
                             onLocalInputMonitorEnabledChange = viewModel::setLocalInputMonitorEnabled,
                             localInputMonitorFlow = viewModel.localInputMonitor,
@@ -538,8 +540,10 @@ class MainActivity : ComponentActivity() {
                             onSilenceHoldChange = viewModel::updateSilenceHoldMs,
                             onMicVolumeChange = viewModel::updateMicVolume,
                             onStereoInputChange = viewModel::setStereoInput,
+                            onDownlinkAudioModeChange = viewModel::setDownlinkAudioMode,
                             onUserVolumeChange = viewModel::setUserVolume,
                             onUserLocalMuteChange = viewModel::setUserLocallyMuted,
+                            onUserSplitTrackChange = viewModel::setUserSplitTrack,
                             onResetUserAudio = viewModel::resetUserAudio,
                             onMoveParticipant = { sourceChannelId, targetChannelId, identity ->
                                 viewModel.moveParticipant(

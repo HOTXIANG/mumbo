@@ -41,6 +41,12 @@ interface VoiceTransport {
     fun bindVideoRenderer(trackSid: String, rendererView: View): (() -> Unit)? = null
     fun releaseVideoRendererView(rendererView: View) {}
     fun configureE2EE(config: E2EEConfig?) {}
+    /**
+     * Returns true when local E2EE key material is currently configured on the transport,
+     * including pre-join configuration staged before [connect] creates a room.
+     */
+    val hasPendingE2EEConfig: Boolean
+        get() = state.value.e2eeEnabled
     fun rotateE2EEKey(): Int? = null
     fun setMediaQoSSink(sink: ((MediaQoSSnapshot?) -> Unit)?) {}
     fun setChannelSwitchHandler(handler: ((ChannelSwitchCommand) -> ChannelSwitchAck)?) {}
@@ -49,6 +55,28 @@ interface VoiceTransport {
      * inside Preferences). Implementations must never publish captured PCM to LiveKit SFU.
      */
     fun setLocalInputMonitorEnabled(enabled: Boolean) {}
+    /**
+     * Applies a declarative ADR-0009 downlink audio routing directive to the transport.
+     * Pass [reconcileActiveRoom] = `false` when staging an incoming channel's initial routing
+     * immediately before [connect] so no subscription reconciliation runs against the outgoing room.
+     */
+    fun applyDownlinkAudioRouting(
+        routing: DownlinkAudioRouting,
+        reconcileActiveRoom: Boolean = true,
+    ) {}
+    /** Registers a callback receiving transport-originated downlink audio-mix lifecycle events. */
+    fun setDownlinkAudioEventListener(listener: ((DownlinkAudioTransportEvent) -> Unit)?) {}
+    /**
+     * Anti-double-audio fold step 1: mutes local playout and unsubscribes [identity]'s raw audio
+     * track BEFORE [onComplete] dispatches `PUT { split: false }` to the server.
+     */
+    fun prepareLocalFoldUnsubscribe(identity: String, onComplete: () -> Unit) {
+        onComplete()
+    }
+    /** Updates a remote speaker's local volume/mute preference for Direct and split-out tracks. */
+    fun setParticipantAudioPreference(participantId: String, volume: Float, isLocallyMuted: Boolean) {}
+    /** Bulk-hydrates local volume/mute preferences for Direct and split-out tracks. */
+    fun setParticipantAudioPreferences(preferences: Map<String, ParticipantLocalAudioPref>) {}
     val activeVoiceServerUrl: String?
         get() = null
     val activeStreamServerUrl: String?
@@ -116,6 +144,21 @@ class FakeVoiceTransport(
     var failNextSplitConnectWith: Throwable? = null
     private var mediaQoSSink: ((MediaQoSSnapshot?) -> Unit)? = null
     private var channelSwitchHandler: ((ChannelSwitchCommand) -> ChannelSwitchAck)? = null
+    private var downlinkAudioEventListener: ((DownlinkAudioTransportEvent) -> Unit)? = null
+    var currentDownlinkAudioRouting: DownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
+        private set
+    val appliedDownlinkRoutings: MutableList<DownlinkAudioRouting> = mutableListOf()
+    val appliedDownlinkRoutingReconcileFlags: MutableList<Boolean> = mutableListOf()
+    val preparedFoldUnsubscribeIdentities: MutableList<String> = mutableListOf()
+    var deferFoldUnsubscribeCompletions: Boolean = false
+    var mimicDeferredPreJoinE2EEState: Boolean = false
+    private val pendingFoldCompletions: MutableMap<String, MutableList<() -> Unit>> = linkedMapOf()
+
+    override val hasPendingE2EEConfig: Boolean
+        get() = currentE2EEConfig != null
+    val participantAudioPreferences: MutableMap<String, ParticipantLocalAudioPref> = linkedMapOf()
+    var localPlayoutUpdateCount: Int = 0
+        private set
 
     override val activeVoiceServerUrl: String?
         get() = lastJoinToken?.url
@@ -196,7 +239,9 @@ class FakeVoiceTransport(
 
         if (isWarmSwitch) {
             warmSwitchCallCount += 1
-            // Never share E2EE key material across rooms on a warm switch.
+        }
+        if (lastJoinToken != null) {
+            // Never share E2EE key material across rooms when replacing an active connection.
             currentE2EEConfig?.zeroize()
             currentE2EEConfig = null
             currentE2EEKeyIndex = 0
@@ -274,6 +319,8 @@ class FakeVoiceTransport(
         subscribedVideoTrackSids.clear()
         streamAudioVolumes.clear()
         streamAudioMutedSids.clear()
+        pendingFoldCompletions.clear()
+        currentDownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
         mediaQoSSink?.invoke(null)
         _state.update {
             it.copy(
@@ -289,9 +336,11 @@ class FakeVoiceTransport(
                 splitStreamState = SplitStreamRoomState.DISCONNECTED,
                 localInputMonitorLevel = 0f,
                 localInputMonitorDbfs = -60f,
+                downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
             )
         }
         localInputMonitorEnabled = false
+        downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
     }
 
     override fun cancelChannelSwitch(generation: Long?) {
@@ -429,7 +478,8 @@ class FakeVoiceTransport(
         config?.validate()
         currentE2EEConfig = config
         currentE2EEKeyIndex = 0
-        _state.update { it.copy(e2eeEnabled = config != null) }
+        val effectiveActive = config != null && (!mimicDeferredPreJoinE2EEState || lastJoinToken != null)
+        _state.update { it.copy(e2eeEnabled = effectiveActive) }
     }
 
     override fun rotateE2EEKey(): Int? {
@@ -471,6 +521,59 @@ class FakeVoiceTransport(
     fun simulateChannelSwitch(command: ChannelSwitchCommand): ChannelSwitchAck? =
         channelSwitchHandler?.invoke(command)
 
+    /** Simulates a transient `RoomEvent.Reconnecting` state while the active room stays alive. */
+    fun simulateReconnecting(roomName: String = lastJoinToken?.roomName.orEmpty()) {
+        _state.update { it.copy(connectionState = VoiceConnectionState.Connecting(roomName)) }
+    }
+
+    /**
+     * Simulates an unexpected `RoomEvent.Disconnected` (e.g. network drop) matching
+     * [LiveKitVoiceTransport]'s room-disconnect teardown, including E2EE key zeroization.
+     */
+    fun simulateUnexpectedRoomDisconnected(errorMessage: String? = null) {
+        currentSwitchGeneration += 1L
+        val nextGen = currentSwitchGeneration
+        lastJoinToken = null
+        lastConnectedOrigin = null
+        lastSplitLiveToken = null
+        currentE2EEConfig?.zeroize()
+        currentE2EEConfig = null
+        currentE2EEKeyIndex = 0
+        subscribedVideoTrackSids.clear()
+        streamAudioVolumes.clear()
+        streamAudioMutedSids.clear()
+        pendingFoldCompletions.clear()
+        currentDownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
+        mediaQoSSink?.invoke(null)
+        val safeMsg = errorMessage?.takeIf { it.isNotBlank() }?.let {
+            ChannelSwitchStatus.sanitizeErrorMessage(it)
+        }
+        val nextConnectionState = if (safeMsg != null) {
+            VoiceConnectionState.Failed(safeMsg)
+        } else {
+            VoiceConnectionState.Disconnected
+        }
+        _state.update {
+            it.copy(
+                connectionState = nextConnectionState,
+                isScreenSharing = false,
+                isRecording = false,
+                e2eeEnabled = false,
+                mediaQoS = null,
+                liveVideoTracks = emptyList(),
+                videoQoSByTrackSid = emptyMap(),
+                participants = emptyList(),
+                switchStatus = ChannelSwitchStatus(generation = nextGen),
+                splitStreamState = SplitStreamRoomState.DISCONNECTED,
+                localInputMonitorLevel = 0f,
+                localInputMonitorDbfs = -60f,
+                downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+            )
+        }
+        localInputMonitorEnabled = false
+        downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
+    }
+
     override fun setLocalInputMonitorEnabled(enabled: Boolean) {
         localInputMonitorEnabled = enabled
         if (!enabled) {
@@ -487,5 +590,71 @@ class FakeVoiceTransport(
                 localInputMonitorDbfs = safeDbfs,
             )
         }
+    }
+
+    override fun applyDownlinkAudioRouting(
+        routing: DownlinkAudioRouting,
+        reconcileActiveRoom: Boolean,
+    ) {
+        currentDownlinkAudioRouting = routing
+        appliedDownlinkRoutings += routing
+        appliedDownlinkRoutingReconcileFlags += reconcileActiveRoom
+        _state.update { it.copy(downlinkAudioStatus = routing.status) }
+    }
+
+    override fun setDownlinkAudioEventListener(listener: ((DownlinkAudioTransportEvent) -> Unit)?) {
+        downlinkAudioEventListener = listener
+    }
+
+    override fun prepareLocalFoldUnsubscribe(identity: String, onComplete: () -> Unit) {
+        preparedFoldUnsubscribeIdentities += identity
+        if (deferFoldUnsubscribeCompletions) {
+            pendingFoldCompletions.getOrPut(identity) { mutableListOf() }.add(onComplete)
+        } else {
+            onComplete()
+        }
+    }
+
+    fun completePendingFoldUnsubscribe(identity: String) {
+        val callbacks = pendingFoldCompletions.remove(identity) ?: return
+        callbacks.forEach { it() }
+    }
+
+    override fun setParticipantAudioPreference(
+        participantId: String,
+        volume: Float,
+        isLocallyMuted: Boolean,
+    ) {
+        val clean = participantId.trim()
+        if (clean.isEmpty()) return
+        val clamped = if (volume.isFinite()) volume.coerceIn(0f, 3f) else 1.0f
+        participantAudioPreferences[clean] = ParticipantLocalAudioPref(
+            volume = clamped,
+            isLocallyMuted = isLocallyMuted,
+        )
+        if (AudioMixSubscriptionRouter.shouldApplyLocalPlayoutUpdateOnVolumeMutation(
+                participantIdentity = clean,
+                routing = currentDownlinkAudioRouting,
+            )
+        ) {
+            localPlayoutUpdateCount += 1
+        }
+    }
+
+    override fun setParticipantAudioPreferences(preferences: Map<String, ParticipantLocalAudioPref>) {
+        participantAudioPreferences.clear()
+        for ((id, pref) in preferences) {
+            val clean = id.trim()
+            if (clean.isNotEmpty()) {
+                participantAudioPreferences[clean] = ParticipantLocalAudioPref(
+                    volume = if (pref.volume.isFinite()) pref.volume.coerceIn(0f, 3f) else 1.0f,
+                    isLocallyMuted = pref.isLocallyMuted,
+                )
+            }
+        }
+    }
+
+    fun emitDownlinkAudioEvent(event: DownlinkAudioTransportEvent) {
+        downlinkAudioEventListener?.invoke(event)
     }
 }

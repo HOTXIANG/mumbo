@@ -1,8 +1,14 @@
 package com.mumbo.core.network
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -10,6 +16,7 @@ import kotlinx.serialization.json.JsonObject
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.abs
 
 // Control plane DTOs aligned with protocol/openapi.yaml.
 
@@ -47,6 +54,14 @@ data class RetentionPolicyInfo(
 )
 
 @Serializable
+data class ServerCapabilities(
+    @SerialName("server_audio_mix")
+    val serverAudioMix: Boolean = false,
+    @SerialName("default_downlink_audio_mode")
+    val defaultDownlinkAudioMode: DownlinkAudioMode = DownlinkAudioMode.Direct,
+)
+
+@Serializable
 data class ServerInfo(
     val name: String,
     val version: String,
@@ -70,6 +85,7 @@ data class ServerInfo(
     val guestDirectMessages: Boolean? = null,
     @SerialName("admin_api_available")
     val adminApiAvailable: Boolean? = null,
+    val capabilities: ServerCapabilities? = null,
 ) {
     val normalizedAuthMode: String?
         get() = authMode?.trim()?.lowercase(java.util.Locale.US)?.takeIf { it.isNotEmpty() }
@@ -88,6 +104,16 @@ data class ServerInfo(
 
     val isAdminApiExplicitlyUnavailable: Boolean
         get() = adminApiAvailable == false
+
+    val supportsServerAudioMix: Boolean
+        get() = capabilities?.serverAudioMix == true
+
+    val defaultDownlinkAudioMode: DownlinkAudioMode
+        get() = if (supportsServerAudioMix) {
+            capabilities?.defaultDownlinkAudioMode ?: DownlinkAudioMode.Mixed
+        } else {
+            DownlinkAudioMode.Direct
+        }
 }
 
 // ---- Account Authentication & Capabilities (protocol/openapi.yaml) ----
@@ -311,7 +337,15 @@ data class Channel(
     val voiceNodeId: String? = null,
     @SerialName("stream_node_id")
     val streamNodeId: String? = null,
+    @SerialName("e2ee_enabled")
+    val e2eeEnabled: Boolean = false,
+    @SerialName("e2ee_mode")
+    val e2eeMode: String? = null,
 ) {
+    val isE2EEChannel: Boolean
+        get() = e2eeEnabled ||
+            (e2eeMode?.trim()?.lowercase(Locale.US)?.let { it.isNotEmpty() && it != "none" } == true)
+
     val normalizedVoiceNodeId: String?
         get() = voiceNodeId?.trim()?.takeIf { it.isNotEmpty() }
 
@@ -411,13 +445,257 @@ data class UpdateChannelRequest(
     val streamNodeId: String? = null,
 )
 
+// ---- Server-Side Mixed Downlink Audio (ADR-0009, protocol/openapi.yaml) ----
+
+@Serializable(with = DownlinkAudioMode.Serializer::class)
+enum class DownlinkAudioMode(val wireValue: String) {
+    Mixed("mixed"),
+    Direct("direct");
+
+    companion object {
+        /** Tolerantly decodes raw wire values; unknown strings degrade safely to [Direct]. */
+        fun fromWireValue(raw: String?): DownlinkAudioMode =
+            when (raw?.trim()?.lowercase(Locale.US)) {
+                "mixed" -> Mixed
+                "direct" -> Direct
+                else -> Direct
+            }
+    }
+
+    object Serializer : KSerializer<DownlinkAudioMode> {
+        override val descriptor: SerialDescriptor =
+            PrimitiveSerialDescriptor("DownlinkAudioMode", PrimitiveKind.STRING)
+
+        override fun serialize(encoder: Encoder, value: DownlinkAudioMode) {
+            encoder.encodeString(value.wireValue)
+        }
+
+        override fun deserialize(decoder: Decoder): DownlinkAudioMode =
+            fromWireValue(decoder.decodeString())
+    }
+}
+
+@Serializable(with = AudioMixReason.Serializer::class)
+sealed class AudioMixReason(val wireValue: String) {
+    data object Default : AudioMixReason("default")
+    data object E2EE : AudioMixReason("e2ee")
+    data object MixerUnavailable : AudioMixReason("mixer_unavailable")
+    data object ClientOverride : AudioMixReason("client_override")
+    data class Unknown(val rawValue: String) : AudioMixReason(rawValue)
+
+    val isUnknown: Boolean
+        get() = this is Unknown
+
+    companion object {
+        fun fromWireValue(raw: String?): AudioMixReason {
+            val trimmed = raw?.trim().orEmpty()
+            return when (trimmed.lowercase(Locale.US)) {
+                "default" -> Default
+                "e2ee" -> E2EE
+                "mixer_unavailable" -> MixerUnavailable
+                "client_override" -> ClientOverride
+                else -> Unknown(trimmed)
+            }
+        }
+    }
+
+    object Serializer : KSerializer<AudioMixReason> {
+        override val descriptor: SerialDescriptor =
+            PrimitiveSerialDescriptor("AudioMixReason", PrimitiveKind.STRING)
+
+        override fun serialize(encoder: Encoder, value: AudioMixReason) {
+            encoder.encodeString(value.wireValue)
+        }
+
+        override fun deserialize(decoder: Decoder): AudioMixReason =
+            fromWireValue(decoder.decodeString())
+    }
+}
+
+@Serializable(with = AudioMixSyncState.Serializer::class)
+enum class AudioMixSyncState(val wireValue: String) {
+    Applied("applied"),
+    Pending("pending"),
+    Unavailable("unavailable");
+
+    companion object {
+        fun fromWireValue(raw: String?): AudioMixSyncState =
+            when (raw?.trim()?.lowercase(Locale.US)) {
+                "applied" -> Applied
+                "pending" -> Pending
+                "unavailable" -> Unavailable
+                else -> Unavailable
+            }
+    }
+
+    object Serializer : KSerializer<AudioMixSyncState> {
+        override val descriptor: SerialDescriptor =
+            PrimitiveSerialDescriptor("AudioMixSyncState", PrimitiveKind.STRING)
+
+        override fun serialize(encoder: Encoder, value: AudioMixSyncState) {
+            encoder.encodeString(value.wireValue)
+        }
+
+        override fun deserialize(decoder: Decoder): AudioMixSyncState =
+            fromWireValue(decoder.decodeString())
+    }
+}
+
+@Serializable
+data class AudioMixDescriptor(
+    val mode: DownlinkAudioMode = DownlinkAudioMode.Direct,
+    val reason: AudioMixReason = AudioMixReason.MixerUnavailable,
+    @SerialName("mixer_identity")
+    val mixerIdentity: String = DEFAULT_MIXER_IDENTITY,
+    @SerialName("mix_track_name")
+    val mixTrackName: String = "",
+    @SerialName("sample_rate_hz")
+    val sampleRateHz: Int = DEFAULT_SAMPLE_RATE_HZ,
+    val channels: Int = DEFAULT_CHANNELS,
+) {
+    val effectiveMixerIdentity: String
+        get() = mixerIdentity.trim().ifEmpty { DEFAULT_MIXER_IDENTITY }
+
+    fun resolvedMixTrackName(listenerIdentity: String): String {
+        val clean = mixTrackName.trim()
+        if (clean.isNotEmpty()) return clean
+        return defaultMixTrackName(listenerIdentity)
+    }
+
+    companion object {
+        const val DEFAULT_MIXER_IDENTITY: String = "mumbo-mixer"
+        const val MIX_TRACK_PREFIX: String = "mumbo-mix:"
+        const val DEFAULT_SAMPLE_RATE_HZ: Int = 48_000
+        const val DEFAULT_CHANNELS: Int = 2
+
+        fun defaultMixTrackName(listenerIdentity: String): String {
+            val clean = listenerIdentity.trim()
+            return if (clean.isEmpty()) "" else "$MIX_TRACK_PREFIX$clean"
+        }
+    }
+}
+
+@Serializable
+data class SpeakerMixPreference(
+    val volume: Double = DEFAULT_VOLUME,
+    val muted: Boolean = false,
+    val split: Boolean = false,
+) {
+    val isDefault: Boolean
+        get() = !muted && !split && abs(clampedVolume(volume) - DEFAULT_VOLUME) <= 0.001
+
+    fun sanitized(): SpeakerMixPreference = SpeakerMixPreference(
+        volume = clampedVolume(volume),
+        muted = muted,
+        split = split,
+    )
+
+    companion object {
+        const val MIN_VOLUME: Double = 0.0
+        const val MAX_VOLUME: Double = 3.0
+        const val DEFAULT_VOLUME: Double = 1.0
+        const val MAX_SPEAKERS: Int = 128
+        const val MAX_SPEAKER_KEY_UTF8_BYTES: Int = 128
+
+        fun clampedVolume(raw: Double): Double =
+            if (!raw.isFinite()) DEFAULT_VOLUME else raw.coerceIn(MIN_VOLUME, MAX_VOLUME)
+
+        fun isValidSpeakerKey(
+            key: String,
+            mixerIdentity: String = AudioMixDescriptor.DEFAULT_MIXER_IDENTITY,
+        ): Boolean {
+            if (key.isEmpty()) return false
+            if (key.first().isWhitespace() || key.last().isWhitespace()) return false
+            if (key.any { it.code <= 0x1F || it.code == 0x7F }) return false
+            val utf8Bytes = key.toByteArray(Charsets.UTF_8).size
+            if (utf8Bytes < 1 || utf8Bytes > MAX_SPEAKER_KEY_UTF8_BYTES) return false
+            if (key.equals(AudioMixDescriptor.DEFAULT_MIXER_IDENTITY, ignoreCase = true)) return false
+            val cleanMixer = mixerIdentity.trim()
+            if (cleanMixer.isNotEmpty() && key.equals(cleanMixer, ignoreCase = true)) return false
+            return true
+        }
+
+        fun sanitizedSpeakerMap(
+            speakers: Map<String, SpeakerMixPreference>,
+            mixerIdentity: String = AudioMixDescriptor.DEFAULT_MIXER_IDENTITY,
+        ): Map<String, SpeakerMixPreference> {
+            val out = LinkedHashMap<String, SpeakerMixPreference>()
+            for ((rawKey, pref) in speakers) {
+                if (out.size >= MAX_SPEAKERS) break
+                if (!isValidSpeakerKey(rawKey, mixerIdentity)) continue
+                val clean = pref.sanitized()
+                if (!clean.isDefault) {
+                    out[rawKey] = clean
+                }
+            }
+            return out
+        }
+    }
+}
+
+@Serializable
+data class AudioMixPreferences(
+    @SerialName("channel_id")
+    val channelId: String,
+    @SerialName("room_name")
+    val roomName: String = "",
+    @SerialName("listener_identity")
+    val listenerIdentity: String = "",
+    val mode: DownlinkAudioMode = DownlinkAudioMode.Direct,
+    val reason: AudioMixReason = AudioMixReason.MixerUnavailable,
+    @SerialName("preferred_mode")
+    val preferredMode: DownlinkAudioMode? = null,
+    @SerialName("mixer_identity")
+    val mixerIdentity: String = AudioMixDescriptor.DEFAULT_MIXER_IDENTITY,
+    @SerialName("mix_track_name")
+    val mixTrackName: String = "",
+    @SerialName("sample_rate_hz")
+    val sampleRateHz: Int = AudioMixDescriptor.DEFAULT_SAMPLE_RATE_HZ,
+    val channels: Int = AudioMixDescriptor.DEFAULT_CHANNELS,
+    val speakers: Map<String, SpeakerMixPreference> = emptyMap(),
+    val revision: Long = 0L,
+    @SerialName("applied_revision")
+    val appliedRevision: Long = 0L,
+    @SerialName("sync_state")
+    val syncState: AudioMixSyncState = AudioMixSyncState.Unavailable,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class AudioMixPreferencesUpdate(
+    val identity: String? = null,
+    val mode: DownlinkAudioMode? = null,
+    val speakers: Map<String, SpeakerMixPreference>? = null,
+)
+
 @Serializable
 data class CreateTokenRequest(
     val identity: String,
     @SerialName("display_name")
     val displayName: String = "",
     val metadata: String = "",
+    @SerialName("preferred_audio_mix_mode")
+    val preferredAudioMixMode: DownlinkAudioMode? = null,
 )
+
+@Serializable
+data class RefreshTokenRequest(
+    val identity: String,
+    @SerialName("display_name")
+    val displayName: String = "",
+    val metadata: String = "",
+    @SerialName("previous_token")
+    val previousToken: String? = null,
+    @SerialName("preferred_audio_mix_mode")
+    val preferredAudioMixMode: DownlinkAudioMode? = null,
+) {
+    /** Redacts the previous signed join JWT from accidental log/exception formatting. */
+    override fun toString(): String =
+        "RefreshTokenRequest(identity=$identity, displayName=$displayName, " +
+            "previousToken=${if (previousToken.isNullOrEmpty()) "null" else "<redacted>"}, " +
+            "preferredAudioMixMode=$preferredAudioMixMode)"
+}
 
 /** Publish policy fields used by the Android microphone. Older servers omit the preset. */
 @Serializable
@@ -442,6 +720,10 @@ data class JoinTokenResponse(
     val expiresAt: String,
     @SerialName("audio_profile") val audioProfile: String? = null,
     @SerialName("audio_preset") val audioPreset: AudioProfilePreset? = null,
+    @SerialName("e2ee_enabled")
+    val e2eeEnabled: Boolean = false,
+    @SerialName("e2ee_mode")
+    val e2eeMode: String? = null,
     @SerialName("voice_node_id")
     val voiceNodeId: String? = null,
     @SerialName("voice_node_region")
@@ -454,7 +736,18 @@ data class JoinTokenResponse(
     val streamSplit: Boolean = false,
     @SerialName("live_room_name")
     val liveRoomName: String? = null,
+    @SerialName("token_ttl_seconds")
+    val tokenTtlSeconds: Long? = null,
+    @SerialName("server_time")
+    val serverTime: String? = null,
+    @SerialName("audio_mix")
+    val audioMix: AudioMixDescriptor? = null,
 ) {
+    val isE2EEChannel: Boolean
+        get() = e2eeEnabled ||
+            (e2eeMode?.trim()?.lowercase(Locale.US)?.let { it.isNotEmpty() && it != "none" } == true) ||
+            audioMix?.reason == AudioMixReason.E2EE
+
     val isStreamSplit: Boolean
         get() = streamSplit
 
@@ -477,9 +770,10 @@ data class JoinTokenResponse(
         val safeUrl = redactMediaNodeUrl(url)
         return "JoinTokenResponse(url=$safeUrl, token=<redacted>, channelId=$channelId, " +
             "roomName=$roomName, identity=$identity, displayName=$displayName, expiresAt=$expiresAt, " +
+            "e2eeEnabled=$e2eeEnabled, e2eeMode=$e2eeMode, " +
             "voiceNodeId=$voiceNodeId, voiceNodeRegion=$voiceNodeRegion, " +
             "streamNodeId=$streamNodeId, streamNodeRegion=$streamNodeRegion, " +
-            "streamSplit=$streamSplit, liveRoomName=$liveRoomName)"
+            "streamSplit=$streamSplit, liveRoomName=$liveRoomName, audioMix=$audioMix)"
     }
 }
 

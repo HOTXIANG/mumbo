@@ -36,11 +36,14 @@ import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.Room
 import io.livekit.android.room.participant.AudioTrackPublishOptions
 import io.livekit.android.room.participant.ConnectionQuality
+import io.livekit.android.room.participant.Participant
+import io.livekit.android.room.participant.RemoteParticipant
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.RemoteAudioTrack
 import io.livekit.android.room.track.RemoteTrackPublication
 import io.livekit.android.room.track.RemoteVideoTrack
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.TrackPublication
 import io.livekit.android.room.track.VideoCaptureParameter
 import io.livekit.android.room.track.screencapture.ScreenCaptureParams
 import kotlinx.coroutines.CancellationException
@@ -334,6 +337,106 @@ class LiveKitVoiceTransport(
     private val streamAudioOverrides: MutableMap<String, StreamAudioOverride> = linkedMapOf()
     private val initializedRenderers: java.util.WeakHashMap<TextureViewRenderer, Room> = java.util.WeakHashMap()
     private val videoStatsPrevBySid: MutableMap<String, Pair<Long, Long>> = linkedMapOf()
+    @Volatile
+    private var downlinkAudioRouting: DownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
+    @Volatile
+    private var downlinkAudioEventListener: ((DownlinkAudioTransportEvent) -> Unit)? = null
+    private var audioSubscriptionReconcileJob: Job? = null
+    private val audioSubscriptionReconcileState = AudioSubscriptionReconcileState()
+    private val participantAudioPreferences: MutableMap<String, ParticipantLocalAudioPref> =
+        java.util.concurrent.ConcurrentHashMap()
+
+    override fun applyDownlinkAudioRouting(
+        routing: DownlinkAudioRouting,
+        reconcileActiveRoom: Boolean,
+    ) {
+        val previous = downlinkAudioRouting
+        downlinkAudioRouting = routing
+        _state.update { it.copy(downlinkAudioStatus = routing.status) }
+        if (!reconcileActiveRoom) return
+        val activeRoom = room ?: return
+
+        val needsReconcile = AudioMixSubscriptionRouter.needsSubscriptionReconciliation(previous, routing)
+        if (!needsReconcile) {
+            applyRemoteAudioVolume(activeRoom, deafened = _state.value.isDeafened)
+            return
+        }
+
+        val shouldHoldMixMuted = AudioMixSubscriptionRouter.shouldHoldMixTrackMutedDuringReconciliation(
+            previous = previous,
+            next = routing,
+        )
+        reconcileAudioSubscriptions(
+            targetRoom = activeRoom,
+            routing = routing,
+            holdMixTrackMuted = shouldHoldMixMuted,
+        )
+    }
+
+    override fun setDownlinkAudioEventListener(listener: ((DownlinkAudioTransportEvent) -> Unit)?) {
+        downlinkAudioEventListener = listener
+    }
+
+    override fun prepareLocalFoldUnsubscribe(identity: String, onComplete: () -> Unit) {
+        val clean = identity.trim()
+        val activeRoom = room
+        if (clean.isEmpty() || activeRoom == null) {
+            onComplete()
+            return
+        }
+        activeRoom.remoteParticipants.values
+            .filter { it.identity?.value == clean }
+            .forEach { participant ->
+                participant.audioTrackPublications.forEach { (pub, track) ->
+                    if (!isStreamAudioPublication(participant, pub)) {
+                        if (track is RemoteAudioTrack) {
+                            runCatching { track.setVolume(0.0) }
+                        }
+                        val remotePub = pub as? RemoteTrackPublication
+                        if (remotePub != null && remotePub.subscribed) {
+                            runCatching { remotePub.setSubscribed(false) }
+                        }
+                    }
+                }
+            }
+        onComplete()
+    }
+
+    override fun setParticipantAudioPreference(
+        participantId: String,
+        volume: Float,
+        isLocallyMuted: Boolean,
+    ) {
+        val clean = participantId.trim()
+        if (clean.isEmpty()) return
+        val clamped = if (volume.isFinite()) volume.coerceIn(0f, 3f) else 1.0f
+        participantAudioPreferences[clean] = ParticipantLocalAudioPref(
+            volume = clamped,
+            isLocallyMuted = isLocallyMuted,
+        )
+        val activeRoom = room ?: return
+        if (AudioMixSubscriptionRouter.shouldApplyLocalPlayoutUpdateOnVolumeMutation(
+                participantIdentity = clean,
+                routing = downlinkAudioRouting,
+            )
+        ) {
+            applyRemoteAudioVolume(activeRoom, deafened = _state.value.isDeafened)
+        }
+    }
+
+    override fun setParticipantAudioPreferences(preferences: Map<String, ParticipantLocalAudioPref>) {
+        participantAudioPreferences.clear()
+        for ((id, pref) in preferences) {
+            val clean = id.trim()
+            if (clean.isNotEmpty()) {
+                participantAudioPreferences[clean] = ParticipantLocalAudioPref(
+                    volume = if (pref.volume.isFinite()) pref.volume.coerceIn(0f, 3f) else 1.0f,
+                    isLocallyMuted = pref.isLocallyMuted,
+                )
+            }
+        }
+        room?.let { applyRemoteAudioVolume(it, deafened = _state.value.isDeafened) }
+    }
 
     override suspend fun connect(joinToken: JoinTokenResponse) {
         val connectStartNs = System.nanoTime()
@@ -341,6 +444,9 @@ class LiveKitVoiceTransport(
         val gen = switchGeneration
         micPublishJob?.cancel()
         micPublishJob = null
+        audioSubscriptionReconcileJob?.cancel()
+        audioSubscriptionReconcileJob = null
+        audioSubscriptionReconcileState.reset()
 
         val existingRoom = room
         val existingHandler = audioHandler
@@ -589,6 +695,7 @@ class LiveKitVoiceTransport(
                 throw err
             }
             teardownRoom(keepAudioHandler = false)
+            downlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
             val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(
                 err.message ?: "Failed to connect to voice room",
                 joinToken.token,
@@ -603,6 +710,7 @@ class LiveKitVoiceTransport(
                     liveVideoTracks = emptyList(),
                     videoQoSByTrackSid = emptyMap(),
                     participants = emptyList(),
+                    downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
                     switchStatus = ChannelSwitchStatus(
                         generation = gen,
                         targetChannelId = joinToken.channelId,
@@ -625,6 +733,7 @@ class LiveKitVoiceTransport(
         val nextGen = switchGeneration
         stopLocalInputMonitorInternal()
         teardownRoom(keepAudioHandler = false)
+        downlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
         activeChannelId = ""
         activeRoomName = ""
         mediaQoSSink?.invoke(null)
@@ -642,8 +751,10 @@ class LiveKitVoiceTransport(
                 switchStatus = ChannelSwitchStatus(generation = nextGen),
                 localInputMonitorLevel = 0f,
                 localInputMonitorDbfs = -60f,
+                downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
             )
         }
+        downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
     }
 
     override fun cancelChannelSwitch(generation: Long?) {
@@ -652,6 +763,9 @@ class LiveKitVoiceTransport(
         val nextGen = switchGeneration
         micPublishJob?.cancel()
         micPublishJob = null
+        audioSubscriptionReconcileJob?.cancel()
+        audioSubscriptionReconcileJob = null
+        audioSubscriptionReconcileState.reset()
         _state.update { current ->
             if (current.switchStatus.isActive) {
                 current.copy(switchStatus = ChannelSwitchStatus(generation = nextGen))
@@ -935,6 +1049,9 @@ class LiveKitVoiceTransport(
         VoiceForegroundService.screenShareGuard.reset()
         _state.update { it.copy(isScreenSharing = false) }
     }
+
+    override val hasPendingE2EEConfig: Boolean
+        get() = activeE2EEConfig != null
 
     override fun configureE2EE(config: E2EEConfig?) {
         activeE2EEConfig?.zeroize()
@@ -1313,6 +1430,9 @@ class LiveKitVoiceTransport(
         CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun teardownRoom(keepAudioHandler: Boolean = false) {
+        audioSubscriptionReconcileJob?.cancel()
+        audioSubscriptionReconcileJob = null
+        audioSubscriptionReconcileState.reset()
         microphoneUplink = null
         micPublishJob?.cancel()
         micPublishJob = null
@@ -1441,11 +1561,23 @@ class LiveKitVoiceTransport(
                 _state.update {
                     it.copy(connectionState = VoiceConnectionState.Connected(activeRoomName))
                 }
-                applyRemoteAudioVolume(sourceRoom, deafened = _state.value.isDeafened)
+                val currentRouting = downlinkAudioRouting
+                reconcileAudioSubscriptions(
+                    targetRoom = sourceRoom,
+                    routing = currentRouting,
+                    holdMixTrackMuted = currentRouting.muteMixTrackPlayout,
+                )
                 rebuildParticipants(sourceRoom)
             }
 
             is RoomEvent.FailedToConnect -> {
+                audioSubscriptionReconcileJob?.cancel()
+                audioSubscriptionReconcileJob = null
+                audioSubscriptionReconcileState.reset()
+                keyProvider = null
+                activeE2EEConfig?.zeroize()
+                activeE2EEConfig = null
+                activeE2EEKeyIndex = 0
                 val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(
                     event.error.message ?: "Failed to connect",
                 )
@@ -1454,6 +1586,7 @@ class LiveKitVoiceTransport(
                         connectionState = VoiceConnectionState.Failed(safeMsg),
                         isScreenSharing = false,
                         isRecording = false,
+                        e2eeEnabled = false,
                         participants = emptyList(),
                         switchStatus = if (it.switchStatus.isActive) {
                             ChannelSwitchStatus(
@@ -1471,6 +1604,9 @@ class LiveKitVoiceTransport(
             }
 
             is RoomEvent.Disconnected -> {
+                audioSubscriptionReconcileJob?.cancel()
+                audioSubscriptionReconcileJob = null
+                audioSubscriptionReconcileState.reset()
                 splitStreamManager.disconnectAndRelease()
                 microphoneUplink?.reset()
                 micPublishJob?.cancel()
@@ -1487,9 +1623,14 @@ class LiveKitVoiceTransport(
                 primaryLiveVideoTracks = emptyList()
                 VoiceForegroundService.screenShareGuard.reset()
                 stopLocalInputMonitorInternal()
+                keyProvider = null
+                activeE2EEConfig?.zeroize()
+                activeE2EEConfig = null
+                activeE2EEKeyIndex = 0
                 requestedVideoTrackSids.clear()
                 streamAudioOverrides.clear()
                 videoStatsPrevBySid.clear()
+                downlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
                 mediaQoSSink?.invoke(null)
                 _state.update {
                     it.copy(
@@ -1506,8 +1647,10 @@ class LiveKitVoiceTransport(
                         splitStreamState = SplitStreamRoomState.DISCONNECTED,
                         localInputMonitorLevel = 0f,
                         localInputMonitorDbfs = -60f,
+                        downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
                     )
                 }
+                downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
             }
 
             is RoomEvent.RecordingStatusChanged -> {
@@ -1522,46 +1665,178 @@ class LiveKitVoiceTransport(
 
             is RoomEvent.TrackPublished -> {
                 val publication = event.publication as? RemoteTrackPublication
-                if (publication != null) {
+                val remoteParticipant = event.participant as? RemoteParticipant
+                val remoteId = event.participant.identity?.value
+                if (publication != null && remoteParticipant != null) {
                     if (publication.kind == Track.Kind.AUDIO) {
-                        // Auto-subscribe remote audio tracks so voice chat and WHIP/screen audio work.
-                        runCatching { publication.setSubscribed(true) }
+                        val isStreamAudio = isStreamAudioPublication(remoteParticipant, publication)
+                        val shouldSubscribe = AudioMixSubscriptionRouter.shouldSubscribeAudioPublication(
+                            participantIdentity = remoteId,
+                            publicationName = publication.name,
+                            sourceKind = mapTrackSource(publication.source),
+                            isStreamAudio = isStreamAudio,
+                            routing = downlinkAudioRouting,
+                        )
+                        if (shouldSubscribe) {
+                            runCatching { publication.setSubscribed(true) }
+                        }
                     } else if (publication.kind == Track.Kind.VIDEO) {
                         // Keep remote video unsubscribed unless explicitly requested by user Watch action.
-                        if (publication.sid in requestedVideoTrackSids) {
+                        if (!isActiveMixerParticipant(remoteId) && publication.sid in requestedVideoTrackSids) {
                             runCatching { publication.setSubscribed(true) }
                         }
                     }
                 }
-                rebuildParticipants(sourceRoom)
-                rebuildLiveVideoTracks(sourceRoom)
+                if (!isActiveMixerParticipant(remoteId)) {
+                    rebuildParticipants(sourceRoom)
+                    rebuildLiveVideoTracks(sourceRoom)
+                }
             }
 
             is RoomEvent.TrackSubscribed -> {
                 val track = event.track
+                val participant = event.participant
+                val remoteId = participant.identity?.value
+                val pub = event.publication
+                val remotePub = pub as? RemoteTrackPublication
                 if (track is RemoteAudioTrack) {
+                    val routing = downlinkAudioRouting
+                    val isStreamAudio = isStreamAudioPublication(participant, pub)
+                    val shouldSubscribe = AudioMixSubscriptionRouter.shouldSubscribeAudioPublication(
+                        participantIdentity = remoteId,
+                        publicationName = pub.name,
+                        sourceKind = mapTrackSource(pub.source),
+                        isStreamAudio = isStreamAudio,
+                        routing = routing,
+                    )
+                    if (!shouldSubscribe) {
+                        // Gate raced subscriptions immediately to prevent double audio.
+                        runCatching { track.setVolume(0.0) }
+                        remotePub?.let { runCatching { it.setSubscribed(false) } }
+                        return
+                    }
                     applyRemoteAudioVolume(sourceRoom, deafened = _state.value.isDeafened)
+                    if (isActiveMixerParticipant(remoteId)) {
+                        if (pub.name.isNotEmpty() && pub.name == routing.mixTrackName) {
+                            downlinkAudioEventListener?.invoke(
+                                DownlinkAudioTransportEvent.MixTrackSubscribed(pub.name),
+                            )
+                        }
+                        return
+                    }
+                    if (!isStreamAudio && !remoteId.isNullOrEmpty()) {
+                        downlinkAudioEventListener?.invoke(
+                            DownlinkAudioTransportEvent.RawTrackSubscribed(remoteId),
+                        )
+                    }
                 }
-                rebuildParticipants(sourceRoom)
-                rebuildLiveVideoTracks(sourceRoom)
+                if (!isActiveMixerParticipant(remoteId)) {
+                    rebuildParticipants(sourceRoom)
+                    rebuildLiveVideoTracks(sourceRoom)
+                }
             }
 
             is RoomEvent.TrackUnpublished -> {
-                requestedVideoTrackSids.remove(event.publication.sid)
-                streamAudioOverrides.remove(event.publication.sid)
-                videoStatsPrevBySid.remove(event.publication.sid)
-                rebuildParticipants(sourceRoom)
-                rebuildLiveVideoTracks(sourceRoom)
+                val pub = event.publication
+                val remoteParticipant = event.participant as? RemoteParticipant
+                val remoteId = event.participant.identity?.value
+                requestedVideoTrackSids.remove(pub.sid)
+                streamAudioOverrides.remove(pub.sid)
+                videoStatsPrevBySid.remove(pub.sid)
+                if (pub.kind == Track.Kind.AUDIO && remoteParticipant != null) {
+                    val hasReplacement = hasSubscribedSameNameReplacement(remoteParticipant, pub)
+                    val shouldEmit = AudioMixSubscriptionRouter.shouldEmitTrackUnsubscribedEvent(
+                        isUnpublish = true,
+                        isCurrentlySubscribed = false,
+                        hasSubscribedReplacementTrack = hasReplacement,
+                    )
+                    if (shouldEmit) {
+                        val routing = downlinkAudioRouting
+                        if (isActiveMixerParticipant(remoteId)) {
+                            if (pub.name.isNotEmpty() && pub.name == routing.mixTrackName) {
+                                downlinkAudioEventListener?.invoke(
+                                    DownlinkAudioTransportEvent.MixTrackUnsubscribed(pub.name),
+                                )
+                            }
+                        } else if (!isStreamAudioPublication(remoteParticipant, pub) && !remoteId.isNullOrEmpty()) {
+                            downlinkAudioEventListener?.invoke(
+                                DownlinkAudioTransportEvent.RawTrackUnsubscribed(remoteId),
+                            )
+                        }
+                    }
+                }
+                if (!isActiveMixerParticipant(remoteId)) {
+                    rebuildParticipants(sourceRoom)
+                    rebuildLiveVideoTracks(sourceRoom)
+                }
             }
 
             is RoomEvent.TrackUnsubscribed -> {
-                videoStatsPrevBySid.remove(event.publications.sid)
-                rebuildParticipants(sourceRoom)
-                rebuildLiveVideoTracks(sourceRoom)
+                val pub = event.publications
+                val participant = event.participant
+                val remoteId = participant.identity?.value
+                videoStatsPrevBySid.remove(pub.sid)
+                if (pub.kind == Track.Kind.AUDIO) {
+                    val isCurrentlySubscribed = (pub as? RemoteTrackPublication)?.subscribed == true
+                    val hasReplacement = hasSubscribedSameNameReplacement(participant, pub)
+                    val shouldEmit = AudioMixSubscriptionRouter.shouldEmitTrackUnsubscribedEvent(
+                        isUnpublish = false,
+                        isCurrentlySubscribed = isCurrentlySubscribed,
+                        hasSubscribedReplacementTrack = hasReplacement,
+                    )
+                    if (shouldEmit) {
+                        val routing = downlinkAudioRouting
+                        if (isActiveMixerParticipant(remoteId)) {
+                            if (pub.name.isNotEmpty() && pub.name == routing.mixTrackName) {
+                                downlinkAudioEventListener?.invoke(
+                                    DownlinkAudioTransportEvent.MixTrackUnsubscribed(pub.name),
+                                )
+                            }
+                        } else if (!isStreamAudioPublication(participant, pub) && !remoteId.isNullOrEmpty()) {
+                            downlinkAudioEventListener?.invoke(
+                                DownlinkAudioTransportEvent.RawTrackUnsubscribed(remoteId),
+                            )
+                        }
+                    }
+                }
+                if (!isActiveMixerParticipant(remoteId)) {
+                    rebuildParticipants(sourceRoom)
+                    rebuildLiveVideoTracks(sourceRoom)
+                }
             }
 
-            is RoomEvent.ParticipantConnected,
-            is RoomEvent.ParticipantDisconnected,
+            is RoomEvent.ParticipantConnected -> {
+                val remoteId = event.participant.identity?.value
+                if (!isActiveMixerParticipant(remoteId)) {
+                    if (!remoteId.isNullOrEmpty()) {
+                        downlinkAudioEventListener?.invoke(
+                            DownlinkAudioTransportEvent.RemoteParticipantJoined(remoteId),
+                        )
+                    }
+                    rebuildParticipants(sourceRoom)
+                    rebuildLiveVideoTracks(sourceRoom)
+                }
+            }
+
+            is RoomEvent.ParticipantDisconnected -> {
+                val remoteId = event.participant.identity?.value
+                if (isActiveMixerParticipant(remoteId)) {
+                    if (!remoteId.isNullOrEmpty()) {
+                        downlinkAudioEventListener?.invoke(
+                            DownlinkAudioTransportEvent.MixerParticipantLeft(remoteId),
+                        )
+                    }
+                } else {
+                    if (!remoteId.isNullOrEmpty()) {
+                        downlinkAudioEventListener?.invoke(
+                            DownlinkAudioTransportEvent.RemoteParticipantLeft(remoteId),
+                        )
+                    }
+                    rebuildParticipants(sourceRoom)
+                    rebuildLiveVideoTracks(sourceRoom)
+                }
+            }
+
             is RoomEvent.ActiveSpeakersChanged,
             is RoomEvent.ParticipantNameChanged,
             is RoomEvent.TrackMuted,
@@ -1575,21 +1850,192 @@ class LiveKitVoiceTransport(
         }
     }
 
+    private fun isActiveMixerParticipant(identity: String?): Boolean =
+        AudioMixSubscriptionRouter.isMixerServiceParticipant(
+            identity = identity,
+            mixerIdentity = downlinkAudioRouting.mixerIdentity,
+        )
+
+    private fun mapTrackSource(source: Track.Source): AudioMixTrackSourceKind = when (source) {
+        Track.Source.MICROPHONE -> AudioMixTrackSourceKind.MICROPHONE
+        Track.Source.SCREEN_SHARE_AUDIO -> AudioMixTrackSourceKind.SCREEN_SHARE_AUDIO
+        Track.Source.UNKNOWN -> AudioMixTrackSourceKind.UNKNOWN
+        else -> AudioMixTrackSourceKind.OTHER
+    }
+
+    private fun isWhipParticipant(identity: String?): Boolean {
+        if (identity.isNullOrBlank()) return false
+        val lower = identity.lowercase(Locale.US)
+        return lower.startsWith("whip-") || lower.contains("ingress")
+    }
+
+    private fun isStreamAudioPublication(
+        participant: Participant,
+        pub: TrackPublication,
+    ): Boolean {
+        val remoteId = participant.identity?.value
+        val videoSids = participant.videoTrackPublications.map { it.first.sid }.toSet()
+        return AudioMixSubscriptionRouter.isStreamAudioPublication(
+            participantIdentity = remoteId,
+            sourceKind = mapTrackSource(pub.source),
+            hasStreamAudioOverride = pub.sid in streamAudioOverrides,
+            hasWatchedVideoStreamOverride = videoSids.any { it in streamAudioOverrides || it in requestedVideoTrackSids },
+            isWhipParticipant = isWhipParticipant(remoteId),
+            mixerIdentity = downlinkAudioRouting.mixerIdentity,
+        )
+    }
+
+    private fun hasSubscribedSameNameReplacement(
+        participant: Participant,
+        targetPub: TrackPublication,
+    ): Boolean {
+        if (targetPub.name.isEmpty()) return false
+        return participant.audioTrackPublications.any { (otherPub, _) ->
+            otherPub.sid != targetPub.sid &&
+                otherPub.name == targetPub.name &&
+                (otherPub as? RemoteTrackPublication)?.subscribed == true
+        }
+    }
+
+    private fun reconcileAudioSubscriptions(
+        targetRoom: Room,
+        routing: DownlinkAudioRouting,
+        holdMixTrackMuted: Boolean,
+    ) {
+        audioSubscriptionReconcileJob?.cancel()
+        audioSubscriptionReconcileJob = null
+
+        // Synchronously pre-mute any currently-subscribed audio track that is no longer desired
+        // so old raw tracks go silent before async unsubscribe completes (prevents double audio).
+        for (participant in targetRoom.remoteParticipants.values) {
+            val remoteId = participant.identity?.value
+            for ((pub, track) in participant.audioTrackPublications) {
+                val remotePub = pub as? RemoteTrackPublication ?: continue
+                val isStream = isStreamAudioPublication(participant, pub)
+                if (AudioMixSubscriptionRouter.shouldPreMuteBeforeUnsubscribe(
+                        participantIdentity = remoteId,
+                        publicationName = pub.name,
+                        sourceKind = mapTrackSource(pub.source),
+                        isStreamAudio = isStream,
+                        isCurrentlySubscribed = remotePub.subscribed,
+                        routing = routing,
+                    )
+                ) {
+                    if (track is RemoteAudioTrack) {
+                        runCatching { track.setVolume(0.0) }
+                    }
+                }
+            }
+        }
+
+        val token = audioSubscriptionReconcileState.beginReconciliation(holdMixTrackMuted)
+        // Apply immediately so mumbo-mix:<self> remains muted while non-split raw tracks unsubscribe.
+        applyRemoteAudioVolume(targetRoom, deafened = _state.value.isDeafened)
+
+        audioSubscriptionReconcileJob = ensureScope().launch {
+            try {
+                if (room !== targetRoom) return@launch
+                // Pass 1: unsubscribe undesired tracks FIRST.
+                for (participant in targetRoom.remoteParticipants.values) {
+                    val remoteId = participant.identity?.value
+                    for ((pub, track) in participant.audioTrackPublications) {
+                        val remotePub = pub as? RemoteTrackPublication ?: continue
+                        val isStream = isStreamAudioPublication(participant, pub)
+                        val shouldSub = AudioMixSubscriptionRouter.shouldSubscribeAudioPublication(
+                            participantIdentity = remoteId,
+                            publicationName = pub.name,
+                            sourceKind = mapTrackSource(pub.source),
+                            isStreamAudio = isStream,
+                            routing = routing,
+                        )
+                        if (!shouldSub && remotePub.subscribed) {
+                            if (track is RemoteAudioTrack) {
+                                runCatching { track.setVolume(0.0) }
+                            }
+                            runCatching { remotePub.setSubscribed(false) }
+                        }
+                    }
+                }
+                if (room !== targetRoom) return@launch
+                // Pass 2: subscribe newly desired tracks NEXT.
+                for (participant in targetRoom.remoteParticipants.values) {
+                    val remoteId = participant.identity?.value
+                    for ((pub, _) in participant.audioTrackPublications) {
+                        val remotePub = pub as? RemoteTrackPublication ?: continue
+                        val isStream = isStreamAudioPublication(participant, pub)
+                        val shouldSub = AudioMixSubscriptionRouter.shouldSubscribeAudioPublication(
+                            participantIdentity = remoteId,
+                            publicationName = pub.name,
+                            sourceKind = mapTrackSource(pub.source),
+                            isStreamAudio = isStream,
+                            routing = routing,
+                        )
+                        if (shouldSub) {
+                            if (!remotePub.subscribed) {
+                                runCatching { remotePub.setSubscribed(true) }
+                            } else if (
+                                remotePub.track != null &&
+                                (routing.muteMixTrackPlayout || !routing.status.isMixerHealthy) &&
+                                AudioMixSubscriptionRouter.isMixerServiceParticipant(
+                                    identity = remoteId,
+                                    mixerIdentity = routing.mixerIdentity,
+                                ) &&
+                                pub.name.isNotEmpty() &&
+                                pub.name == routing.mixTrackName
+                            ) {
+                                // Fast Mixed -> Direct -> Mixed switch where the mix track is still
+                                // subscribed: re-emit so the coordinator completes switch-over without
+                                // waiting for the 3 s grace timeout.
+                                downlinkAudioEventListener?.invoke(
+                                    DownlinkAudioTransportEvent.MixTrackSubscribed(pub.name),
+                                )
+                            }
+                        }
+                    }
+                }
+            } finally {
+                audioSubscriptionReconcileState.finishReconciliation(token)
+                if (room === targetRoom) {
+                    applyRemoteAudioVolume(targetRoom, deafened = _state.value.isDeafened)
+                }
+            }
+        }
+    }
+
     private suspend fun subscribeExistingRemoteAudioOnly(targetRoom: Room) {
         val videoAllowlist = requestedVideoTrackSids.toSet()
+        val routing = downlinkAudioRouting
         val publicationsBySid = linkedMapOf<String, RemoteTrackPublication>()
         val targets = mutableListOf<TrackSubscriptionTarget>()
         for (participant in targetRoom.remoteParticipants.values) {
-            for ((pub, _) in participant.audioTrackPublications) {
+            val remoteId = participant.identity?.value
+            for ((pub, track) in participant.audioTrackPublications) {
                 if (pub is RemoteTrackPublication) {
-                    publicationsBySid[pub.sid] = pub
-                    targets.add(TrackSubscriptionTarget(sid = pub.sid, isAudio = true))
+                    val isStream = isStreamAudioPublication(participant, pub)
+                    val shouldSub = AudioMixSubscriptionRouter.shouldSubscribeAudioPublication(
+                        participantIdentity = remoteId,
+                        publicationName = pub.name,
+                        sourceKind = mapTrackSource(pub.source),
+                        isStreamAudio = isStream,
+                        routing = routing,
+                    )
+                    if (shouldSub) {
+                        publicationsBySid[pub.sid] = pub
+                        targets.add(TrackSubscriptionTarget(sid = pub.sid, isAudio = true))
+                    } else if (pub.subscribed) {
+                        if (track is RemoteAudioTrack) {
+                            runCatching { track.setVolume(0.0) }
+                        }
+                        runCatching { pub.setSubscribed(false) }
+                    }
                 }
             }
-            for ((pub, _) in participant.videoTrackPublications) {
-                if (pub is RemoteTrackPublication) {
-                    publicationsBySid[pub.sid] = pub
-                    targets.add(TrackSubscriptionTarget(sid = pub.sid, isAudio = false))
+            if (!isActiveMixerParticipant(remoteId)) {
+                for ((pub, _) in participant.videoTrackPublications) {
+                    if (pub is RemoteTrackPublication) {
+                        publicationsBySid[pub.sid] = pub
+                        targets.add(TrackSubscriptionTarget(sid = pub.sid, isAudio = false))
+                    }
                 }
             }
         }
@@ -1602,24 +2048,51 @@ class LiveKitVoiceTransport(
     }
 
     private fun applyRemoteAudioVolume(targetRoom: Room, deafened: Boolean) {
+        val routing = downlinkAudioRouting
+        val holdMixMuted = audioSubscriptionReconcileState.holdMixTrackMuted
         targetRoom.remoteParticipants.values.forEach { participant ->
+            val remoteId = participant.identity?.value
             val videoSids = participant.videoTrackPublications.map { it.first.sid }.toSet()
             participant.audioTrackPublications.forEach { (pub, track) ->
                 if (track is RemoteAudioTrack) {
-                    val isStreamAudio = pub.source == Track.Source.SCREEN_SHARE_AUDIO ||
-                        (pub.sid in streamAudioOverrides) ||
-                        (pub.source == Track.Source.UNKNOWN && videoSids.any { it in streamAudioOverrides })
-                    val volume = when {
-                        deafened -> 0.0
-                        isStreamAudio -> {
-                            val override = streamAudioOverrides[pub.sid]
-                                ?: videoSids.firstNotNullOfOrNull { streamAudioOverrides[it] }
-                                ?: StreamAudioOverride()
-                            override.effectiveVolume.toDouble()
+                    val isStreamAudio = isStreamAudioPublication(participant, pub)
+                    when (val route = AudioMixSubscriptionRouter.volumeRoute(remoteId, isStreamAudio, routing)) {
+                        AudioMixVolumeRoute.StreamAudio -> {
+                            val volume = if (deafened) {
+                                0.0
+                            } else {
+                                val override = streamAudioOverrides[pub.sid]
+                                    ?: videoSids.firstNotNullOfOrNull { streamAudioOverrides[it] }
+                                    ?: StreamAudioOverride()
+                                override.effectiveVolume.toDouble()
+                            }
+                            track.setVolume(volume)
                         }
-                        else -> 1.0
+
+                        is AudioMixVolumeRoute.ServerMixTrack -> {
+                            val volume = AudioMixSubscriptionRouter.resolvedMixTrackVolume(
+                                isDeafened = deafened,
+                                mutedForTransition = route.mutedForTransition || holdMixMuted,
+                            )
+                            track.setVolume(volume)
+                        }
+
+                        is AudioMixVolumeRoute.LocalTrack -> {
+                            val pref = remoteId?.let { participantAudioPreferences[it] }
+                                ?: ParticipantLocalAudioPref()
+                            val volume = AudioMixSubscriptionRouter.resolvedLocalTrackVolume(
+                                isDeafened = deafened,
+                                mutedForFold = route.mutedForFold,
+                                isLocallyMuted = pref.isLocallyMuted,
+                                volume = pref.volume,
+                            )
+                            track.setVolume(volume)
+                        }
+
+                        AudioMixVolumeRoute.ServerManagedDoNotTouch -> {
+                            // Server applies per-speaker volume/mute inside mumbo-mix:<self>; do NOT touch track volume.
+                        }
                     }
-                    track.setVolume(volume)
                 }
             }
         }
@@ -1641,6 +2114,7 @@ class LiveKitVoiceTransport(
         val tracks = mutableListOf<LiveVideoTrackInfo>()
         targetRoom.remoteParticipants.values.forEach { participant ->
             val identity = participant.identity?.value ?: return@forEach
+            if (isActiveMixerParticipant(identity)) return@forEach
             val screenAudioPub = participant.audioTrackPublications.firstOrNull { (pub, _) ->
                 pub.source == Track.Source.SCREEN_SHARE_AUDIO
             }?.first
@@ -1817,7 +2291,7 @@ class LiveKitVoiceTransport(
 
         targetRoom.remoteParticipants.values.forEach { remote ->
             val remoteId = remote.identity?.value ?: return@forEach
-            if (remoteId.isBlank()) return@forEach
+            if (remoteId.isBlank() || isActiveMixerParticipant(remoteId)) return@forEach
             mapped.add(
                 VoiceParticipant(
                     id = remoteId,
