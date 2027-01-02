@@ -142,10 +142,12 @@ use crate::read_receipts::{
     OVERFLOW_CAPSULE_MIN_WIDTH, POPOVER_MAX_HEIGHT, POPOVER_WIDTH,
 };
 use crate::state::{
-    bookmarks_storage_path, channel_is_enterable, derive_tray_menu_state,
-    derive_tray_status_from_speaking, describe_move_error, device_picker_selection,
-    execute_participant_move_with_fallback, fetch_connect_bundle_with_auth,
-    format_bitrate_tier_label, format_dbfs_percent_label, format_tray_tooltip, format_user_count,
+    audio_preferences_storage_path, bookmarks_storage_path, channel_is_enterable,
+    derive_tray_menu_state, derive_tray_status_from_speaking, describe_move_error,
+    device_picker_selection, execute_participant_move_with_fallback,
+    fetch_connect_bundle_with_auth_and_mix_mode, format_bitrate_tier_label,
+    format_dbfs_percent_label, format_downlink_audio_fallback_reason,
+    format_downlink_audio_stats_primary, format_tray_tooltip, format_user_count,
     format_volume_percent, is_stream_not_split_error, map_live_api_error,
     move_error_needs_password_prompt, normalize_probe_url, now_epoch_ms,
     participant_move_scope_matches, ping_quality_class, prepare_pre_connect_auth,
@@ -153,14 +155,16 @@ use crate::state::{
     quantized_switch_progress_pct, resolve_channel_row_tap, resolve_participant_move_action,
     selectable_bitrate_tiers_bps, system_default_display_label, toggle_channel_collapsed,
     tray_tooltip_matches, visible_channel_entries, AppearanceMode, AudioMeterSnapshot,
-    ChannelMessage, ChannelPresentationKind, ChannelRowPresentation, ChannelRowTapAction,
-    CreateChannelWithNodesRequest, DeferredPostJoinQueue, DeferredPostJoinScope,
-    DeferredPostJoinTask, DraggedParticipant, LiveStreamTokenRole, MediaNode, MoveScopeGuard,
-    MumboSessionState, ParticipantMoveAction, ParticipantSpeakingState, PreConnectAuthError,
-    PreferencesTab, ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot,
-    SidebarSearchState, SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity,
-    TrayVoiceStatus, UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry,
-    MAX_VAD_HOLD_MS, POST_JOIN_DEFERRED_REFRESH_DELAY_MS, SERVER_HEALTH_POLL_INTERVAL_SECS,
+    AudioMixBadgeKind, AudioMixReason, ChannelMessage, ChannelPresentationKind,
+    ChannelRowPresentation, ChannelRowTapAction, CreateChannelWithNodesRequest,
+    DeferredPostJoinQueue, DeferredPostJoinScope, DeferredPostJoinTask, DownlinkAudioMode,
+    DraggedParticipant, LiveStreamTokenRole, MediaNode, MoveScopeGuard, MumboSessionState,
+    ParticipantMoveAction, ParticipantSpeakingState, PerUserAudioMixControlState,
+    PerUserAudioMixInteractionMode, PreConnectAuthError, PreferencesTab, RemoteMixerTrackState,
+    ServerBookmark, ServerProbeSnapshot, SessionError, SessionSnapshot, SidebarSearchState,
+    SwitchStage, SwitchStageSignal, ToastAction, ToastMessage, ToastSeverity, TrayVoiceStatus,
+    UpdateChannelRequest, VadDetectionMode, VoicePollDelta, VoicePollTelemetry, MAX_VAD_HOLD_MS,
+    POST_JOIN_DEFERRED_REFRESH_DELAY_MS, SERVER_HEALTH_POLL_INTERVAL_SECS,
     SERVER_PROBE_REFRESH_INTERVAL_SECS, SIDEBAR_SEARCH_PULL_THRESHOLD_PX,
     SWITCH_PROGRESS_CONNECT_STEPS, SWITCH_PROGRESS_STEP_MS, SYSTEM_DEFAULT_DEVICE_ID,
     USER_VOLUME_MAX,
@@ -1673,6 +1677,50 @@ window.mumbo-gallery-window {
     background-color: rgba(10, 132, 255, 0.18);
     color: #0a84ff;
 }
+/* Tier 3 scroll-safe downlink audio route badges (zero per-row blur shaders;
+   matches docs/ui-reference/server-mixed-audio-splitout/README.md §2.1). */
+.mumbo-audio-mix-badge {
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 11px;
+    font-weight: 600;
+    border-width: 1px;
+    border-style: solid;
+}
+.mumbo-light .mumbo-audio-mix-badge-neutral {
+    color: rgba(28, 28, 30, 0.68);
+    background-color: rgba(0, 0, 0, 0.08);
+    border-color: rgba(0, 0, 0, 0.14);
+}
+.mumbo-dark .mumbo-audio-mix-badge-neutral {
+    color: rgba(245, 245, 247, 0.72);
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.18);
+}
+.mumbo-light .mumbo-audio-mix-badge-accent {
+    color: #0070b8;
+    background-color: rgba(0, 112, 184, 0.14);
+    border-color: rgba(0, 112, 184, 0.32);
+}
+.mumbo-dark .mumbo-audio-mix-badge-accent {
+    color: #5ac8fa;
+    background-color: rgba(90, 200, 250, 0.22);
+    border-color: rgba(90, 200, 250, 0.42);
+}
+.mumbo-audio-mix-badge-on-accent {
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.22);
+    border-color: rgba(255, 255, 255, 0.42);
+}
+.mumbo-audio-mix-warning-text {
+    color: #c96a00;
+}
+.mumbo-dark .mumbo-audio-mix-warning-text {
+    color: #ff9f0a;
+}
+.mumbo-audio-mix-fx-dim {
+    opacity: 0.58;
+}
 .mumbo-status-dot-active {
     border-radius: 999px;
     min-width: 7px;
@@ -2399,6 +2447,35 @@ struct MixerTrackWidgets {
 }
 
 #[derive(Clone)]
+struct PerUserAudioMixWidgets {
+    root: gtk::Box,
+    last_state: Rc<RefCell<Option<PerUserAudioMixControlState>>>,
+}
+
+#[derive(Clone)]
+struct ConnectionStatsWidgets {
+    window: adw::Window,
+    server_name_row: adw::ActionRow,
+    server_version_row: adw::ActionRow,
+    channels_row: adw::ActionRow,
+    latency_row: adw::ActionRow,
+    voice_channel_row: adw::ActionRow,
+    downlink_row: adw::ActionRow,
+    downlink_primary_label: gtk::Label,
+    downlink_reason_label: gtk::Label,
+    format_row: adw::ActionRow,
+    capability_row: adw::ActionRow,
+}
+
+#[derive(Clone)]
+struct RemoteVolumeWidgets {
+    identity: String,
+    scale: gtk::Scale,
+    value_label: gtk::Label,
+    syncing: Rc<Cell<bool>>,
+}
+
+#[derive(Clone)]
 struct MixerWidgets {
     window: adw::Window,
     split_view: adw::NavigationSplitView,
@@ -2408,8 +2485,15 @@ struct MixerWidgets {
     error_banner: gtk::Box,
     error_label: gtk::Label,
     sidebar_rows: Vec<gtk::Button>,
+    remote_section_sep: gtk::Separator,
+    remote_section_heading: gtk::Label,
+    remote_sidebar_box: gtk::Box,
+    remote_detail_box: gtk::Box,
     detail_stack: gtk::Stack,
     selected_track_idx: Rc<Cell<usize>>,
+    selected_remote_identity: Rc<RefCell<Option<String>>>,
+    last_remote_render_sig: Rc<RefCell<String>>,
+    remote_volume_widgets: Rc<RefCell<Option<RemoteVolumeWidgets>>>,
     track_widgets: Vec<MixerTrackWidgets>,
 }
 
@@ -2429,6 +2513,12 @@ struct PreferencesWidgets {
     account_sign_in_btn: gtk::Button,
     chat_mention_row: adw::SwitchRow,
     message_text_row: adw::SwitchRow,
+    downlink_mode_row: adw::ComboRow,
+    downlink_mode_syncing: Rc<Cell<bool>>,
+    downlink_switching_row: adw::ActionRow,
+    downlink_switching_spinner: gtk::Spinner,
+    downlink_notice_row: adw::ActionRow,
+    downlink_notice_icon: gtk::Image,
     agc_row: adw::SwitchRow,
     audio_role_section: AudioRoleSettingsSection,
     vad_meter: gtk::DrawingArea,
@@ -2666,6 +2756,8 @@ struct UiContext {
     latest_snapshot: RefCell<SessionSnapshot>,
     prefs_widgets: RefCell<Option<PreferencesWidgets>>,
     mixer_widgets: RefCell<Option<MixerWidgets>>,
+    stats_widgets: RefCell<Option<ConnectionStatsWidgets>>,
+    active_user_audio_popover: RefCell<Option<(String, PerUserAudioMixWidgets)>>,
     live_stage: RefCell<Option<LiveStageWidgets>>,
     go_live_dialog: RefCell<Option<GoLiveDialog>>,
     last_live_fetch_channel: RefCell<Option<String>>,
@@ -3035,6 +3127,8 @@ pub fn build_main_window_with_startup_guard(
     let mut initial_session = MumboSessionState::new(default_voice_transport());
     initial_session.set_bookmarks_path(Some(bookmarks_storage_path()));
     let _ = initial_session.load_bookmarks_from_disk();
+    initial_session.set_audio_preferences_path(Some(audio_preferences_storage_path()));
+    let _ = initial_session.load_audio_preferences_from_disk();
     let initial_snapshot = initial_session.snapshot();
     let default_bookmark = initial_session
         .bookmarks()
@@ -4081,6 +4175,8 @@ pub fn build_main_window_with_startup_guard(
         latest_snapshot: RefCell::new(initial_snapshot.clone()),
         prefs_widgets: RefCell::new(None),
         mixer_widgets: RefCell::new(None),
+        stats_widgets: RefCell::new(None),
+        active_user_audio_popover: RefCell::new(None),
         live_stage: RefCell::new(None),
         go_live_dialog: RefCell::new(None),
         last_live_fetch_channel: RefCell::new(None),
@@ -4630,6 +4726,7 @@ pub fn build_main_window_with_startup_guard(
         if let Some(stage) = ctx_poll.live_stage.borrow().clone() {
             stage.poll_and_render_frame(&ctx_poll.session);
         }
+        drive_audio_mix_sync(&ctx_poll);
         glib::ControlFlow::Continue
     });
 
@@ -5096,7 +5193,8 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
 
     let stage_signal = Arc::clone(&ctx.switch_stage);
     spawn_background_task(ctx, move |session, tx| {
-        let (client, identity, display_name, auth_bearer) = match session.lock() {
+        let (client, identity, display_name, auth_bearer, preferred_mix_mode) = match session.lock()
+        {
             Ok(mut g) => {
                 if g.connection_epoch() != epoch || !g.is_switch_generation_current(gen) {
                     return;
@@ -5137,7 +5235,8 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                     .effective_local_display_name()
                     .map(str::to_string)
                     .unwrap_or_else(|| id.clone());
-                (c, id, display, bearer)
+                let mode = g.preferred_downlink_audio_mode();
+                (c, id, display, bearer, mode)
             }
             Err(_) => return,
         };
@@ -5160,7 +5259,7 @@ fn initiate_channel_switch(ctx: &Rc<UiContext>, channel_id: String) {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
-                    preferred_audio_mix_mode: None,
+                    preferred_audio_mix_mode: Some(preferred_mix_mode),
                 },
                 auth_bearer.as_deref(),
             );
@@ -5448,28 +5547,12 @@ fn wire_signals(
             ctx_new_ch.widgets.new_channel_entry.grab_focus();
         });
 
-    // Server Info action inside the titlebar More popover.
+    // Connection Stats & Server Info action inside the titlebar More popover.
     let ctx_info = Rc::clone(ctx);
     let pop_info = more_popover.clone();
     server_info_button.connect_clicked(move |_| {
         pop_info.popdown();
-        let snap = ctx_info.latest_snapshot.borrow().clone();
-        let summary = if let Some(info) = &snap.server_info {
-            let rtt = snap
-                .latency_ms
-                .map(|ms| format!("{ms} ms"))
-                .unwrap_or_else(|| "—".to_string());
-            format!(
-                "{} · v{} · {} channels · RTT {}",
-                info.name, info.version, info.channel_count, rtt
-            )
-        } else {
-            "Not connected to a server.".to_string()
-        };
-        ctx_info
-            .widgets
-            .toast_banner
-            .show(&summary, ToastSeverity::Info);
+        present_connection_stats_window(&ctx_info);
     });
 
     // Manual Refresh button on the Welcome Hub header (deduplicated per normalized URL).
@@ -6919,13 +7002,18 @@ fn initiate_connect_with_auth(
                 .summary
                 .as_ref()
                 .map(|s| s.preferred_display_label());
-            let bundle = fetch_connect_bundle_with_auth(
+            let preferred_mix_mode = session
+                .lock()
+                .map(|g| g.preferred_downlink_audio_mode())
+                .unwrap_or(DownlinkAudioMode::Mixed);
+            let bundle = fetch_connect_bundle_with_auth_and_mix_mode(
                 &client,
                 &bookmark,
                 None,
                 auth_bearer,
                 auth_identity,
                 auth_display,
+                preferred_mix_mode,
             )?;
 
             if connect_gen_slot.load(Ordering::Acquire) != my_connect_gen {
@@ -7324,6 +7412,63 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
     });
     devices_group.add(&refresh_row);
     audio_page.add(&devices_group);
+
+    // Downlink Audio section (ADR-0009 live in-room Mixed <-> Direct hot-switching;
+    // matches docs/ui-reference/server-mixed-audio-splitout/README.md §3.1).
+    let downlink_group = adw::PreferencesGroup::builder()
+        .title("Downlink Audio")
+        .build();
+    let downlink_mode_syncing = Rc::new(Cell::new(false));
+    let downlink_mode_row = adw::ComboRow::builder()
+        .title("Downlink Audio Mode")
+        .build();
+    downlink_mode_row.set_subtitle_lines(0);
+    let downlink_mode_model = gtk::StringList::new(&["Server Mixed (Default)", "Direct Per-User"]);
+    downlink_mode_row.set_model(Some(&downlink_mode_model));
+    downlink_mode_row.set_selected(match settings.preferred_downlink_audio_mode {
+        DownlinkAudioMode::Mixed => 0,
+        DownlinkAudioMode::Direct => 1,
+    });
+    let ctx_dl = Rc::clone(ctx);
+    let sync_dl = Rc::clone(&downlink_mode_syncing);
+    downlink_mode_row.connect_selected_notify(move |row| {
+        if sync_dl.get() {
+            return;
+        }
+        let next_mode = match row.selected() {
+            1 => DownlinkAudioMode::Direct,
+            _ => DownlinkAudioMode::Mixed,
+        };
+        if let Ok(mut guard) = ctx_dl.session.lock() {
+            guard.set_preferred_downlink_audio_mode(next_mode);
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_dl, snap);
+            drive_audio_mix_sync(&ctx_dl);
+        }
+    });
+    downlink_group.add(&downlink_mode_row);
+
+    let downlink_switching_spinner = gtk::Spinner::new();
+    downlink_switching_spinner.set_size_request(14, 14);
+    downlink_switching_spinner.set_valign(gtk::Align::Center);
+    let downlink_switching_row = adw::ActionRow::builder()
+        .title("Switching downlink mode…")
+        .build();
+    downlink_switching_row.add_prefix(&downlink_switching_spinner);
+    downlink_switching_row.set_visible(false);
+    downlink_group.add(&downlink_switching_row);
+
+    let downlink_notice_icon = gtk::Image::from_icon_name("channel-secure-symbolic");
+    downlink_notice_icon.set_valign(gtk::Align::Center);
+    let downlink_notice_row = adw::ActionRow::builder()
+        .title("Server Mixing Unavailable")
+        .build();
+    downlink_notice_row.set_subtitle_lines(0);
+    downlink_notice_row.add_prefix(&downlink_notice_icon);
+    downlink_notice_row.set_visible(false);
+    downlink_group.add(&downlink_notice_row);
+    audio_page.add(&downlink_group);
 
     // Voice Processing section (Audio Bitrate, Hi-Res Audio, post-VAD AGC).
     let voice_group = adw::PreferencesGroup::builder()
@@ -7880,6 +8025,12 @@ fn present_preferences_window(ctx: &Rc<UiContext>, initial_tab: PreferencesTab) 
         account_sign_in_btn,
         chat_mention_row,
         message_text_row,
+        downlink_mode_row,
+        downlink_mode_syncing,
+        downlink_switching_row,
+        downlink_switching_spinner,
+        downlink_notice_row,
+        downlink_notice_icon,
         agc_row,
         audio_role_section,
         vad_meter,
@@ -8078,6 +8229,49 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     pw.meter_row.set_subtitle(&meter_sub);
 
     let hi_res = snapshot.audio_settings.hi_res_audio;
+    let dl_picker = snapshot.downlink_audio_picker_state();
+    let dl_target_idx = match dl_picker.effective_selected_mode {
+        DownlinkAudioMode::Mixed => 0,
+        DownlinkAudioMode::Direct => 1,
+    };
+    pw.downlink_mode_syncing.set(true);
+    if pw.downlink_mode_row.selected() != dl_target_idx {
+        pw.downlink_mode_row.set_selected(dl_target_idx);
+    }
+    pw.downlink_mode_syncing.set(false);
+    pw.downlink_mode_row.set_sensitive(!dl_picker.is_disabled);
+    if let Some(reason) = dl_picker.disabled_reason {
+        pw.downlink_mode_row.set_subtitle("");
+        pw.downlink_notice_icon
+            .set_icon_name(Some(reason.icon_name()));
+        pw.downlink_notice_icon
+            .remove_css_class("mumbo-audio-mix-warning-text");
+        if reason.is_warning() {
+            pw.downlink_notice_icon
+                .add_css_class("mumbo-audio-mix-warning-text");
+        }
+        pw.downlink_notice_row.set_title(match reason {
+            crate::state::DownlinkAudioPickerDisabledReason::E2ee => "Encrypted Channel (E2EE)",
+            crate::state::DownlinkAudioPickerDisabledReason::ServerUnsupported => {
+                "Server Mixing Unsupported"
+            }
+            crate::state::DownlinkAudioPickerDisabledReason::MixerUnavailable => {
+                "Server Mixer Unavailable"
+            }
+        });
+        pw.downlink_notice_row.set_subtitle(dl_picker.footnote);
+        pw.downlink_notice_row.set_visible(true);
+    } else {
+        pw.downlink_mode_row.set_subtitle(dl_picker.footnote);
+        pw.downlink_notice_row.set_visible(false);
+    }
+    pw.downlink_switching_row
+        .set_visible(dl_picker.is_mode_switch_in_flight);
+    if dl_picker.is_mode_switch_in_flight {
+        pw.downlink_switching_spinner.start();
+    } else {
+        pw.downlink_switching_spinner.stop();
+    }
     pw.audio_role_section.refresh(snapshot);
     pw.voice_ai_section.refresh();
     pw.agc_row.set_sensitive(!hi_res);
@@ -8150,8 +8344,536 @@ fn sync_preferences_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     }
 }
 
+fn drive_audio_mix_sync(ctx: &Rc<UiContext>) {
+    let (work, refresh_work) = match ctx.session.try_lock() {
+        Ok(mut guard) => (
+            guard.take_due_audio_mix_network_work(),
+            guard.take_due_join_token_refresh(),
+        ),
+        Err(_) => return,
+    };
+
+    if let Some(work) = work {
+        let session = Arc::clone(&ctx.session);
+        let tx = ctx.tx.clone();
+        std::thread::spawn(move || {
+            let outcome = work.execute();
+            if let Ok(mut guard) = session.lock() {
+                if guard.apply_audio_mix_network_outcome(outcome) {
+                    let _ = tx.send(UiUpdate {
+                        snapshot: guard.snapshot(),
+                        toast: None,
+                    });
+                }
+            }
+        });
+    }
+
+    if let Some(refresh) = refresh_work {
+        let session = Arc::clone(&ctx.session);
+        let tx = ctx.tx.clone();
+        std::thread::spawn(move || {
+            let res = refresh.client.refresh_join_token(
+                &refresh.channel_id,
+                &refresh.request,
+                refresh.auth_bearer.as_deref(),
+            );
+            if let Ok(mut guard) = session.lock() {
+                match res {
+                    Ok((token, _routing, _timing)) => {
+                        if guard.apply_refreshed_join_token(
+                            refresh.epoch,
+                            refresh.scope_gen,
+                            &refresh.channel_id,
+                            &token,
+                        ) {
+                            let _ = tx.send(UiUpdate {
+                                snapshot: guard.snapshot(),
+                                toast: None,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        guard.fail_join_token_refresh(refresh.epoch, refresh.scope_gen);
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Builds a Tier-3 scroll-safe downlink route badge (`Server Mix` vs
+/// `Split Track · Local FX`) using flat CSS alpha tints and hairline borders
+/// (zero per-row blur shaders per `docs/UI_DESIGN_RULES.md`).
+fn build_audio_mix_route_badge(
+    kind: AudioMixBadgeKind,
+    is_pending: bool,
+    on_accent: bool,
+) -> gtk::Box {
+    let badge = gtk::Box::new(gtk::Orientation::Horizontal, 4);
+    badge.add_css_class("mumbo-audio-mix-badge");
+    if on_accent {
+        badge.add_css_class("mumbo-audio-mix-badge-on-accent");
+    } else if kind.is_accent() {
+        badge.add_css_class("mumbo-audio-mix-badge-accent");
+    } else {
+        badge.add_css_class("mumbo-audio-mix-badge-neutral");
+    }
+    badge.set_valign(gtk::Align::Center);
+    badge.set_halign(gtk::Align::Start);
+
+    if is_pending {
+        let spinner = gtk::Spinner::new();
+        spinner.set_size_request(11, 11);
+        spinner.set_valign(gtk::Align::Center);
+        spinner.start();
+        badge.append(&spinner);
+    } else {
+        let icon = gtk::Image::from_icon_name(kind.icon_name());
+        icon.set_pixel_size(11);
+        icon.set_valign(gtk::Align::Center);
+        badge.append(&icon);
+    }
+
+    let lbl = gtk::Label::new(Some(kind.label()));
+    lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    badge.append(&lbl);
+
+    let a11y_label = format!("Downlink Audio: {}", kind.a11y_value());
+    badge.update_property(&[gtk::accessible::Property::Label(&a11y_label)]);
+    badge.set_tooltip_text(Some(kind.a11y_value()));
+    badge
+}
+
+/// Builds the reusable per-user downlink audio routing section embedded in BOTH
+/// `build_user_audio_popover` and `AudioPluginMixerView` remote user tracks.
+fn build_per_user_audio_mix_widgets(
+    ctx: &Rc<UiContext>,
+    identity: &str,
+    snapshot: &SessionSnapshot,
+) -> PerUserAudioMixWidgets {
+    let root = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    let widgets = PerUserAudioMixWidgets {
+        root,
+        last_state: Rc::new(RefCell::new(None)),
+    };
+    refresh_per_user_audio_mix_widgets(ctx, &widgets, identity, snapshot);
+    widgets
+}
+
+fn refresh_per_user_audio_mix_widgets(
+    ctx: &Rc<UiContext>,
+    widgets: &PerUserAudioMixWidgets,
+    identity: &str,
+    snapshot: &SessionSnapshot,
+) {
+    let state = snapshot.per_user_audio_mix_control_state(identity);
+    if widgets.last_state.borrow().as_ref() == Some(&state) {
+        return;
+    }
+    *widgets.last_state.borrow_mut() = Some(state.clone());
+
+    while let Some(child) = widgets.root.first_child() {
+        widgets.root.remove(&child);
+    }
+
+    // Header row: "Downlink Audio" + route badge pill.
+    let header_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let title_lbl = gtk::Label::new(Some("Downlink Audio"));
+    title_lbl.add_css_class("caption");
+    title_lbl.add_css_class("dim-label");
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    let badge = build_audio_mix_route_badge(state.badge_kind, state.is_pending, false);
+    header_row.append(&title_lbl);
+    header_row.append(&badge);
+    widgets.root.append(&header_row);
+
+    match &state.interaction_mode {
+        PerUserAudioMixInteractionMode::ActiveMixed { .. } => {
+            let toggle_btn = gtk::Button::new();
+            toggle_btn.set_hexpand(true);
+            let btn_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            btn_inner.set_halign(gtk::Align::Center);
+            let btn_icon = gtk::Image::from_icon_name(state.toggle_button_icon);
+            btn_icon.set_pixel_size(14);
+            let btn_lbl = gtk::Label::new(Some(state.toggle_button_title));
+            btn_inner.append(&btn_icon);
+            btn_inner.append(&btn_lbl);
+            toggle_btn.set_child(Some(&btn_inner));
+            toggle_btn.set_sensitive(!state.is_toggle_disabled);
+            if let Some(tip) = state.tooltip {
+                toggle_btn.set_tooltip_text(Some(tip));
+            }
+            toggle_btn
+                .update_property(&[gtk::accessible::Property::Label(state.toggle_button_title)]);
+
+            let ctx_t = Rc::clone(ctx);
+            let id_t = identity.to_string();
+            let next_manual = state.toggle_action_sets_manual_split_to;
+            toggle_btn.connect_clicked(move |_| {
+                if let Ok(mut guard) = ctx_t.session.lock() {
+                    guard.set_user_manual_split(&id_t, next_manual);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_t, snap);
+                    drive_audio_mix_sync(&ctx_t);
+                }
+            });
+            widgets.root.append(&toggle_btn);
+
+            if let Some(note) = state.inline_note {
+                let note_lbl = gtk::Label::new(Some(note));
+                note_lbl.add_css_class("caption");
+                note_lbl.add_css_class("dim-label");
+                note_lbl.set_xalign(0.0);
+                note_lbl.set_wrap(true);
+                widgets.root.append(&note_lbl);
+            }
+
+            if let Some(err_text) = state.scoped_error_message.as_deref() {
+                let err_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let warn_icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
+                warn_icon.add_css_class("mumbo-audio-mix-warning-text");
+                warn_icon.set_valign(gtk::Align::Start);
+                let err_lbl = gtk::Label::new(Some(err_text));
+                err_lbl.add_css_class("caption");
+                err_lbl.add_css_class("mumbo-audio-mix-warning-text");
+                err_lbl.set_xalign(0.0);
+                err_lbl.set_wrap(true);
+                err_lbl.set_hexpand(true);
+                err_row.append(&warn_icon);
+                err_row.append(&err_lbl);
+                widgets.root.append(&err_row);
+            }
+        }
+        PerUserAudioMixInteractionMode::DirectClientOverride {
+            persisted_manual_split,
+            is_mode_switch_in_flight,
+            ..
+        } => {
+            // Editable per-user choice even while default mode is Direct Per-User.
+            let seg_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            seg_box.add_css_class("linked");
+            seg_box.update_property(&[gtk::accessible::Property::Label("Per-User Audio Routing")]);
+
+            let server_mix_btn = gtk::ToggleButton::with_label("Server Mix");
+            server_mix_btn.set_hexpand(true);
+            let independent_btn = gtk::ToggleButton::with_label("Independent Track");
+            independent_btn.set_hexpand(true);
+            independent_btn.set_group(Some(&server_mix_btn));
+            server_mix_btn.set_active(!*persisted_manual_split);
+            independent_btn.set_active(*persisted_manual_split);
+
+            let ctx_s1 = Rc::clone(ctx);
+            let id_s1 = identity.to_string();
+            server_mix_btn.connect_toggled(move |btn| {
+                if !btn.is_active() {
+                    return;
+                }
+                if let Ok(mut guard) = ctx_s1.session.lock() {
+                    guard.set_user_manual_split(&id_s1, false);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_s1, snap);
+                    drive_audio_mix_sync(&ctx_s1);
+                }
+            });
+
+            let ctx_s2 = Rc::clone(ctx);
+            let id_s2 = identity.to_string();
+            independent_btn.connect_toggled(move |btn| {
+                if !btn.is_active() {
+                    return;
+                }
+                if let Ok(mut guard) = ctx_s2.session.lock() {
+                    guard.set_user_manual_split(&id_s2, true);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_s2, snap);
+                    drive_audio_mix_sync(&ctx_s2);
+                }
+            });
+
+            seg_box.append(&server_mix_btn);
+            seg_box.append(&independent_btn);
+            widgets.root.append(&seg_box);
+
+            if let Some(note) = state.inline_note {
+                let note_lbl = gtk::Label::new(Some(note));
+                note_lbl.add_css_class("caption");
+                note_lbl.add_css_class("dim-label");
+                note_lbl.set_xalign(0.0);
+                note_lbl.set_wrap(true);
+                widgets.root.append(&note_lbl);
+            }
+
+            let switch_btn = gtk::Button::new();
+            switch_btn.set_hexpand(true);
+            switch_btn.add_css_class("suggested-action");
+            let switch_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            switch_inner.set_halign(gtk::Align::Center);
+            if *is_mode_switch_in_flight {
+                let sp = gtk::Spinner::new();
+                sp.set_size_request(12, 12);
+                sp.start();
+                switch_inner.append(&sp);
+            } else {
+                let ic = gtk::Image::from_icon_name(AudioMixBadgeKind::ServerMix.icon_name());
+                ic.set_pixel_size(14);
+                switch_inner.append(&ic);
+            }
+            switch_inner.append(&gtk::Label::new(Some("Switch to Server Mixed")));
+            switch_btn.set_child(Some(&switch_inner));
+            switch_btn.set_sensitive(!*is_mode_switch_in_flight);
+            switch_btn
+                .update_property(&[gtk::accessible::Property::Label("Switch to Server Mixed")]);
+
+            let ctx_sw = Rc::clone(ctx);
+            switch_btn.connect_clicked(move |_| {
+                if let Ok(mut guard) = ctx_sw.session.lock() {
+                    guard.set_preferred_downlink_audio_mode(DownlinkAudioMode::Mixed);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_sw, snap);
+                    drive_audio_mix_sync(&ctx_sw);
+                }
+            });
+            widgets.root.append(&switch_btn);
+        }
+        PerUserAudioMixInteractionMode::Disabled { reason } => {
+            let disabled_btn = gtk::Button::new();
+            disabled_btn.set_hexpand(true);
+            let btn_inner = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            btn_inner.set_halign(gtk::Align::Center);
+            let btn_icon =
+                gtk::Image::from_icon_name(AudioMixBadgeKind::SplitTrackLocalFx.icon_name());
+            btn_icon.set_pixel_size(14);
+            btn_inner.append(&btn_icon);
+            btn_inner.append(&gtk::Label::new(Some("Split Track")));
+            disabled_btn.set_child(Some(&btn_inner));
+            disabled_btn.set_sensitive(false);
+            disabled_btn.set_tooltip_text(Some(reason.footnote()));
+            widgets.root.append(&disabled_btn);
+
+            let note_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let icon = gtk::Image::from_icon_name(reason.icon_name());
+            icon.set_valign(gtk::Align::Start);
+            if reason.is_warning() {
+                icon.add_css_class("mumbo-audio-mix-warning-text");
+            } else {
+                icon.add_css_class("dim-label");
+            }
+            let note_lbl = gtk::Label::new(Some(reason.footnote()));
+            note_lbl.add_css_class("caption");
+            note_lbl.add_css_class("dim-label");
+            note_lbl.set_xalign(0.0);
+            note_lbl.set_wrap(true);
+            note_lbl.set_hexpand(true);
+            note_row.append(&icon);
+            note_row.append(&note_lbl);
+            widgets.root.append(&note_row);
+        }
+    }
+}
+
+/// Presents or focuses the live Connection Stats & Server Info window,
+/// displaying server info plus live downlink audio mode, track count
+/// (`Mixed: 1 track (+N split)` vs `Direct: M tracks`), and fallback reason.
+fn present_connection_stats_window(ctx: &Rc<UiContext>) {
+    if let Some(existing) = ctx.stats_widgets.borrow().clone() {
+        let snap = ctx.latest_snapshot.borrow().clone();
+        sync_connection_stats_widgets(ctx, &snap);
+        existing.window.present();
+        return;
+    }
+
+    let snapshot = ctx.latest_snapshot.borrow().clone();
+    let header = adw::HeaderBar::new();
+
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 16);
+    body.set_margin_start(16);
+    body.set_margin_end(16);
+    body.set_margin_top(16);
+    body.set_margin_bottom(16);
+
+    let server_group = adw::PreferencesGroup::builder().title("Server").build();
+    let server_name_row = adw::ActionRow::builder().title("Server").build();
+    let server_version_row = adw::ActionRow::builder().title("Version").build();
+    let channels_row = adw::ActionRow::builder().title("Channels").build();
+    let latency_row = adw::ActionRow::builder().title("Latency").build();
+    let voice_channel_row = adw::ActionRow::builder().title("Voice Channel").build();
+    server_group.add(&server_name_row);
+    server_group.add(&server_version_row);
+    server_group.add(&channels_row);
+    server_group.add(&latency_row);
+    server_group.add(&voice_channel_row);
+    body.append(&server_group);
+
+    let media_group = adw::PreferencesGroup::builder().title("Media").build();
+    let downlink_row = adw::ActionRow::builder().title("Downlink Audio").build();
+    let downlink_val_box = gtk::Box::new(gtk::Orientation::Vertical, 2);
+    downlink_val_box.set_valign(gtk::Align::Center);
+    downlink_val_box.set_halign(gtk::Align::End);
+    let downlink_primary_label = gtk::Label::new(None);
+    downlink_primary_label.add_css_class("numeric");
+    downlink_primary_label.set_xalign(1.0);
+    let downlink_reason_label = gtk::Label::new(None);
+    downlink_reason_label.add_css_class("caption");
+    downlink_reason_label.add_css_class("dim-label");
+    downlink_reason_label.set_xalign(1.0);
+    downlink_reason_label.set_visible(false);
+    downlink_val_box.append(&downlink_primary_label);
+    downlink_val_box.append(&downlink_reason_label);
+    downlink_row.add_suffix(&downlink_val_box);
+
+    let format_row = adw::ActionRow::builder().title("Audio Format").build();
+    let capability_row = adw::ActionRow::builder().title("Server Audio Mix").build();
+    media_group.add(&downlink_row);
+    media_group.add(&format_row);
+    media_group.add(&capability_row);
+    body.append(&media_group);
+
+    let scroll = gtk::ScrolledWindow::new();
+    scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    scroll.set_vexpand(true);
+    scroll.set_child(Some(&body));
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&scroll));
+
+    let win = adw::Window::builder()
+        .title("Connection Stats & Server Info")
+        .transient_for(&ctx.widgets.window)
+        .modal(false)
+        .default_width(420)
+        .default_height(480)
+        .content(&toolbar)
+        .build();
+    win.add_css_class("mumbo-glass-dialog");
+    win.set_destroy_with_parent(true);
+    sync_appearance_class(&win, snapshot.audio_settings.appearance);
+
+    let sw = ConnectionStatsWidgets {
+        window: win.clone(),
+        server_name_row,
+        server_version_row,
+        channels_row,
+        latency_row,
+        voice_channel_row,
+        downlink_row,
+        downlink_primary_label,
+        downlink_reason_label,
+        format_row,
+        capability_row,
+    };
+    *ctx.stats_widgets.borrow_mut() = Some(sw);
+    sync_connection_stats_widgets(ctx, &snapshot);
+
+    let ctx_close = Rc::clone(ctx);
+    win.connect_close_request(move |_| {
+        *ctx_close.stats_widgets.borrow_mut() = None;
+        glib::Propagation::Proceed
+    });
+
+    win.present();
+}
+
+fn sync_connection_stats_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
+    let Some(sw) = ctx.stats_widgets.borrow().clone() else {
+        return;
+    };
+    sync_appearance_class(&sw.window, snapshot.audio_settings.appearance);
+
+    if let Some(info) = &snapshot.server_info {
+        sw.server_name_row.set_subtitle(&info.name);
+        sw.server_version_row.set_subtitle(&format!(
+            "v{} · Protocol {}",
+            info.version, info.protocol_version
+        ));
+        sw.channels_row
+            .set_subtitle(&info.channel_count.to_string());
+    } else {
+        sw.server_name_row.set_subtitle("Not connected");
+        sw.server_version_row.set_subtitle("—");
+        sw.channels_row.set_subtitle("0");
+    }
+
+    let rtt = snapshot
+        .latency_ms
+        .map(|ms| format!("{ms} ms"))
+        .unwrap_or_else(|| "—".to_string());
+    sw.latency_row.set_subtitle(&rtt);
+
+    let voice_channel_label = snapshot
+        .active_channel_id
+        .as_deref()
+        .map(|id| {
+            snapshot
+                .flat_channels
+                .iter()
+                .find(|e| e.channel.id == id)
+                .map(|e| e.channel.name.clone())
+                .unwrap_or_else(|| id.to_string())
+        })
+        .unwrap_or_else(|| "Not in voice".to_string());
+    sw.voice_channel_row.set_subtitle(&voice_channel_label);
+
+    let status = &snapshot.downlink_audio;
+    let primary = format_downlink_audio_stats_primary(status);
+    let reason_opt = format_downlink_audio_fallback_reason(status);
+    sw.downlink_primary_label.set_text(&primary);
+    sw.downlink_reason_label
+        .remove_css_class("mumbo-audio-mix-warning-text");
+    sw.downlink_reason_label.remove_css_class("dim-label");
+    if let Some(reason_text) = reason_opt {
+        sw.downlink_reason_label.set_text(reason_text);
+        if status.reason == AudioMixReason::MixerUnavailable {
+            sw.downlink_reason_label
+                .add_css_class("mumbo-audio-mix-warning-text");
+        } else {
+            sw.downlink_reason_label.add_css_class("dim-label");
+        }
+        sw.downlink_reason_label.set_visible(true);
+        let a11y = format!("Downlink Audio: {primary}, {reason_text}");
+        sw.downlink_row
+            .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+    } else {
+        sw.downlink_reason_label.set_text("");
+        sw.downlink_reason_label.set_visible(false);
+        let a11y = format!("Downlink Audio: {primary}");
+        sw.downlink_row
+            .update_property(&[gtk::accessible::Property::Label(&a11y)]);
+    }
+
+    let format_label = if status.effective_mode == DownlinkAudioMode::Mixed {
+        let khz = status.sample_rate_hz / 1_000;
+        let ch = if status.channels >= 2 {
+            "Stereo"
+        } else {
+            "Mono"
+        };
+        format!("{khz} kHz · {ch} · Server Mix")
+    } else {
+        format!(
+            "48 kHz Opus · {}",
+            format_bitrate_tier_label(snapshot.audio_settings.audio_bitrate_bps)
+        )
+    };
+    sw.format_row.set_subtitle(&format_label);
+
+    let cap_label = if status.server_supports_audio_mix {
+        "Supported"
+    } else {
+        "Not advertised"
+    };
+    sw.capability_row.set_subtitle(cap_label);
+}
+
 fn select_mixer_track(mw: &MixerWidgets, idx: usize, track_label: &str) {
     mw.selected_track_idx.set(idx);
+    *mw.selected_remote_identity.borrow_mut() = None;
     mw.detail_stack
         .set_visible_child_name(&format!("track-{idx}"));
     mw.title_label.set_text(track_label);
@@ -8165,6 +8887,388 @@ fn select_mixer_track(mw: &MixerWidgets, idx: usize, track_label: &str) {
     if mw.split_view.is_collapsed() {
         mw.split_view.set_show_content(true);
     }
+}
+
+fn select_remote_mixer_track(
+    ctx: &Rc<UiContext>,
+    mw: &MixerWidgets,
+    identity: &str,
+    display_name: &str,
+) {
+    *mw.selected_remote_identity.borrow_mut() = Some(identity.to_string());
+    *mw.last_remote_render_sig.borrow_mut() = String::new();
+    for row_btn in &mw.sidebar_rows {
+        row_btn.remove_css_class("mumbo-mixer-sidebar-row-selected");
+    }
+    mw.title_label.set_text(display_name);
+    mw.detail_stack.set_visible_child_name("remote-user");
+    let snap = ctx.latest_snapshot.borrow().clone();
+    sync_mixer_remote_users(ctx, mw, &snap);
+    if mw.split_view.is_collapsed() {
+        mw.split_view.set_show_content(true);
+    }
+}
+
+fn sync_mixer_remote_users(ctx: &Rc<UiContext>, mw: &MixerWidgets, snapshot: &SessionSnapshot) {
+    let mut selected_remote = mw.selected_remote_identity.borrow().clone();
+    if let Some(ref sel_id) = selected_remote {
+        if !snapshot
+            .remote_mixer_tracks
+            .iter()
+            .any(|t| t.identity == *sel_id)
+        {
+            selected_remote = None;
+            *mw.selected_remote_identity.borrow_mut() = None;
+            let idx = mw.selected_track_idx.get();
+            let title = snapshot
+                .mixer_tracks
+                .get(idx)
+                .map(|t| t.label)
+                .unwrap_or("Input Mic");
+            select_mixer_track(mw, idx, title);
+        }
+    }
+
+    let has_remotes = !snapshot.remote_mixer_tracks.is_empty();
+    mw.remote_section_sep.set_visible(has_remotes);
+    mw.remote_section_heading.set_visible(has_remotes);
+    mw.remote_sidebar_box.set_visible(has_remotes);
+
+    let mut sig = format!(
+        "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{:?}|",
+        snapshot.audio_settings.preferred_downlink_audio_mode,
+        snapshot.downlink_audio.effective_mode,
+        snapshot.downlink_audio.reason,
+        snapshot.downlink_audio.server_supports_audio_mix,
+        snapshot.downlink_audio.is_e2ee_channel,
+        snapshot.downlink_audio.is_mode_switch_in_flight,
+        snapshot.downlink_audio.is_mixer_healthy,
+        snapshot.is_connected,
+        selected_remote
+    );
+    for t in &snapshot.remote_mixer_tracks {
+        sig.push_str(&format!(
+            "{}:{}:{}:{}:{}:{}:{:?};",
+            t.identity,
+            t.display_name,
+            t.muted,
+            t.manual_split,
+            t.is_split,
+            t.is_pending,
+            t.scoped_error
+        ));
+        for fx in &t.effects {
+            sig.push_str(&format!("{}={}({});", fx.id, fx.name, fx.enabled));
+        }
+    }
+    if mw.last_remote_render_sig.borrow().as_str() == sig {
+        if let Some(rv) = mw.remote_volume_widgets.borrow().clone() {
+            if let Some(track) = snapshot
+                .remote_mixer_tracks
+                .iter()
+                .find(|t| t.identity == rv.identity)
+            {
+                if (rv.scale.value() - track.volume).abs() > 1e-3 {
+                    rv.syncing.set(true);
+                    rv.scale.set_value(track.volume);
+                    rv.syncing.set(false);
+                    rv.value_label
+                        .set_text(&format_volume_percent(track.volume));
+                }
+            }
+        }
+        return;
+    }
+    *mw.last_remote_render_sig.borrow_mut() = sig;
+
+    while let Some(child) = mw.remote_sidebar_box.first_child() {
+        mw.remote_sidebar_box.remove(&child);
+    }
+
+    for track in &snapshot.remote_mixer_tracks {
+        let is_selected = selected_remote.as_deref() == Some(track.identity.as_str());
+        let ctrl_state = snapshot.per_user_audio_mix_control_state(&track.identity);
+
+        let row_btn = gtk::Button::new();
+        row_btn.add_css_class("flat");
+        row_btn.add_css_class("mumbo-mixer-sidebar-row");
+        if is_selected {
+            row_btn.add_css_class("mumbo-mixer-sidebar-row-selected");
+        }
+
+        let row_outer = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let top_line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let usr_badge = gtk::Label::new(Some("USR"));
+        usr_badge.add_css_class("mumbo-mixer-badge");
+        usr_badge.set_valign(gtk::Align::Center);
+        let name_lbl = gtk::Label::new(Some(&track.display_name));
+        name_lbl.add_css_class("body");
+        name_lbl.set_xalign(0.0);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        top_line.append(&usr_badge);
+        top_line.append(&name_lbl);
+        if track.enabled_effect_count > 0 {
+            let fx_count = gtk::Label::new(Some(&track.enabled_effect_count.to_string()));
+            fx_count.add_css_class("caption");
+            fx_count.add_css_class("numeric");
+            fx_count.add_css_class("mumbo-audio-mix-badge");
+            if is_selected {
+                fx_count.add_css_class("mumbo-audio-mix-badge-on-accent");
+            } else {
+                fx_count.add_css_class("mumbo-audio-mix-badge-neutral");
+            }
+            top_line.append(&fx_count);
+        }
+        row_outer.append(&top_line);
+
+        let route_badge =
+            build_audio_mix_route_badge(ctrl_state.badge_kind, ctrl_state.is_pending, is_selected);
+        row_outer.append(&route_badge);
+        row_btn.set_child(Some(&row_outer));
+
+        let ctx_sel = Rc::clone(ctx);
+        let id_sel = track.identity.clone();
+        let name_sel = track.display_name.clone();
+        row_btn.connect_clicked(move |_| {
+            let maybe_mw = ctx_sel.mixer_widgets.borrow().clone();
+            if let Some(mw_ref) = maybe_mw {
+                select_remote_mixer_track(&ctx_sel, &mw_ref, &id_sel, &name_sel);
+            }
+        });
+        mw.remote_sidebar_box.append(&row_btn);
+    }
+
+    if let Some(ref sel_id) = selected_remote {
+        if let Some(track) = snapshot
+            .remote_mixer_tracks
+            .iter()
+            .find(|t| t.identity == *sel_id)
+        {
+            mw.title_label.set_text(&track.display_name);
+            rebuild_remote_mixer_detail_box(ctx, mw, track, snapshot);
+        } else {
+            *mw.remote_volume_widgets.borrow_mut() = None;
+        }
+    } else {
+        *mw.remote_volume_widgets.borrow_mut() = None;
+    }
+}
+
+fn rebuild_remote_mixer_detail_box(
+    ctx: &Rc<UiContext>,
+    mw: &MixerWidgets,
+    track: &RemoteMixerTrackState,
+    snapshot: &SessionSnapshot,
+) {
+    let detail_box = &mw.remote_detail_box;
+    while let Some(child) = detail_box.first_child() {
+        detail_box.remove(&child);
+    }
+
+    // 1. Remote track audio-mix header card (MumboRemoteTrackMixHeaderCard parity).
+    let header_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    header_card.add_css_class("mumbo-mixer-card");
+    let title_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let user_icon = gtk::Image::from_icon_name("audio-speakers-symbolic");
+    user_icon.set_valign(gtk::Align::Center);
+    let name_lbl = gtk::Label::new(Some(&track.display_name));
+    name_lbl.add_css_class("heading");
+    name_lbl.set_xalign(0.0);
+    name_lbl.set_hexpand(true);
+    name_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title_row.append(&user_icon);
+    title_row.append(&name_lbl);
+    header_card.append(&title_row);
+
+    let mix_section = build_per_user_audio_mix_widgets(ctx, &track.identity, snapshot);
+    header_card.append(&mix_section.root);
+    detail_box.append(&header_card);
+
+    // 2. Per-speaker volume & local mute card (debounced ~50ms in Server Mix).
+    let gain_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    gain_card.add_css_class("mumbo-mixer-card");
+    let vol_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let vol_lbl = gtk::Label::new(Some("Volume"));
+    vol_lbl.add_css_class("caption");
+    vol_lbl.set_xalign(0.0);
+    vol_lbl.set_hexpand(true);
+    let vol_val = gtk::Label::new(Some(&format_volume_percent(track.volume)));
+    vol_val.add_css_class("caption");
+    vol_val.add_css_class("numeric");
+    vol_header.append(&vol_lbl);
+    vol_header.append(&vol_val);
+    gain_card.append(&vol_header);
+
+    let vol_scale =
+        gtk::Scale::with_range(gtk::Orientation::Horizontal, 0.0, USER_VOLUME_MAX, 0.01);
+    vol_scale.clear_marks();
+    vol_scale.set_round_digits(2);
+    vol_scale.set_draw_value(false);
+    vol_scale.set_value(track.volume);
+    vol_scale.set_hexpand(true);
+    gain_card.append(&vol_scale);
+
+    let mute_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let mute_lbl = gtk::Label::new(Some("Local Mute"));
+    mute_lbl.set_xalign(0.0);
+    mute_lbl.set_hexpand(true);
+    let mute_sw = gtk::Switch::new();
+    mute_sw.set_active(track.muted);
+    mute_row.append(&mute_lbl);
+    mute_row.append(&mute_sw);
+    gain_card.append(&mute_row);
+
+    let syncing_vol = Rc::new(Cell::new(false));
+    *mw.remote_volume_widgets.borrow_mut() = Some(RemoteVolumeWidgets {
+        identity: track.identity.clone(),
+        scale: vol_scale.clone(),
+        value_label: vol_val.clone(),
+        syncing: Rc::clone(&syncing_vol),
+    });
+    let ctx_v = Rc::clone(ctx);
+    let id_v = track.identity.clone();
+    let val_lbl = vol_val.clone();
+    let sync_v = Rc::clone(&syncing_vol);
+    vol_scale.connect_value_changed(move |scale| {
+        if sync_v.get() {
+            return;
+        }
+        let rounded = round_to_centi(scale.value());
+        let snapped = if let Ok(mut guard) = ctx_v.session.lock() {
+            let s = guard.set_user_volume(&id_v, rounded);
+            let snap = guard.snapshot();
+            drop(guard);
+            *ctx_v.latest_snapshot.borrow_mut() = snap;
+            drive_audio_mix_sync(&ctx_v);
+            s
+        } else {
+            return;
+        };
+        if (snapped - scale.value()).abs() > 1e-4 {
+            sync_v.set(true);
+            scale.set_value(snapped);
+            sync_v.set(false);
+        }
+        val_lbl.set_text(&format_volume_percent(snapped));
+    });
+
+    let ctx_m = Rc::clone(ctx);
+    let id_m = track.identity.clone();
+    mute_sw.connect_active_notify(move |sw| {
+        if let Ok(mut guard) = ctx_m.session.lock() {
+            guard.set_user_muted(&id_m, sw.is_active());
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_m, snap);
+            drive_audio_mix_sync(&ctx_m);
+        }
+    });
+    detail_box.append(&gain_card);
+
+    // 3. Per-user Local Effects (`remoteUser:<id>`) card — auto-splits when an
+    // enabled effect is added and auto re-folds when cleared (and manual split is off).
+    let fx_card = gtk::Box::new(gtk::Orientation::Vertical, 10);
+    fx_card.add_css_class("mumbo-mixer-card");
+    let fx_header = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let fx_title = gtk::Label::new(Some("Local Effects"));
+    fx_title.add_css_class("heading");
+    fx_title.set_xalign(0.0);
+    fx_title.set_hexpand(true);
+    let add_fx_btn = gtk::Button::with_label("Add Local Effect");
+    let ctx_add = Rc::clone(ctx);
+    let id_add = track.identity.clone();
+    add_fx_btn.connect_clicked(move |_| {
+        if let Ok(mut guard) = ctx_add.session.lock() {
+            let count = guard.remote_user_effects(&id_add).len();
+            let fx_name = match count % 3 {
+                0 => "Vocal De-Esser",
+                1 => "Voice Clarity EQ",
+                _ => "Dynamics Compressor",
+            };
+            let _ = guard.add_remote_user_effect(&id_add, fx_name, true);
+            let snap = guard.snapshot();
+            drop(guard);
+            apply_snapshot(&ctx_add, snap);
+            drive_audio_mix_sync(&ctx_add);
+        }
+    });
+    fx_header.append(&fx_title);
+    fx_header.append(&add_fx_btn);
+    fx_card.append(&fx_header);
+
+    let in_server_mix =
+        snapshot.downlink_audio.effective_mode == DownlinkAudioMode::Mixed && !track.is_split;
+    if in_server_mix {
+        let mix_hint = gtk::Label::new(Some(
+            "Track is in Server Mix — local effects apply once split out.",
+        ));
+        mix_hint.add_css_class("caption");
+        mix_hint.add_css_class("dim-label");
+        mix_hint.set_xalign(0.0);
+        mix_hint.set_wrap(true);
+        fx_card.append(&mix_hint);
+    }
+
+    if track.effects.is_empty() {
+        let empty_lbl = gtk::Label::new(Some(
+            "No local effects attached. Adding an enabled effect automatically splits this speaker out from Server Mix.",
+        ));
+        empty_lbl.add_css_class("caption");
+        empty_lbl.add_css_class("dim-label");
+        empty_lbl.set_xalign(0.0);
+        empty_lbl.set_wrap(true);
+        fx_card.append(&empty_lbl);
+    } else {
+        for fx in &track.effects {
+            let fx_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            if in_server_mix {
+                fx_row.add_css_class("mumbo-audio-mix-fx-dim");
+            }
+            let fx_name = gtk::Label::new(Some(&fx.name));
+            fx_name.set_xalign(0.0);
+            fx_name.set_hexpand(true);
+            fx_name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+            let fx_sw = gtk::Switch::new();
+            fx_sw.set_active(fx.enabled);
+            fx_sw.set_valign(gtk::Align::Center);
+            let rm_btn = gtk::Button::from_icon_name("window-close-symbolic");
+            rm_btn.add_css_class("flat");
+            rm_btn.set_tooltip_text(Some("Remove effect"));
+
+            let ctx_fx = Rc::clone(ctx);
+            let id_fx = track.identity.clone();
+            let fx_id_sw = fx.id.clone();
+            fx_sw.connect_active_notify(move |sw| {
+                if let Ok(mut guard) = ctx_fx.session.lock() {
+                    guard.set_remote_user_effect_enabled(&id_fx, &fx_id_sw, sw.is_active());
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_fx, snap);
+                    drive_audio_mix_sync(&ctx_fx);
+                }
+            });
+
+            let ctx_rm = Rc::clone(ctx);
+            let id_rm = track.identity.clone();
+            let fx_id_rm = fx.id.clone();
+            rm_btn.connect_clicked(move |_| {
+                if let Ok(mut guard) = ctx_rm.session.lock() {
+                    guard.remove_remote_user_effect(&id_rm, &fx_id_rm);
+                    let snap = guard.snapshot();
+                    drop(guard);
+                    apply_snapshot(&ctx_rm, snap);
+                    drive_audio_mix_sync(&ctx_rm);
+                }
+            });
+
+            fx_row.append(&fx_name);
+            fx_row.append(&fx_sw);
+            fx_row.append(&rm_btn);
+            fx_card.append(&fx_row);
+        }
+    }
+    detail_box.append(&fx_card);
 }
 
 fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
@@ -8291,6 +9395,9 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
             let maybe_mw = ctx_sel.mixer_widgets.borrow().clone();
             if let Some(mw) = maybe_mw {
                 select_mixer_track(&mw, idx, track_label);
+                *mw.last_remote_render_sig.borrow_mut() = String::new();
+                let snap = ctx_sel.latest_snapshot.borrow().clone();
+                sync_mixer_remote_users(&ctx_sel, &mw, &snap);
             }
         });
 
@@ -8431,6 +9538,42 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
     }
     detail_stack.set_visible_child_name(&format!("track-{initial_track_idx}"));
 
+    // Remote Users section in Audio Mixer sidebar (strictly excludes mumbo-mixer)
+    // and dedicated scrollable remote-user detail page in `detail_stack`.
+    let remote_section_sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    remote_section_sep.set_margin_top(6);
+    remote_section_sep.set_margin_bottom(2);
+    let remote_section_heading = gtk::Label::new(Some("Remote Users"));
+    remote_section_heading.add_css_class("caption");
+    remote_section_heading.add_css_class("dim-label");
+    remote_section_heading.set_xalign(0.0);
+    remote_section_heading.set_margin_start(6);
+    let remote_sidebar_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    sidebar_tracks_box.append(&remote_section_sep);
+    sidebar_tracks_box.append(&remote_section_heading);
+    sidebar_tracks_box.append(&remote_sidebar_box);
+
+    let remote_detail_box = gtk::Box::new(gtk::Orientation::Vertical, 14);
+    remote_detail_box.set_margin_start(16);
+    remote_detail_box.set_margin_end(16);
+    remote_detail_box.set_margin_top(16);
+    remote_detail_box.set_margin_bottom(16);
+    let remote_detail_scroll = gtk::ScrolledWindow::new();
+    remote_detail_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+    remote_detail_scroll.set_vexpand(true);
+    remote_detail_scroll.set_child(Some(&remote_detail_box));
+    let remote_fade_ref = remote_detail_box.downgrade();
+    let remote_detail_fade = wrap_with_scroll_edge_fade(
+        &remote_detail_scroll,
+        ScrollEdgeOrientation::Vertical,
+        Rc::new(move || {
+            remote_fade_ref
+                .upgrade()
+                .is_some_and(|b| b.first_child().is_some())
+        }),
+    );
+    detail_stack.add_named(&remote_detail_fade, Some("remote-user"));
+
     // Sidebar scrollable tracks list (hidden scroll indicators) + Buffer footer.
     let sidebar_scroll = gtk::ScrolledWindow::new();
     sidebar_scroll.set_policy(gtk::PolicyType::Never, gtk::PolicyType::External);
@@ -8534,8 +9677,15 @@ fn present_audio_mixer_window(ctx: &Rc<UiContext>) {
         error_banner,
         error_label,
         sidebar_rows,
+        remote_section_sep,
+        remote_section_heading,
+        remote_sidebar_box,
+        remote_detail_box,
         detail_stack,
         selected_track_idx,
+        selected_remote_identity: Rc::new(RefCell::new(None)),
+        last_remote_render_sig: Rc::new(RefCell::new(String::new())),
+        remote_volume_widgets: Rc::new(RefCell::new(None)),
         track_widgets,
     };
     *ctx.mixer_widgets.borrow_mut() = Some(mw);
@@ -8584,8 +9734,10 @@ fn sync_mixer_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
     } else {
         "Idle · Zero network uplink".to_string()
     };
-    if let Some(track) = snapshot.mixer_tracks.get(mw.selected_track_idx.get()) {
-        mw.title_label.set_text(track.label);
+    if mw.selected_remote_identity.borrow().is_none() {
+        if let Some(track) = snapshot.mixer_tracks.get(mw.selected_track_idx.get()) {
+            mw.title_label.set_text(track.label);
+        }
     }
     mw.status_label.set_text(&status_text);
     if monitor_active {
@@ -8625,6 +9777,7 @@ fn sync_mixer_widgets(ctx: &Rc<UiContext>, snapshot: &SessionSnapshot) {
             .set_text(&formatted_dbfs(meter_val as f32, true));
     }
     ctx.syncing_mixer.set(false);
+    sync_mixer_remote_users(ctx, &mw, snapshot);
 }
 
 fn populate_device_combo(
@@ -9666,6 +10819,10 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
                         auth_resp.user.provider == mumbo_core::AuthIdentityProvider::Guest,
                     )
                     .to_string();
+                    let remint_mix_mode = session
+                        .lock()
+                        .map(|g| g.preferred_downlink_audio_mode())
+                        .unwrap_or(DownlinkAudioMode::Mixed);
                     let remint_res = client.request_join_token_with_timing_and_routing(
                         &ch_id,
                         &JoinTokenRequest {
@@ -9674,7 +10831,7 @@ fn present_account_auth_dialog(ctx: &Rc<UiContext>) {
                             metadata: String::new(),
                             password: None,
                             passphrase: None,
-                            preferred_audio_mix_mode: None,
+                            preferred_audio_mix_mode: Some(remint_mix_mode),
                         },
                         Some(&auth_resp.access_token),
                     );
@@ -10163,8 +11320,12 @@ fn apply_snapshot(ctx: &Rc<UiContext>, snapshot: SessionSnapshot) {
     )));
     *ctx.syncing_audio.borrow_mut() = false;
 
-    // Sync standalone Audio Mixer window widgets.
+    // Sync standalone Audio Mixer window, Connection Stats, and any open per-user audio popover.
     sync_mixer_widgets(ctx, &snapshot);
+    sync_connection_stats_widgets(ctx, &snapshot);
+    if let Some((id, audio_mix_widgets)) = ctx.active_user_audio_popover.borrow().clone() {
+        refresh_per_user_audio_mix_widgets(ctx, &audio_mix_widgets, &id, &snapshot);
+    }
 
     let lb_active = snapshot.loopback.mode.is_active();
     let lb_server = snapshot.loopback.mode == LoopbackMode::Server;
@@ -13414,12 +14575,12 @@ fn build_participant_row(
         row.add_controller(right_click);
     }
 
-    // Per-user audio settings popover button (0%-300% magnetic snap, local mute, reset).
+    // Per-user audio settings popover button (0%-300% magnetic snap, local mute, split-out, reset).
     let popover_btn = gtk::MenuButton::new();
     popover_btn.set_icon_name("audio-volume-high-symbolic");
     popover_btn.add_css_class("flat");
     popover_btn.set_tooltip_text(Some("User audio settings"));
-    let popover = build_user_audio_popover(ctx, identity, display_name, user_audio);
+    let popover = build_user_audio_popover(ctx, identity, display_name, user_audio, snapshot);
     popover_btn.set_popover(Some(&popover));
     row.append(&popover_btn);
 
@@ -13768,14 +14929,15 @@ fn build_user_audio_popover(
     identity: &str,
     display_name: &str,
     setting: crate::state::UserAudioSetting,
+    snapshot: &SessionSnapshot,
 ) -> gtk::Popover {
     let pop = gtk::Popover::new();
-    let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    body.set_margin_start(12);
-    body.set_margin_end(12);
-    body.set_margin_top(10);
-    body.set_margin_bottom(10);
-    body.set_width_request(240);
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    body.set_margin_start(14);
+    body.set_margin_end(14);
+    body.set_margin_top(14);
+    body.set_margin_bottom(14);
+    body.set_width_request(280);
 
     let title = gtk::Label::new(Some(display_name));
     title.add_css_class("heading");
@@ -13787,6 +14949,7 @@ fn build_user_audio_popover(
     vol_lbl.set_xalign(0.0);
     vol_lbl.set_hexpand(true);
     let vol_val = gtk::Label::new(Some(&format_volume_percent(setting.volume)));
+    vol_val.add_css_class("numeric");
     vol_header.append(&vol_lbl);
     vol_header.append(&vol_val);
     body.append(&vol_header);
@@ -13809,6 +14972,17 @@ fn build_user_audio_popover(
     mute_row.append(&mute_switch);
     body.append(&mute_row);
 
+    let is_self = snapshot.local_identity.as_deref() == Some(identity)
+        || snapshot.active_join_token_identity.as_deref() == Some(identity);
+    let audio_mix_widgets = if is_self {
+        None
+    } else {
+        body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let widgets = build_per_user_audio_mix_widgets(ctx, identity, snapshot);
+        body.append(&widgets.root);
+        Some(widgets)
+    };
+
     let reset_btn = gtk::Button::with_label("Reset to 100%");
     body.append(&reset_btn);
 
@@ -13827,6 +15001,7 @@ fn build_user_audio_popover(
             let snap = guard.snapshot();
             drop(guard);
             *ctx_v.latest_snapshot.borrow_mut() = snap;
+            drive_audio_mix_sync(&ctx_v);
             s
         } else {
             return;
@@ -13847,6 +15022,7 @@ fn build_user_audio_popover(
             let snap = guard.snapshot();
             drop(guard);
             apply_snapshot(&ctx_m, snap);
+            drive_audio_mix_sync(&ctx_m);
         }
     });
 
@@ -13859,9 +15035,34 @@ fn build_user_audio_popover(
             let snap = guard.snapshot();
             drop(guard);
             apply_snapshot(&ctx_r, snap);
+            drive_audio_mix_sync(&ctx_r);
         }
         pop_r.popdown();
     });
+
+    if let Some(mix_show) = audio_mix_widgets {
+        let ctx_show = Rc::clone(ctx);
+        let id_show = identity.to_string();
+        pop.connect_show(move |_| {
+            let snap = ctx_show.latest_snapshot.borrow().clone();
+            refresh_per_user_audio_mix_widgets(&ctx_show, &mix_show, &id_show, &snap);
+            *ctx_show.active_user_audio_popover.borrow_mut() =
+                Some((id_show.clone(), mix_show.clone()));
+        });
+
+        let ctx_hide = Rc::clone(ctx);
+        let id_hide = identity.to_string();
+        pop.connect_closed(move |_| {
+            let should_clear = ctx_hide
+                .active_user_audio_popover
+                .borrow()
+                .as_ref()
+                .is_some_and(|(id, _)| id == &id_hide);
+            if should_clear {
+                *ctx_hide.active_user_audio_popover.borrow_mut() = None;
+            }
+        });
+    }
 
     body.add_css_class("mumbo-liquid-glass-popover");
     let audio_popover_glass =

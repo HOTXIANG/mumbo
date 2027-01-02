@@ -4,11 +4,24 @@
 //! Mirrors `VoiceTransport` in `clients/apple` and `IVoiceTransport` in
 //! `clients/windows` so session and UI tests run offline and fast.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Duration;
 
 use mumbo_core::mcp::VoiceConnectionState;
 use mumbo_core::JoinTokenResponse;
+pub use mumbo_voice::audio_mix::{
+    clamp_speaker_volume, is_mixer_identity, mix_track_name_for, validate_speaker_identity,
+    validate_speaker_preferences, AudioMixAction, AudioMixCoordinator, AudioMixEvent,
+    AudioMixPreferences, AudioMixPreferencesUpdate, AudioMixReason, AudioMixSessionConfig,
+    AudioMixStatus, AudioMixSubscriptionRouter, AudioMixSyncState, AudioMixValidationError,
+    DownlinkAudioMode, RemoteAudioPublication, RemoteAudioTrackSource, RouteDecision,
+    SpeakerMixPreference, SubscriptionDecision, SubscriptionReason, TokenAudioMixConfig,
+    AUDIO_MIX_ACK_TIMEOUT_MS, AUDIO_MIX_GRACE_MS, AUDIO_MIX_RETURN_STABLE_MS,
+    DEFAULT_AUDIO_MIX_CHANNELS, DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ, DEFAULT_MIXER_IDENTITY,
+    DEFAULT_SPEAKER_VOLUME, MAX_SPEAKER_IDENTITY_BYTES, MAX_SPEAKER_PREFERENCES,
+    MAX_SPEAKER_VOLUME, MIN_SPEAKER_VOLUME, MIX_TRACK_NAME_PREFIX,
+};
 pub use mumbo_voice::channel_switch::{
     is_same_server_origin, sanitize_switch_error, ChannelSwitchPhase,
     ChannelSwitchTransitionSnapshot,
@@ -22,6 +35,24 @@ pub use mumbo_voice::{
     MAX_CONCURRENT_SUBSCRIBED_VIDEO_TRACKS, SCREEN_AUDIO_VOLUME_BACKEND,
 };
 use serde::{Deserialize, Serialize};
+
+/// Returns `true` when `identity` matches either `configured_mixer_identity` or
+/// the reserved [`DEFAULT_MIXER_IDENTITY`] (`"mumbo-mixer"`).
+pub fn is_hidden_mixer_participant(identity: &str, configured_mixer_identity: &str) -> bool {
+    is_mixer_identity(identity, configured_mixer_identity)
+        || is_mixer_identity(identity, DEFAULT_MIXER_IDENTITY)
+}
+
+/// Evaluates an ADR-0009 remote audio publication using identity-first routing:
+/// `participant_identity == mixer_identity` is checked BEFORE `TrackSource`
+/// because `mumbo-mixer` publishes `mumbo-mix:<listener>` with
+/// `TrackSource::Microphone`.
+pub fn route_remote_audio_publication(
+    router: &AudioMixSubscriptionRouter,
+    publication: &RemoteAudioPublication,
+) -> RouteDecision {
+    router.decide(publication)
+}
 
 /// Computes the Linux PulseAudio / PipeWire environment variable pairs from
 /// [`linux_audio_role_env_vars`] that are currently unset according to `is_set`.
@@ -792,6 +823,83 @@ pub trait VoiceTransport: Send {
     fn active_stream_node_region(&self) -> Option<String> {
         self.stream_room_status().stream_node_region
     }
+
+    /// Configures server-side mixed downlink audio for the current voice session.
+    fn configure_audio_mix(&mut self, _config: AudioMixSessionConfig) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Resets per-room audio-mix state and clears any queued actions (used on
+    /// disconnect, channel leave, or failed room join).
+    fn reset_audio_mix(&mut self) {}
+
+    /// Feeds an [`AudioMixEvent`] into the transport's audio-mix coordinator
+    /// using the transport's monotonic clock.
+    fn push_audio_mix_event(&mut self, _event: AudioMixEvent) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Feeds an [`AudioMixEvent`] at an explicit monotonic timestamp `now_ms`
+    /// for deterministic offline tests.
+    fn push_audio_mix_event_at(
+        &mut self,
+        event: AudioMixEvent,
+        _now_ms: u64,
+    ) -> Result<(), VoiceError> {
+        self.push_audio_mix_event(event)
+    }
+
+    /// Drains pending [`AudioMixAction`]s queued by the audio-mix coordinator.
+    fn drain_audio_mix_actions(&mut self) -> Vec<AudioMixAction> {
+        Vec::new()
+    }
+
+    /// Returns a strictly redacted [`AudioMixStatus`] diagnostic snapshot.
+    fn audio_mix_status(&self) -> AudioMixStatus {
+        AudioMixStatus::default()
+    }
+
+    /// Returns a point-in-time [`AudioMixSubscriptionRouter`] snapshot.
+    fn audio_mix_router(&self) -> AudioMixSubscriptionRouter {
+        AudioMixSubscriptionRouter::default()
+    }
+
+    /// Returns whether the local listener's `mumbo-mix:<self>` track is
+    /// currently subscribed.
+    fn is_mix_track_subscribed(&self) -> bool {
+        false
+    }
+
+    /// Returns the number of currently subscribed remote human direct audio tracks.
+    fn subscribed_direct_track_count(&self) -> usize {
+        self.participants()
+            .iter()
+            .filter(|p| {
+                !p.is_local && !is_hidden_mixer_participant(&p.identity, DEFAULT_MIXER_IDENTITY)
+            })
+            .count()
+    }
+
+    /// Applies a local linear gain (`0.0..=3.0`) for a direct or split-out
+    /// remote speaker without touching server-mixed speakers.
+    fn set_remote_speaker_local_gain(
+        &mut self,
+        _identity: &str,
+        _gain: f32,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Returns the currently applied local linear gain for a remote speaker, if any.
+    fn remote_speaker_local_gain(&self, _identity: &str) -> Option<f32> {
+        None
+    }
+
+    /// Returns the number of single-speaker split ACK timeouts observed in the
+    /// active voice session.
+    fn audio_mix_ack_timeout_count(&self) -> u64 {
+        0
+    }
 }
 
 /// Offline in-memory [`VoiceTransport`] used for unit tests and UI previews
@@ -837,6 +945,15 @@ pub struct MockVoiceTransport {
     prep_call_count: u64,
     audio_quality_call_count: u64,
     audio_role_call_count: u64,
+    audio_mix: AudioMixCoordinator,
+    audio_mix_actions: Vec<AudioMixAction>,
+    audio_mix_origin: std::time::Instant,
+    subscribed_direct_tracks: BTreeSet<String>,
+    mix_track_subscribed: bool,
+    mix_track_sid: Option<String>,
+    local_speaker_gains: BTreeMap<String, f32>,
+    e2ee_active: bool,
+    mix_track_last_level: f32,
 }
 
 impl Default for MockVoiceTransport {
@@ -882,6 +999,15 @@ impl Default for MockVoiceTransport {
             prep_call_count: 0,
             audio_quality_call_count: 0,
             audio_role_call_count: 0,
+            audio_mix: AudioMixCoordinator::default(),
+            audio_mix_actions: Vec::new(),
+            audio_mix_origin: std::time::Instant::now(),
+            subscribed_direct_tracks: BTreeSet::new(),
+            mix_track_subscribed: false,
+            mix_track_sid: None,
+            local_speaker_gains: BTreeMap::new(),
+            e2ee_active: false,
+            mix_track_last_level: 0.0,
         }
     }
 }
@@ -1056,8 +1182,69 @@ impl MockVoiceTransport {
         self.mock_input_monitor_level = mumbo_voice::sanitize_audio_level(level);
     }
 
+    fn audio_mix_now_ms(&self) -> u64 {
+        self.audio_mix_origin.elapsed().as_millis() as u64
+    }
+
+    fn is_hidden_mixer_identity(&self, identity: &str) -> bool {
+        is_hidden_mixer_participant(identity, self.audio_mix.mixer_identity())
+    }
+
+    fn apply_mock_audio_mix_actions(&mut self, actions: Vec<AudioMixAction>) {
+        for action in &actions {
+            match action {
+                AudioMixAction::SubscribeDirect { identity } => {
+                    self.subscribed_direct_tracks.insert(identity.clone());
+                }
+                AudioMixAction::UnsubscribeDirect { identity } => {
+                    self.subscribed_direct_tracks.remove(identity);
+                    self.local_speaker_gains.remove(identity);
+                }
+                AudioMixAction::UnsubscribeMix => {
+                    self.mix_track_subscribed = false;
+                }
+                AudioMixAction::ApplyLocalGain { identity, gain } => {
+                    self.local_speaker_gains
+                        .insert(identity.clone(), clamp_speaker_volume(*gain));
+                }
+                AudioMixAction::SubscribeMix
+                | AudioMixAction::PushPreferences { .. }
+                | AudioMixAction::FallbackToDirect { .. }
+                | AudioMixAction::ReturnToMixed => {}
+            }
+        }
+        self.audio_mix_actions.extend(actions);
+    }
+
+    /// Returns the set of remote human identities whose raw microphone tracks
+    /// are currently subscribed in this mock transport.
+    pub fn subscribed_direct_tracks(&self) -> &BTreeSet<String> {
+        &self.subscribed_direct_tracks
+    }
+
+    /// Returns the map of locally applied per-speaker linear gains.
+    pub fn local_speaker_gains(&self) -> &BTreeMap<String, f32> {
+        &self.local_speaker_gains
+    }
+
     /// Injects or updates a simulated remote participant for UI/test scenarios.
+    /// Hidden `mumbo-mixer` service participants are strictly filtered out of
+    /// `participants()` and routed to `MixerPresence { present: true }`.
     pub fn upsert_remote_participant(&mut self, participant: ParticipantState) {
+        let now_ms = self.audio_mix_now_ms();
+        self.simulate_participant_connected(participant, now_ms);
+    }
+
+    /// Simulates a LiveKit `ParticipantConnected` event at `now_ms`.
+    pub fn simulate_participant_connected(&mut self, participant: ParticipantState, now_ms: u64) {
+        if self.is_hidden_mixer_identity(&participant.identity) {
+            let actions = self
+                .audio_mix
+                .handle_event(AudioMixEvent::MixerPresence { present: true }, now_ms);
+            self.apply_mock_audio_mix_actions(actions);
+            return;
+        }
+        let identity = participant.identity.clone();
         if let Some(existing) = self
             .participants
             .iter_mut()
@@ -1067,6 +1254,195 @@ impl MockVoiceTransport {
         } else {
             self.participants.push(participant);
         }
+        let actions = self.audio_mix.handle_event(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: identity.clone(),
+            },
+            now_ms,
+        );
+        self.apply_mock_audio_mix_actions(actions);
+        if self.audio_mix.effective_mode() == DownlinkAudioMode::Direct {
+            self.subscribed_direct_tracks.insert(identity);
+        }
+    }
+
+    /// Simulates a LiveKit `ParticipantDisconnected` event at `now_ms`.
+    pub fn simulate_participant_disconnected(&mut self, identity: &str, now_ms: u64) {
+        if self.is_hidden_mixer_identity(identity) {
+            self.mix_track_sid = None;
+            let actions = self
+                .audio_mix
+                .handle_event(AudioMixEvent::MixerPresence { present: false }, now_ms);
+            self.apply_mock_audio_mix_actions(actions);
+            return;
+        }
+        self.participants.retain(|p| p.identity != identity);
+        self.subscribed_direct_tracks.remove(identity);
+        self.local_speaker_gains.remove(identity);
+        let actions = self.audio_mix.handle_event(
+            AudioMixEvent::RemoteParticipantLeft {
+                identity: identity.to_string(),
+            },
+            now_ms,
+        );
+        self.apply_mock_audio_mix_actions(actions);
+    }
+
+    /// Simulates a LiveKit `TrackPublished` event, applying identity-first
+    /// routing (mixer identity checked BEFORE `TrackSource`).
+    pub fn simulate_remote_track_published(
+        &mut self,
+        publication: &RemoteAudioPublication,
+        sid: &str,
+        now_ms: u64,
+    ) -> RouteDecision {
+        let from_mixer = self.is_hidden_mixer_identity(&publication.participant_identity);
+        if from_mixer {
+            let expected = self.audio_mix.mix_track_name();
+            if !expected.is_empty() && publication.track_name == expected {
+                self.mix_track_sid = Some(sid.to_string());
+                let actions = self.audio_mix.handle_event(
+                    AudioMixEvent::MixTrackPublished {
+                        sid: sid.to_string(),
+                    },
+                    now_ms,
+                );
+                self.apply_mock_audio_mix_actions(actions);
+            }
+        }
+        let router = self.audio_mix.router();
+        route_remote_audio_publication(&router, publication)
+    }
+
+    /// Simulates a LiveKit `TrackSubscribed` event, gating strictly on the
+    /// identity-first [`AudioMixSubscriptionRouter`] to prevent race double audio.
+    pub fn simulate_remote_track_subscribed(
+        &mut self,
+        publication: &RemoteAudioPublication,
+        sid: &str,
+        now_ms: u64,
+    ) -> RouteDecision {
+        let router = self.audio_mix.router();
+        let decision = route_remote_audio_publication(&router, publication);
+        let from_mixer = self.is_hidden_mixer_identity(&publication.participant_identity);
+        if decision.decision == SubscriptionDecision::Unsubscribe {
+            if from_mixer {
+                let expected = self.audio_mix.mix_track_name();
+                if !expected.is_empty()
+                    && publication.track_name == expected
+                    && self.audio_mix.effective_mode() == DownlinkAudioMode::Direct
+                {
+                    // Allow pending Direct -> Mixed hot-switch to observe mix track subscription.
+                    let actions = self
+                        .audio_mix
+                        .handle_event(AudioMixEvent::MixTrackSubscribed, now_ms);
+                    let became_mixed = self.audio_mix.effective_mode() == DownlinkAudioMode::Mixed
+                        || !actions
+                            .iter()
+                            .any(|a| matches!(a, AudioMixAction::UnsubscribeMix));
+                    if became_mixed {
+                        self.mix_track_subscribed = true;
+                        self.mix_track_sid = Some(sid.to_string());
+                    }
+                    self.apply_mock_audio_mix_actions(actions);
+                }
+            }
+            return decision;
+        }
+
+        if from_mixer {
+            self.mix_track_subscribed = true;
+            self.mix_track_sid = Some(sid.to_string());
+            let actions = self
+                .audio_mix
+                .handle_event(AudioMixEvent::MixTrackSubscribed, now_ms);
+            self.apply_mock_audio_mix_actions(actions);
+        } else if publication.source == RemoteAudioTrackSource::Microphone {
+            self.subscribed_direct_tracks
+                .insert(publication.participant_identity.clone());
+            let actions = self.audio_mix.handle_event(
+                AudioMixEvent::DirectTrackSubscribed {
+                    identity: publication.participant_identity.clone(),
+                },
+                now_ms,
+            );
+            self.apply_mock_audio_mix_actions(actions);
+        }
+        decision
+    }
+
+    /// Simulates a local `TrackUnsubscribed` event for the mix track (preserves
+    /// published `sid` unless overridden, ignores stale SIDs).
+    pub fn simulate_mix_track_unsubscribed(&mut self, sid: Option<String>, now_ms: u64) {
+        let is_stale = sid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .zip(self.mix_track_sid.as_deref().filter(|s| !s.is_empty()))
+            .is_some_and(|(incoming, current)| incoming != current);
+        if !is_stale {
+            self.mix_track_subscribed = false;
+        }
+        let actions = self
+            .audio_mix
+            .handle_event(AudioMixEvent::MixTrackUnsubscribed { sid }, now_ms);
+        self.apply_mock_audio_mix_actions(actions);
+    }
+
+    /// Simulates a remote `TrackUnpublished` event for the mix track (clears
+    /// published `sid` when matching, ignores stale SIDs).
+    pub fn simulate_mix_track_unpublished(&mut self, sid: Option<String>, now_ms: u64) {
+        let is_stale = sid
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .zip(self.mix_track_sid.as_deref().filter(|s| !s.is_empty()))
+            .is_some_and(|(incoming, current)| incoming != current);
+        if !is_stale {
+            self.mix_track_subscribed = false;
+            self.mix_track_sid = None;
+        }
+        let actions = self
+            .audio_mix
+            .handle_event(AudioMixEvent::MixTrackUnpublished { sid }, now_ms);
+        self.apply_mock_audio_mix_actions(actions);
+    }
+
+    /// Simulates SFU `ActiveSpeakersChanged` updates so remote speaking
+    /// indicators remain active in `Mixed` mode with zero raw mic tracks
+    /// subscribed while strictly ignoring local identity and `mumbo-mixer`.
+    pub fn simulate_active_speakers_changed(&mut self, speakers: &[(&str, f32)]) {
+        let mut active = BTreeSet::new();
+        for &(id, level) in speakers {
+            if self.is_hidden_mixer_identity(id) {
+                continue;
+            }
+            if mumbo_voice::sanitize_audio_level(level) > 0.0 {
+                active.insert(id);
+            }
+        }
+        let connected = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connected { .. }
+        );
+        for p in &mut self.participants {
+            if p.is_local {
+                continue;
+            }
+            p.is_speaking = connected
+                && !self.is_deafened
+                && !p.is_muted
+                && active.contains(p.identity.as_str());
+        }
+    }
+
+    /// Simulates decoded PCM energy on `mumbo-mix:<self>`. Never attributes
+    /// speaking state to any participant.
+    pub fn simulate_mix_track_audio_level(&mut self, raw_level: f32) {
+        self.mix_track_last_level = mumbo_voice::sanitize_audio_level(raw_level);
+    }
+
+    /// Returns the last observed mix-track PCM level (test helper).
+    pub fn mix_track_last_level(&self) -> f32 {
+        self.mix_track_last_level
     }
 
     fn effective_local_speaking(&self) -> bool {
@@ -1148,6 +1524,20 @@ impl VoiceTransport for MockVoiceTransport {
             let _ = self.disconnect_stream_room();
         }
         self.allow_screen_share = token.allow_screen_share;
+        self.audio_mix = AudioMixCoordinator::new(token.identity.clone());
+        self.audio_mix_actions.clear();
+        self.subscribed_direct_tracks.clear();
+        self.mix_track_subscribed = false;
+        self.mix_track_sid = None;
+        self.local_speaker_gains.clear();
+        self.mix_track_last_level = 0.0;
+        self.e2ee_active = token.e2ee_enabled
+            || (!token.e2ee_mode.trim().is_empty() && token.e2ee_mode.trim() != "none");
+        if self.e2ee_active {
+            let now_ms = self.audio_mix_now_ms();
+            let actions = self.audio_mix.enforce_e2ee_lock(now_ms);
+            self.apply_mock_audio_mix_actions(actions);
+        }
         self.connection_state = VoiceConnectionState::Connected {
             room_name: token.room_name.clone(),
         };
@@ -1191,6 +1581,14 @@ impl VoiceTransport for MockVoiceTransport {
         self.mock_audio_level = 0.0;
         self.mock_input_monitor_level = 0.0;
         self.participants.clear();
+        self.audio_mix = AudioMixCoordinator::default();
+        self.audio_mix_actions.clear();
+        self.subscribed_direct_tracks.clear();
+        self.mix_track_subscribed = false;
+        self.mix_track_sid = None;
+        self.local_speaker_gains.clear();
+        self.e2ee_active = false;
+        self.mix_track_last_level = 0.0;
         Ok(())
     }
 
@@ -1641,6 +2039,149 @@ impl VoiceTransport for MockVoiceTransport {
     fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
         self.stream_room_status.clone()
     }
+
+    fn configure_audio_mix(&mut self, mut config: AudioMixSessionConfig) -> Result<(), VoiceError> {
+        config
+            .validate()
+            .map_err(|err| VoiceError::InvalidToken(err.to_string()))?;
+        if config
+            .own_identity
+            .as_deref()
+            .is_none_or(|id| id.is_empty())
+        {
+            if let Some(local) = self.participants.iter().find(|p| p.is_local) {
+                config.own_identity = Some(local.identity.clone());
+            }
+        }
+        let is_active = matches!(
+            self.connection_state,
+            VoiceConnectionState::Connecting { .. } | VoiceConnectionState::Connected { .. }
+        );
+        if is_active && self.e2ee_active {
+            config.e2ee_active = true;
+        }
+        let now_ms = self.audio_mix_now_ms();
+        let actions = self
+            .audio_mix
+            .handle_event(AudioMixEvent::Configure { config }, now_ms);
+        self.apply_mock_audio_mix_actions(actions);
+        Ok(())
+    }
+
+    fn reset_audio_mix(&mut self) {
+        self.audio_mix = AudioMixCoordinator::default();
+        self.audio_mix_actions.clear();
+        self.subscribed_direct_tracks.clear();
+        self.mix_track_subscribed = false;
+        self.mix_track_sid = None;
+        self.local_speaker_gains.clear();
+        self.e2ee_active = false;
+        self.mix_track_last_level = 0.0;
+    }
+
+    fn push_audio_mix_event(&mut self, event: AudioMixEvent) -> Result<(), VoiceError> {
+        let now_ms = self.audio_mix_now_ms();
+        self.push_audio_mix_event_at(event, now_ms)
+    }
+
+    fn push_audio_mix_event_at(
+        &mut self,
+        event: AudioMixEvent,
+        now_ms: u64,
+    ) -> Result<(), VoiceError> {
+        if let AudioMixEvent::Configure { ref config } = event {
+            config
+                .validate()
+                .map_err(|err| VoiceError::InvalidToken(err.to_string()))?;
+        }
+        match &event {
+            AudioMixEvent::MixTrackPublished { sid } => {
+                self.mix_track_sid = Some(sid.clone());
+            }
+            AudioMixEvent::MixTrackSubscribed => {
+                self.mix_track_subscribed = true;
+            }
+            AudioMixEvent::MixTrackUnsubscribed { sid } => {
+                let stale = sid
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .zip(self.mix_track_sid.as_deref().filter(|s| !s.is_empty()))
+                    .is_some_and(|(incoming, current)| incoming != current);
+                if !stale {
+                    self.mix_track_subscribed = false;
+                }
+            }
+            AudioMixEvent::MixTrackUnpublished { sid } => {
+                let stale = sid
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .zip(self.mix_track_sid.as_deref().filter(|s| !s.is_empty()))
+                    .is_some_and(|(incoming, current)| incoming != current);
+                if !stale {
+                    self.mix_track_subscribed = false;
+                    self.mix_track_sid = None;
+                }
+            }
+            AudioMixEvent::DirectTrackSubscribed { identity } => {
+                self.subscribed_direct_tracks.insert(identity.clone());
+            }
+            AudioMixEvent::DirectTrackUnsubscribed { identity } => {
+                self.subscribed_direct_tracks.remove(identity);
+            }
+            _ => {}
+        }
+        let actions = self.audio_mix.handle_event(event, now_ms);
+        self.apply_mock_audio_mix_actions(actions);
+        Ok(())
+    }
+
+    fn drain_audio_mix_actions(&mut self) -> Vec<AudioMixAction> {
+        std::mem::take(&mut self.audio_mix_actions)
+    }
+
+    fn audio_mix_status(&self) -> AudioMixStatus {
+        self.audio_mix.status()
+    }
+
+    fn audio_mix_router(&self) -> AudioMixSubscriptionRouter {
+        self.audio_mix.router()
+    }
+
+    fn is_mix_track_subscribed(&self) -> bool {
+        self.mix_track_subscribed
+    }
+
+    fn subscribed_direct_track_count(&self) -> usize {
+        if self.audio_mix.is_configured() {
+            self.subscribed_direct_tracks.len()
+        } else {
+            self.participants
+                .iter()
+                .filter(|p| !p.is_local && !self.is_hidden_mixer_identity(&p.identity))
+                .count()
+        }
+    }
+
+    fn set_remote_speaker_local_gain(
+        &mut self,
+        identity: &str,
+        gain: f32,
+    ) -> Result<(), VoiceError> {
+        if self.is_hidden_mixer_identity(identity) {
+            return Ok(());
+        }
+        self.local_speaker_gains
+            .insert(identity.to_string(), clamp_speaker_volume(gain));
+        Ok(())
+    }
+
+    fn remote_speaker_local_gain(&self, identity: &str) -> Option<f32> {
+        self.local_speaker_gains.get(identity).copied()
+    }
+
+    fn audio_mix_ack_timeout_count(&self) -> u64 {
+        self.audio_mix.ack_timeout_count()
+    }
 }
 
 /// Name of the active compile-time voice backend.
@@ -1703,6 +2244,8 @@ pub struct DesktopVoiceAdapter {
     last_media_connect_ms: Option<u64>,
     pending_node_routing: Option<crate::api::JoinTokenNodeRouting>,
     participants: Vec<ParticipantState>,
+    local_speaker_gains: BTreeMap<String, f32>,
+    configured_mixer_identity: String,
 }
 
 #[cfg(feature = "livekit-voice")]
@@ -1754,6 +2297,8 @@ impl DesktopVoiceAdapter {
             last_media_connect_ms: None,
             pending_node_routing: None,
             participants: Vec::new(),
+            local_speaker_gains: BTreeMap::new(),
+            configured_mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
         }
     }
 
@@ -1781,6 +2326,8 @@ impl DesktopVoiceAdapter {
             last_media_connect_ms: None,
             pending_node_routing: None,
             participants: Vec::new(),
+            local_speaker_gains: BTreeMap::new(),
+            configured_mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
         }
     }
 
@@ -1815,10 +2362,12 @@ impl DesktopVoiceAdapter {
         self.is_transmitting = self.inner.is_transmitting();
         let loopback_active = self.inner.loopback_state().uplink_paused;
 
+        let mixer_id = self.configured_mixer_identity.as_str();
         self.participants = self
             .inner
             .participants()
             .into_iter()
+            .filter(|p| !is_hidden_mixer_participant(&p.identity, mixer_id))
             .map(|p| {
                 let is_local = local_identity == Some(p.identity.as_str());
                 ParticipantState {
@@ -1999,9 +2548,12 @@ impl VoiceTransport for DesktopVoiceAdapter {
 
         let (params, options) = self.build_join_params_and_options(token);
         let connect_start = std::time::Instant::now();
-        self.inner
-            .connect(params, options)
-            .map_err(map_livekit_voice_error)?;
+        if let Err(err) = self.inner.connect(params, options) {
+            self.inner.reset_audio_mix();
+            self.local_speaker_gains.clear();
+            return Err(map_livekit_voice_error(err));
+        }
+        self.local_speaker_gains.clear();
         self.last_media_connect_ms = Some(connect_start.elapsed().as_millis() as u64);
         self.sync_from_inner();
         Ok(())
@@ -2035,6 +2587,8 @@ impl VoiceTransport for DesktopVoiceAdapter {
                 let _ = self.inner.disconnect_stream_room();
             }
         }
+        self.inner.reset_audio_mix();
+        self.local_speaker_gains.clear();
         self.pending_node_routing = None;
         self.is_transmitting = false;
         self.sync_from_inner();
@@ -2070,6 +2624,9 @@ impl VoiceTransport for DesktopVoiceAdapter {
             .inner
             .switch_channel_warm(generation, params, options)
             .map_err(map_livekit_voice_error);
+        if !matches!(result, Ok(false)) {
+            self.local_speaker_gains.clear();
+        }
         self.last_media_connect_ms = Some(switch_start.elapsed().as_millis() as u64);
         self.sync_from_inner();
         result
@@ -2405,6 +2962,96 @@ impl VoiceTransport for DesktopVoiceAdapter {
     fn stream_room_status(&self) -> StreamRoomStatusSnapshot {
         use mumbo_voice::VoiceTransport as _;
         self.inner.stream_room_status()
+    }
+
+    fn configure_audio_mix(&mut self, config: AudioMixSessionConfig) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        let mixer_id = config.token_config.mixer_identity.trim().to_string();
+        self.inner
+            .configure_audio_mix(config)
+            .map_err(map_livekit_voice_error)?;
+        self.configured_mixer_identity = if mixer_id.is_empty() {
+            DEFAULT_MIXER_IDENTITY.to_string()
+        } else {
+            mixer_id
+        };
+        Ok(())
+    }
+
+    fn reset_audio_mix(&mut self) {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.reset_audio_mix();
+        self.local_speaker_gains.clear();
+        self.configured_mixer_identity = DEFAULT_MIXER_IDENTITY.to_string();
+    }
+
+    fn push_audio_mix_event(&mut self, event: AudioMixEvent) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .push_audio_mix_event(event)
+            .map_err(map_livekit_voice_error)
+    }
+
+    fn push_audio_mix_event_at(
+        &mut self,
+        event: AudioMixEvent,
+        now_ms: u64,
+    ) -> Result<(), VoiceError> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner
+            .push_audio_mix_event_at(event, now_ms)
+            .map_err(map_livekit_voice_error)
+    }
+
+    fn drain_audio_mix_actions(&mut self) -> Vec<AudioMixAction> {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.drain_audio_mix_actions()
+    }
+
+    fn audio_mix_status(&self) -> AudioMixStatus {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.audio_mix_status()
+    }
+
+    fn is_mix_track_subscribed(&self) -> bool {
+        use mumbo_voice::VoiceTransport as _;
+        self.inner.audio_mix_status().effective_mode == DownlinkAudioMode::Mixed
+    }
+
+    fn subscribed_direct_track_count(&self) -> usize {
+        use mumbo_voice::VoiceTransport as _;
+        let status = self.inner.audio_mix_status();
+        match status.effective_mode {
+            DownlinkAudioMode::Mixed => status.split_identities.len(),
+            DownlinkAudioMode::Direct => self
+                .participants
+                .iter()
+                .filter(|p| {
+                    !p.is_local
+                        && !is_hidden_mixer_participant(
+                            &p.identity,
+                            &self.configured_mixer_identity,
+                        )
+                })
+                .count(),
+        }
+    }
+
+    fn set_remote_speaker_local_gain(
+        &mut self,
+        identity: &str,
+        gain: f32,
+    ) -> Result<(), VoiceError> {
+        if is_hidden_mixer_participant(identity, &self.configured_mixer_identity) {
+            return Ok(());
+        }
+        self.local_speaker_gains
+            .insert(identity.to_string(), clamp_speaker_volume(gain));
+        Ok(())
+    }
+
+    fn remote_speaker_local_gain(&self, identity: &str) -> Option<f32> {
+        self.local_speaker_gains.get(identity).copied()
     }
 }
 
@@ -3444,5 +4091,291 @@ mod tests {
         assert!(!transport.is_stream_room_split());
         assert_eq!(transport.stream_room_mic_capture_count(), 0);
         assert!(!transport.channel_switch_status().same_server);
+    }
+
+    #[test]
+    fn audio_mix_identity_first_routing_and_track_subscribed_gating() {
+        let mut transport = MockVoiceTransport::new();
+        transport.connect(&sample_token()).expect("connect");
+        transport
+            .configure_audio_mix(AudioMixSessionConfig {
+                token_config: TokenAudioMixConfig {
+                    mode: DownlinkAudioMode::Mixed,
+                    reason: AudioMixReason::Default,
+                    mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
+                    mix_track_name: mix_track_name_for("alice"),
+                    sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                    channels: DEFAULT_AUDIO_MIX_CHANNELS,
+                },
+                e2ee_active: false,
+                has_e2ee_key: false,
+                own_identity: Some("alice".to_string()),
+                server_audio_mix_supported: Some(true),
+                speakers: BTreeMap::new(),
+            })
+            .expect("configure mixed");
+        let _ = transport.drain_audio_mix_actions();
+
+        // Ruling #1861: mumbo-mixer publishes mumbo-mix:<listener> with TrackSource::Microphone.
+        // Identity MUST be evaluated BEFORE TrackSource.
+        let own_mix = RemoteAudioPublication {
+            participant_identity: "mumbo-mixer".to_string(),
+            track_name: "mumbo-mix:alice".to_string(),
+            source: RemoteAudioTrackSource::Microphone,
+            is_muted: false,
+        };
+        let other_mix = RemoteAudioPublication {
+            participant_identity: "mumbo-mixer".to_string(),
+            track_name: "mumbo-mix:bob".to_string(),
+            source: RemoteAudioTrackSource::Microphone,
+            is_muted: false,
+        };
+        let unsplit_bob = RemoteAudioPublication {
+            participant_identity: "bob".to_string(),
+            track_name: "mic".to_string(),
+            source: RemoteAudioTrackSource::Microphone,
+            is_muted: false,
+        };
+        let screen_audio = RemoteAudioPublication {
+            participant_identity: "bob".to_string(),
+            track_name: "screen-audio".to_string(),
+            source: RemoteAudioTrackSource::ScreenShareAudio,
+            is_muted: false,
+        };
+        let whip_audio = RemoteAudioPublication {
+            participant_identity: "ingress-1".to_string(),
+            track_name: "whip".to_string(),
+            source: RemoteAudioTrackSource::UnknownWhip,
+            is_muted: false,
+        };
+
+        let pub_own = transport.simulate_remote_track_published(&own_mix, "TR_mix_1", 10);
+        assert_eq!(pub_own.decision, SubscriptionDecision::Subscribe);
+        assert_eq!(pub_own.reason, SubscriptionReason::MixedOwnMixTrack);
+
+        let pub_other = transport.simulate_remote_track_published(&other_mix, "TR_mix_other", 11);
+        assert_eq!(pub_other.decision, SubscriptionDecision::Unsubscribe);
+        assert_eq!(
+            pub_other.reason,
+            SubscriptionReason::MixedRejectOtherMixTrack
+        );
+
+        let pub_bob = transport.simulate_remote_track_published(&unsplit_bob, "TR_bob", 12);
+        assert_eq!(pub_bob.decision, SubscriptionDecision::Unsubscribe);
+        assert_eq!(
+            pub_bob.reason,
+            SubscriptionReason::MixedUnsubscribeUnsplitSpeaker
+        );
+
+        assert_eq!(
+            transport
+                .simulate_remote_track_published(&screen_audio, "TR_ss", 13)
+                .decision,
+            SubscriptionDecision::Subscribe
+        );
+        assert_eq!(
+            transport
+                .simulate_remote_track_published(&whip_audio, "TR_whip", 14)
+                .decision,
+            SubscriptionDecision::Subscribe
+        );
+
+        // TrackSubscribed gating prevents race double audio from unsplit human or other mix tracks.
+        let sub_bob = transport.simulate_remote_track_subscribed(&unsplit_bob, "TR_bob", 15);
+        assert_eq!(sub_bob.decision, SubscriptionDecision::Unsubscribe);
+        assert!(transport.subscribed_direct_tracks().is_empty());
+
+        let sub_other = transport.simulate_remote_track_subscribed(&other_mix, "TR_mix_other", 16);
+        assert_eq!(sub_other.decision, SubscriptionDecision::Unsubscribe);
+        assert!(!transport.is_mix_track_subscribed());
+
+        let sub_own = transport.simulate_remote_track_subscribed(&own_mix, "TR_mix_1", 17);
+        assert_eq!(sub_own.decision, SubscriptionDecision::Subscribe);
+        assert!(transport.is_mix_track_subscribed());
+    }
+
+    #[test]
+    fn audio_mix_hides_mixer_and_preserves_sfu_active_speakers_without_raw_tracks() {
+        let mut transport = MockVoiceTransport::new();
+        transport.connect(&sample_token()).expect("connect");
+        transport
+            .configure_audio_mix(AudioMixSessionConfig {
+                token_config: TokenAudioMixConfig {
+                    mode: DownlinkAudioMode::Mixed,
+                    reason: AudioMixReason::Default,
+                    mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
+                    mix_track_name: mix_track_name_for("alice"),
+                    sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                    channels: DEFAULT_AUDIO_MIX_CHANNELS,
+                },
+                e2ee_active: false,
+                has_e2ee_key: false,
+                own_identity: Some("alice".to_string()),
+                server_audio_mix_supported: Some(true),
+                speakers: BTreeMap::new(),
+            })
+            .expect("configure mixed");
+
+        // Hidden mixer (exact or whitespace/case variant) never enters participants().
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: "mumbo-mixer".to_string(),
+                display_name: "Mixer".to_string(),
+                is_speaking: true,
+                is_muted: false,
+                is_deafened: false,
+                is_local: false,
+            },
+            10,
+        );
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: " MUMBO-MIXER ".to_string(),
+                display_name: "Mixer".to_string(),
+                is_speaking: false,
+                is_muted: false,
+                is_deafened: false,
+                is_local: false,
+            },
+            12,
+        );
+        assert_eq!(transport.participants().len(), 1);
+        assert_eq!(transport.participants()[0].identity, "alice");
+
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                is_speaking: false,
+                is_muted: false,
+                is_deafened: false,
+                is_local: false,
+            },
+            20,
+        );
+        assert_eq!(transport.participants().len(), 2);
+        assert!(transport.subscribed_direct_tracks().is_empty());
+
+        // Decoded mix track PCM never attributes speaking to any participant.
+        transport.simulate_mix_track_audio_level(0.95);
+        assert!(transport.mix_track_last_level() > 0.9);
+        assert!(transport.participants().iter().all(|p| !p.is_speaking));
+
+        // SFU ActiveSpeakersChanged lights up bob even with zero raw mic tracks subscribed.
+        transport.simulate_active_speakers_changed(&[
+            ("bob", 0.72),
+            ("mumbo-mixer", 0.99),
+            ("alice", 0.85),
+        ]);
+        let bob = transport
+            .participants()
+            .iter()
+            .find(|p| p.identity == "bob")
+            .unwrap();
+        let alice = transport
+            .participants()
+            .iter()
+            .find(|p| p.identity == "alice")
+            .unwrap();
+        assert!(bob.is_speaking);
+        assert!(!alice.is_speaking);
+
+        // Clearing active speakers turns bob off cleanly.
+        transport.simulate_active_speakers_changed(&[]);
+        assert!(
+            !transport
+                .participants()
+                .iter()
+                .find(|p| p.identity == "bob")
+                .unwrap()
+                .is_speaking
+        );
+    }
+
+    #[test]
+    fn audio_mix_distinguishes_local_unsubscribe_from_remote_unpublish_with_sid() {
+        let mut transport = MockVoiceTransport::new();
+        transport.connect(&sample_token()).expect("connect");
+        transport
+            .configure_audio_mix(AudioMixSessionConfig {
+                token_config: TokenAudioMixConfig {
+                    mode: DownlinkAudioMode::Mixed,
+                    reason: AudioMixReason::Default,
+                    mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
+                    mix_track_name: mix_track_name_for("alice"),
+                    sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                    channels: DEFAULT_AUDIO_MIX_CHANNELS,
+                },
+                e2ee_active: false,
+                has_e2ee_key: false,
+                own_identity: Some("alice".to_string()),
+                server_audio_mix_supported: Some(true),
+                speakers: BTreeMap::new(),
+            })
+            .expect("configure mixed");
+
+        let own_mix = RemoteAudioPublication {
+            participant_identity: "mumbo-mixer".to_string(),
+            track_name: "mumbo-mix:alice".to_string(),
+            source: RemoteAudioTrackSource::Microphone,
+            is_muted: false,
+        };
+        transport.simulate_remote_track_published(&own_mix, "TR_mix_1", 10);
+        transport.simulate_remote_track_subscribed(&own_mix, "TR_mix_1", 15);
+        let _ = transport.drain_audio_mix_actions();
+
+        // Rapid Mixed -> Direct -> Mixed: local MixTrackUnsubscribed retains published SID.
+        transport
+            .push_audio_mix_event_at(
+                AudioMixEvent::SetMode {
+                    mode: DownlinkAudioMode::Direct,
+                },
+                20,
+            )
+            .unwrap();
+        let _ = transport.drain_audio_mix_actions();
+        transport.simulate_mix_track_unsubscribed(Some("TR_mix_1".to_string()), 25);
+        let _ = transport.drain_audio_mix_actions();
+
+        transport
+            .push_audio_mix_event_at(
+                AudioMixEvent::SetMode {
+                    mode: DownlinkAudioMode::Mixed,
+                },
+                30,
+            )
+            .unwrap();
+        let back_actions = transport.drain_audio_mix_actions();
+        assert!(back_actions
+            .iter()
+            .any(|a| matches!(a, AudioMixAction::SubscribeMix)));
+
+        // Replacement track TR_mix_2 arrives; stale unpublish/unsubscribe for TR_mix_1 must be ignored.
+        transport.simulate_remote_track_published(&own_mix, "TR_mix_2", 35);
+        transport.simulate_remote_track_subscribed(&own_mix, "TR_mix_2", 40);
+        transport
+            .push_audio_mix_event_at(
+                AudioMixEvent::PreferencesAcked {
+                    applied_revision: 2,
+                },
+                45,
+            )
+            .unwrap();
+        assert_eq!(
+            transport.audio_mix_status().effective_mode,
+            DownlinkAudioMode::Mixed
+        );
+        assert!(transport.is_mix_track_subscribed());
+
+        transport.simulate_mix_track_unsubscribed(Some("TR_mix_1".to_string()), 50);
+        transport.simulate_mix_track_unpublished(Some("TR_mix_1".to_string()), 55);
+        assert!(
+            transport.is_mix_track_subscribed(),
+            "stale SID must never clear a healthy replacement mix track"
+        );
+        assert_eq!(
+            transport.audio_mix_status().effective_mode,
+            DownlinkAudioMode::Mixed
+        );
     }
 }
