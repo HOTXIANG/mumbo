@@ -2339,7 +2339,6 @@ private struct MumboAdaptiveSplitHost: View {
             .navigationTitle(store.isConnectedToServer ? (store.serverInfo?.name ?? "Mumbo") : "")
             .navigationBarTitleDisplayMode(store.isConnectedToServer ? .automatic : .inline)
             .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
-            .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
             .toolbar {
                 if store.isConnectedToServer,
                    MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .sidebar {
@@ -2350,6 +2349,7 @@ private struct MumboAdaptiveSplitHost: View {
                     )
                 }
             }
+            .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
         } detail: {
             Group {
                 switch MumboAdaptiveWorkspaceLayout.detail(
@@ -2404,6 +2404,7 @@ private struct MumboAdaptiveSplitHost: View {
                     )
                 }
             }
+            .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
         }
         .navigationSplitViewStyle(.balanced)
         .modifier(WelcomeModalsModifier(store: store, preferences: preferences, state: welcomeHubState))

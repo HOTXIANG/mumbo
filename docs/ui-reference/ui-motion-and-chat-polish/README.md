@@ -88,7 +88,7 @@ All cross-platform follow-up PRs replicating this benchmark **MUST** preserve th
    - Sticky handoff uses `MumboMotionTokens.stateCrossfade` (`0.18 s` / `0.12 s` reduced) on group change only, keeping `pushOffset` un-animated for zero scroll jitter.
 2. **Unified Image Message Reaction Context Menu Contract** — Verified in `clients/apple/Sources/MumboUI/IMessagePhotoStackView.swift` (`IMessagePhotoContextMenuItems`) and `MessagesView.swift` (`MumboMessageBubbleMenuDescriptor`):
    - Every image message presentation (**single image**, **multi-image Stack**, **multi-image Grid tile**, **captioned image**, and **expired image**) MUST surface the unified message action menu on right-click (desktop/Web) or long-press (mobile):
-     - **Quick Reactions:** `MumboReactionPolicy.quickEmojis` (`👍`, `❤️`, `😂`, `😮`, `😢`, `🎉` / canonical set) + `More Emoji…` picker entry.
+     - **Quick Reactions:** `MumboReactionPolicy.quickEmojis` (`👍`, `❤️`, `😂`, `🎉`, `😮`, `😢`) + `More Emoji…` picker entry.
      - **Message Actions:** `Reply`, `Edit` (when editable), `Read By…` (when supported), `Delete` (when deletable).
      - **Image Actions (non-expired):** `Copy Image`, `Open in Quick Look`, and `Show as Grid` / `Show as Stack` (for multi-image messages).
      - **Empty-Body Rule:** Image-only messages (`fullBody.isEmpty`) omit `Copy Text` while keeping `Copy Image` and all reaction/message actions; captioned images include both `Copy Text` and `Copy Image`; expired images hide `Copy Image` / `Open in Quick Look` while preserving reactions, `Reply`, and `Delete`.

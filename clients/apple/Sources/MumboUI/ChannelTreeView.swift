@@ -1224,34 +1224,29 @@ private struct ChannelRowView: View {
                         .help("Camera video enabled")
                 }
 
-                HStack(spacing: 4) {
-                    if liveStreamCount > 0 {
-                        LiveStreamChannelBadge(count: liveStreamCount)
-                            .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
-                    }
-
-                    if unreadMentionCount > 0 {
-                        MumboMentionBadgeView(count: unreadMentionCount)
-                            .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
-                    }
-
-                    if unreadCount > 0 {
-                        Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                            .contentTransition(.numericText())
-                            .padding(.horizontal, unreadCount < 10 ? 0 : 5)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .background(Color.red, in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
-                            .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
-                            .accessibilityLabel("\(unreadCount) unread messages")
-                    }
+                if liveStreamCount > 0 {
+                    LiveStreamChannelBadge(count: liveStreamCount)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                 }
-                .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: liveStreamCount)
-                .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: unreadMentionCount)
-                .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: unreadCount)
+
+                if unreadMentionCount > 0 {
+                    MumboMentionBadgeView(count: unreadMentionCount)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
+                }
+
+                if unreadCount > 0 {
+                    Text(unreadCount > 99 ? "99+" : "\(unreadCount)")
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .contentTransition(.numericText())
+                        .padding(.horizontal, unreadCount < 10 ? 0 : 5)
+                        .frame(minWidth: 18, minHeight: 18)
+                        .background(Color.red, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
+                        .accessibilityLabel("\(unreadCount) unread messages")
+                }
 
                 if node.channel.maxUsers > 0 {
                     Text("\(participants.count)/\(node.channel.maxUsers)")
@@ -1273,6 +1268,9 @@ private struct ChannelRowView: View {
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: liveStreamCount)
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: unreadMentionCount)
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: unreadCount)
             .padding(.vertical, MumboChannelMetrics.rowPaddingVertical)
             .padding(.horizontal, MumboChannelMetrics.rowPaddingHorizontal)
             .frame(minHeight: MumboChannelMetrics.contentHeight)

@@ -6150,6 +6150,8 @@ private struct MessagesMacPinnedHeaderOverlay<HeaderContent: View>: View {
         ZStack(alignment: .topLeading) {
             if let activeGroupID {
                 headerContent(activeGroupID)
+                    .offset(y: offsetY)
+                    .animation(nil, value: offsetY)
                     .id(activeGroupID)
                     .transition(.opacity)
             }
@@ -6158,8 +6160,6 @@ private struct MessagesMacPinnedHeaderOverlay<HeaderContent: View>: View {
             MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
             value: activeGroupID
         )
-        .offset(y: offsetY)
-        .animation(nil, value: offsetY)
         .padding(.bottom, 16)
         .clipped()
     }

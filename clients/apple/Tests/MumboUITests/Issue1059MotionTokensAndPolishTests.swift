@@ -198,6 +198,17 @@ final class Issue1059MotionTokensAndPolishTests: XCTestCase {
         XCTAssertTrue(messagesSource.contains("MumboMotionTokens.selectionHighlight(reduceMotion:"))
         XCTAssertTrue(messagesSource.contains("MessagesMacPinnedHeaderOverlay"))
         XCTAssertTrue(messagesSource.contains(".contentTransition(.numericText())"))
+        let pinnedOverlayRange = try XCTUnwrap(
+            messagesSource.range(of: "private struct MessagesMacPinnedHeaderOverlay")
+        )
+        let pinnedOverlaySnippet = String(messagesSource[pinnedOverlayRange.lowerBound...])
+        let offsetRange = try XCTUnwrap(pinnedOverlaySnippet.range(of: ".offset(y: offsetY)"))
+        let idRange = try XCTUnwrap(pinnedOverlaySnippet.range(of: ".id(activeGroupID)"))
+        XCTAssertLessThan(
+            offsetRange.lowerBound,
+            idRange.lowerBound,
+            "MessagesMacPinnedHeaderOverlay must bind .offset(y: offsetY) inside the activeGroupID identity branch before .id(activeGroupID) so exiting headers stay frozen at their pushed-out position"
+        )
 
         let actionsSource = try String(contentsOf: uiRoot.appendingPathComponent("MessageActionsUI.swift"), encoding: .utf8)
         XCTAssertTrue(actionsSource.contains("MumboMotionTokens.badgePopTransition(reduceMotion:"))

@@ -1380,6 +1380,10 @@ public struct AudioPluginMixerView: View {
                     MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
                     value: isSelectedRemoteTrackInServerMix
                 )
+                .animation(
+                    MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                    value: plugin.bypassed
+                )
                 HStack(spacing: 6) {
                     Text(plugin.subtitle)
                         .font(.caption)

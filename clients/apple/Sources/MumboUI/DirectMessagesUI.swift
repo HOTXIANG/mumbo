@@ -453,14 +453,10 @@ public struct MumboDirectMessageSectionView: View {
                     )
                 )
 
-                ZStack {
-                    if !isExpanded && totalUnread > 0 {
-                        MumboDirectMessageBadgeView(count: totalUnread)
-                            .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
-                    }
+                if !isExpanded && totalUnread > 0 {
+                    MumboDirectMessageBadgeView(count: totalUnread)
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                 }
-                .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: !isExpanded && totalUnread > 0)
-                .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: totalUnread)
 
                 Button {
                     isNewDMPickerPresented = true
@@ -493,6 +489,8 @@ public struct MumboDirectMessageSectionView: View {
                     )
                 }
             }
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: !isExpanded && totalUnread > 0)
+            .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: totalUnread)
             .padding(.horizontal, MumboDirectMessageUIStyle.rowHorizontalPadding)
             .frame(minHeight: MumboDirectMessageUIStyle.sectionHeaderHeight)
 
@@ -663,17 +661,15 @@ public struct MumboDirectConversationRowView: View {
 
                         Spacer(minLength: 4)
 
-                        ZStack {
-                            if conversation.unreadCount > 0 {
-                                MumboDirectMessageBadgeView(count: conversation.unreadCount)
-                                    .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
-                            }
+                        if conversation.unreadCount > 0 {
+                            MumboDirectMessageBadgeView(count: conversation.unreadCount)
+                                .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                         }
-                        .animation(
-                            MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
-                            value: conversation.unreadCount
-                        )
                     }
+                    .animation(
+                        MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                        value: conversation.unreadCount
+                    )
                 }
             }
             .padding(.horizontal, MumboDirectMessageUIStyle.rowHorizontalPadding)
