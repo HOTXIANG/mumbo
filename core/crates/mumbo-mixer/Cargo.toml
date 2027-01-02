@@ -1,0 +1,31 @@
+[package]
+name = "mumbo-mixer"
+description = "Standalone 48 kHz stereo mix-minus audio worker for Mumbo server-side mixed downlink"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "mumbo_mixer"
+crate-type = ["rlib"]
+
+[[bin]]
+name = "mumbo-mixer"
+path = "src/bin/mumbo-mixer.rs"
+required-features = ["livekit"]
+
+[features]
+default = []
+# Real LiveKit Rust SDK (`livekit`) + tokio runtime + reqwest HTTP client for
+# the standalone mixer daemon. Kept strictly outside `default = []` so CI builds
+# remain offline, fast, and free of WebRTC / C++ toolchain dependencies.
+livekit = ["dep:livekit", "dep:tokio", "dep:tokio-stream", "dep:reqwest"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+livekit = { version = "0.15", optional = true, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"], optional = true }
+tokio-stream = { version = "0.1", default-features = false, optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"], optional = true }

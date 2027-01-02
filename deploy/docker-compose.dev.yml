@@ -67,8 +67,30 @@ services:
       # MUMBO_ATTACHMENT_S3_PATH_STYLE: "true"
       # MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID: "${MUMBO_ATTACHMENT_S3_ACCESS_KEY_ID}"
       # MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY: "${MUMBO_ATTACHMENT_S3_SECRET_ACCESS_KEY}"
+      # Optional server-side audio mixer shared secret (pair with --profile mixer;
+      # empty default fails closed; inject via env and never commit secrets):
+      MUMBO_MIXER_SHARED_SECRET: "${MUMBO_MIXER_SHARED_SECRET:-}"
     ports:
       - "127.0.0.1:8080:8080"
+
+  # Optional standalone Rust server-side audio mixer worker (ADR-0009).
+  # Not started by default; enable explicitly with:
+  #   export MUMBO_MIXER_SHARED_SECRET="$(openssl rand -hex 32)"
+  #   docker compose -f deploy/docker-compose.dev.yml --profile server --profile mixer up --build
+  # Publishes no host ports and fails closed when MUMBO_MIXER_SHARED_SECRET is empty.
+  mumbo-mixer:
+    profiles: ["mixer"]
+    build:
+      context: ..
+      dockerfile: core/crates/mumbo-mixer/Dockerfile
+    container_name: mumbo-mixer
+    depends_on:
+      - livekit
+      - mumbo-server
+    environment:
+      MUMBO_MIXER_SERVER_URL: "http://mumbo-server:8080"
+      # Shared secret injected from host environment; never commit real secrets.
+      MUMBO_MIXER_SHARED_SECRET: "${MUMBO_MIXER_SHARED_SECRET:-}"
 
   # Optional LiveKit Egress companion service (EXT).
   # Not started by default; enable explicitly with:
