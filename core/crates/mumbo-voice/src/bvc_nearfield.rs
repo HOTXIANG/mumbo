@@ -1709,9 +1709,11 @@ mod tests {
 
     #[test]
     fn integrates_with_capture_dsp_processor_and_lufs_agc_end_to_end() {
-        let mut cfg = CapturePipelineConfig::default();
-        cfg.requested_tier = VoiceEnhancementTier::StudioAi;
-        cfg.post_vad_agc_enabled = true;
+        let cfg = CapturePipelineConfig {
+            requested_tier: VoiceEnhancementTier::StudioAi,
+            post_vad_agc_enabled: true,
+            ..CapturePipelineConfig::default()
+        };
 
         let (handle, mut processor) =
             CaptureDspProcessor::new(cfg, BvcL1Gate::new(BvcL1Config::default()));

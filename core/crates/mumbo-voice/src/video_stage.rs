@@ -1371,37 +1371,96 @@ pub mod livekit_runtime {
             Arc::clone(&self.controller)
         }
 
+        fn map_audio_source(source: TrackSource) -> crate::audio_mix::RemoteAudioTrackSource {
+            match source {
+                TrackSource::Microphone => crate::audio_mix::RemoteAudioTrackSource::Microphone,
+                TrackSource::ScreenshareAudio => {
+                    crate::audio_mix::RemoteAudioTrackSource::ScreenShareAudio
+                }
+                TrackSource::Unknown => crate::audio_mix::RemoteAudioTrackSource::UnknownWhip,
+                _ => crate::audio_mix::RemoteAudioTrackSource::Other,
+            }
+        }
+
         /// Shared audio-only auto-subscribe helper called during initial room
         /// join (`connect_async`), warm channel switch
         /// (`switch_channel_warm_async`), and `RoomEvent::TrackPublished`.
         ///
-        /// Auto-subscribes `TrackKind::Audio` only and keeps `TrackKind::Video`
-        /// unsubscribed until explicitly requested via
-        /// [`Self::set_video_track_subscribed`].
+        /// Auto-subscribes `TrackKind::Audio` only (excluding hidden mixer
+        /// tracks) and keeps `TrackKind::Video` unsubscribed until explicitly
+        /// requested via [`Self::set_video_track_subscribed`].
         pub fn handle_remote_publication_discovered(
             &self,
             publication: &RemoteTrackPublication,
             participant: &RemoteParticipant,
+        ) {
+            self.handle_remote_publication_discovered_routed(publication, participant, None);
+        }
+
+        /// Router-aware variant of [`Self::handle_remote_publication_discovered`].
+        ///
+        /// When `router` is `Some`, audio track subscriptions are driven strictly
+        /// by [`crate::audio_mix::AudioMixSubscriptionRouter::decide`]. When
+        /// `router` is `None`, non-mixer audio tracks subscribe as in `Direct`
+        /// mode while hidden `mumbo-mixer` tracks remain unsubscribed.
+        pub fn handle_remote_publication_discovered_routed(
+            &self,
+            publication: &RemoteTrackPublication,
+            participant: &RemoteParticipant,
+            router: Option<&crate::audio_mix::AudioMixSubscriptionRouter>,
         ) {
             let sid = publication.sid().to_string();
             let participant_id = participant.identity().0;
             match publication.kind() {
                 TrackKind::Audio => {
                     let source = publication.source();
-                    if let Ok(mut ctrl) = self.controller.lock() {
-                        ctrl.register_audio_track(
-                            sid,
-                            participant_id,
-                            source == TrackSource::Microphone,
-                            source == TrackSource::ScreenshareAudio,
-                            source == TrackSource::Unknown,
-                            publication.is_muted(),
-                        );
+                    let is_mixer = router.is_some_and(|r| {
+                        crate::audio_mix::is_mixer_identity(&participant_id, &r.mixer_identity)
+                    }) || crate::audio_mix::is_mixer_identity(
+                        &participant_id,
+                        crate::audio_mix::DEFAULT_MIXER_IDENTITY,
+                    );
+                    if !is_mixer {
+                        if let Ok(mut ctrl) = self.controller.lock() {
+                            ctrl.register_audio_track(
+                                sid,
+                                participant_id.clone(),
+                                source == TrackSource::Microphone,
+                                source == TrackSource::ScreenshareAudio,
+                                source == TrackSource::Unknown,
+                                publication.is_muted(),
+                            );
+                        }
                     }
-                    // Audio tracks auto-subscribe so voice and screen/WHIP audio
-                    // never stall when `RoomOptions::auto_subscribe == false`.
-                    if !publication.is_subscribed() && !publication.is_desired() {
-                        publication.set_subscribed(true);
+                    let decision = match router {
+                        Some(r) => {
+                            let remote_pub = crate::audio_mix::RemoteAudioPublication {
+                                participant_identity: participant_id,
+                                track_name: publication.name(),
+                                source: Self::map_audio_source(source),
+                                is_muted: publication.is_muted(),
+                            };
+                            r.decide(&remote_pub).decision
+                        }
+                        None => {
+                            if is_mixer {
+                                crate::audio_mix::SubscriptionDecision::Unsubscribe
+                            } else {
+                                crate::audio_mix::SubscriptionDecision::Subscribe
+                            }
+                        }
+                    };
+                    match decision {
+                        crate::audio_mix::SubscriptionDecision::Subscribe => {
+                            if !publication.is_subscribed() && !publication.is_desired() {
+                                publication.set_subscribed(true);
+                            }
+                        }
+                        crate::audio_mix::SubscriptionDecision::Unsubscribe => {
+                            if publication.is_subscribed() || publication.is_desired() {
+                                publication.set_subscribed(false);
+                            }
+                        }
                     }
                 }
                 TrackKind::Video => {
@@ -1429,7 +1488,7 @@ pub mod livekit_runtime {
         /// Scans existing remote participants on room join / warm switch and
         /// invokes [`Self::handle_remote_publication_discovered`] for each track.
         pub fn scan_room_publications(&self, room: &Room) {
-            self.scan_room_publications_filtered(room, true);
+            self.scan_room_publications_filtered_routed(room, true, None);
         }
 
         /// Scans existing remote participants on the primary room. When
@@ -1440,6 +1499,16 @@ pub mod livekit_runtime {
             room: &Room,
             include_video_and_screen_audio: bool,
         ) {
+            self.scan_room_publications_filtered_routed(room, include_video_and_screen_audio, None);
+        }
+
+        /// Router-aware variant of [`Self::scan_room_publications_filtered`].
+        pub fn scan_room_publications_filtered_routed(
+            &self,
+            room: &Room,
+            include_video_and_screen_audio: bool,
+            router: Option<&crate::audio_mix::AudioMixSubscriptionRouter>,
+        ) {
             for (_, participant) in room.remote_participants() {
                 for (_, publication) in participant.track_publications() {
                     if !include_video_and_screen_audio
@@ -1448,7 +1517,11 @@ pub mod livekit_runtime {
                     {
                         continue;
                     }
-                    self.handle_remote_publication_discovered(&publication, &participant);
+                    self.handle_remote_publication_discovered_routed(
+                        &publication,
+                        &participant,
+                        router,
+                    );
                 }
             }
         }

@@ -5400,6 +5400,7 @@ mod tests {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 None,
             )
@@ -6744,6 +6745,7 @@ mod tests {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 None,
             )
@@ -7390,6 +7392,7 @@ mod tests {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 None,
             )
@@ -7414,6 +7417,7 @@ mod tests {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 None,
             )
@@ -7977,6 +7981,7 @@ mod tests {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 Some("mbs_access_1"),
             )
@@ -8016,6 +8021,7 @@ mod tests {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
+                    preferred_audio_mix_mode: None,
                 },
                 Some("mbs_access_err"),
             )

@@ -24,10 +24,23 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+pub mod audio_mix;
 pub mod channel_switch;
 #[cfg(any(feature = "livekit", test))]
 mod uplink;
 
+pub use audio_mix::{
+    clamp_speaker_volume, is_mixer_identity, mix_track_name_for, validate_speaker_identity,
+    validate_speaker_preferences, AudioMixAction, AudioMixCoordinator, AudioMixEvent,
+    AudioMixPreferences, AudioMixPreferencesUpdate, AudioMixReason, AudioMixSessionConfig,
+    AudioMixStatus, AudioMixSubscriptionRouter, AudioMixSyncState, AudioMixValidationError,
+    DownlinkAudioMode, RemoteAudioPublication, RemoteAudioTrackSource, RouteDecision,
+    ServerCapabilities, SpeakerMixPreference, SubscriptionDecision, SubscriptionReason,
+    TokenAudioMixConfig, AUDIO_MIX_ACK_TIMEOUT_MS, AUDIO_MIX_GRACE_MS, AUDIO_MIX_RETURN_STABLE_MS,
+    DEFAULT_AUDIO_MIX_CHANNELS, DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ, DEFAULT_MIXER_IDENTITY,
+    DEFAULT_SPEAKER_VOLUME, MAX_SPEAKER_IDENTITY_BYTES, MAX_SPEAKER_PREFERENCES,
+    MAX_SPEAKER_VOLUME, MIN_SPEAKER_VOLUME, MIX_TRACK_NAME_PREFIX,
+};
 pub use mumbo_core::channel_switch::{
     ChannelSwitchAck, ChannelSwitchError, ChannelSwitchPayload, ChannelSwitchValidator,
     CHANNEL_SWITCH_RPC_METHOD,
@@ -3730,6 +3743,51 @@ pub trait VoiceTransport: Send + Sync {
     /// Feeds a host-observed pre-mute PCM16 frame into the local-only monitor
     /// meter without affecting uplink audio or speaking indicators.
     fn observe_local_input_monitor_pcm_i16(&self, _samples: &[i16]) {}
+
+    /// Configures server-side mixed downlink audio for the current or upcoming
+    /// voice session without altering [`VoiceJoinParams`].
+    ///
+    /// Note: warm channel switches reset per-room audio-mix state; callers must
+    /// invoke `configure_audio_mix` again for the target room's token (or pass
+    /// `audio_mix` in `mumbo_voice_switch_connect`).
+    fn configure_audio_mix(
+        &mut self,
+        _config: audio_mix::AudioMixSessionConfig,
+    ) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Resets per-session audio-mix state and clears any queued actions (used
+    /// when rolling back a pre-connect configuration after a failed connect).
+    fn reset_audio_mix(&mut self) {}
+
+    /// Feeds an [`audio_mix::AudioMixEvent`] into the transport's audio-mix
+    /// coordinator using the transport's monotonic clock.
+    fn push_audio_mix_event(&mut self, _event: audio_mix::AudioMixEvent) -> Result<(), VoiceError> {
+        Ok(())
+    }
+
+    /// Feeds an [`audio_mix::AudioMixEvent`] at an explicit monotonic timestamp
+    /// `now_ms` (for deterministic offline testing without sleeping).
+    fn push_audio_mix_event_at(
+        &mut self,
+        event: audio_mix::AudioMixEvent,
+        _now_ms: u64,
+    ) -> Result<(), VoiceError> {
+        self.push_audio_mix_event(event)
+    }
+
+    /// Drains pending [`audio_mix::AudioMixAction`]s queued by the audio-mix
+    /// coordinator for the host to execute.
+    fn drain_audio_mix_actions(&mut self) -> Vec<audio_mix::AudioMixAction> {
+        Vec::new()
+    }
+
+    /// Returns a strictly redacted [`audio_mix::AudioMixStatus`] snapshot.
+    /// Never contains tokens or join secrets.
+    fn audio_mix_status(&self) -> audio_mix::AudioMixStatus {
+        audio_mix::AudioMixStatus::default()
+    }
 }
 
 /// Lock-free pre-mute input monitor meter with monotonic staleness decay.
@@ -3788,6 +3846,14 @@ impl LocalInputMonitorMeter {
     }
 }
 
+/// Join/leave notification recorded by [`MockVoiceTransport`] for participant
+/// filtering regression tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MockParticipantNotification {
+    Joined(String),
+    Left(String),
+}
+
 /// Offline in-memory [`VoiceTransport`] implementation for desktop development
 /// and deterministic unit/UI testing.
 #[derive(Debug, Clone)]
@@ -3796,6 +3862,7 @@ pub struct MockVoiceTransport {
     active_join: Option<VoiceJoinParams>,
     options: VoiceMediaOptions,
     participants: Vec<ParticipantState>,
+    participant_notifications: Vec<MockParticipantNotification>,
     qos: Option<AudioQoSStats>,
     available_inputs: Vec<AudioDeviceInfo>,
     available_outputs: Vec<AudioDeviceInfo>,
@@ -3817,6 +3884,11 @@ pub struct MockVoiceTransport {
     stream_room_fail_next_error: Option<String>,
     cold_teardown_count: u64,
     recording_start_count: u64,
+    audio_mix: audio_mix::AudioMixCoordinator,
+    audio_mix_actions: Vec<audio_mix::AudioMixAction>,
+    audio_mix_origin: std::time::Instant,
+    subscribed_direct_tracks: std::collections::BTreeSet<String>,
+    mix_track_last_level: f32,
 }
 
 impl Default for MockVoiceTransport {
@@ -3834,6 +3906,7 @@ impl MockVoiceTransport {
             active_join: None,
             options: VoiceMediaOptions::default(),
             participants: Vec::new(),
+            participant_notifications: Vec::new(),
             qos: None,
             available_inputs: vec![AudioDeviceInfo {
                 id: "mock-input-default".to_string(),
@@ -3869,6 +3942,154 @@ impl MockVoiceTransport {
             stream_room_fail_next_error: None,
             cold_teardown_count: 0,
             recording_start_count: 0,
+            audio_mix: audio_mix::AudioMixCoordinator::default(),
+            audio_mix_actions: Vec::new(),
+            audio_mix_origin: std::time::Instant::now(),
+            subscribed_direct_tracks: std::collections::BTreeSet::new(),
+            mix_track_last_level: 0.0,
+        }
+    }
+
+    fn audio_mix_now_ms(&self) -> u64 {
+        self.audio_mix_origin.elapsed().as_millis() as u64
+    }
+
+    fn is_hidden_mixer_identity(&self, identity: &str) -> bool {
+        audio_mix::is_mixer_identity(identity, self.audio_mix.mixer_identity())
+            || audio_mix::is_mixer_identity(identity, audio_mix::DEFAULT_MIXER_IDENTITY)
+    }
+
+    fn apply_mock_audio_mix_actions(&mut self, actions: Vec<audio_mix::AudioMixAction>) {
+        for action in &actions {
+            match action {
+                audio_mix::AudioMixAction::SubscribeDirect { identity } => {
+                    self.subscribed_direct_tracks.insert(identity.clone());
+                }
+                audio_mix::AudioMixAction::UnsubscribeDirect { identity } => {
+                    self.subscribed_direct_tracks.remove(identity);
+                }
+                _ => {}
+            }
+        }
+        self.audio_mix_actions.extend(actions);
+    }
+
+    /// Returns the set of remote human identities whose raw microphone tracks
+    /// are currently subscribed in this mock transport.
+    pub fn subscribed_direct_tracks(&self) -> &std::collections::BTreeSet<String> {
+        &self.subscribed_direct_tracks
+    }
+
+    /// Returns a point-in-time subscription router derived from the mock
+    /// transport's audio-mix coordinator.
+    pub fn audio_mix_router(&self) -> audio_mix::AudioMixSubscriptionRouter {
+        self.audio_mix.router()
+    }
+
+    /// Drains recorded participant join/leave notifications (hidden
+    /// `mumbo-mixer` events are never emitted).
+    pub fn drain_participant_notifications(&mut self) -> Vec<MockParticipantNotification> {
+        std::mem::take(&mut self.participant_notifications)
+    }
+
+    /// Simulates a LiveKit `ParticipantConnected` event. If the participant is
+    /// the hidden mixer service participant (`mumbo-mixer`), it is filtered out
+    /// of `participants()` and join notifications and routed to
+    /// `MixerPresence { present: true }` instead.
+    pub fn simulate_participant_connected(&mut self, participant: ParticipantState, now_ms: u64) {
+        if self.is_hidden_mixer_identity(&participant.identity) {
+            let actions = self.audio_mix.handle_event(
+                audio_mix::AudioMixEvent::MixerPresence { present: true },
+                now_ms,
+            );
+            self.apply_mock_audio_mix_actions(actions);
+            return;
+        }
+        let identity = participant.identity.clone();
+        if let Some(existing) = self
+            .participants
+            .iter_mut()
+            .find(|p| p.identity == participant.identity)
+        {
+            *existing = participant;
+        } else {
+            self.participants.push(participant);
+        }
+        self.participant_notifications
+            .push(MockParticipantNotification::Joined(identity.clone()));
+        let actions = self.audio_mix.handle_event(
+            audio_mix::AudioMixEvent::RemoteParticipantJoined {
+                identity: identity.clone(),
+            },
+            now_ms,
+        );
+        self.apply_mock_audio_mix_actions(actions);
+        if self.audio_mix.effective_mode() == audio_mix::DownlinkAudioMode::Direct {
+            self.subscribed_direct_tracks.insert(identity);
+        }
+    }
+
+    /// Simulates a LiveKit `ParticipantDisconnected` event. Hidden mixer
+    /// disconnects never emit leave notifications and instead feed
+    /// `MixerPresence { present: false }`.
+    pub fn simulate_participant_disconnected(&mut self, identity: &str, now_ms: u64) {
+        if self.is_hidden_mixer_identity(identity) {
+            let actions = self.audio_mix.handle_event(
+                audio_mix::AudioMixEvent::MixerPresence { present: false },
+                now_ms,
+            );
+            self.apply_mock_audio_mix_actions(actions);
+            return;
+        }
+        self.participants.retain(|p| p.identity != identity);
+        self.subscribed_direct_tracks.remove(identity);
+        self.participant_notifications
+            .push(MockParticipantNotification::Left(identity.to_string()));
+        let actions = self.audio_mix.handle_event(
+            audio_mix::AudioMixEvent::RemoteParticipantLeft {
+                identity: identity.to_string(),
+            },
+            now_ms,
+        );
+        self.apply_mock_audio_mix_actions(actions);
+    }
+
+    /// Simulates observing decoded PCM energy on the server mix track
+    /// (`mumbo-mix:<self>`). Mix track audio level must never attribute
+    /// `is_speaking` or `audio_level` to any participant.
+    pub fn simulate_mix_track_audio_level(&mut self, raw_level: f32) {
+        self.mix_track_last_level = sanitize_audio_level(raw_level);
+    }
+
+    /// Simulates a LiveKit `RoomEvent::ActiveSpeakersChanged` report. Updates
+    /// remote participants' `is_speaking` and `audio_level` identically in both
+    /// Direct and Mixed mode (even when zero remote raw tracks are subscribed),
+    /// clears absent remotes, and never lights up the local identity or mixer.
+    pub fn simulate_active_speakers_changed(&mut self, speakers: &[(&str, f32)]) {
+        let local_id = self.active_join.as_ref().map(|j| j.identity.as_str());
+        let mut active = std::collections::HashMap::<&str, f32>::new();
+        for &(id, level) in speakers {
+            if local_id == Some(id) || self.is_hidden_mixer_identity(id) {
+                continue;
+            }
+            active.insert(id, sanitize_audio_level(level));
+        }
+        let connected = matches!(self.state, VoiceConnectionState::Connected);
+        let deafened = self.options.deafened;
+        for p in &mut self.participants {
+            if local_id == Some(p.identity.as_str()) {
+                continue;
+            }
+            if !connected || deafened || p.is_muted {
+                p.is_speaking = false;
+                p.audio_level = 0.0;
+            } else if let Some(&level) = active.get(p.identity.as_str()) {
+                p.is_speaking = true;
+                p.audio_level = level;
+            } else {
+                p.is_speaking = false;
+                p.audio_level = 0.0;
+            }
         }
     }
 
@@ -4052,9 +4273,22 @@ impl MockVoiceTransport {
         };
 
         self.room_generation = self.room_generation.wrapping_add(1);
+        self.audio_mix = audio_mix::AudioMixCoordinator::new(params.identity.clone());
+        self.audio_mix_actions.clear();
+        let e2ee_active = options.e2ee_enabled
+            || options.e2ee_mode != "none"
+            || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
+        if e2ee_active {
+            let now_ms = self.audio_mix_now_ms();
+            let actions = self.audio_mix.enforce_e2ee_lock(now_ms);
+            self.apply_mock_audio_mix_actions(actions);
+        }
         self.options = options;
         self.active_join = Some(params);
         self.participants = vec![local];
+        self.participant_notifications.clear();
+        self.subscribed_direct_tracks.clear();
+        self.mix_track_last_level = 0.0;
         self.qos = Some(AudioQoSStats {
             rtt_ms: 18,
             jitter_ms: 2.5,
@@ -4099,9 +4333,13 @@ impl MockVoiceTransport {
         self.active_join.as_ref()
     }
 
-    /// Replaces the simulated participant list.
+    /// Replaces the simulated participant list (filtering out any hidden mixer
+    /// service participant).
     pub fn set_participants(&mut self, participants: Vec<ParticipantState>) {
-        self.participants = participants;
+        self.participants = participants
+            .into_iter()
+            .filter(|p| !self.is_hidden_mixer_identity(&p.identity))
+            .collect();
     }
 
     /// Updates the simulated audio QoS snapshot.
@@ -4202,9 +4440,21 @@ impl VoiceTransport for MockVoiceTransport {
         };
 
         self.room_generation = self.room_generation.wrapping_add(1);
+        let e2ee_active = options.e2ee_enabled
+            || options.e2ee_mode != "none"
+            || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
+        self.audio_mix.set_own_identity(params.identity.clone());
+        if e2ee_active {
+            let now_ms = self.audio_mix_now_ms();
+            let actions = self.audio_mix.enforce_e2ee_lock(now_ms);
+            self.apply_mock_audio_mix_actions(actions);
+        }
         self.options = options;
         self.active_join = Some(params);
         self.participants = vec![local];
+        self.participant_notifications.clear();
+        self.subscribed_direct_tracks.clear();
+        self.mix_track_last_level = 0.0;
         self.qos = Some(AudioQoSStats {
             rtt_ms: 18,
             jitter_ms: 2.5,
@@ -4226,10 +4476,18 @@ impl VoiceTransport for MockVoiceTransport {
             coord.invalidate_for_disconnect();
         }
         self.state = VoiceConnectionState::Disconnected;
+        self.options.e2ee_enabled = false;
+        self.options.e2ee_mode = "none".to_string();
+        self.options.e2ee_config = None;
         if let Some(mut old) = self.active_join.take() {
             zeroize_string(&mut old.token);
         }
         self.participants.clear();
+        self.participant_notifications.clear();
+        self.subscribed_direct_tracks.clear();
+        self.mix_track_last_level = 0.0;
+        self.audio_mix = audio_mix::AudioMixCoordinator::default();
+        self.audio_mix_actions.clear();
         self.local_input_monitor.reset();
         self.qos = None;
         Ok(())
@@ -4311,7 +4569,11 @@ impl VoiceTransport for MockVoiceTransport {
     }
 
     fn participants(&self) -> Vec<ParticipantState> {
-        self.participants.clone()
+        self.participants
+            .iter()
+            .filter(|p| !self.is_hidden_mixer_identity(&p.identity))
+            .cloned()
+            .collect()
     }
 
     fn qos_stats(&self) -> Option<AudioQoSStats> {
@@ -4527,6 +4789,77 @@ impl VoiceTransport for MockVoiceTransport {
             return;
         }
         self.local_input_monitor.observe_pcm_i16(samples);
+    }
+
+    fn configure_audio_mix(
+        &mut self,
+        mut config: audio_mix::AudioMixSessionConfig,
+    ) -> Result<(), VoiceError> {
+        config
+            .validate()
+            .map_err(|err| VoiceError::InvalidEndpoint(err.to_string()))?;
+        if config
+            .own_identity
+            .as_deref()
+            .is_none_or(|id| id.is_empty())
+        {
+            if let Some(join) = &self.active_join {
+                config.own_identity = Some(join.identity.clone());
+            }
+        }
+        let is_active = matches!(
+            self.state,
+            VoiceConnectionState::Connecting
+                | VoiceConnectionState::Connected
+                | VoiceConnectionState::Reconnecting { .. }
+        );
+        if is_active
+            && (self.options.e2ee_enabled
+                || self.options.e2ee_mode != "none"
+                || self.options.e2ee_config.as_ref().is_some_and(|c| c.enabled))
+        {
+            config.e2ee_active = true;
+        }
+        let now_ms = self.audio_mix_now_ms();
+        let actions = self
+            .audio_mix
+            .handle_event(audio_mix::AudioMixEvent::Configure { config }, now_ms);
+        self.apply_mock_audio_mix_actions(actions);
+        Ok(())
+    }
+
+    fn reset_audio_mix(&mut self) {
+        self.audio_mix = audio_mix::AudioMixCoordinator::default();
+        self.audio_mix_actions.clear();
+        self.subscribed_direct_tracks.clear();
+    }
+
+    fn push_audio_mix_event(&mut self, event: audio_mix::AudioMixEvent) -> Result<(), VoiceError> {
+        let now_ms = self.audio_mix_now_ms();
+        self.push_audio_mix_event_at(event, now_ms)
+    }
+
+    fn push_audio_mix_event_at(
+        &mut self,
+        event: audio_mix::AudioMixEvent,
+        now_ms: u64,
+    ) -> Result<(), VoiceError> {
+        if let audio_mix::AudioMixEvent::Configure { ref config } = event {
+            config
+                .validate()
+                .map_err(|err| VoiceError::InvalidEndpoint(err.to_string()))?;
+        }
+        let actions = self.audio_mix.handle_event(event, now_ms);
+        self.apply_mock_audio_mix_actions(actions);
+        Ok(())
+    }
+
+    fn drain_audio_mix_actions(&mut self) -> Vec<audio_mix::AudioMixAction> {
+        std::mem::take(&mut self.audio_mix_actions)
+    }
+
+    fn audio_mix_status(&self) -> audio_mix::AudioMixStatus {
+        self.audio_mix.status()
     }
 }
 
@@ -6548,5 +6881,203 @@ mod tests {
         assert_eq!(post_dc.stream_node_id, None);
         assert_eq!(post_dc.room_name, None);
         assert_eq!(post_dc.last_error, None);
+    }
+
+    #[test]
+    fn audio_mix_participant_filter_hides_mixer_from_roster_count_notifications_and_speaking() {
+        let mut transport = MockVoiceTransport::new();
+        transport
+            .connect(
+                VoiceJoinParams {
+                    url: "ws://127.0.0.1:7880".to_string(),
+                    token: "test-token".to_string(),
+                    channel_id: "general".to_string(),
+                    room_name: "mumbo-general".to_string(),
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    voice_node_id: None,
+                    voice_node_region: None,
+                    stream_node_id: None,
+                    stream_node_region: None,
+                    stream_split: false,
+                    live_room_name: None,
+                },
+                VoiceMediaOptions::default(),
+            )
+            .expect("connect");
+
+        transport
+            .configure_audio_mix(audio_mix::AudioMixSessionConfig {
+                token_config: audio_mix::TokenAudioMixConfig {
+                    mode: audio_mix::DownlinkAudioMode::Mixed,
+                    reason: audio_mix::AudioMixReason::Default,
+                    mixer_identity: audio_mix::DEFAULT_MIXER_IDENTITY.to_string(),
+                    mix_track_name: audio_mix::mix_track_name_for("alice"),
+                    sample_rate_hz: audio_mix::DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                    channels: audio_mix::DEFAULT_AUDIO_MIX_CHANNELS,
+                },
+                e2ee_active: false,
+                has_e2ee_key: false,
+                own_identity: Some("alice".to_string()),
+                server_audio_mix_supported: Some(true),
+                speakers: std::collections::BTreeMap::new(),
+            })
+            .expect("configure audio mix");
+
+        // Hidden mixer joins -> never enters participants, count, or join notifications.
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: "mumbo-mixer".to_string(),
+                display_name: "Mixer".to_string(),
+                is_muted: false,
+                is_speaking: true,
+                is_deafened: false,
+                audio_level: 0.9,
+            },
+            10,
+        );
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: " MUMBO-MIXER ".to_string(),
+                display_name: "Mixer".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            },
+            15,
+        );
+        assert_eq!(transport.participants().len(), 1);
+        assert_eq!(transport.participants()[0].identity, "alice");
+        assert!(transport.drain_participant_notifications().is_empty());
+
+        // Human remote joins -> appears normally.
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            },
+            20,
+        );
+        assert_eq!(transport.participants().len(), 2);
+        assert_eq!(
+            transport.drain_participant_notifications(),
+            vec![MockParticipantNotification::Joined("bob".to_string())]
+        );
+
+        // Mix track decoded PCM audio level must NEVER set is_speaking on any participant.
+        transport.simulate_mix_track_audio_level(0.95);
+        for p in transport.participants() {
+            assert!(
+                !p.is_speaking,
+                "mix track PCM must not mark {} as speaking",
+                p.identity
+            );
+            assert_eq!(p.audio_level, 0.0);
+        }
+
+        // Hidden mixer disconnects -> never emits leave notification, triggers fallback.
+        transport.simulate_participant_disconnected("mumbo-mixer", 30);
+        assert!(transport.drain_participant_notifications().is_empty());
+        assert_eq!(transport.participants().len(), 2);
+        let actions = transport.drain_audio_mix_actions();
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            audio_mix::AudioMixAction::FallbackToDirect {
+                reason: audio_mix::AudioMixReason::MixerUnavailable
+            }
+        )));
+    }
+
+    #[test]
+    fn audio_mix_speaking_indicators_work_in_mixed_mode_with_zero_raw_tracks_subscribed() {
+        let mut transport = MockVoiceTransport::new();
+        transport
+            .connect(
+                VoiceJoinParams {
+                    url: "ws://127.0.0.1:7880".to_string(),
+                    token: "test-token".to_string(),
+                    channel_id: "general".to_string(),
+                    room_name: "mumbo-general".to_string(),
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    voice_node_id: None,
+                    voice_node_region: None,
+                    stream_node_id: None,
+                    stream_node_region: None,
+                    stream_split: false,
+                    live_room_name: None,
+                },
+                VoiceMediaOptions::default(),
+            )
+            .expect("connect");
+
+        transport
+            .configure_audio_mix(audio_mix::AudioMixSessionConfig {
+                token_config: audio_mix::TokenAudioMixConfig {
+                    mode: audio_mix::DownlinkAudioMode::Mixed,
+                    reason: audio_mix::AudioMixReason::Default,
+                    mixer_identity: audio_mix::DEFAULT_MIXER_IDENTITY.to_string(),
+                    mix_track_name: audio_mix::mix_track_name_for("alice"),
+                    sample_rate_hz: audio_mix::DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                    channels: audio_mix::DEFAULT_AUDIO_MIX_CHANNELS,
+                },
+                e2ee_active: false,
+                has_e2ee_key: false,
+                own_identity: Some("alice".to_string()),
+                server_audio_mix_supported: Some(true),
+                speakers: std::collections::BTreeMap::new(),
+            })
+            .expect("configure mixed");
+
+        transport
+            .push_audio_mix_event_at(audio_mix::AudioMixEvent::MixTrackSubscribed, 20)
+            .expect("mix subscribed");
+        transport.simulate_participant_connected(
+            ParticipantState {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                is_muted: false,
+                is_speaking: false,
+                is_deafened: false,
+                audio_level: 0.0,
+            },
+            30,
+        );
+
+        // Zero raw tracks subscribed in Mixed mode.
+        assert!(transport.subscribed_direct_tracks().is_empty());
+
+        // Simulated SFU ActiveSpeakersChanged lights up bob, ignores local alice and mumbo-mixer.
+        transport.simulate_active_speakers_changed(&[
+            ("bob", 0.72),
+            ("alice", 0.88),
+            ("mumbo-mixer", 0.99),
+        ]);
+        let roster = transport.participants();
+        let alice = roster.iter().find(|p| p.identity == "alice").unwrap();
+        let bob = roster.iter().find(|p| p.identity == "bob").unwrap();
+        assert!(!alice.is_speaking);
+        assert_eq!(alice.audio_level, 0.0);
+        assert!(bob.is_speaking);
+        assert!((bob.audio_level - 0.72).abs() < 1e-6);
+
+        // Absent from next ActiveSpeakersChanged clears bob's speaking indicator.
+        transport.simulate_active_speakers_changed(&[]);
+        let roster = transport.participants();
+        let bob = roster.iter().find(|p| p.identity == "bob").unwrap();
+        assert!(!bob.is_speaking);
+        assert_eq!(bob.audio_level, 0.0);
+
+        // With no PCM observed (Mixed mode), AtomicAudioMeter::fused_state falls
+        // back to the server report identically to Direct mode.
+        let meter = AtomicAudioMeter::new();
+        assert_eq!(meter.fused_state(1_000, true, 0.65, false), (0.65, true));
+        assert_eq!(meter.fused_state(1_000, false, 0.0, false), (0.0, false));
+        assert_eq!(meter.fused_state(1_000, true, 0.65, true), (0.0, false));
     }
 }
