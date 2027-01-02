@@ -844,6 +844,7 @@ private struct MumboWorkspaceStackHost: View {
     @ObservedObject var rackManager: AudioPluginRackManager
     @ObservedObject var welcomeHubState: WelcomeHubState
     @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.mumboUpdateService) private var updateService
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -971,7 +972,7 @@ private struct MumboWorkspaceStackHost: View {
                             modals.showingAccountAuth = true
                         }
                     }
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                     .zIndex(100)
                     .onTapGesture {
                         store.toast = nil
@@ -979,7 +980,7 @@ private struct MumboWorkspaceStackHost: View {
                 }
             }
         }
-        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.toast?.id)
+        .animation(MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion), value: store.toast?.id)
         .onAppear {
             store.bindPreferences(preferences)
         }
@@ -2178,6 +2179,7 @@ private struct MumboCompactConnectedTabHost: View {
     @ObservedObject var store: MumboSessionStore
     @ObservedObject var preferences: MumboPreferencesStore
     @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let videoViewProvider: any LiveVideoViewProviding
     @Binding var selectedChannelID: String?
@@ -2274,6 +2276,8 @@ private struct MumboCompactConnectedTabHost: View {
             }
             .badge(MumboCompactTabRouter.messagesBadgeText(for: store.totalUnreadCount))
         }
+        .animation(MumboMotionTokens.badgePop(reduceMotion: reduceMotion), value: store.totalUnreadCount)
+        .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
         .onAppear {
             store.setConversationSurfaceVisible(isConversationVisible)
         }
@@ -2292,6 +2296,7 @@ private struct MumboAdaptiveSplitHost: View {
     @ObservedObject var welcomeHubState: WelcomeHubState
     @ObservedObject var searchPullCooldown: SidebarSearchPullCooldown
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let videoViewProvider: any LiveVideoViewProviding
     @Binding var selectedChannelID: String?
@@ -2334,6 +2339,7 @@ private struct MumboAdaptiveSplitHost: View {
             .navigationTitle(store.isConnectedToServer ? (store.serverInfo?.name ?? "Mumbo") : "")
             .navigationBarTitleDisplayMode(store.isConnectedToServer ? .automatic : .inline)
             .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 400)
+            .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
             .toolbar {
                 if store.isConnectedToServer,
                    MumboMacToolbarLayout.hostColumn(isRegularWidth: isRegularWidth) == .sidebar {
@@ -2508,6 +2514,7 @@ private struct ToolbarAudioControlPresentation {
 /// Concentric `[Deafen | Mute | Leave]` row for the macOS titlebar toolbar (`36 pt`).
 private struct MumboAudioControlsRow: View {
     @ObservedObject var store: MumboSessionStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2524,10 +2531,12 @@ private struct MumboAudioControlsRow: View {
                         .foregroundStyle(.red)
                 }
                 .buttonStyle(MacToolbarCompactIconButtonStyle())
+                .transition(MumboMotionTokens.toolbarControlTransition(reduceMotion: reduceMotion))
                 .help("Leave Voice Channel")
                 .accessibilityLabel("Leave Voice Channel")
             }
         }
+        .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
         .frame(height: MumboMacToolbarLayout.pillHeight)
     }
 
@@ -2546,6 +2555,9 @@ private struct MumboAudioControlsRow: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(presentation.foregroundColor)
                 .contentTransition(.symbolEffect(.replace))
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.symbolName)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.title)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.isLocked)
         }
         .buttonStyle(MacToolbarCompactIconButtonStyle())
         .disabled(presentation.isLocked)
@@ -2557,6 +2569,7 @@ private struct MumboAudioControlsRow: View {
 /// iOS / iPadOS 17–25 fallback `[Deafen | Mute | Leave]` pill meeting Apple HIG's `44 pt` target.
 private struct MumboIOSFallbackAudioControlsRow: View {
     @ObservedObject var store: MumboSessionStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 0) {
@@ -2573,10 +2586,12 @@ private struct MumboIOSFallbackAudioControlsRow: View {
                         .foregroundStyle(.red)
                 }
                 .buttonStyle(IOSToolbarCompactIconButtonStyle())
+                .transition(MumboMotionTokens.toolbarControlTransition(reduceMotion: reduceMotion))
                 .help("Leave Voice Channel")
                 .accessibilityLabel("Leave Voice Channel")
             }
         }
+        .animation(MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion), value: store.isVoiceActive)
         .frame(height: MumboIOSToolbarLayout.pillHeight)
     }
 
@@ -2595,6 +2610,9 @@ private struct MumboIOSFallbackAudioControlsRow: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(presentation.foregroundColor)
                 .contentTransition(.symbolEffect(.replace))
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.symbolName)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.title)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.isLocked)
         }
         .buttonStyle(IOSToolbarCompactIconButtonStyle())
         .disabled(presentation.isLocked)
@@ -2608,6 +2626,7 @@ private struct MumboWorkspaceToolbarContent: ToolbarContent {
     @ObservedObject var store: MumboSessionStore
     @Binding var activePage: MumboWorkspacePage
     let modals: WorkspaceModalState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(macOS)
     @Environment(\.openWindow) private var openWindow
     #endif
@@ -2635,6 +2654,9 @@ private struct MumboWorkspaceToolbarContent: ToolbarContent {
             Image(systemName: presentation.symbolName)
                 .foregroundStyle(presentation.foregroundColor)
                 .contentTransition(.symbolEffect(.replace))
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.symbolName)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.title)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: presentation.isLocked)
         }
         .tint(presentation.semanticTint)
         .disabled(presentation.isLocked)
@@ -2651,6 +2673,7 @@ private struct MumboWorkspaceToolbarContent: ToolbarContent {
                 .foregroundStyle(.red)
         }
         .tint(.red)
+        .transition(MumboMotionTokens.toolbarControlTransition(reduceMotion: reduceMotion))
         .help("Leave Voice Channel")
         .accessibilityLabel("Leave Voice Channel")
     }
@@ -3089,7 +3112,15 @@ private struct MumboSidebarFooterHost: View {
 }
 
 private struct MumboWorkspaceDetailHost: View {
+    private struct DetailBannerAnimationState: Equatable {
+        let isCredentialStoreLocked: Bool
+        let isLoopbackActive: Bool
+        let isRecording: Bool
+        let showsLiveStage: Bool
+    }
+
     @ObservedObject var store: MumboSessionStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let videoViewProvider: any LiveVideoViewProviding
     let selectedChannelID: String?
     @Binding var directMessageTarget: MessagesView.DirectMessageTarget?
@@ -3103,6 +3134,20 @@ private struct MumboWorkspaceDetailHost: View {
     }
 
     var body: some View {
+        let channel = selectedChannel
+        let isJoined = channel.map { store.activeChannelID == $0.id } ?? false
+        let channelLiveStreams = channel.map { store.activeLiveStreams(for: $0.id) } ?? []
+        let splitError: String? = isJoined ? store.splitStreamError : nil
+        let showsLiveStage = channel != nil && (
+            !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) || (splitError != nil)
+        )
+        let bannerAnimationState = DetailBannerAnimationState(
+            isCredentialStoreLocked: store.isCredentialStoreLocked,
+            isLoopbackActive: store.loopbackMode.isActive,
+            isRecording: store.isRecording,
+            showsLiveStage: showsLiveStage
+        )
+
         VStack(spacing: 0) {
             if store.isCredentialStoreLocked {
                 HStack(spacing: 8) {
@@ -3115,6 +3160,7 @@ private struct MumboWorkspaceDetailHost: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.14))
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
             }
             if store.loopbackMode.isActive {
                 LiveLoopbackBannerContainer(
@@ -3125,14 +3171,13 @@ private struct MumboWorkspaceDetailHost: View {
                         Task { await store.stopLoopback() }
                     }
                 )
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
             }
             if store.isRecording {
                 MumboRecordingBannerView()
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
             }
-            if let channel = selectedChannel {
-                let isJoined = (store.activeChannelID == channel.id)
-                let channelLiveStreams = store.activeLiveStreams(for: channel.id)
-                let splitError: String? = isJoined ? store.splitStreamError : nil
+            if let channel {
                 LiveChannelSwitchHeaderOverlay(
                     switchStore: store.channelSwitchStore,
                     onRetry: {
@@ -3145,7 +3190,7 @@ private struct MumboWorkspaceDetailHost: View {
                         store.dismissChannelSwitchFailure()
                     }
                 )
-                if !channelLiveStreams.isEmpty || (isJoined && !store.remoteVideoTracks.isEmpty) || (splitError != nil) {
+                if showsLiveStage {
                     MumboDetailLiveStageHost(
                         store: store,
                         channel: channel,
@@ -3154,6 +3199,7 @@ private struct MumboWorkspaceDetailHost: View {
                         splitError: splitError,
                         videoViewProvider: videoViewProvider
                     )
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
                 }
                 MumboDetailMessagesHost(
                     store: store,
@@ -3183,6 +3229,7 @@ private struct MumboWorkspaceDetailHost: View {
                 )
             }
         }
+        .animation(MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion), value: bannerAnimationState)
         .background(Color.secondarySystemBackground)
         .mumboScrollEdgeEffect(edges: .top, style: .soft, hasContent: true)
     }
@@ -3874,6 +3921,7 @@ private struct MacToolbarCompactIconButtonStyle: ButtonStyle {
         let configuration: Configuration
         @State private var isHovered = false
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         var body: some View {
             configuration.label
@@ -3887,7 +3935,16 @@ private struct MacToolbarCompactIconButtonStyle: ButtonStyle {
                         )
                         .padding(3)
                 )
+                .scaleEffect(
+                    MumboMotionTokens.pressScale(
+                        isPressed: configuration.isPressed,
+                        reduceMotion: reduceMotion
+                    )
+                )
                 .opacity(isEnabled ? 1.0 : 0.45)
+                .animation(MumboMotionTokens.interactivePress(reduceMotion: reduceMotion), value: configuration.isPressed)
+                .animation(MumboMotionTokens.interactivePress(reduceMotion: reduceMotion), value: isHovered)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: isEnabled)
                 #if os(macOS)
                 .contentShape(Circle())
                 #else
@@ -3911,6 +3968,7 @@ private struct IOSToolbarCompactIconButtonStyle: ButtonStyle {
         let configuration: Configuration
         @State private var isHovered = false
         @Environment(\.isEnabled) private var isEnabled
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
         var body: some View {
             configuration.label
@@ -3924,7 +3982,16 @@ private struct IOSToolbarCompactIconButtonStyle: ButtonStyle {
                         )
                         .padding(3)
                 )
+                .scaleEffect(
+                    MumboMotionTokens.pressScale(
+                        isPressed: configuration.isPressed,
+                        reduceMotion: reduceMotion
+                    )
+                )
                 .opacity(isEnabled ? 1.0 : 0.45)
+                .animation(MumboMotionTokens.interactivePress(reduceMotion: reduceMotion), value: configuration.isPressed)
+                .animation(MumboMotionTokens.interactivePress(reduceMotion: reduceMotion), value: isHovered)
+                .animation(MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion), value: isEnabled)
                 .contentShape(Rectangle())
                 .onHover { hovering in
                     isHovered = hovering

@@ -350,6 +350,7 @@ public struct MumboEditedIndicatorView: View {
 /// Uses flat scroll-safe tinted surfaces with hairline borders (zero blur shaders).
 public struct MumboReactionPillsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let reactions: [MumboReactionSummary]
     public let alignment: HorizontalAlignment
@@ -377,6 +378,7 @@ public struct MumboReactionPillsView: View {
                 MumboReactionFlowLayout {
                     ForEach(reactions, id: \.emoji) { reaction in
                         reactionPill(reaction)
+                            .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                     }
                     if let onAddReaction {
                         Button(action: onAddReaction) {
@@ -396,10 +398,14 @@ public struct MumboReactionPillsView: View {
                                         )
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(MumboInteractivePressButtonStyle())
                         .accessibilityLabel(Text(String(localized: "Add Reaction")))
                     }
                 }
+                .animation(
+                    MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                    value: reactions.map(\.emoji)
+                )
                 if alignment == .leading {
                     Spacer(minLength: 0)
                 }
@@ -430,6 +436,7 @@ public struct MumboReactionPillsView: View {
                 Text("\(reaction.count)")
                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(countColor)
+                    .contentTransition(.numericText())
             }
             .padding(.horizontal, MumboMessageActionsStyle.reactionPillHorizontalPadding)
             .padding(.vertical, MumboMessageActionsStyle.reactionPillVerticalPadding)
@@ -437,8 +444,16 @@ public struct MumboReactionPillsView: View {
             .background(Capsule().fill(fill))
             .overlay(Capsule().strokeBorder(border, lineWidth: isActive ? 1.0 : 0.75))
             .contentShape(Capsule())
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isActive
+            )
+            .animation(
+                MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                value: reaction.count
+            )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(MumboInteractivePressButtonStyle())
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(label))
         .accessibilityHint(
@@ -572,6 +587,7 @@ public struct MumboQuickReactionPickerView: View {
     public let onSelectEmoji: (String) -> Void
     public let onOpenSystemPicker: (() -> Void)?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var customEmoji: String = ""
     @FocusState private var isCustomFieldFocused: Bool
 
@@ -606,8 +622,12 @@ public struct MumboQuickReactionPickerView: View {
                                     .fill(isSelected ? Color.accentColor.opacity(0.20) : Color.clear)
                             )
                             .contentShape(Circle())
+                            .animation(
+                                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                                value: isSelected
+                            )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(MumboInteractivePressButtonStyle())
                     .accessibilityLabel(Text(emoji))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }

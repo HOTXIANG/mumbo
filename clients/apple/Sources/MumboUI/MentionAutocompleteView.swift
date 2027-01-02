@@ -215,6 +215,7 @@ public struct MumboMentionAutocompletePopover: View {
     public let onSelect: (MumboMentionCandidate) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         candidates: [MumboMentionCandidate],
@@ -263,7 +264,7 @@ public struct MumboMentionAutocompletePopover: View {
             .onChange(of: selectedIndex) { _, newValue in
                 let clamped = MumboMentionNavigation.clampedIndex(newValue, count: candidates.count)
                 guard candidates.indices.contains(clamped) else { return }
-                withAnimation(.easeOut(duration: 0.12)) {
+                withAnimation(MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion)) {
                     proxy.scrollTo(candidates[clamped].id, anchor: .center)
                 }
             }
@@ -360,6 +361,10 @@ public struct MumboMentionAutocompletePopover: View {
                             ? Color.accentColor.opacity(colorScheme == .light ? 0.14 : 0.28)
                             : Color.clear
                     )
+            )
+            .animation(
+                MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                value: isSelected
             )
             .contentShape(Rectangle())
         }

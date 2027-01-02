@@ -1209,19 +1209,21 @@ public struct MessagesView: View {
                     },
                     pinnedHeaderContent: {
                         #if os(macOS)
-                        if let activeGroupID = pinnedHeaderGroupID,
-                           let activeGroup = timeline.compactMap({ item -> MumboMessageGroup? in
-                               guard case let .group(group) = item, group.id == activeGroupID else { return nil }
-                               return group
-                           }).first {
-                            let isMine = (activeGroup.senderID == localIdentity)
-                            let isPM = (activeGroup.kind == .directMessage)
-                            if isDedicatedDM ? !isMine : (!isMine || isPM) {
-                                stickyGroupHeader(activeGroup, isElevated: true, isPinnedOverlay: true)
-                                    .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
-                                    .offset(y: pinnedHeaderRoundedOffset)
-                                    .padding(.bottom, 16)
-                                    .clipped()
+                        MessagesMacPinnedHeaderOverlay(
+                            activeGroupID: pinnedHeaderGroupID,
+                            offsetY: pinnedHeaderRoundedOffset,
+                            reduceMotion: reduceMotion
+                        ) { activeGroupID in
+                            if let activeGroup = timeline.compactMap({ item -> MumboMessageGroup? in
+                                guard case let .group(group) = item, group.id == activeGroupID else { return nil }
+                                return group
+                            }).first {
+                                let isMine = (activeGroup.senderID == localIdentity)
+                                let isPM = (activeGroup.kind == .directMessage)
+                                if isDedicatedDM ? !isMine : (!isMine || isPM) {
+                                    stickyGroupHeader(activeGroup, isElevated: true, isPinnedOverlay: true)
+                                        .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
+                                }
                             }
                         }
                         #endif
@@ -1270,19 +1272,17 @@ public struct MessagesView: View {
     }
 
     private func triggerMessageHighlight(_ targetID: UUID) {
-        highlightedMessageID = targetID
+        withAnimation(MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion)) {
+            highlightedMessageID = targetID
+        }
         highlightClearTask?.cancel()
         let clearDelayNs = UInt64(MumboMessageActionsStyle.highlightDurationSeconds * 1_000_000_000)
         highlightClearTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: clearDelayNs)
             guard !Task.isCancelled else { return }
             if highlightedMessageID == targetID {
-                if reduceMotion {
+                withAnimation(MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion)) {
                     highlightedMessageID = nil
-                } else {
-                    withAnimation(.easeOut(duration: 0.25)) {
-                        highlightedMessageID = nil
-                    }
                 }
             }
         }
@@ -2071,10 +2071,15 @@ public struct MessagesView: View {
                         if showsGroupHeader {
                             // Measure below `timeSeparatorHeader` so the macOS floating overlay pins
                             // only after the centered separator has scrolled away naturally.
+                            let isPinned = (pinnedHeaderGroupID == group.id)
                             VStack(alignment: .leading, spacing: 6) {
                                 stickyGroupHeader(group, isElevated: false)
-                                    .opacity(pinnedHeaderGroupID == group.id ? 0 : 1)
-                                    .accessibilityHidden(pinnedHeaderGroupID == group.id)
+                                    .opacity(isPinned ? 0 : 1)
+                                    .animation(
+                                        MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                                        value: isPinned
+                                    )
+                                    .accessibilityHidden(isPinned)
                                     .background {
                                         GeometryReader { headerGeo in
                                             Color.clear.preference(
@@ -2153,9 +2158,7 @@ public struct MessagesView: View {
             }
             .padding(.top, 2)
             .transition(
-                reduceMotion
-                    ? .opacity
-                    : .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)
+                MumboMotionTokens.typingIndicatorTransition(reduceMotion: reduceMotion)
             )
         }
     }
@@ -2175,29 +2178,11 @@ public struct MessagesView: View {
     }
 
     private func scrollToBottomButton(action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: "arrow.down")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary)
-                .frame(
-                    width: IMessageBubbleMetrics.scrollToBottomButtonSize,
-                    height: IMessageBubbleMetrics.scrollToBottomButtonSize
-                )
-                .modifier(ChatCircularGlassButtonModifier())
-                .overlay(alignment: .topTrailing) {
-                    if unseenCount > 0 {
-                        Text(unseenCount > 99 ? "99+" : "\(unseenCount)")
-                            .font(.system(size: 10, weight: .bold).monospacedDigit())
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, unseenCount < 10 ? 0 : 5)
-                            .frame(minWidth: 18, minHeight: 18)
-                            .background(Color.red, in: Capsule())
-                            .offset(x: 5, y: -5)
-                    }
-                }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(unseenCount > 0 ? "Jump to \(unseenCount) new messages" : "Jump to latest messages")
+        MessagesScrollToBottomButtonView(
+            unseenCount: unseenCount,
+            reduceMotion: reduceMotion,
+            action: action
+        )
     }
 
     private func messageRow(
@@ -2533,6 +2518,7 @@ public struct MessagesView: View {
                             side == .trailing ? .trailing : .leading,
                             IMessageBubbleMetrics.tailWidth
                         )
+                        .transition(MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion))
                     }
                     }
 
@@ -2547,6 +2533,10 @@ public struct MessagesView: View {
                         IMessageBubbleMetrics.tailWidth
                     )
                 }
+                .animation(
+                    MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                    value: message.reactions.isEmpty
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: MumboChatStyle.bubbleCornerRadius + 2, style: .continuous)
                         .strokeBorder(
@@ -2555,6 +2545,10 @@ public struct MessagesView: View {
                         )
                         .padding(-2)
                         .allowsHitTesting(false)
+                        .animation(
+                            MumboMotionTokens.selectionHighlight(reduceMotion: reduceMotion),
+                            value: highlightedMessageID == message.id
+                        )
                 )
                 .modifier(
                     MumboUnifiedBubbleContextMenuModifier(
@@ -2929,6 +2923,24 @@ public struct MessagesView: View {
 
     // MARK: - Composer & Image Intake
 
+    private struct ComposerBannersAnimationState: Equatable {
+        let activeNotice: String?
+        let isMentionPopoverVisible: Bool
+        let showsGuestDMBanner: Bool
+        let editingMessageID: UUID?
+        let replyingMessageID: UUID?
+    }
+
+    private var composerBannersAnimationState: ComposerBannersAnimationState {
+        ComposerBannersAnimationState(
+            activeNotice: activePreviewNotice ?? uploadNotice,
+            isMentionPopoverVisible: isMentionPopoverVisible,
+            showsGuestDMBanner: shouldShowGuestDirectMessageBanner,
+            editingMessageID: editingMessage?.id,
+            replyingMessageID: replyingToMessage?.id
+        )
+    }
+
     private var composerArea: some View {
         VStack(alignment: .leading, spacing: 8) {
             if let activeNotice = activePreviewNotice ?? uploadNotice {
@@ -2956,6 +2968,7 @@ public struct MessagesView: View {
                 .padding(.vertical, 5)
                 .background(Color.red.opacity(0.10), in: Capsule())
                 .overlay(Capsule().strokeBorder(Color.red.opacity(0.28), lineWidth: 1))
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .bottom, reduceMotion: reduceMotion))
             }
 
             if isMentionPopoverVisible {
@@ -2972,20 +2985,12 @@ public struct MessagesView: View {
                     }
                 )
                 .padding(.bottom, MumboMentionUIStyle.popoverBottomSpacing - 8)
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .move(edge: .bottom).combined(with: .opacity)
-                )
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .bottom, reduceMotion: reduceMotion))
             }
 
             if shouldShowGuestDirectMessageBanner {
                 MumboGuestDirectMessageBannerView(onSignIn: onOpenAccountAuth)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .move(edge: .bottom).combined(with: .opacity)
-                    )
+                    .transition(MumboMotionTokens.bannerSlideTransition(edge: .bottom, reduceMotion: reduceMotion))
             }
 
             if let editing = editingMessage {
@@ -2993,11 +2998,7 @@ public struct MessagesView: View {
                     mode: .edit(preview: MumboMessageActionsStyle.previewText(for: editing)),
                     onCancel: { cancelEditing() }
                 )
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .move(edge: .bottom).combined(with: .opacity)
-                )
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .bottom, reduceMotion: reduceMotion))
             } else if let replying = replyingToMessage {
                 MumboComposerActionBannerView(
                     mode: .reply(
@@ -3006,11 +3007,7 @@ public struct MessagesView: View {
                     ),
                     onCancel: { replyingToMessage = nil }
                 )
-                .transition(
-                    reduceMotion
-                        ? .opacity
-                        : .move(edge: .bottom).combined(with: .opacity)
-                )
+                .transition(MumboMotionTokens.bannerSlideTransition(edge: .bottom, reduceMotion: reduceMotion))
             }
 
             HStack(alignment: .bottom, spacing: 8) {
@@ -3022,8 +3019,13 @@ public struct MessagesView: View {
                             HStack(alignment: .bottom, spacing: 10) {
                                 ForEach(attachmentQueue.items) { item in
                                     pendingAttachmentTile(item)
+                                        .transition(MumboMotionTokens.attachmentTileTransition(reduceMotion: reduceMotion))
                                 }
                             }
+                            .animation(
+                                MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                                value: attachmentQueue.items.map(\.localID)
+                            )
                             .padding(.top, 6)
                             .padding(.trailing, 6)
                         }
@@ -3031,14 +3033,11 @@ public struct MessagesView: View {
                         .padding(.top, 6)
                         .padding(.bottom, 8)
                         .mumboScrollEdgeEffect(edges: [.leading, .trailing], style: .soft, hasContent: !attachmentQueue.items.isEmpty)
-                        .transition(
-                            reduceMotion
-                                ? .opacity
-                                : .opacity.combined(with: .move(edge: .top))
-                        )
+                        .transition(MumboMotionTokens.bannerSlideTransition(edge: .top, reduceMotion: reduceMotion))
 
                         Divider()
                             .padding(.horizontal, 12)
+                            .transition(.opacity)
                     }
 
                     HStack(alignment: .bottom, spacing: 6) {
@@ -3148,11 +3147,15 @@ public struct MessagesView: View {
                     value: canSubmit
                 )
                 .animation(
-                    reduceMotion ? .easeOut(duration: 0.14) : .spring(response: 0.28, dampingFraction: 0.84),
+                    MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion),
                     value: attachmentQueue.items.isEmpty
                 )
             }
         }
+        .animation(
+            MumboMotionTokens.bannerSlide(reduceMotion: reduceMotion),
+            value: composerBannersAnimationState
+        )
         .padding(.horizontal, MumboChatStyle.composerHorizontalPadding)
         .padding(.vertical, MumboChatStyle.composerVerticalPadding)
         .background {
@@ -5743,6 +5746,10 @@ private struct MessagesScrollContentHost<
                             ) {
                                 timelineContent()
                             }
+                            .animation(
+                                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                                value: proxyConfig.hasActiveTypingIndicator
+                            )
                             .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
                             .padding(.top, MumboChatStyle.timelineVerticalPadding)
                             .padding(.bottom, 4)
@@ -5752,6 +5759,10 @@ private struct MessagesScrollContentHost<
                             VStack(alignment: .leading, spacing: MumboChatStyle.timelineGroupSpacing) {
                                 timelineContent()
                             }
+                            .animation(
+                                MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+                                value: proxyConfig.hasActiveTypingIndicator
+                            )
                             .padding(.horizontal, MumboChatStyle.timelineHorizontalPadding)
                             .padding(.top, MumboChatStyle.timelineVerticalPadding)
                             .padding(.bottom, 4)
@@ -6043,16 +6054,13 @@ private struct MessagesScrollProxyModifier<ScrollToBottomButton: View, ComposerC
                 }
             }
             .overlay(alignment: .bottom) {
-                if hasVisibleMessages && !config.isLatestMessageVisible {
+                MessagesScrollToBottomOverlay(
+                    showsScrollToBottomButton: hasVisibleMessages && !config.isLatestMessageVisible,
+                    reduceMotion: config.reduceMotion
+                ) {
                     scrollToBottomButton {
                         config.onJumpToBottom(proxy)
                     }
-                    .padding(.bottom, 12)
-                    .transition(
-                        config.reduceMotion
-                            ? .opacity
-                            : .scale(scale: 0.85, anchor: .bottom).combined(with: .opacity)
-                    )
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -6061,6 +6069,102 @@ private struct MessagesScrollProxyModifier<ScrollToBottomButton: View, ComposerC
             .coordinateSpace(name: "mumbo-chat-scroll")
     }
 }
+
+/// Value-scoped animated overlay hosting the jump-to-bottom button so it animates smoothly
+/// on both appear and disappear without re-triggering on unrelated scroll offset changes.
+private struct MessagesScrollToBottomOverlay<ButtonContent: View>: View {
+    let showsScrollToBottomButton: Bool
+    let reduceMotion: Bool
+    @ViewBuilder let buttonContent: () -> ButtonContent
+
+    var body: some View {
+        ZStack {
+            if showsScrollToBottomButton {
+                buttonContent()
+                    .padding(.bottom, 12)
+                    .transition(
+                        MumboMotionTokens.floatingControlTransition(reduceMotion: reduceMotion)
+                    )
+            }
+        }
+        .animation(
+            MumboMotionTokens.floatingControlAppear(reduceMotion: reduceMotion),
+            value: showsScrollToBottomButton
+        )
+    }
+}
+
+/// Concrete jump-to-bottom button with spring press feedback and animated red `unseenCount` badge.
+private struct MessagesScrollToBottomButtonView: View {
+    let unseenCount: Int
+    let reduceMotion: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .frame(
+                    width: IMessageBubbleMetrics.scrollToBottomButtonSize,
+                    height: IMessageBubbleMetrics.scrollToBottomButtonSize
+                )
+                .modifier(ChatCircularGlassButtonModifier())
+                .overlay(alignment: .topTrailing) {
+                    ZStack {
+                        if unseenCount > 0 {
+                            Text(unseenCount > 99 ? "99+" : "\(unseenCount)")
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .contentTransition(.numericText())
+                                .padding(.horizontal, unseenCount < 10 ? 0 : 5)
+                                .frame(minWidth: 18, minHeight: 18)
+                                .background(Color.red, in: Capsule())
+                                .offset(x: 5, y: -5)
+                                .transition(
+                                    MumboMotionTokens.badgePopTransition(reduceMotion: reduceMotion)
+                                )
+                        }
+                    }
+                    .animation(
+                        MumboMotionTokens.badgePop(reduceMotion: reduceMotion),
+                        value: unseenCount
+                    )
+                }
+        }
+        .buttonStyle(MumboInteractivePressButtonStyle())
+        .accessibilityLabel(unseenCount > 0 ? "Jump to \(unseenCount) new messages" : "Jump to latest messages")
+    }
+}
+
+#if os(macOS)
+/// Concrete macOS pinned sticky sender overlay that crossfades group handoffs while keeping
+/// live scroll push-up offsets un-animated for zero scroll lag or jitter.
+private struct MessagesMacPinnedHeaderOverlay<HeaderContent: View>: View {
+    let activeGroupID: String?
+    let offsetY: CGFloat
+    let reduceMotion: Bool
+    @ViewBuilder let headerContent: (String) -> HeaderContent
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let activeGroupID {
+                headerContent(activeGroupID)
+                    .id(activeGroupID)
+                    .transition(.opacity)
+            }
+        }
+        .animation(
+            MumboMotionTokens.stateCrossfade(reduceMotion: reduceMotion),
+            value: activeGroupID
+        )
+        .offset(y: offsetY)
+        .animation(nil, value: offsetY)
+        .padding(.bottom, 16)
+        .clipped()
+    }
+}
+#endif
 
 #if os(iOS)
 private struct MessagesIOSPhotoPickerConfig {

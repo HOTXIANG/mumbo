@@ -1,0 +1,140 @@
+# UI Motion Tokens & Chat/Control Polish Benchmark (Apple-First)
+
+> **Apple benchmark Issue:** `#1059` (`feat(apple): animate jump-to-bottom button and polish missing control/component animations with UI motion benchmark`)
+> **Upstream Apple UI polish Issue:** `#1058` (PR `#1064`, `06ae8580`)
+> **Governance mandate:** [`docs/UI_DESIGN_RULES.md`](../../UI_DESIGN_RULES.md)
+> **SDK boundary:** [`docs/adr/0002-native-client-sdks.md`](../../adr/0002-native-client-sdks.md) (native UI SDKs + official LiveKit SDKs only; zero Electron, Flutter, React Native, or WebView shells; zero external Web CDNs)
+> **Related canonical specs:**
+> - [`docs/ui-reference/sticky-sender-headers/README.md`](../sticky-sender-headers/README.md) (15-minute grouping & borderless, timestamp-free sticky sender ID pill)
+> - [`docs/ui-reference/liquid-glass-materials/README.md`](../liquid-glass-materials/README.md) (Tier 1/2/3 Liquid Glass material tiers & Scroll-Performance Red Line)
+> - [`docs/ui-reference/apple-native-parity/README.md`](../apple-native-parity/README.md) (canonical geometry, gestures, and Apple-native capability matrix)
+> - [`docs/ui-reference/imessage-chat/README.md`](../imessage-chat/README.md) (`IMessageMotionTokens` for message arrival, Photo Stack flipping, and timestamp swipe snap-back)
+> - [`docs/ui-reference/message-actions/README.md`](../message-actions/README.md) (quoted replies, edits, deletions, and emoji reactions)
+>
+> **Asset & capture provenance note:** This specification defines motion curves, spring physics, transitions, Reduce Motion fallbacks, and cross-platform native replication contracts. It introduces **no synthetic mockup images** or offscreen renders; real-app Light/Dark visual baselines continue to live under [`../chat-liquid-glass-quicklook/`](../chat-liquid-glass-quicklook/README.md), [`../neomumble-chrome-v3/`](../neomumble-chrome-v3/README.md), and [`../sticky-sender-headers/`](../sticky-sender-headers/README.md).
+
+---
+
+## 1. Centralized Motion Tokens (`MumboMotionTokens`)
+
+Canonical Swift source of truth: [`clients/apple/Sources/MumboUI/MumboMotionTokens.swift`](../../../clients/apple/Sources/MumboUI/MumboMotionTokens.swift).
+
+All interactive UI animations across Mumbo derive from **6 canonical tokens** plus deterministic spatial constants. Every token has a mandatory, deterministic `accessibilityReduceMotion` fallback (short opacity-only `.easeOut` crossfade `<= 0.14 s`, zero spatial displacement, neutral `1.0` scale, and `nil` optional displacement animation).
+
+### 1.1 Canonical Token Table
+
+| Token (`MumboMotionTokens`) | Primary Use | Normal Curve (Apple SwiftUI) | `response` / `duration` | `dampingFraction` | Equivalent Easing / Physics Reference | `accessibilityReduceMotion` Fallback |
+| --- | --- | --- | --- | --- | --- | --- |
+| `floatingControlAppear(reduceMotion:)` | Jump-to-bottom button, voice toolbar `Leave` enter/exit, bottom floating overlays | `.spring(response: 0.28, dampingFraction: 0.82, blendDuration: 0.0)` | `0.28 s` | `0.82` | Critically-adjacent responsive spring (~`cubic-bezier(0.22, 1.0, 0.36, 1.0)` over `260 ms` for non-spring platforms) | `.easeOut(duration: 0.14)` opacity crossfade only; `scale = 1.0`, `offsetY = 0 pt` |
+| `bannerSlide(reduceMotion:)` | Composer notice pill (`uploadNotice`/`previewNotice`), mention autocomplete popover, Guest DM banner, Edit/Reply banner, pending attachment tray, top `ToastView`, Watch Live / Loopback / Recording / Safe Mode / Move Participant banners | `.spring(response: 0.28, dampingFraction: 0.86, blendDuration: 0.0)` | `0.28 s` | `0.86` | Firm zero-overshoot slide spring (~`cubic-bezier(0.20, 0.90, 0.30, 1.0)` over `260 ms`) | `.easeOut(duration: 0.14)` opacity crossfade only; zero edge slide |
+| `badgePop(reduceMotion:)` | Jump-to-bottom `unseenCount` red badge, channel/DM unread & `@` mention badges, reaction pills enter/exit & count updates, `LIVE` badge, pending attachment tiles, compact tab unread badge | `.spring(response: 0.26, dampingFraction: 0.72, blendDuration: 0.0)` | `0.26 s` | `0.72` | Lively tactile micro-spring with light settle (~`cubic-bezier(0.34, 1.32, 0.64, 1.0)` over `240 ms`) | `.easeOut(duration: 0.12)` opacity crossfade only; `scale = 1.0` |
+| `interactivePress(reduceMotion:)` | Button press/hover micro-feedback (`MumboInteractivePressButtonStyle`, macOS/iOS toolbar icon buttons), expand/collapse chevron rotation (`0° ↔ 90°`) | `.spring(response: 0.20, dampingFraction: 0.86, blendDuration: 0.0)` | `0.20 s` | `0.86` | Snappy interruptible micro-spring (~`cubic-bezier(0.25, 0.90, 0.35, 1.0)` over `160 ms`) | `.easeOut(duration: 0.10)` opacity/tint only; `pressScale = 1.0` (zero scale bounce) |
+| `selectionHighlight(reduceMotion:)` | Jump-to-reply message highlight border fade-in/out, reaction pill active toggle, drag-drop & move target highlight, selected channel/DM/mixer/mention row tint | `.easeInOut(duration: 0.22)` | `0.22 s` | — | Symmetric smooth ease-in-out (`cubic-bezier(0.42, 0.0, 0.58, 1.0)`, `220 ms`) | `.easeOut(duration: 0.12)` opacity/tint fade |
+| `stateCrossfade(reduceMotion:)` | Audio-mix route badge (`Server Mix` ↔ `Split Track · Local FX`), preferences picker/footnote transitions, sticky pinned header handoff, typing indicator row, toolbar mute/deafen symbol/tint swaps, channel/DM disclosure expansion | `.easeInOut(duration: 0.18)` | `0.18 s` | — | Crisp crossfade (`cubic-bezier(0.42, 0.0, 0.58, 1.0)`, `180 ms`) | `.easeOut(duration: 0.12)` opacity crossfade |
+
+### 1.2 Canonical Spatial & Transition Constants
+
+| Constant / Helper | Normal Motion Value | Reduce Motion Value | Usage |
+| --- | --- | --- | --- |
+| `floatingControlScale` / `floatingControlOffsetY` | `scale = 0.85` (anchor `.bottom`), `offsetY = +8 pt` + `.opacity` | `scale = 1.0`, `offsetY = 0 pt`, `.opacity` only | Jump-to-bottom button (`MessagesScrollToBottomOverlay`) |
+| `bannerSlideTransition(edge:)` | `.move(edge: edge).combined(with: .opacity)` | `.opacity` | Top (`ToastView`, Watch Live, Safe Mode, Server Mix notice) and bottom (composer notices, mention popover, Guest DM, Edit/Reply, Move target bar) |
+| `badgePopTransition` | `.scale.combined(with: .opacity)` | `.opacity` | `unseenCount` red badge, channel/DM unread & `@` badges, `LIVE` badge, reaction pills |
+| `attachmentTileScale` / `attachmentTileTransition` | `.scale(scale: 0.88).combined(with: .opacity)` | `scale = 1.0`, `.opacity` only | Pending attachment preview tiles in composer tray |
+| `typingIndicatorScale` / `typingIndicatorTransition` | `.scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity)` | `.opacity` | Chat typing indicator bubble row |
+| `toolbarControlScale` / `toolbarControlTransition` | `.scale(scale: 0.82).combined(with: .opacity)` | `.opacity` | Voice toolbar `Leave` button enter/exit |
+| `disclosureTransition` | `.opacity.combined(with: .move(edge: .top))` | `.opacity` | Channel child-list rows, DM collapsible section, preferences toggle sub-rows |
+| `interactivePressScaleFactor` / `pressScale(isPressed:)` | `0.94` while pressed (`1.0` resting) | `1.0` (opacity dim `0.86` only) | Compact buttons (Jump-to-bottom, reaction pills, toolbar icon buttons) |
+| `disclosureChevronDegrees(isExpanded:)` | `0°` collapsed → `90°` expanded (`chevron.right`) | `0°` ↔ `90°` (short opacity/state settle) | Channel tree & Direct Messages section chevrons |
+| Numeric count transitions | `.contentTransition(.numericText())` | `.contentTransition(.numericText())` paired with `0.12 s` fade | `unseenCount`, reaction counts, channel/DM unread badges, `LIVE N`, mixer plugin counts, audio stats |
+
+> **Complementary chat timeline tokens:** Existing `IMessageMotionTokens` in `clients/apple/Sources/MumboUI/IMessageBubbleShape.swift` remain canonical for message arrival (`outgoingFlyIn` `0.34 / 0.78`, `incomingPopIn` `0.38 / 0.80`), Photo Stack cycling (`stackCycle` `0.32 / 0.82`, `stackModeToggle` `0.36 / 0.84`), programmatic scroll-to-bottom (`0.35 / 0.88`), and timestamp swipe snap-back (`0.30 / 0.82`).
+
+---
+
+## 2. Audited Component Motion Matrix
+
+Every interactive control and overlay audited across `clients/apple/Sources/MumboUI/` uses an **explicit, value-scoped** `.animation(token, value:)` driver and deterministic Reduce Motion fallback:
+
+| Component & Apple File | Driver State (`value:`) | Motion Token | Normal Transition / Effect | Reduce Motion Behavior |
+| --- | --- | --- | --- | --- |
+| **Jump-to-bottom button** (`MessagesView.swift` — `MessagesScrollToBottomOverlay` & `MessagesScrollToBottomButtonView`) | `showsScrollToBottomButton` (`hasVisibleMessages && !isLatestMessageVisible`) | `floatingControlAppear` + `interactivePress` | `.scale(0.85, anchor: .bottom) + .opacity + .offset(y: 8)` on both appear & disappear; press scale `0.94`. Strictly value-scoped so normal scrolling never re-triggers layout animation. | Pure `.opacity` (`0.14 s`); `scale = 1.0`, `offsetY = 0` |
+| **Jump-to-bottom red `unseenCount` badge** (`MessagesView.swift` — `MessagesScrollToBottomButtonView`) | `unseenCount` | `badgePop` | `.scale + .opacity` enter/exit; `.contentTransition(.numericText())` on count increment/reset | Pure `.opacity` (`0.12 s`) + numeric crossfade |
+| **Composer notice pill** (`uploadNotice` / `previewNotice`, `MessagesView.swift`) | `composerBannersAnimationState` (`activeNotice`) | `bannerSlide` | `.move(edge: .bottom) + .opacity` on enter & dismiss | Pure `.opacity` (`0.14 s`) |
+| **Mention autocomplete popover & row selection** (`MessagesView.swift`, `MentionAutocompleteView.swift`) | `composerBannersAnimationState` (`isMentionPopoverVisible`); `selectedIndex` / `isSelected` | `bannerSlide` (popover), `selectionHighlight` (active row) | `.move(edge: .bottom) + .opacity` enter/exit; smooth row highlight & keyboard scroll-to-selected | Pure `.opacity` (`0.14 s` / `0.12 s`) |
+| **Guest DM banner** (`MessagesView.swift`, `DirectMessagesUI.swift`) | `composerBannersAnimationState` (`showsGuestDMBanner`) | `bannerSlide` | `.move(edge: .bottom) + .opacity` enter/exit | Pure `.opacity` (`0.14 s`) |
+| **Edit / Reply composer action banner** (`MessagesView.swift`, `MessageActionsUI.swift`) | `composerBannersAnimationState` (`editingMessageID`, `replyingMessageID`) | `bannerSlide` | `.move(edge: .bottom) + .opacity` enter/exit and edit ↔ reply swap | Pure `.opacity` (`0.14 s`) |
+| **Pending attachment tray & preview tiles** (`MessagesView.swift`) | `attachmentQueue.items.isEmpty` (tray); `attachmentQueue.items.map(\.localID)` (tiles) | `bannerSlide` (tray), `badgePop` (tiles) | Tray `.move(edge: .top) + .opacity`; individual tiles `.scale(0.88) + .opacity` on add/remove | Pure `.opacity` (`0.14 s` / `0.12 s`) |
+| **Typing indicator row** (`MessagesView.swift`) | `hasActiveTypingIndicator` | `stateCrossfade` | `.scale(0.90, anchor: .bottomLeading) + .opacity` on start/stop typing | Pure `.opacity` (`0.12 s`) |
+| **Emoji reaction pills & quick picker** (`MessagesView.swift`, `MessageActionsUI.swift` — `MumboReactionPillsView`, `MumboQuickReactionPickerView`) | `message.reactions.isEmpty`, `reactions.map(\.emoji)`, `reaction.count`, `reaction.reactedByMe` | `badgePop` (pills & counts), `selectionHighlight` (active state), `interactivePress` (tap) | Spring pop-in/out on add/remove, smooth active fill/border tint transition, `.contentTransition(.numericText())` on count, tactile `0.94` press | Pure `.opacity` (`0.12 s`), zero scale bounce |
+| **Jump-to-reply message highlight border** (`MessagesView.swift`) | `highlightedMessageID == message.id` | `selectionHighlight` | Smooth `0.22 s` ease-in-out fade-in (`0 -> 0.72` accent border) and fade-out after `1.5 s` | `0.12 s` gentle opacity fade |
+| **Sticky pinned sender header handoff** (`MessagesView.swift` — `MessagesMacPinnedHeaderOverlay` & inline header) | `pinnedHeaderGroupID` (overlay), `pinnedHeaderGroupID == group.id` (inline) | `stateCrossfade` | Opacity crossfade on group handoff (`nil ↔ groupA ↔ groupB`) while live scroll `pushOffset` stays **un-animated** (`animation(nil, value: offsetY)`) for zero scroll jitter. iOS uses native `LazyVStack` `Section` pinning. | `0.12 s` opacity crossfade; zero scroll lag |
+| **Top `ToastView` overlay** (`MumboRootView.swift`) | `store.toast?.id` | `bannerSlide` | `.move(edge: .top) + .opacity` on appear & dismiss | Pure `.opacity` (`0.14 s`) |
+| **Voice toolbar controls (`Deafen` / `Mute` / `Leave`)** (`MumboRootView.swift` — macOS `36 pt`, iOS 17–25 `44 pt`, iOS 26+ native `ToolbarItemGroup`) | `store.isVoiceActive` (`Leave`), `presentation.symbolName` / `.title` / `.isLocked`, `isPressed` / `isHovered` / `isEnabled` | `floatingControlAppear` (`Leave`), `interactivePress` (press/hover), `stateCrossfade` (tint/symbol/lock) | `Leave` scales `0.82 + opacity` on join/leave; symbol `.replace` + smooth semantic tint transitions; hover/press highlight + `0.94` scale feedback | Pure `.opacity` (`0.14 s` / `0.10 s`), neutral `1.0` scale |
+| **Compact iOS tab unread badge & Watch Live / top detail banners** (`MumboRootView.swift`, `LiveStageView.swift`) | `store.totalUnreadCount`; `DetailBannerAnimationState` (`isCredentialStoreLocked`, `isLoopbackActive`, `isRecording`, `showsLiveStage`); `layoutMode`, `hasSplitError`, `focusedTrackID` | `badgePop` (tab badge), `bannerSlide` (Watch Live & top banners), `stateCrossfade` (stage focus) | Smooth tab badge updates; Watch Live shelf, split-stream error, recording, and loopback banners slide `.move(edge: .top) + .opacity` | Pure `.opacity` (`0.12 s` / `0.14 s`) |
+| **Channel & DM unread / `@` mention badges** (`ChannelTreeView.swift`, `DirectMessagesUI.swift`) | `unreadCount`, `unreadMentionCount`, `totalUnread`, `conversation.unreadCount` | `badgePop` | `.scale + .opacity` enter/exit + `.contentTransition(.numericText())` on count updates | Pure `.opacity` (`0.12 s`) |
+| **Channel & DM expand/collapse chevron & disclosure** (`ChannelTreeView.swift`, `DirectMessagesUI.swift`) | `isCollapsed` / `collapsedChannelIDs`; `isExpanded` | `interactivePress` (chevron), `stateCrossfade` (child list) | Single `chevron.right` rotates `0° ↔ 90°`; child channel rows & DM list reveal with `.opacity + .move(edge: .top)` | Pure `.opacity` (`0.12 s`), zero slide |
+| **Live badge & drag-drop / move target highlight** (`ChannelTreeView.swift`, `LiveStageView.swift`) | `liveStreamCount`; `isDropTargeted`, `isMoveTarget`, `isSelected`, `movingParticipant?.id` | `badgePop` (`LIVE`), `selectionHighlight` (drop/move/row highlight), `bannerSlide` (`MoveParticipantTargetBar`) | `LIVE` / `LIVE N` pops in with numeric text; dashed move border morphs smoothly to solid `1.75 pt` accent border on drag hover; bottom move bar slides cleanly | Pure `.opacity` (`0.12 s` / `0.14 s`) |
+| **Audio-mix badges, pickers, footnotes & mixer rows** (`AudioMixUI.swift`, `PreferencesView.swift`, `AudioPluginMixerView.swift`) | `kind` (`Server Mix` ↔ `Split Track · Local FX`), `isPending`, `state.footnoteKey`, `state.isModeSwitchInFlight`, `state.interactionMode`, `isSelected`, `isSelectedRemoteTrackInServerMix`, `rackManager.isSafeModeActive`, `plugin.bypassed` | `stateCrossfade` (badges/footnotes/status), `selectionHighlight` (track selection), `bannerSlide` (in-flight/error/safe-mode/Server-Mix banners), `badgePop` (plugin counts) | Smooth icon `.replace` + label crossfade between `Server Mix` and `Split Track · Local FX`; smooth footnote & disabled-reason transitions; track selection & Safe Mode banner slides | Pure `.opacity` (`0.12 s` / `0.14 s`) |
+
+---
+
+## 3. Cross-Reference: Upstream `#1058` Chat & Chrome Contracts
+
+All cross-platform follow-up PRs replicating this benchmark **MUST** preserve the Apple-benchmark contracts landed in `#1058` (PR `#1064`):
+
+1. **Borderless, Timestamp-Free Sticky Sender ID Pill** — Full spec in [`docs/ui-reference/sticky-sender-headers/README.md`](../sticky-sender-headers/README.md) (§5 & §7):
+   - `MumboChatHeaderMetrics.showsPillBorderStroke == false`: **zero** outer `.strokeBorder` / `1 px` hairline outline on pinned or inline sender pills. Contrast is carried by Tier 2 elevated translucent backing (`white @ 0.72` Light + Light-only ambient shadow; `#36363A @ 0.78` Dark, zero dark shadow).
+   - `MumboChatHeaderMetrics.showsPillTimestamp == false`: **zero** inline `startedAt` timestamp inside the sender pill. Timestamps appear exclusively on centered 15-minute time separators and left-swipe / hover per-message timestamps.
+   - Sticky handoff uses `MumboMotionTokens.stateCrossfade` (`0.18 s` / `0.12 s` reduced) on group change only, keeping `pushOffset` un-animated for zero scroll jitter.
+2. **Unified Image Message Reaction Context Menu Contract** — Verified in `clients/apple/Sources/MumboUI/IMessagePhotoStackView.swift` (`IMessagePhotoContextMenuItems`) and `MessagesView.swift` (`MumboMessageBubbleMenuDescriptor`):
+   - Every image message presentation (**single image**, **multi-image Stack**, **multi-image Grid tile**, **captioned image**, and **expired image**) MUST surface the unified message action menu on right-click (desktop/Web) or long-press (mobile):
+     - **Quick Reactions:** `MumboReactionPolicy.quickEmojis` (`👍`, `❤️`, `😂`, `😮`, `😢`, `🎉` / canonical set) + `More Emoji…` picker entry.
+     - **Message Actions:** `Reply`, `Edit` (when editable), `Read By…` (when supported), `Delete` (when deletable).
+     - **Image Actions (non-expired):** `Copy Image`, `Open in Quick Look`, and `Show as Grid` / `Show as Stack` (for multi-image messages).
+     - **Empty-Body Rule:** Image-only messages (`fullBody.isEmpty`) omit `Copy Text` while keeping `Copy Image` and all reaction/message actions; captioned images include both `Copy Text` and `Copy Image`; expired images hide `Copy Image` / `Open in Quick Look` while preserving reactions, `Reply`, and `Delete`.
+   - Reaction pills rendered below image bubbles share `MumboReactionPillsView` motion (`badgePop` enter/exit, `selectionHighlight` active toggle, numeric count animation).
+3. **Platform Toolbar Sizing & Live Talking Glow**:
+   - **macOS** concentric `[Deafen | Mute | Leave]` pill remains `36 pt` height / `36 pt` slot width (`pillRadius = 18 pt`).
+   - **iOS / iPadOS** honors Apple HIG `44 pt` minimum hit targets (`MumboIOSToolbarLayout.pillHeight = 44 pt`, `buttonSlotWidth = 44 pt`, `pillRadius = 22 pt`; iOS 26+ uses native `ToolbarItemGroup(placement: .primaryAction)` + `ToolbarSpacer(.fixed, placement: .primaryAction)`).
+   - Sidebar speaking glow reads live `MumboAudioTelemetryStore` via `ChannelTreeTalkingStateResolver` (never ORing stale baked `participant.talkingState`).
+
+---
+
+## 4. Performance, Reduce Motion & Stack-Budget Red Lines
+
+Every platform implementing this motion benchmark MUST enforce these four red lines:
+
+1. **Value-Scoped Animations Only:** Bind every animation to a discrete state change (e.g., `showsScrollToBottomButton`, `unseenCount`, `isExpanded`, `highlightedMessageID == message.id`). Never attach implicit unscoped animations or animate live scroll offsets (`pushOffset` / `contentOffset`).
+2. **Scroll-Performance Red Line (Zero Per-Row Shaders):** Strictly obey [`docs/ui-reference/liquid-glass-materials/README.md`](../liquid-glass-materials/README.md). Heavy refractive/blur shaders are allowed **only** on Tier 1/2 static floating chrome (toolbar pill, composer capsule, jump-to-bottom button, `ToastView`, popovers). Scrolling rows, reaction pills, unread badges, channel rows, and audio-mix row badges MUST remain Tier 3 flat/tinted surfaces with zero per-item live blur/refraction shaders.
+3. **Zero Always-Running Idle Loops:** Never mount continuous pulsing/shimmering/breathing timers on off-screen or non-interactive rows. All animations terminate deterministically after their spring/curve settles.
+4. **Apple iOS Main-Thread Stack Budget:** Extract small concrete `View` / `ViewModifier` structs (e.g., `MessagesScrollToBottomOverlay`, `MessagesScrollToBottomButtonView`, `MessagesMacPinnedHeaderOverlay`) rather than inflating `MumboWorkspaceView.Body` or `MessagesView.Body`. `IOSStackBudgetRegressionTests` MUST pass unmodified (`< 8_192` bytes each).
+
+---
+
+## 5. Cross-Platform Native Replication Mapping Table
+
+> **ADR-0002 reminder:** All clients replicate these curves, spatial geometries, Reduce Motion rules, and `#1058` chat polish contracts using their **official native UI SDK** — zero Electron, Flutter, React Native, WebView shells, or external Web CDNs.
+
+| Motion Concept / Contract | **Windows (WinUI 3)** | **Linux (GTK4 / libadwaita)** | **Android (Jetpack Compose)** | **Web (TypeScript / CSS, Zero CDN)** |
+| --- | --- | --- | --- | --- |
+| **OS Reduce Motion Signal** | `Windows.UI.ViewManagement.UISettings().AnimationsEnabled == false` | `GtkSettings` `gtk-enable-animations == false` | `Settings.Global.ANIMATOR_DURATION_SCALE == 0f` (or Compose `MotionDurationScale`) | `@media (prefers-reduced-motion: reduce)` / `matchMedia('(prefers-reduced-motion: reduce)')` |
+| **`floatingControlAppear`** (Jump-to-bottom `0.28s / 0.82`, `scale 0.85`, `+8 px`, `opacity`) | Composition `SpringVector3NaturalMotionAnimation` (`DampingRatio = 0.82`, `Period = 280ms`) on `Scale` + `Translation.Y (8 -> 0)` + `ScalarKeyFrameAnimation` on `Opacity`; Reduce Motion: `140ms` opacity fade only | `AdwSpringAnimation` (`damping = 0.82`, `stiffness` matched to `0.28s`) on `GtkWidget` opacity + CSS transform (`scale(0.85) translateY(8px)`), or `GtkRevealer` with `260ms`; Reduce Motion: `140ms` opacity crossfade | `AnimatedVisibility` with `scaleIn(initialScale = 0.85f, transformOrigin = TransformOrigin(0.5f, 1f), animationSpec = spring(0.82f, 500f)) + slideInVertically { 8.dp } + fadeIn()`; Reduce Motion: `fadeIn(tween(140))` | CSS / WAAPI `260ms cubic-bezier(0.22, 1, 0.36, 1)` on `transform: translateY(8px) scale(0.85)` + `opacity`; Reduce Motion: `140ms ease-out` `opacity` only |
+| **`bannerSlide`** (Notices, mentions, Guest DM, Edit/Reply, Toasts, Watch Live, Safe Mode `0.28s / 0.86`) | Composition `SpringVector3NaturalMotionAnimation` (`DampingRatio = 0.86`, `Period = 280ms`) on `Translation.Y` + `Opacity` (`edge: top/bottom`); Reduce Motion: `140ms` opacity fade | `GtkRevealer` (`SLIDE_DOWN` / `SLIDE_UP` + `CROSSFADE`, `260ms`) or `AdwSpringAnimation`; Reduce Motion: `CROSSFADE` `140ms` | `AnimatedVisibility` with `slideInVertically` + `expandVertically` + `fadeIn` using `spring(dampingRatio = 0.86f, stiffness = 500f)`; Reduce Motion: `fadeIn(tween(140))` | CSS grid-row height + `transform: translateY(±8px)` + `opacity` over `260ms cubic-bezier(0.2, 0.9, 0.3, 1)`; Reduce Motion: `140ms ease-out` `opacity` |
+| **`badgePop`** (Unread/`@` badges, reaction pills, `LIVE`, attachment tiles `scale 0.88`, numeric text `0.26s / 0.72`) | Composition `SpringVector3NaturalMotionAnimation` (`DampingRatio = 0.72`, `Period = 260ms`) on `Scale` + `Opacity`; numeric count crossfade on `TextBlock` | `AdwSpringAnimation` (`damping = 0.72`) on badge/pill scale & opacity; CSS `transition` on badge pill width/count | `AnimatedVisibility` (`scaleIn` + `fadeIn`, `spring(0.72f, 580f)`) + `AnimatedContent` numeric roll (`slideInVertically` + `fadeIn`) on badge & reaction counts | WAAPI / CSS `240ms cubic-bezier(0.34, 1.32, 0.64, 1)` on `scale(0.82/0.88 -> 1)` + `opacity`; numeric counter crossfade; Reduce Motion: `120ms ease-out` `opacity` |
+| **`interactivePress`** (Button press `0.94`, hover highlight, chevron `0° ↔ 90°` `0.20s / 0.86`) | `PointerPressed` / `PointerEntered` Composition `SpringVector3NaturalMotionAnimation` (`DampingRatio = 0.86`, `Period = 200ms`) on `Scale (0.94)` & `RotationAngleInDegrees (0 -> 90)` | CSS `transition: transform 160ms cubic-bezier(0.25, 0.9, 0.35, 1), background-color 160ms` on `:active` (`scale(0.94)`) and `.expanded` chevron (`rotate(90deg)`) | `animateFloatAsState(if (pressed) 0.94f else 1f, spring(0.86f, 980f))` & chevron `animateFloatAsState(if (expanded) 90f else 0f)` | CSS `transition: transform 160ms cubic-bezier(0.25, 0.9, 0.35, 1), background-color 160ms` (`:active { transform: scale(0.94) }`, chevron `rotate(90deg)`); Reduce Motion: `100ms` color/opacity only |
+| **`selectionHighlight`** (Jump-to-reply border `1.5s` auto-clear, drag/move target, active reaction/row `0.22s`) | `ColorAnimation` / `DoubleAnimation` (`220ms`, `CubicEase` `EaseInOut`) on border brush opacity & row background tint | CSS `transition: border-color 220ms ease-in-out, background-color 220ms ease-in-out, box-shadow 220ms ease-in-out` | `animateColorAsState` / `animateFloatAsState` with `tween(220, easing = FastOutSlowInEasing)` | CSS `transition: border-color 220ms ease-in-out, background-color 220ms ease-in-out, opacity 220ms ease-in-out` |
+| **`stateCrossfade`** (Audio-mix `Server Mix` ↔ `Split Track · Local FX`, footnotes, sticky header handoff, typing row `0.18s`) | `Opacity` `ScalarKeyFrameAnimation` (`180ms` ease-in-out) for badge/footnote/sticky-header group handoff; keep sticky `pushOffset` un-animated | `GtkStack` (`CROSSFADE`, `180ms`) or `AdwTimedAnimation` (`180ms`); keep sticky overlay `pushOffset` un-animated | `Crossfade(animationSpec = tween(180))` / `AnimatedContent(fadeIn(tween(180)) togetherWith fadeOut(tween(180)))`; keep sticky offset un-animated | CSS `transition: opacity 180ms ease-in-out, color 180ms ease-in-out, background-color 180ms ease-in-out`; keep `position: sticky` un-animated |
+| **Borderless, Timestamp-Free Sticky Pill (`#1058`)** | Tier 2 elevated brush, **zero** outer stroke, **zero** inline pill timestamp; zero per-row Win2D shaders | Borderless `gsk::PathBuilder` pill, **zero** border stroke, **zero** inline timestamp; **no `GskGLShader` / `wgpu` / per-row `gsk::BlurNode`** | Borderless Tier 2 pill, **zero** border stroke, **zero** inline timestamp; zero per-row `RuntimeShader` | Borderless `--glass-bg-elevated`, **zero** `--glass-hairline` border, **zero** inline timestamp; zero per-row `backdrop-filter` |
+| **Unified Image Reaction Menu (`#1058`)** | `MenuFlyout` on single/stack/grid/expired images with quick emojis + `More Emoji…` + Reply/Edit/Read By/Delete + Copy Image/Quick Look/Stack↔Grid | `GtkPopoverMenu` on single/stack/grid/expired images with identical unified reaction + message + image menu items | Long-press bottom sheet / dropdown on single/stack/grid/expired images with identical unified reaction + message + image actions | Custom native context menu on right-click/long-press across single/stack/grid/expired images with identical unified actions |
+
+---
+
+## 6. Verification Checklist (Apple Benchmark)
+
+- [x] `MumboMotionTokens` centralizes all 6 canonical curves (`floatingControlAppear`, `bannerSlide`, `badgePop`, `interactivePress`, `selectionHighlight`, `stateCrossfade`) with deterministic `accessibilityReduceMotion` fallbacks and numeric metadata (`clients/apple/Sources/MumboUI/MumboMotionTokens.swift`).
+- [x] Jump-to-bottom button animates smoothly on both appear and disappear via value-scoped `showsScrollToBottomButton`, and its red `unseenCount` badge animates scale/opacity and `.contentTransition(.numericText())`.
+- [x] All audited controls across `MessagesView.swift`, `MessageActionsUI.swift`, `MentionAutocompleteView.swift`, `MumboRootView.swift`, `LiveStageView.swift`, `ChannelTreeView.swift`, `DirectMessagesUI.swift`, `AudioMixUI.swift`, `PreferencesView.swift`, and `AudioPluginMixerView.swift` use explicit value-scoped animations obeying Reduce Motion.
+- [x] Zero new per-row blur/refraction shaders in scrolling lists and zero always-running idle animations.
+- [x] `#1058` fixes preserved intact (macOS `36 pt` / iOS `44 pt` + iOS 26+ native `ToolbarItemGroup`/`ToolbarSpacer`, borderless & timestamp-free sticky sender pill, unified image reaction context menu, live speaking glow).
+- [x] `IOSStackBudgetRegressionTests` passes unmodified (`MumboWorkspaceView.Body` and `MessagesView.Body` each `< 8_192` bytes).
+- [x] Offline unit tests (`Issue1059MotionTokensAndPolishTests`) cover all tokens, Reduce Motion fallbacks, deterministic values, non-zero enter/exit timings, offline rendering, and benchmark completeness.
