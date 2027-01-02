@@ -406,6 +406,8 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
     public let badgeKind: MumboAudioMixBadgeKind
     public let isPending: Bool
     public let toggleButtonTitleKey: String
+    public let toggleButtonSymbolName: String
+    public let toggleActionSetsManualSplitTo: Bool
     public let isToggleDisabled: Bool
     public let tooltipKey: String?
     public let inlineNoteKey: String?
@@ -430,6 +432,8 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
                 badgeKind: .splitTrackLocalFX,
                 isPending: false,
                 toggleButtonTitleKey: "Split Track",
+                toggleButtonSymbolName: MumboAudioMixStyle.splitTrackSymbol,
+                toggleActionSetsManualSplitTo: true,
                 isToggleDisabled: true,
                 tooltipKey: MumboDownlinkAudioPickerState.DisabledReason.e2ee.footnoteKey,
                 inlineNoteKey: MumboDownlinkAudioPickerState.DisabledReason.e2ee.footnoteKey,
@@ -444,6 +448,8 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
                 badgeKind: .splitTrackLocalFX,
                 isPending: false,
                 toggleButtonTitleKey: "Split Track",
+                toggleButtonSymbolName: MumboAudioMixStyle.splitTrackSymbol,
+                toggleActionSetsManualSplitTo: true,
                 isToggleDisabled: true,
                 tooltipKey: MumboDownlinkAudioPickerState.DisabledReason.serverUnsupported.footnoteKey,
                 inlineNoteKey: MumboDownlinkAudioPickerState.DisabledReason.serverUnsupported.footnoteKey,
@@ -458,6 +464,8 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
                 badgeKind: .splitTrackLocalFX,
                 isPending: false,
                 toggleButtonTitleKey: "Split Track",
+                toggleButtonSymbolName: MumboAudioMixStyle.splitTrackSymbol,
+                toggleActionSetsManualSplitTo: true,
                 isToggleDisabled: true,
                 tooltipKey: MumboDownlinkAudioPickerState.DisabledReason.mixerUnavailable.footnoteKey,
                 inlineNoteKey: MumboDownlinkAudioPickerState.DisabledReason.mixerUnavailable.footnoteKey,
@@ -480,6 +488,10 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
                 badgeKind: .splitTrackLocalFX,
                 isPending: status.isModeSwitchInFlight,
                 toggleButtonTitleKey: isManuallySplit ? "Return to Server Mix" : "Split Track",
+                toggleButtonSymbolName: isManuallySplit
+                    ? MumboAudioMixStyle.serverMixSymbol
+                    : MumboAudioMixStyle.splitTrackSymbol,
+                toggleActionSetsManualSplitTo: !isManuallySplit,
                 isToggleDisabled: false,
                 tooltipKey: nil,
                 inlineNoteKey: "Your default mode is Direct Per-User (all tracks independent). Switch default to Server Mixed to mix non-split users.",
@@ -497,17 +509,32 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
 
         let badge: MumboAudioMixBadgeKind = isSplit ? .splitTrackLocalFX : .serverMix
         let buttonTitle: String
+        let buttonSymbol: String
+        let actionSetsManualSplitTo: Bool
         let toggleDisabled: Bool
         let tooltip: String?
         let note: String?
 
-        if isManuallySplit {
+        if !isSplit && scopedError != nil && isManuallySplit {
+            // Single-speaker split failed while manual split preference was set: keep badge (`Server Mix`)
+            // and button (`Split Track`) consistent and allow immediate one-click retry.
+            buttonTitle = "Split Track"
+            buttonSymbol = MumboAudioMixStyle.splitTrackSymbol
+            actionSetsManualSplitTo = true
+            toggleDisabled = isPending
+            tooltip = nil
+            note = hasEnabledPlugins ? "Track is in Server Mix — local effects apply once split out." : nil
+        } else if isManuallySplit {
             buttonTitle = "Return to Server Mix"
+            buttonSymbol = MumboAudioMixStyle.serverMixSymbol
+            actionSetsManualSplitTo = false
             toggleDisabled = isPending
             tooltip = hasEnabledPlugins ? "Disable or remove local effects to return to Server Mix." : nil
             note = hasEnabledPlugins ? "Split from server mix to apply local effects" : nil
         } else if isAutoSplitByPlugins {
             buttonTitle = "Return to Server Mix"
+            buttonSymbol = MumboAudioMixStyle.serverMixSymbol
+            actionSetsManualSplitTo = false
             toggleDisabled = true
             tooltip = "Disable or remove local effects to return to Server Mix."
             note = isSplit
@@ -515,6 +542,8 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
                 : "Track is in Server Mix — local effects apply once split out."
         } else {
             buttonTitle = isSplit ? "Return to Server Mix" : "Split Track"
+            buttonSymbol = isSplit ? MumboAudioMixStyle.serverMixSymbol : MumboAudioMixStyle.splitTrackSymbol
+            actionSetsManualSplitTo = !isSplit
             toggleDisabled = isPending
             tooltip = nil
             note = nil
@@ -531,6 +560,8 @@ public struct MumboPerUserAudioMixControlState: Equatable, Sendable {
             badgeKind: badge,
             isPending: isPending,
             toggleButtonTitleKey: buttonTitle,
+            toggleButtonSymbolName: buttonSymbol,
+            toggleActionSetsManualSplitTo: actionSetsManualSplitTo,
             isToggleDisabled: toggleDisabled,
             tooltipKey: tooltip,
             inlineNoteKey: note,
@@ -569,17 +600,15 @@ public struct MumboPerUserAudioMixSection: View {
             }
 
             switch state.interactionMode {
-            case let .activeMixed(_, isManualSplit, _, _, _):
+            case .activeMixed:
                 Button {
-                    let nextSplit = !isManualSplit
+                    let nextSplit = state.toggleActionSetsManualSplitTo
                     onSetManualSplit(nextSplit)
                     announceStateChange(nextSplit ? "Split track, local effects" : "Server mix")
                 } label: {
                     Label(
                         MumboAudioMixLocalization.l10n(state.toggleButtonTitleKey),
-                        systemImage: isManualSplit
-                            ? MumboAudioMixStyle.serverMixSymbol
-                            : MumboAudioMixStyle.splitTrackSymbol
+                        systemImage: state.toggleButtonSymbolName
                     )
                     .frame(maxWidth: .infinity)
                     #if os(iOS)

@@ -159,7 +159,55 @@ final class AudioMixUITests: XCTestCase {
         XCTAssertEqual(bobSplit.badgeKind, .splitTrackLocalFX)
         XCTAssertEqual(bobSplit.badgeKind.accessibilityValue, "Split track, local effects")
         XCTAssertEqual(bobSplit.toggleButtonTitleKey, "Return to Server Mix")
+        XCTAssertEqual(bobSplit.toggleButtonSymbolName, MumboAudioMixStyle.serverMixSymbol)
+        XCTAssertFalse(bobSplit.toggleActionSetsManualSplitTo)
         XCTAssertFalse(bobSplit.isToggleDisabled)
+
+        // Auto-FX split user (hasEnabledPlugins && !isManuallySplit) -> disabled "Return to Server Mix" MUST use serverMixSymbol ("waveform")
+        let bobAutoFX = MumboPerUserAudioMixControlState.resolve(
+            participantID: "bob",
+            status: mixedStatus,
+            userPreferredMode: .mixed,
+            isConnectedToServer: true,
+            serverSupportsAudioMix: true,
+            isE2EEChannel: false,
+            isManuallySplit: false,
+            hasEnabledPlugins: true
+        )
+        XCTAssertEqual(bobAutoFX.badgeKind, .splitTrackLocalFX)
+        XCTAssertEqual(bobAutoFX.toggleButtonTitleKey, "Return to Server Mix")
+        XCTAssertEqual(bobAutoFX.toggleButtonSymbolName, MumboAudioMixStyle.serverMixSymbol)
+        XCTAssertTrue(bobAutoFX.isToggleDisabled)
+
+        // Single-speaker split failure while manualSplit=true -> badge stays Server Mix and button offers one-click Split Track retry
+        let failedSplitStatus = MumboAudioMixStatus(
+            mode: .mixed,
+            reason: .default,
+            mixedTrackCount: 1,
+            splitCount: 0,
+            directTrackCount: 0,
+            splitIdentities: [],
+            pendingSplitIdentities: [],
+            failedSplitIdentities: ["dave": "Timed out waiting for server mix split acknowledgement."],
+            isMixerHealthy: true,
+            serverSupportsAudioMix: true
+        )
+        let daveFailed = MumboPerUserAudioMixControlState.resolve(
+            participantID: "dave",
+            status: failedSplitStatus,
+            userPreferredMode: .mixed,
+            isConnectedToServer: true,
+            serverSupportsAudioMix: true,
+            isE2EEChannel: false,
+            isManuallySplit: true,
+            hasEnabledPlugins: false
+        )
+        XCTAssertEqual(daveFailed.badgeKind, .serverMix)
+        XCTAssertEqual(daveFailed.toggleButtonTitleKey, "Split Track")
+        XCTAssertEqual(daveFailed.toggleButtonSymbolName, MumboAudioMixStyle.splitTrackSymbol)
+        XCTAssertTrue(daveFailed.toggleActionSetsManualSplitTo)
+        XCTAssertFalse(daveFailed.isToggleDisabled)
+        XCTAssertNotNil(daveFailed.scopedErrorMessage)
 
         // Amendment #4: Non-E2EE mixer-capable channel with Direct Per-User client_override
         // MUST NOT be a dead disabled toggle; keeps persisted choice editable + one-click Switch to Server Mixed!

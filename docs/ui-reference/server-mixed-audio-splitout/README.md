@@ -23,8 +23,8 @@ All four baseline screenshots below were captured from the real `MumboApp` execu
 - **Per-Asset Active/Key Assertions:**
   - `screenshots/preferences-audio-light.png`: `scene="Settings(PreferencesView.audio)"`, `windowNumber=40477`, `appIsActive=true`, `windowIsKey=true`, `bytes=411603`.
   - `screenshots/preferences-audio-dark.png`: `scene="Settings(PreferencesView.audio)"`, `windowNumber=40489`, `appIsActive=true`, `windowIsKey=true`, `bytes=469647`.
-  - `screenshots/audio-mixer-light.png`: `scene="Window(audio-mixer)/AudioPluginMixerView"`, `windowNumber=40461`, `appIsActive=true`, `windowIsKey=true`, `bytes=390130`.
-  - `screenshots/audio-mixer-dark.png`: `scene="Window(audio-mixer)/AudioPluginMixerView"`, `windowNumber=40469`, `appIsActive=true`, `windowIsKey=true`, `bytes=433582`.
+  - `screenshots/audio-mixer-light.png`: `scene="Window(audio-mixer)/AudioPluginMixerView"`, `windowNumber=40623`, `appIsActive=true`, `windowIsKey=true`, `bytes=390047`.
+  - `screenshots/audio-mixer-dark.png`: `scene="Window(audio-mixer)/AudioPluginMixerView"`, `windowNumber=40633`, `appIsActive=true`, `windowIsKey=true`, `bytes=426114`.
 - **Reproducible Commands (run from repository root):**
   ```bash
   scripts/capture-macos-ui-reference.sh --scenario preferences-audio --scheme both --backdrop gradient --out-dir docs/ui-reference/server-mixed-audio-splitout/screenshots
@@ -211,7 +211,7 @@ stateDiagram-v2
     split --> foldRequested : "No enabled plugins AND manualSplit = false / Mute local playout & unsubscribe raw track FIRST"
     foldRequested --> foldSyncing : "Raw unsubscribe confirmed / Send PUT {split:false}"
     foldSyncing --> mixed : "Server ACK (applied_revision >= targetRevision)"
-    foldSyncing --> split : "Scoped fold API error / Re-surface scoped error without room fallback"
+    foldSyncing --> mixed : "Scoped fold API error / Raw already unsubscribed (zero double audio); next sync reconciles"
 ```
 
 - **Strict Anti-Double-Audio Ordering:**

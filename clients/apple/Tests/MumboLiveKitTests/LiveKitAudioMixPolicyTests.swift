@@ -244,4 +244,128 @@ final class LiveKitAudioMixPolicyTests: XCTestCase {
             )
         )
     }
+
+    func testHotSwitchAntiDoubleAudioPreMuteAndMixerVolumeMuting() {
+        let directSwitchingToMixed = MumboDownlinkAudioRouting(
+            mode: .direct,
+            reason: .clientOverride,
+            mixerIdentity: "mumbo-mixer",
+            mixTrackName: "mumbo-mix:alice",
+            subscribedRawIdentities: [],
+            locallyRoutedIdentities: ["bob", "carol"],
+            locallyMutedForFoldIdentities: [],
+            subscribeMixTrack: true,
+            muteMixTrackPlayout: true,
+            status: .defaultDirect
+        )
+        let mixedWithBobSplit = mixedRouting(mixTrackName: "mumbo-mix:alice", splitIdentities: ["bob"])
+        let directNoMix = MumboDownlinkAudioRouting(
+            mode: .direct,
+            reason: .clientOverride,
+            mixerIdentity: "mumbo-mixer",
+            mixTrackName: "mumbo-mix:alice",
+            subscribedRawIdentities: [],
+            locallyRoutedIdentities: ["bob", "carol"],
+            locallyMutedForFoldIdentities: [],
+            subscribeMixTrack: false,
+            muteMixTrackPlayout: false,
+            status: .defaultDirect
+        )
+
+        // 1) Mixed -> Direct: subscribeMixTrack is false -> volumeRoute MUST mute mumbo-mix:<self> immediately!
+        XCTAssertEqual(
+            LiveKitAudioMixPolicy.volumeRoute(for: "mumbo-mixer", isStreamAudio: false, routing: directNoMix),
+            .serverMixTrack(mutedForTransition: true)
+        )
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.needsSubscriptionReconciliation(from: mixedWithBobSplit, to: directNoMix)
+        )
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.shouldPreMuteBeforeUnsubscribe(
+                participantIdentity: "mumbo-mixer",
+                publicationName: "mumbo-mix:alice",
+                isStreamAudio: false,
+                isCurrentlySubscribed: true,
+                routing: directNoMix
+            )
+        )
+        XCTAssertFalse(
+            LiveKitAudioMixPolicy.shouldPreMuteBeforeUnsubscribe(
+                participantIdentity: "carol",
+                publicationName: "microphone",
+                isStreamAudio: false,
+                isCurrentlySubscribed: true,
+                routing: directNoMix
+            )
+        )
+
+        // 2) Direct -> Mixed completion: must require async subscription sync, synchronously pre-mute non-split
+        //    carol raw track (NOT split bob, NOT mix track), and hold mix track muted until unsubscribes finish!
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.needsSubscriptionReconciliation(from: directSwitchingToMixed, to: mixedWithBobSplit)
+        )
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.shouldHoldMixTrackMutedDuringReconciliation(
+                from: directSwitchingToMixed,
+                to: mixedWithBobSplit
+            )
+        )
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.shouldPreMuteBeforeUnsubscribe(
+                participantIdentity: "carol",
+                publicationName: "microphone",
+                isStreamAudio: false,
+                isCurrentlySubscribed: true,
+                routing: mixedWithBobSplit
+            )
+        )
+        XCTAssertFalse(
+            LiveKitAudioMixPolicy.shouldPreMuteBeforeUnsubscribe(
+                participantIdentity: "bob",
+                publicationName: "microphone",
+                isStreamAudio: false,
+                isCurrentlySubscribed: true,
+                routing: mixedWithBobSplit
+            )
+        )
+        XCTAssertFalse(
+            LiveKitAudioMixPolicy.shouldPreMuteBeforeUnsubscribe(
+                participantIdentity: "mumbo-mixer",
+                publicationName: "mumbo-mix:alice",
+                isStreamAudio: false,
+                isCurrentlySubscribed: true,
+                routing: mixedWithBobSplit
+            )
+        )
+    }
+
+    func testDidUnpublishAlwaysEmitsWhileStaleDidUnsubscribeOnResubscribedTrackIsIgnored() {
+        // Remote unpublish always reports track loss regardless of local subscription flag.
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.shouldEmitTrackUnsubscribedEvent(
+                isUnpublish: true,
+                isCurrentlySubscribed: true
+            )
+        )
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.shouldEmitTrackUnsubscribedEvent(
+                isUnpublish: true,
+                isCurrentlySubscribed: false
+            )
+        )
+        // Genuine local/SFU unsubscribe where publication is now unsubscribed -> emits.
+        XCTAssertTrue(
+            LiveKitAudioMixPolicy.shouldEmitTrackUnsubscribedEvent(
+                isUnpublish: false,
+                isCurrentlySubscribed: false
+            )
+        )
+        // Delayed stale didUnsubscribeTrack callback arriving AFTER rapid Mixed -> Direct -> Mixed re-subscribe -> ignored!
+        XCTAssertFalse(
+            LiveKitAudioMixPolicy.shouldEmitTrackUnsubscribedEvent(
+                isUnpublish: false,
+                isCurrentlySubscribed: true
+            )
+        )
+    }
 }

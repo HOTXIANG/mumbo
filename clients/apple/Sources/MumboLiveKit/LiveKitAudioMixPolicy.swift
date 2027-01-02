@@ -69,7 +69,7 @@ public enum LiveKitAudioMixPolicy {
         routing: MumboDownlinkAudioRouting
     ) -> MumboLiveKitVolumeRoute {
         if isMixerServiceParticipant(participantIdentity, mixerIdentity: routing.mixerIdentity) {
-            return .serverMixTrack(mutedForTransition: routing.muteMixTrackPlayout)
+            return .serverMixTrack(mutedForTransition: !routing.subscribeMixTrack || routing.muteMixTrackPlayout)
         }
 
         if isStreamAudio {
@@ -137,5 +137,56 @@ public enum LiveKitAudioMixPolicy {
         case .mixed:
             return hasSubscribedAudioTrack && routing.subscribedRawIdentities.contains(participantIdentity)
         }
+    }
+
+    /// Returns `true` when updating downlink routing from `previous` to `next` changes the desired audio subscription set
+    /// and therefore requires asynchronous subscription reconciliation before unmuting newly active tracks.
+    public static func needsSubscriptionReconciliation(
+        from previous: MumboDownlinkAudioRouting,
+        to next: MumboDownlinkAudioRouting
+    ) -> Bool {
+        previous.mode != next.mode
+            || previous.subscribeMixTrack != next.subscribeMixTrack
+            || previous.mixTrackName != next.mixTrackName
+            || previous.subscribedRawIdentities != next.subscribedRawIdentities
+    }
+
+    /// Returns `true` when a currently subscribed audio publication is no longer desired under `routing`
+    /// and must be muted to `0.0` synchronously before asynchronous unsubscribe completes (preventing double audio).
+    public static func shouldPreMuteBeforeUnsubscribe(
+        participantIdentity: String?,
+        publicationName: String,
+        isStreamAudio: Bool,
+        isCurrentlySubscribed: Bool,
+        routing: MumboDownlinkAudioRouting
+    ) -> Bool {
+        guard isCurrentlySubscribed else { return false }
+        return !shouldSubscribeAudioPublication(
+            participantIdentity: participantIdentity,
+            publicationName: publicationName,
+            isStreamAudio: isStreamAudio,
+            routing: routing
+        )
+    }
+
+    /// Returns `true` when `mumbo-mix:<self>` must stay muted until asynchronous subscription reconciliation completes
+    /// (for example during `Direct -> Mixed` completion while non-split raw tracks are still being unsubscribed).
+    public static func shouldHoldMixTrackMutedDuringReconciliation(
+        from previous: MumboDownlinkAudioRouting,
+        to next: MumboDownlinkAudioRouting
+    ) -> Bool {
+        (previous.mode == .direct && next.mode == .mixed)
+            || !next.subscribeMixTrack
+            || next.muteMixTrackPlayout
+    }
+
+    /// Distinguishes `didUnpublishTrack` (`isUnpublish == true`, always emits) from `didUnsubscribeTrack`
+    /// (`isUnpublish == false`, emits ONLY when `!isCurrentlySubscribed` so a stale delayed unsubscribe callback
+    /// during rapid `Mixed -> Direct -> Mixed` hot-switching never corrupts an already re-subscribed mix track).
+    public static func shouldEmitTrackUnsubscribedEvent(
+        isUnpublish: Bool,
+        isCurrentlySubscribed: Bool
+    ) -> Bool {
+        isUnpublish || !isCurrentlySubscribed
     }
 }

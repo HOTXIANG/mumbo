@@ -525,6 +525,7 @@ final class AudioMixModelsTests: XCTestCase {
         let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
         let iso = ISO8601DateFormatter()
         let expiresSoon = iso.string(from: fixedNow.addingTimeInterval(30))
+        let expiresLater = iso.string(from: fixedNow.addingTimeInterval(7_200))
         let serverNow = iso.string(from: fixedNow)
 
         let controller = MumboSessionController(
@@ -541,7 +542,7 @@ final class AudioMixModelsTests: XCTestCase {
                     roomName: "mumbo-root",
                     identity: "alice",
                     displayName: "Alice",
-                    expiresAt: iso.string(from: fixedNow.addingTimeInterval(7_200)),
+                    expiresAt: expiresLater,
                     serverTime: serverNow
                 )
             }
@@ -587,5 +588,98 @@ final class AudioMixModelsTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(modesSnapshot.filter { $0.hasSuffix(":mixed") }.count, 2)
         XCTAssertTrue(refreshedRequests.contains(where: { $0.preferredAudioMixMode == .mixed }))
         XCTAssertTrue(refreshedRequests.contains(where: { $0.preferredAudioMixMode == .direct }))
+    }
+
+    @MainActor
+    func testProactiveTokenRefreshReadsLatestPreferredAudioMixModeAfterInRoomHotSwitch() async throws {
+        final class RefreshRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [JoinTokenRequest] = []
+            func append(_ req: JoinTokenRequest) { lock.withLock { items.append(req) } }
+            func snapshot() -> [JoinTokenRequest] { lock.withLock { items } }
+        }
+
+        let recorder = RefreshRecorder()
+        let sleepEntered = AsyncStream<Void>.makeStream()
+        let releaseSleep = AsyncStream<Void>.makeStream()
+        let refreshDone = AsyncStream<Void>.makeStream()
+        defer {
+            sleepEntered.continuation.finish()
+            releaseSleep.continuation.finish()
+            refreshDone.continuation.finish()
+        }
+
+        let fixedNow = Date(timeIntervalSince1970: 1_800_000_000)
+        let iso = ISO8601DateFormatter()
+        // Expires in 3600s -> refreshAfterSeconds = 3300s > 0 so scheduleProactiveTokenRefresh enters sleepProvider.
+        let expiresInOneHour = iso.string(from: fixedNow.addingTimeInterval(3_600))
+        let serverNow = iso.string(from: fixedNow)
+
+        let controller = MumboSessionController(
+            apiClient: makeClient(),
+            transport: MockVoiceTransport(),
+            nowProvider: { fixedNow },
+            sleepProvider: { _ in
+                sleepEntered.continuation.yield()
+                for await _ in releaseSleep.stream {
+                    break
+                }
+                if Task.isCancelled {
+                    throw CancellationError()
+                }
+            },
+            tokenRefreshProvider: { _, _, req in
+                recorder.append(req)
+                refreshDone.continuation.yield()
+                return JoinTokenResponse(
+                    url: "wss://lk.example.org",
+                    token: "synthetic-jwt-refreshed",
+                    channelID: "root",
+                    roomName: "mumbo-root",
+                    identity: "alice",
+                    displayName: "Alice",
+                    expiresAt: expiresInOneHour,
+                    serverTime: serverNow
+                )
+            }
+        )
+
+        var sleepIter = sleepEntered.stream.makeAsyncIterator()
+        var refreshIter = refreshDone.stream.makeAsyncIterator()
+
+        // 1. Join & schedule proactive refresh while in `.mixed`.
+        controller.preferredAudioMixMode = .mixed
+        try await controller.connect(
+            using: JoinTokenResponse(
+                url: "wss://lk.example.org",
+                token: "synthetic-jwt-initial",
+                channelID: "root",
+                roomName: "mumbo-root",
+                identity: "alice",
+                displayName: "Alice",
+                expiresAt: expiresInOneHour,
+                serverTime: serverNow
+            )
+        )
+        _ = await sleepIter.next()
+
+        // 2. Simulate live in-room hot-switch to `.direct` BEFORE the refresh timer fires.
+        controller.preferredAudioMixMode = .direct
+        releaseSleep.continuation.yield()
+        _ = await refreshIter.next()
+        _ = await sleepIter.next()
+
+        // 3. Simulate live in-room hot-switch back to `.mixed` BEFORE the next refresh fires.
+        controller.preferredAudioMixMode = .mixed
+        releaseSleep.continuation.yield()
+        _ = await refreshIter.next()
+
+        let captured = recorder.snapshot()
+        XCTAssertGreaterThanOrEqual(captured.count, 2)
+        XCTAssertEqual(captured[0].preferredAudioMixMode, .direct)
+        XCTAssertEqual(captured[1].preferredAudioMixMode, .mixed)
+
+        releaseSleep.continuation.finish()
+        await controller.disconnect()
     }
 }

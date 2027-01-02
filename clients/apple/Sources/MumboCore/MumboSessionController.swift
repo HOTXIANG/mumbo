@@ -1598,11 +1598,8 @@ public final class MumboSessionController {
         let sleepProvider = self.sleepProvider
         let delayMs = max(0, Int((schedule.refreshAfterSeconds * 1000.0).rounded()))
         let channelID = joinToken.channelID
-        let req = JoinTokenRequest(
-            identity: joinToken.identity,
-            displayName: joinToken.displayName,
-            preferredAudioMixMode: effectivePreferredAudioMixMode
-        )
+        let identity = joinToken.identity
+        let displayName = joinToken.displayName
         tokenRefreshTask = Task { @MainActor [weak self] in
             if delayMs > 0 {
                 do {
@@ -1621,6 +1618,13 @@ public final class MumboSessionController {
                   self.mediaPlaneState.isVoiceActive else {
                 return
             }
+            // Dynamically read the latest preferred downlink audio mode AFTER sleep so live
+            // in-room mixed <-> direct hot-switches are never overwritten by a stale refresh request.
+            let req = JoinTokenRequest(
+                identity: identity,
+                displayName: displayName,
+                preferredAudioMixMode: self.effectivePreferredAudioMixMode
+            )
             do {
                 let refreshed = try await self.fetchRefreshedToken(
                     client: apiClient,
