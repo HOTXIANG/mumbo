@@ -4,12 +4,14 @@
 //! directly (zero FFI overhead) and delegates real-time media to a pluggable
 //! [`VoiceTransport`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use mumbo_core::channel_switch::parse_rfc3339_millis;
 #[cfg(test)]
 use mumbo_core::credentials::InMemoryCredentialStore;
 use mumbo_core::credentials::{
@@ -40,13 +42,15 @@ use crate::api::{
     DirectConversation, DirectMessageListResponse, DirectReadCursor, DirectReadCursorResponse,
     HttpTransport, LiveStream, LiveStreamPreset, MoveChannelParticipantRequest,
     MoveChannelParticipantResponse, MumboApiClient, PeerReadReceipt, ReadCursor, ReadCursorScope,
-    ServerProbeError, DEFAULT_PROBE_TIMEOUT,
+    RefreshJoinTokenRequest, ServerProbeError, DEFAULT_PROBE_TIMEOUT,
 };
 pub use crate::api::{
-    is_e2ee_live_split_forbidden_error, is_stream_not_split_error, ChannelCapabilities,
-    ChannelNodeRouting, CreateChannelWithNodesRequest, EffectivePermissions, JoinTokenNodeRouting,
-    LiveStreamTokenResponse, LiveStreamTokenRole, MediaNode, MediaNodeCapability,
-    MediaNodeHealthStatus, ServerCapabilities, TokenServerTiming, UpdateChannelRequest,
+    is_e2ee_live_split_forbidden_error, is_stream_not_split_error, AudioMixPreferences,
+    AudioMixPreferencesUpdate, AudioMixReason, AudioMixSyncState, ChannelCapabilities,
+    ChannelNodeRouting, CreateChannelWithNodesRequest, DownlinkAudioMode, EffectivePermissions,
+    JoinTokenNodeRouting, LiveStreamTokenResponse, LiveStreamTokenRole, MediaNode,
+    MediaNodeCapability, MediaNodeHealthStatus, ServerCapabilities, SpeakerMixPreference,
+    TokenAudioMixConfig, TokenServerTiming, UpdateChannelRequest,
 };
 use crate::attachments::{
     is_valid_attachment_id, AttachmentResponse, CompressedImage, MessageDto, MessageListResponse,
@@ -72,9 +76,12 @@ use crate::read_receipts::{
     ReaderInspectorModel, ReaderLocale, ReaderRowModel,
 };
 use crate::voice::{
-    is_same_server_origin, resolve_local_speaking, sanitize_switch_error, ChannelSwitchPhase,
-    ChannelSwitchStatus, LocalSpeakingInputs, LoopbackState, ParticipantState,
-    ServerLoopbackParams, TransmitMode, VoiceError, VoiceTransport,
+    clamp_speaker_volume, is_hidden_mixer_participant, is_same_server_origin, mix_track_name_for,
+    resolve_local_speaking, sanitize_switch_error, validate_speaker_identity, AudioMixAction,
+    AudioMixEvent, AudioMixSessionConfig, ChannelSwitchPhase, ChannelSwitchStatus,
+    LocalSpeakingInputs, LoopbackState, ParticipantState, ServerLoopbackParams, TransmitMode,
+    VoiceError, VoiceTransport, DEFAULT_AUDIO_MIX_CHANNELS, DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+    DEFAULT_MIXER_IDENTITY, MAX_SPEAKER_PREFERENCES,
 };
 pub use crate::voice::{
     ActiveAecMode, AudioRole, AudioRoleStatus, LiveScreenAudioTrackSnapshot, LiveTracksSnapshot,
@@ -383,8 +390,776 @@ impl DeferredPostJoinQueue {
     }
 }
 
+/// Trailing debounce duration (ms) for server-side per-speaker volume and mute
+/// synchronization in `Mixed` downlink audio mode (ADR-0009).
+pub const AUDIO_MIX_PREF_DEBOUNCE_MS: u64 = 50;
+
+/// Polling cadence (ms) for `GET /api/v1/channels/{id}/audio-mix/preferences`
+/// while awaiting `applied_revision >= server_revision` from `mumbo-mixer`.
+pub const AUDIO_MIX_ACK_POLL_INTERVAL_MS: u64 = 100;
+
+/// Lead time (ms) prior to `expires_at` when active join tokens refresh.
+pub const JOIN_TOKEN_REFRESH_LEAD_MS: i64 = 60_000;
+
+/// Canonical track key prefix for per-remote-user local effects (`remoteUser:<identity>`).
+pub const REMOTE_USER_TRACK_KEY_PREFIX: &str = "remoteUser:";
+
+/// Builds the canonical per-remote-user effect track key `remoteUser:<identity>`.
+pub fn remote_user_track_key(identity: &str) -> String {
+    let trimmed = identity.trim();
+    if let Some(rest) = trimmed.strip_prefix(REMOTE_USER_TRACK_KEY_PREFIX) {
+        format!("{REMOTE_USER_TRACK_KEY_PREFIX}{rest}")
+    } else {
+        format!("{REMOTE_USER_TRACK_KEY_PREFIX}{trimmed}")
+    }
+}
+
+/// Extracts the remote participant identity from a `remoteUser:<identity>` track key.
+pub fn parse_remote_user_track_key(key: &str) -> Option<&str> {
+    key.strip_prefix(REMOTE_USER_TRACK_KEY_PREFIX)
+        .filter(|id| !id.is_empty())
+}
+
+/// Single local audio effect attached to a `remoteUser:<identity>` mixer track.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteUserEffect {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+}
+
+/// Remote human participant track descriptor rendered in the standalone Audio Mixer
+/// (`Remote Users` section, strictly excluding `mumbo-mixer` and the local user).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RemoteMixerTrackState {
+    pub track_key: String,
+    pub identity: String,
+    pub display_name: String,
+    pub volume: f64,
+    pub muted: bool,
+    pub manual_split: bool,
+    pub effects: Vec<RemoteUserEffect>,
+    pub enabled_effect_count: usize,
+    pub is_split: bool,
+    pub is_pending: bool,
+    pub scoped_error: Option<String>,
+    pub is_speaking: bool,
+}
+
+/// Strictly redacted downlink audio-mix status snapshot surfaced in
+/// [`SessionSnapshot`] and [`VoicePollTelemetry`]. Never contains tokens or URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownlinkAudioStatusSnapshot {
+    pub requested_mode: DownlinkAudioMode,
+    pub effective_mode: DownlinkAudioMode,
+    pub reason: AudioMixReason,
+    pub server_supports_audio_mix: bool,
+    pub is_e2ee_channel: bool,
+    pub is_mixer_healthy: bool,
+    pub is_mode_switch_in_flight: bool,
+    pub split_identities: BTreeSet<String>,
+    pub pending_split_identities: BTreeSet<String>,
+    pub failed_split_errors: BTreeMap<String, String>,
+    pub mixed_track_count: usize,
+    pub split_track_count: usize,
+    pub direct_track_count: usize,
+    pub total_active_audio_tracks: usize,
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub applied_revision: u64,
+    pub pending_revision: Option<u64>,
+}
+
+impl Default for DownlinkAudioStatusSnapshot {
+    fn default() -> Self {
+        Self {
+            requested_mode: DownlinkAudioMode::Direct,
+            effective_mode: DownlinkAudioMode::Direct,
+            reason: AudioMixReason::Default,
+            server_supports_audio_mix: false,
+            is_e2ee_channel: false,
+            is_mixer_healthy: true,
+            is_mode_switch_in_flight: false,
+            split_identities: BTreeSet::new(),
+            pending_split_identities: BTreeSet::new(),
+            failed_split_errors: BTreeMap::new(),
+            mixed_track_count: 0,
+            split_track_count: 0,
+            direct_track_count: 0,
+            total_active_audio_tracks: 0,
+            sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+            channels: DEFAULT_AUDIO_MIX_CHANNELS,
+            applied_revision: 0,
+            pending_revision: None,
+        }
+    }
+}
+
+/// Hard-unavailable reason for disabling downlink audio mode / split-out controls,
+/// matching `MumboDownlinkAudioPickerState.DisabledReason` in
+/// `docs/ui-reference/server-mixed-audio-splitout/README.md`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DownlinkAudioPickerDisabledReason {
+    E2ee,
+    ServerUnsupported,
+    MixerUnavailable,
+}
+
+impl DownlinkAudioPickerDisabledReason {
+    pub const fn footnote(self) -> &'static str {
+        match self {
+            Self::E2ee => "End-to-end encrypted channels always use Direct Per-User audio.",
+            Self::ServerUnsupported => "This server does not advertise server-side audio mixing.",
+            Self::MixerUnavailable => {
+                "Server mixer is currently unavailable. Falling back to Direct Per-User audio."
+            }
+        }
+    }
+
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::E2ee => "channel-secure-symbolic",
+            Self::ServerUnsupported | Self::MixerUnavailable => "dialog-warning-symbolic",
+        }
+    }
+
+    pub const fn is_warning(self) -> bool {
+        !matches!(self, Self::E2ee)
+    }
+}
+
+/// Pure view-model for Preferences -> Audio -> `Downlink Audio Mode` picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownlinkAudioPickerState {
+    pub is_disabled: bool,
+    pub disabled_reason: Option<DownlinkAudioPickerDisabledReason>,
+    pub effective_selected_mode: DownlinkAudioMode,
+    pub footnote: &'static str,
+    pub is_mode_switch_in_flight: bool,
+}
+
+impl DownlinkAudioPickerState {
+    /// Resolves picker disabled state, displayed mode, and footnote in strict
+    /// priority order matching `docs/ui-reference/server-mixed-audio-splitout/README.md` §3.1.
+    pub fn resolve(
+        preferred_mode: DownlinkAudioMode,
+        status: &DownlinkAudioStatusSnapshot,
+        is_connected_to_server: bool,
+        is_in_voice_channel: bool,
+        server_supports_audio_mix: bool,
+        is_e2ee_channel: bool,
+    ) -> Self {
+        if is_e2ee_channel || status.is_e2ee_channel || status.reason == AudioMixReason::E2ee {
+            return Self {
+                is_disabled: true,
+                disabled_reason: Some(DownlinkAudioPickerDisabledReason::E2ee),
+                effective_selected_mode: DownlinkAudioMode::Direct,
+                footnote: DownlinkAudioPickerDisabledReason::E2ee.footnote(),
+                is_mode_switch_in_flight: false,
+            };
+        }
+        if is_connected_to_server && !server_supports_audio_mix && !status.server_supports_audio_mix
+        {
+            return Self {
+                is_disabled: true,
+                disabled_reason: Some(DownlinkAudioPickerDisabledReason::ServerUnsupported),
+                effective_selected_mode: DownlinkAudioMode::Direct,
+                footnote: DownlinkAudioPickerDisabledReason::ServerUnsupported.footnote(),
+                is_mode_switch_in_flight: false,
+            };
+        }
+        if is_in_voice_channel
+            && (!status.is_mixer_healthy || status.reason == AudioMixReason::MixerUnavailable)
+        {
+            return Self {
+                is_disabled: true,
+                disabled_reason: Some(DownlinkAudioPickerDisabledReason::MixerUnavailable),
+                effective_selected_mode: DownlinkAudioMode::Direct,
+                footnote: DownlinkAudioPickerDisabledReason::MixerUnavailable.footnote(),
+                is_mode_switch_in_flight: false,
+            };
+        }
+
+        let footnote = match preferred_mode {
+            DownlinkAudioMode::Mixed => {
+                "Receives a single 48 kHz stereo server mix to reduce bandwidth and CPU. Per-user FX automatically splits that speaker out."
+            }
+            DownlinkAudioMode::Direct => {
+                "Subscribes to each remote speaker independently. Switches live in-room without reconnecting."
+            }
+        };
+        Self {
+            is_disabled: false,
+            disabled_reason: None,
+            effective_selected_mode: preferred_mode,
+            footnote,
+            is_mode_switch_in_flight: status.is_mode_switch_in_flight,
+        }
+    }
+}
+
+/// Canonical route badge variant (`Server Mix` vs `Split Track · Local FX`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioMixBadgeKind {
+    ServerMix,
+    SplitTrackLocalFx,
+}
+
+impl AudioMixBadgeKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ServerMix => "Server Mix",
+            Self::SplitTrackLocalFx => "Split Track · Local FX",
+        }
+    }
+
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::ServerMix => "audio-speakers-symbolic",
+            Self::SplitTrackLocalFx => "multimedia-volume-control-symbolic",
+        }
+    }
+
+    pub const fn a11y_value(self) -> &'static str {
+        match self {
+            Self::ServerMix => "Server mix",
+            Self::SplitTrackLocalFx => "Split track, local effects",
+        }
+    }
+
+    pub const fn is_accent(self) -> bool {
+        matches!(self, Self::SplitTrackLocalFx)
+    }
+}
+
+/// Interaction mode for per-user audio mix controls in Popover & Audio Mixer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PerUserAudioMixInteractionMode {
+    ActiveMixed {
+        is_split: bool,
+        is_manual_split: bool,
+        is_auto_split_by_plugins: bool,
+        is_pending: bool,
+        scoped_error: Option<String>,
+    },
+    DirectClientOverride {
+        persisted_manual_split: bool,
+        has_enabled_plugins: bool,
+        is_mode_switch_in_flight: bool,
+    },
+    Disabled {
+        reason: DownlinkAudioPickerDisabledReason,
+    },
+}
+
+/// Pure view-model for per-user `Server Mix` / `Split Track · Local FX` controls,
+/// replicating `MumboPerUserAudioMixControlState` in
+/// `docs/ui-reference/server-mixed-audio-splitout/README.md` §3.2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerUserAudioMixControlState {
+    pub interaction_mode: PerUserAudioMixInteractionMode,
+    pub badge_kind: AudioMixBadgeKind,
+    pub is_pending: bool,
+    pub toggle_button_title: &'static str,
+    pub toggle_button_icon: &'static str,
+    pub toggle_action_sets_manual_split_to: bool,
+    pub is_toggle_disabled: bool,
+    pub tooltip: Option<&'static str>,
+    pub inline_note: Option<&'static str>,
+    pub scoped_error_message: Option<String>,
+    pub shows_quick_switch_to_mixed: bool,
+    pub persisted_choice_is_independent: bool,
+}
+
+impl PerUserAudioMixControlState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve(
+        participant_id: &str,
+        status: &DownlinkAudioStatusSnapshot,
+        user_preferred_mode: DownlinkAudioMode,
+        is_connected_to_server: bool,
+        server_supports_audio_mix: bool,
+        is_e2ee_channel: bool,
+        is_manually_split: bool,
+        has_enabled_plugins: bool,
+    ) -> Self {
+        if is_e2ee_channel || status.is_e2ee_channel || status.reason == AudioMixReason::E2ee {
+            let reason = DownlinkAudioPickerDisabledReason::E2ee;
+            return Self {
+                interaction_mode: PerUserAudioMixInteractionMode::Disabled { reason },
+                badge_kind: AudioMixBadgeKind::SplitTrackLocalFx,
+                is_pending: false,
+                toggle_button_title: "Split Track",
+                toggle_button_icon: AudioMixBadgeKind::SplitTrackLocalFx.icon_name(),
+                toggle_action_sets_manual_split_to: true,
+                is_toggle_disabled: true,
+                tooltip: Some(reason.footnote()),
+                inline_note: Some(reason.footnote()),
+                scoped_error_message: None,
+                shows_quick_switch_to_mixed: false,
+                persisted_choice_is_independent: is_manually_split || has_enabled_plugins,
+            };
+        }
+        if is_connected_to_server && !server_supports_audio_mix && !status.server_supports_audio_mix
+        {
+            let reason = DownlinkAudioPickerDisabledReason::ServerUnsupported;
+            return Self {
+                interaction_mode: PerUserAudioMixInteractionMode::Disabled { reason },
+                badge_kind: AudioMixBadgeKind::SplitTrackLocalFx,
+                is_pending: false,
+                toggle_button_title: "Split Track",
+                toggle_button_icon: AudioMixBadgeKind::SplitTrackLocalFx.icon_name(),
+                toggle_action_sets_manual_split_to: true,
+                is_toggle_disabled: true,
+                tooltip: Some(reason.footnote()),
+                inline_note: Some(reason.footnote()),
+                scoped_error_message: None,
+                shows_quick_switch_to_mixed: false,
+                persisted_choice_is_independent: is_manually_split || has_enabled_plugins,
+            };
+        }
+        if !status.is_mixer_healthy || status.reason == AudioMixReason::MixerUnavailable {
+            let reason = DownlinkAudioPickerDisabledReason::MixerUnavailable;
+            return Self {
+                interaction_mode: PerUserAudioMixInteractionMode::Disabled { reason },
+                badge_kind: AudioMixBadgeKind::SplitTrackLocalFx,
+                is_pending: false,
+                toggle_button_title: "Split Track",
+                toggle_button_icon: AudioMixBadgeKind::SplitTrackLocalFx.icon_name(),
+                toggle_action_sets_manual_split_to: true,
+                is_toggle_disabled: true,
+                tooltip: Some(reason.footnote()),
+                inline_note: Some(reason.footnote()),
+                scoped_error_message: None,
+                shows_quick_switch_to_mixed: false,
+                persisted_choice_is_independent: is_manually_split || has_enabled_plugins,
+            };
+        }
+
+        // Non-E2EE mixer-capable channel when user's default mode is Direct Per-User:
+        // keep per-user persisted preference editable + show hint + one-click Switch to Server Mixed.
+        if status.effective_mode == DownlinkAudioMode::Direct
+            && (status.reason == AudioMixReason::ClientOverride
+                || user_preferred_mode == DownlinkAudioMode::Direct)
+        {
+            let independent = is_manually_split || has_enabled_plugins;
+            return Self {
+                interaction_mode: PerUserAudioMixInteractionMode::DirectClientOverride {
+                    persisted_manual_split: is_manually_split,
+                    has_enabled_plugins,
+                    is_mode_switch_in_flight: status.is_mode_switch_in_flight,
+                },
+                badge_kind: AudioMixBadgeKind::SplitTrackLocalFx,
+                is_pending: status.is_mode_switch_in_flight,
+                toggle_button_title: if is_manually_split {
+                    "Return to Server Mix"
+                } else {
+                    "Split Track"
+                },
+                toggle_button_icon: if is_manually_split {
+                    AudioMixBadgeKind::ServerMix.icon_name()
+                } else {
+                    AudioMixBadgeKind::SplitTrackLocalFx.icon_name()
+                },
+                toggle_action_sets_manual_split_to: !is_manually_split,
+                is_toggle_disabled: false,
+                tooltip: None,
+                inline_note: Some(
+                    "Your default mode is Direct Per-User (all tracks independent). Switch default to Server Mixed to mix non-split users.",
+                ),
+                scoped_error_message: None,
+                shows_quick_switch_to_mixed: true,
+                persisted_choice_is_independent: independent,
+            };
+        }
+
+        // Active Mixed mode: live per-speaker split / re-fold controls.
+        let is_split = status.split_identities.contains(participant_id);
+        let is_pending = status.pending_split_identities.contains(participant_id);
+        let scoped_error = status.failed_split_errors.get(participant_id).cloned();
+        let is_auto_split_by_plugins = has_enabled_plugins && !is_manually_split;
+        let badge_kind = if is_split {
+            AudioMixBadgeKind::SplitTrackLocalFx
+        } else {
+            AudioMixBadgeKind::ServerMix
+        };
+
+        let (button_title, button_icon, next_manual, toggle_disabled, tooltip, note) =
+            if !is_split && scoped_error.is_some() && is_manually_split {
+                (
+                    "Split Track",
+                    AudioMixBadgeKind::SplitTrackLocalFx.icon_name(),
+                    true,
+                    is_pending,
+                    None,
+                    has_enabled_plugins
+                        .then_some("Track is in Server Mix — local effects apply once split out."),
+                )
+            } else if is_manually_split {
+                (
+                    "Return to Server Mix",
+                    AudioMixBadgeKind::ServerMix.icon_name(),
+                    false,
+                    is_pending,
+                    has_enabled_plugins
+                        .then_some("Disable or remove local effects to return to Server Mix."),
+                    has_enabled_plugins.then_some("Split from server mix to apply local effects"),
+                )
+            } else if is_auto_split_by_plugins {
+                (
+                    "Return to Server Mix",
+                    AudioMixBadgeKind::ServerMix.icon_name(),
+                    false,
+                    true,
+                    Some("Disable or remove local effects to return to Server Mix."),
+                    Some(if is_split {
+                        "Split from server mix to apply local effects"
+                    } else {
+                        "Track is in Server Mix — local effects apply once split out."
+                    }),
+                )
+            } else if is_split {
+                (
+                    "Return to Server Mix",
+                    AudioMixBadgeKind::ServerMix.icon_name(),
+                    false,
+                    is_pending,
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    "Split Track",
+                    AudioMixBadgeKind::SplitTrackLocalFx.icon_name(),
+                    true,
+                    is_pending,
+                    None,
+                    None,
+                )
+            };
+
+        Self {
+            interaction_mode: PerUserAudioMixInteractionMode::ActiveMixed {
+                is_split,
+                is_manual_split: is_manually_split,
+                is_auto_split_by_plugins,
+                is_pending,
+                scoped_error: scoped_error.clone(),
+            },
+            badge_kind,
+            is_pending,
+            toggle_button_title: button_title,
+            toggle_button_icon: button_icon,
+            toggle_action_sets_manual_split_to: next_manual,
+            is_toggle_disabled: toggle_disabled,
+            tooltip,
+            inline_note: note,
+            scoped_error_message: scoped_error,
+            shows_quick_switch_to_mixed: false,
+            persisted_choice_is_independent: is_manually_split || has_enabled_plugins,
+        }
+    }
+}
+
+/// Formats the canonical Connection Stats primary downlink audio readout:
+/// - `Mixed`: `"Mixed: 1 track (+N split)"`
+/// - `Direct`: `"Direct: 1 track"` / `"Direct: M tracks"`
+pub fn format_downlink_audio_stats_primary(status: &DownlinkAudioStatusSnapshot) -> String {
+    match status.effective_mode {
+        DownlinkAudioMode::Mixed => {
+            let mixed_tracks = status.mixed_track_count.max(1);
+            format!(
+                "Mixed: {mixed_tracks} track (+{} split)",
+                status.split_track_count
+            )
+        }
+        DownlinkAudioMode::Direct => {
+            if status.direct_track_count == 1 {
+                "Direct: 1 track".to_string()
+            } else {
+                format!("Direct: {} tracks", status.direct_track_count)
+            }
+        }
+    }
+}
+
+/// Formats the optional Connection Stats fallback reason line when in `Direct` mode.
+pub fn format_downlink_audio_fallback_reason(
+    status: &DownlinkAudioStatusSnapshot,
+) -> Option<&'static str> {
+    if status.effective_mode != DownlinkAudioMode::Direct {
+        return None;
+    }
+    match status.reason {
+        AudioMixReason::E2ee => Some("E2EE"),
+        AudioMixReason::MixerUnavailable => Some("Mixer Unavailable"),
+        AudioMixReason::ClientOverride => Some("Client Override"),
+        AudioMixReason::Default | AudioMixReason::Unknown => None,
+    }
+}
+
+/// Background HTTP work item emitted by [`MumboSessionState::take_due_audio_mix_network_work`].
+/// `Debug` strictly redacts `join_token`.
+#[derive(Clone)]
+pub enum AudioMixNetworkWork {
+    Put {
+        session_gen: u64,
+        epoch: u64,
+        channel_id: String,
+        local_revision: u64,
+        mode: DownlinkAudioMode,
+        speakers: BTreeMap<String, SpeakerMixPreference>,
+        split_targets: BTreeSet<String>,
+        is_mode_switch: bool,
+        client: MumboApiClient,
+        join_token: String,
+    },
+    GetAck {
+        session_gen: u64,
+        epoch: u64,
+        channel_id: String,
+        client: MumboApiClient,
+        join_token: String,
+    },
+    Delete {
+        session_gen: u64,
+        epoch: u64,
+        channel_id: String,
+        client: MumboApiClient,
+        join_token: String,
+    },
+}
+
+impl fmt::Debug for AudioMixNetworkWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Put {
+                session_gen,
+                epoch,
+                channel_id,
+                local_revision,
+                mode,
+                speakers,
+                split_targets,
+                is_mode_switch,
+                ..
+            } => f
+                .debug_struct("AudioMixNetworkWork::Put")
+                .field("session_gen", session_gen)
+                .field("epoch", epoch)
+                .field("channel_id", channel_id)
+                .field("local_revision", local_revision)
+                .field("mode", mode)
+                .field("speaker_count", &speakers.len())
+                .field("split_targets", split_targets)
+                .field("is_mode_switch", is_mode_switch)
+                .field("join_token", &"[REDACTED]")
+                .finish(),
+            Self::GetAck {
+                session_gen,
+                epoch,
+                channel_id,
+                ..
+            } => f
+                .debug_struct("AudioMixNetworkWork::GetAck")
+                .field("session_gen", session_gen)
+                .field("epoch", epoch)
+                .field("channel_id", channel_id)
+                .field("join_token", &"[REDACTED]")
+                .finish(),
+            Self::Delete {
+                session_gen,
+                epoch,
+                channel_id,
+                ..
+            } => f
+                .debug_struct("AudioMixNetworkWork::Delete")
+                .field("session_gen", session_gen)
+                .field("epoch", epoch)
+                .field("channel_id", channel_id)
+                .field("join_token", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl AudioMixNetworkWork {
+    /// Executes this audio-mix HTTP operation off-lock and returns a strictly
+    /// redacted [`AudioMixNetworkOutcome`].
+    pub fn execute(self) -> AudioMixNetworkOutcome {
+        match self {
+            Self::Put {
+                session_gen,
+                epoch,
+                channel_id,
+                local_revision,
+                mode,
+                speakers,
+                split_targets,
+                is_mode_switch,
+                client,
+                join_token,
+            } => {
+                let update = AudioMixPreferencesUpdate {
+                    identity: None,
+                    mode: Some(mode),
+                    speakers: Some(speakers),
+                };
+                match client.put_audio_mix_preferences(&channel_id, &join_token, &update) {
+                    Ok(prefs) => AudioMixNetworkOutcome::Put {
+                        session_gen,
+                        epoch,
+                        local_revision,
+                        split_targets,
+                        is_mode_switch,
+                        result: Ok(prefs),
+                        http_status: Some(200),
+                        error_code: None,
+                    },
+                    Err(err) => {
+                        let (http_status, error_code) = match &err {
+                            ApiError::Http { status, code, .. } => {
+                                (Some(*status), Some(code.clone()))
+                            }
+                            _ => (None, None),
+                        };
+                        AudioMixNetworkOutcome::Put {
+                            session_gen,
+                            epoch,
+                            local_revision,
+                            split_targets,
+                            is_mode_switch,
+                            result: Err(sanitize_switch_error(&err.to_string())),
+                            http_status,
+                            error_code,
+                        }
+                    }
+                }
+            }
+            Self::GetAck {
+                session_gen,
+                epoch,
+                channel_id,
+                client,
+                join_token,
+            } => match client.get_audio_mix_preferences(&channel_id, &join_token) {
+                Ok(prefs) => AudioMixNetworkOutcome::GetAck {
+                    session_gen,
+                    epoch,
+                    result: Ok(prefs),
+                    http_status: Some(200),
+                },
+                Err(err) => {
+                    let http_status = match &err {
+                        ApiError::Http { status, .. } => Some(*status),
+                        _ => None,
+                    };
+                    AudioMixNetworkOutcome::GetAck {
+                        session_gen,
+                        epoch,
+                        result: Err(sanitize_switch_error(&err.to_string())),
+                        http_status,
+                    }
+                }
+            },
+            Self::Delete {
+                session_gen,
+                epoch,
+                channel_id,
+                client,
+                join_token,
+            } => match client.delete_audio_mix_preferences(&channel_id, &join_token) {
+                Ok(prefs) => AudioMixNetworkOutcome::Delete {
+                    session_gen,
+                    epoch,
+                    result: Ok(prefs),
+                    http_status: Some(200),
+                },
+                Err(err) => {
+                    let http_status = match &err {
+                        ApiError::Http { status, .. } => Some(*status),
+                        _ => None,
+                    };
+                    AudioMixNetworkOutcome::Delete {
+                        session_gen,
+                        epoch,
+                        result: Err(sanitize_switch_error(&err.to_string())),
+                        http_status,
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Sanitized outcome returned by [`AudioMixNetworkWork::execute`].
+#[derive(Debug, Clone)]
+pub enum AudioMixNetworkOutcome {
+    Put {
+        session_gen: u64,
+        epoch: u64,
+        local_revision: u64,
+        split_targets: BTreeSet<String>,
+        is_mode_switch: bool,
+        result: Result<AudioMixPreferences, String>,
+        http_status: Option<u16>,
+        error_code: Option<String>,
+    },
+    GetAck {
+        session_gen: u64,
+        epoch: u64,
+        result: Result<AudioMixPreferences, String>,
+        http_status: Option<u16>,
+    },
+    Delete {
+        session_gen: u64,
+        epoch: u64,
+        result: Result<AudioMixPreferences, String>,
+        http_status: Option<u16>,
+    },
+}
+
+/// Context for executing a pre-expiry `POST /api/v1/channels/{id}/token/refresh`
+/// off-lock. Built dynamically at dispatch time so `preferred_audio_mix_mode`
+/// ALWAYS reflects the user's latest preference (never frozen before sleeping).
+#[derive(Clone)]
+pub struct JoinTokenRefreshWork {
+    pub epoch: u64,
+    pub scope_gen: u64,
+    pub channel_id: String,
+    pub client: MumboApiClient,
+    pub request: RefreshJoinTokenRequest,
+    pub auth_bearer: Option<String>,
+}
+
+impl fmt::Debug for JoinTokenRefreshWork {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinTokenRefreshWork")
+            .field("epoch", &self.epoch)
+            .field("scope_gen", &self.scope_gen)
+            .field("channel_id", &self.channel_id)
+            .field("request", &self.request)
+            .field(
+                "auth_bearer",
+                &self.auth_bearer.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PendingAudioMixPush {
+    local_revision: u64,
+    mode: DownlinkAudioMode,
+    speakers: BTreeMap<String, SpeakerMixPreference>,
+    split_targets: BTreeSet<String>,
+    is_mode_switch: bool,
+    due_at_ms: u64,
+}
+
 /// Track strip descriptor for the standalone Audio Mixer workspace page
-/// matching `docs/ui-reference/audio-mixer-local-mic/README.md`.
+/// matching `docs/ui-reference/audio-mixer-local-mic/README.md` and
+/// `docs/ui-reference/server-mixed-audio-splitout/README.md`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixerTrackState {
     pub id: &'static str,
@@ -394,6 +1169,10 @@ pub struct MixerTrackState {
     pub gain: f64,
     pub muted: bool,
     pub bypassed: bool,
+    pub downlink_mode: DownlinkAudioMode,
+    pub fallback_reason: AudioMixReason,
+    pub split_speaker_count: usize,
+    pub total_active_audio_tracks: usize,
 }
 
 /// Returns the default 4-track standalone mixer layout (`IN` / `MON` / `M1` / `M2`).
@@ -407,6 +1186,10 @@ pub fn default_mixer_tracks() -> Vec<MixerTrackState> {
             gain: 1.0,
             muted: false,
             bypassed: false,
+            downlink_mode: DownlinkAudioMode::Direct,
+            fallback_reason: AudioMixReason::Default,
+            split_speaker_count: 0,
+            total_active_audio_tracks: 0,
         },
         MixerTrackState {
             id: "mon",
@@ -416,6 +1199,10 @@ pub fn default_mixer_tracks() -> Vec<MixerTrackState> {
             gain: 1.0,
             muted: false,
             bypassed: false,
+            downlink_mode: DownlinkAudioMode::Direct,
+            fallback_reason: AudioMixReason::Default,
+            split_speaker_count: 0,
+            total_active_audio_tracks: 0,
         },
         MixerTrackState {
             id: "m1",
@@ -425,6 +1212,10 @@ pub fn default_mixer_tracks() -> Vec<MixerTrackState> {
             gain: 1.0,
             muted: false,
             bypassed: false,
+            downlink_mode: DownlinkAudioMode::Direct,
+            fallback_reason: AudioMixReason::Default,
+            split_speaker_count: 0,
+            total_active_audio_tracks: 0,
         },
         MixerTrackState {
             id: "m2",
@@ -434,6 +1225,10 @@ pub fn default_mixer_tracks() -> Vec<MixerTrackState> {
             gain: 1.0,
             muted: false,
             bypassed: false,
+            downlink_mode: DownlinkAudioMode::Direct,
+            fallback_reason: AudioMixReason::Default,
+            split_speaker_count: 0,
+            total_active_audio_tracks: 0,
         },
     ]
 }
@@ -616,6 +1411,7 @@ pub struct AudioSettings {
     pub hi_res_audio: bool,
     pub auto_gain_control: bool,
     pub audio_role: AudioRole,
+    pub preferred_downlink_audio_mode: DownlinkAudioMode,
     pub ptt_shortcut: String,
     pub appearance: AppearanceMode,
     pub close_to_tray: bool,
@@ -643,6 +1439,7 @@ impl Default for AudioSettings {
             hi_res_audio: false,
             auto_gain_control: true,
             audio_role: AudioRole::NonDuckingMedia,
+            preferred_downlink_audio_mode: DownlinkAudioMode::Mixed,
             ptt_shortcut: DEFAULT_PTT_SHORTCUT.to_string(),
             appearance: AppearanceMode::System,
             close_to_tray: true,
@@ -755,6 +1552,15 @@ impl AudioSettings {
     }
 }
 
+fn filter_hidden_mixer_presence(
+    participants: Vec<PresenceParticipant>,
+) -> Vec<PresenceParticipant> {
+    participants
+        .into_iter()
+        .filter(|p| !is_hidden_mixer_participant(&p.identity, DEFAULT_MIXER_IDENTITY))
+        .collect()
+}
+
 fn sanitize_unit(value: f32) -> f32 {
     if value.is_finite() {
         value.clamp(0.0, 1.0)
@@ -763,11 +1569,20 @@ fn sanitize_unit(value: f32) -> f32 {
     }
 }
 
-/// Per-user local audio preference keyed by stable participant `identity`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+fn default_user_audio_volume() -> f64 {
+    1.0
+}
+
+/// Per-user local/server-synced audio preference keyed by stable participant `identity`,
+/// persisted per `(server_key, remote_user)` across channels and reconnects.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct UserAudioSetting {
+    #[serde(default = "default_user_audio_volume")]
     pub volume: f64,
+    #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub manual_split: bool,
 }
 
 impl Default for UserAudioSetting {
@@ -775,13 +1590,14 @@ impl Default for UserAudioSetting {
         Self {
             volume: 1.0,
             muted: false,
+            manual_split: false,
         }
     }
 }
 
 impl UserAudioSetting {
     pub fn is_default(&self) -> bool {
-        (self.volume - 1.0).abs() <= f64::EPSILON && !self.muted
+        (self.volume - 1.0).abs() <= f64::EPSILON && !self.muted && !self.manual_split
     }
 }
 
@@ -1889,6 +2705,142 @@ pub fn bookmarks_storage_path() -> PathBuf {
     crate::updater::mumbo_config_dir().join("bookmarks.json")
 }
 
+fn default_preferred_downlink_mode() -> DownlinkAudioMode {
+    DownlinkAudioMode::Mixed
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct AudioPreferencesFileEnvelope {
+    #[serde(default)]
+    version: u32,
+    #[serde(default = "default_preferred_downlink_mode")]
+    preferred_downlink_audio_mode: DownlinkAudioMode,
+    #[serde(default)]
+    user_audio_by_server: HashMap<String, HashMap<String, UserAudioSetting>>,
+}
+
+/// Returns `$XDG_CONFIG_HOME/mumbo/audio_preferences.json`.
+pub fn audio_preferences_storage_path() -> PathBuf {
+    crate::updater::mumbo_config_dir().join("audio_preferences.json")
+}
+
+/// Loads strictly non-secret downlink audio mode and per-`(server_key, remote_user)`
+/// volume/mute/manual-split preferences from disk. Missing files return defaults.
+#[allow(clippy::type_complexity)]
+pub fn load_audio_preferences_from_path(
+    path: &Path,
+) -> Result<
+    (
+        DownlinkAudioMode,
+        HashMap<String, HashMap<String, UserAudioSetting>>,
+    ),
+    BookmarkImportError,
+> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((DownlinkAudioMode::Mixed, HashMap::new()));
+        }
+        Err(_) => return Err(BookmarkImportError::InvalidJson),
+    };
+    let mut value: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| BookmarkImportError::InvalidJson)?;
+    if let Some(forbidden) = find_forbidden_secret_key(&value) {
+        return Err(BookmarkImportError::ForbiddenSecretField(forbidden));
+    }
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(mode_val) = obj.get_mut("preferred_downlink_audio_mode") {
+            if let Some(mode_str) = mode_val.as_str() {
+                let normalized = if mode_str.trim().eq_ignore_ascii_case("direct") {
+                    "direct"
+                } else {
+                    "mixed"
+                };
+                *mode_val = serde_json::Value::String(normalized.to_string());
+            }
+        }
+    }
+    let env: AudioPreferencesFileEnvelope =
+        serde_json::from_value(value).map_err(|_| BookmarkImportError::InvalidJson)?;
+    let mut cleaned: HashMap<String, HashMap<String, UserAudioSetting>> = HashMap::new();
+    for (server_key, users) in env.user_audio_by_server {
+        let norm_server = normalize_server_key(&server_key);
+        if norm_server.is_empty() {
+            continue;
+        }
+        let mut user_map = HashMap::new();
+        for (identity, mut setting) in users {
+            if validate_speaker_identity(&identity).is_err() {
+                continue;
+            }
+            setting.volume = snap_user_volume(setting.volume);
+            if !setting.is_default() {
+                user_map.insert(identity, setting);
+            }
+        }
+        if !user_map.is_empty() {
+            cleaned.insert(norm_server, user_map);
+        }
+    }
+    Ok((env.preferred_downlink_audio_mode, cleaned))
+}
+
+/// Atomically persists strictly non-secret downlink audio mode and
+/// per-`(server_key, remote_user)` preferences with mode `0700` dir / `0600` file.
+pub fn save_audio_preferences_to_path(
+    path: &Path,
+    preferred_downlink_audio_mode: DownlinkAudioMode,
+    user_audio_by_server: &HashMap<String, HashMap<String, UserAudioSetting>>,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let env = AudioPreferencesFileEnvelope {
+        version: 1,
+        preferred_downlink_audio_mode,
+        user_audio_by_server: user_audio_by_server.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&env)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+    let tmp_name = format!(
+        ".{}.tmp-{}-{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("audio_preferences.json"),
+        std::process::id(),
+        current_unix_ms()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    std::fs::rename(&tmp_path, path)
+}
+
 fn find_forbidden_secret_key(value: &serde_json::Value) -> Option<String> {
     match value {
         serde_json::Value::Object(map) => {
@@ -2834,6 +3786,28 @@ pub fn fetch_connect_bundle_with_auth(
     auth_identity: Option<&str>,
     auth_display_name: Option<&str>,
 ) -> Result<ConnectBundle, SessionError> {
+    fetch_connect_bundle_with_auth_and_mix_mode(
+        client,
+        bookmark,
+        auto_join_channel_id,
+        auth_bearer,
+        auth_identity,
+        auth_display_name,
+        DownlinkAudioMode::Mixed,
+    )
+}
+
+/// Concurrent control-plane connect bundle with an explicit user
+/// `preferred_audio_mix_mode` forwarded to any speculative join token request.
+pub fn fetch_connect_bundle_with_auth_and_mix_mode(
+    client: &MumboApiClient,
+    bookmark: &ServerBookmark,
+    auto_join_channel_id: Option<&str>,
+    auth_bearer: Option<&str>,
+    auth_identity: Option<&str>,
+    auth_display_name: Option<&str>,
+    preferred_audio_mix_mode: DownlinkAudioMode,
+) -> Result<ConnectBundle, SessionError> {
     let connect_start = Instant::now();
     let auto_join_target = auto_join_channel_id
         .map(str::trim)
@@ -2888,7 +3862,7 @@ pub fn fetch_connect_bundle_with_auth(
                                 metadata: String::new(),
                                 password: None,
                                 passphrase: None,
-                                preferred_audio_mix_mode: None,
+                                preferred_audio_mix_mode: Some(preferred_audio_mix_mode),
                             },
                             auth_bearer,
                         )
@@ -3121,10 +4095,12 @@ pub struct SessionSnapshot {
     pub local_gate_open: bool,
     pub local_speaking: bool,
     pub mixer_tracks: Vec<MixerTrackState>,
+    pub remote_mixer_tracks: Vec<RemoteMixerTrackState>,
     pub selected_mixer_track: usize,
     pub audio_settings: AudioSettings,
     pub audio_role: AudioRole,
     pub audio_role_status: AudioRoleStatus,
+    pub downlink_audio: DownlinkAudioStatusSnapshot,
     pub user_audio_settings: HashMap<String, UserAudioSetting>,
     pub messages: Vec<ChannelMessage>,
     pub ptt_backend: PttBackend,
@@ -3713,18 +4689,83 @@ impl SessionSnapshot {
             .unwrap_or_default()
     }
 
+    /// Returns `true` when `identity` has at least one enabled local effect on `remoteUser:<id>`.
+    pub fn remote_user_has_enabled_effects(&self, identity: &str) -> bool {
+        self.remote_mixer_tracks
+            .iter()
+            .find(|t| t.identity == identity)
+            .is_some_and(|t| t.enabled_effect_count > 0)
+    }
+
+    /// Resolves Preferences -> Audio `Downlink Audio Mode` picker state from this snapshot.
+    pub fn downlink_audio_picker_state(&self) -> DownlinkAudioPickerState {
+        let in_voice = matches!(self.voice_state, VoiceConnectionState::Connected { .. })
+            && self.active_channel_id.is_some();
+        let server_supports = self.server_capabilities.supports_server_audio_mix()
+            || self
+                .server_info
+                .as_ref()
+                .and_then(|i| i.capabilities.as_ref())
+                .is_some_and(|c| c.server_audio_mix)
+            || self.downlink_audio.server_supports_audio_mix;
+        let is_e2ee = self.downlink_audio.is_e2ee_channel
+            || self
+                .active_channel_id
+                .as_deref()
+                .is_some_and(|id| self.channel_is_e2ee(id));
+        DownlinkAudioPickerState::resolve(
+            self.audio_settings.preferred_downlink_audio_mode,
+            &self.downlink_audio,
+            self.is_connected,
+            in_voice,
+            server_supports,
+            is_e2ee,
+        )
+    }
+
+    /// Resolves per-user `Server Mix` / `Split Track · Local FX` control state from this snapshot.
+    pub fn per_user_audio_mix_control_state(&self, identity: &str) -> PerUserAudioMixControlState {
+        let server_supports = self.server_capabilities.supports_server_audio_mix()
+            || self
+                .server_info
+                .as_ref()
+                .and_then(|i| i.capabilities.as_ref())
+                .is_some_and(|c| c.server_audio_mix)
+            || self.downlink_audio.server_supports_audio_mix;
+        let is_e2ee = self.downlink_audio.is_e2ee_channel
+            || self
+                .active_channel_id
+                .as_deref()
+                .is_some_and(|id| self.channel_is_e2ee(id));
+        let setting = self.user_audio_setting(identity);
+        PerUserAudioMixControlState::resolve(
+            identity,
+            &self.downlink_audio,
+            self.audio_settings.preferred_downlink_audio_mode,
+            self.is_connected,
+            server_supports,
+            is_e2ee,
+            setting.manual_split,
+            self.remote_user_has_enabled_effects(identity),
+        )
+    }
+
     /// Counts deduplicated active participants currently in `channel_id`
-    /// combining control-plane SSE presence and local voice state.
+    /// combining control-plane SSE presence and local voice state (excluding `mumbo-mixer`).
     pub fn channel_participant_count(&self, channel_id: &str) -> usize {
         let mut seen: HashSet<&str> = HashSet::new();
         for p in &self.presence {
-            if p.channel_id == channel_id {
+            if p.channel_id == channel_id
+                && !is_hidden_mixer_participant(&p.identity, DEFAULT_MIXER_IDENTITY)
+            {
                 seen.insert(p.identity.as_str());
             }
         }
         if self.active_channel_id.as_deref() == Some(channel_id) {
             for p in &self.local_participants {
-                seen.insert(p.identity.as_str());
+                if !is_hidden_mixer_participant(&p.identity, DEFAULT_MIXER_IDENTITY) {
+                    seen.insert(p.identity.as_str());
+                }
             }
         }
         seen.len()
@@ -3843,6 +4884,29 @@ pub struct MumboSessionState {
     transmit_mode: TransmitMode,
     audio_settings: AudioSettings,
     user_audio_settings: HashMap<String, UserAudioSetting>,
+    persisted_user_audio_by_server: HashMap<String, HashMap<String, UserAudioSetting>>,
+    audio_preferences_path: Option<PathBuf>,
+    remote_user_effects: BTreeMap<String, Vec<RemoteUserEffect>>,
+    next_remote_effect_id: u64,
+    audio_mix_origin: Instant,
+    audio_mix_session_gen: u64,
+    audio_mix_is_e2ee_channel: bool,
+    audio_mix_server_supported_for_room: bool,
+    audio_mix_mixer_healthy: bool,
+    audio_mix_mode_switch_in_flight: bool,
+    audio_mix_sample_rate_hz: u32,
+    audio_mix_channels: u8,
+    audio_mix_pending_splits: BTreeSet<String>,
+    audio_mix_failed_speakers: BTreeMap<String, String>,
+    audio_mix_pending_push: Option<PendingAudioMixPush>,
+    audio_mix_pending_delete: bool,
+    audio_mix_network_in_flight: bool,
+    audio_mix_pending_server_revisions: Vec<(u64, u64)>,
+    audio_mix_next_ack_poll_ms: Option<u64>,
+    audio_mix_known_remote_participants: BTreeSet<String>,
+    audio_mix_last_ack_timeout_count: u64,
+    active_join_token_expires_at_ms: Option<i64>,
+    active_join_token_refresh_in_flight: bool,
     messages_by_channel: HashMap<String, Vec<ChannelMessage>>,
     next_message_id: u64,
     /// Active LiveKit join JWT held strictly in memory for authenticated
@@ -3995,6 +5059,29 @@ impl MumboSessionState {
             transmit_mode: TransmitMode::VoiceActivity,
             audio_settings: AudioSettings::default(),
             user_audio_settings: HashMap::new(),
+            persisted_user_audio_by_server: HashMap::new(),
+            audio_preferences_path: None,
+            remote_user_effects: BTreeMap::new(),
+            next_remote_effect_id: 1,
+            audio_mix_origin: Instant::now(),
+            audio_mix_session_gen: 0,
+            audio_mix_is_e2ee_channel: false,
+            audio_mix_server_supported_for_room: false,
+            audio_mix_mixer_healthy: true,
+            audio_mix_mode_switch_in_flight: false,
+            audio_mix_sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+            audio_mix_channels: DEFAULT_AUDIO_MIX_CHANNELS,
+            audio_mix_pending_splits: BTreeSet::new(),
+            audio_mix_failed_speakers: BTreeMap::new(),
+            audio_mix_pending_push: None,
+            audio_mix_pending_delete: false,
+            audio_mix_network_in_flight: false,
+            audio_mix_pending_server_revisions: Vec::new(),
+            audio_mix_next_ack_poll_ms: None,
+            audio_mix_known_remote_participants: BTreeSet::new(),
+            audio_mix_last_ack_timeout_count: 0,
+            active_join_token_expires_at_ms: None,
+            active_join_token_refresh_in_flight: false,
             messages_by_channel: HashMap::new(),
             next_message_id: 1,
             active_join_token: None,
@@ -5192,6 +6279,45 @@ impl MumboSessionState {
         self.bookmarks_path = path;
     }
 
+    /// Configures the on-disk `audio_preferences.json` path (strictly non-secret
+    /// downlink mode and per-`(server, remote_user)` preferences).
+    pub fn set_audio_preferences_path(&mut self, path: Option<PathBuf>) {
+        self.audio_preferences_path = path;
+    }
+
+    /// Loads strictly non-secret downlink audio mode and per-`(server, remote_user)`
+    /// volume/mute/manual-split preferences from `audio_preferences_path`.
+    pub fn load_audio_preferences_from_disk(&mut self) -> Result<(), BookmarkImportError> {
+        let Some(path) = self.audio_preferences_path.clone() else {
+            return Ok(());
+        };
+        let (mode, by_server) = load_audio_preferences_from_path(&path)?;
+        self.audio_settings.preferred_downlink_audio_mode = mode;
+        self.persisted_user_audio_by_server = by_server;
+        let key = self.server_key();
+        if !key.is_empty() {
+            self.user_audio_settings = self
+                .persisted_user_audio_by_server
+                .get(&key)
+                .cloned()
+                .unwrap_or_default();
+        }
+        Ok(())
+    }
+
+    fn persist_audio_preferences_if_configured(&self) {
+        let Some(ref path) = self.audio_preferences_path else {
+            return;
+        };
+        if let Err(err) = save_audio_preferences_to_path(
+            path,
+            self.audio_settings.preferred_downlink_audio_mode,
+            &self.persisted_user_audio_by_server,
+        ) {
+            eprintln!("mumbo-linux: failed to persist audio preferences: {err}");
+        }
+    }
+
     /// Loads bookmarks and non-secret `account_password_owners` from `bookmarks_path`.
     pub fn load_bookmarks_from_disk(&mut self) -> Result<(), BookmarkImportError> {
         let Some(path) = self.bookmarks_path.clone() else {
@@ -5950,6 +7076,8 @@ impl MumboSessionState {
             return Ok(false);
         }
         self.invalidate_switch_for_teardown();
+        self.reset_audio_mix_room_state();
+        self.voice.reset_audio_mix();
         let _ = self.voice.disconnect();
         let gen = self.begin_channel_switch(channel_id);
         self.record_server_timing(server_timing, token_mint_ms);
@@ -5968,6 +7096,8 @@ impl MumboSessionState {
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
         self.invalidate_switch_for_teardown();
+        self.reset_audio_mix_room_state();
+        self.voice.reset_audio_mix();
         let _ = self.voice.disconnect();
         self.auth_generation = self.auth_generation.wrapping_add(1);
         true
@@ -7056,6 +8186,65 @@ impl MumboSessionState {
         Ok(())
     }
 
+    /// Returns the user's preferred downlink audio mode (`Mixed` by default).
+    pub fn preferred_downlink_audio_mode(&self) -> DownlinkAudioMode {
+        self.audio_settings.preferred_downlink_audio_mode
+    }
+
+    /// Updates the user's preferred downlink audio mode and triggers a live
+    /// in-room `Mixed <-> Direct` hot-switch when connected to a compatible
+    /// non-E2EE voice channel (zero reconnect, zero token re-mint).
+    pub fn set_preferred_downlink_audio_mode(&mut self, mode: DownlinkAudioMode) {
+        let now_ms = self.audio_mix_now_ms();
+        self.set_preferred_downlink_audio_mode_at(mode, now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_preferred_downlink_audio_mode`].
+    pub fn set_preferred_downlink_audio_mode_at(&mut self, mode: DownlinkAudioMode, now_ms: u64) {
+        self.audio_settings.preferred_downlink_audio_mode = mode;
+        self.persist_audio_preferences_if_configured();
+
+        if !self.is_voice_connected() {
+            return;
+        }
+        if self.audio_mix_is_e2ee_channel || !self.audio_mix_server_supported_for_room {
+            return;
+        }
+        if mode == DownlinkAudioMode::Mixed
+            && !self.audio_mix_mixer_healthy
+            && self.voice.audio_mix_status().reason == AudioMixReason::MixerUnavailable
+        {
+            return;
+        }
+
+        let current_effective = self.voice.audio_mix_status().effective_mode;
+        match mode {
+            DownlinkAudioMode::Mixed => {
+                if current_effective != DownlinkAudioMode::Mixed {
+                    self.audio_mix_mode_switch_in_flight = true;
+                }
+            }
+            DownlinkAudioMode::Direct => {
+                self.audio_mix_mode_switch_in_flight = false;
+                self.audio_mix_pending_splits.clear();
+                self.audio_mix_failed_speakers.clear();
+                self.audio_mix_next_ack_poll_ms = None;
+            }
+        }
+        if self
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::SetMode { mode }, now_ms)
+            .is_ok()
+        {
+            self.process_drained_audio_mix_actions(
+                now_ms,
+                true,
+                BTreeSet::new(),
+                mode == DownlinkAudioMode::Mixed,
+            );
+        }
+    }
+
     pub fn user_audio_setting(&self, identity: &str) -> UserAudioSetting {
         self.user_audio_settings
             .get(identity)
@@ -7063,8 +8252,48 @@ impl MumboSessionState {
             .unwrap_or_default()
     }
 
-    /// Updates a participant's local volume with magnetic snapping around `100%`.
+    fn sync_persisted_user_audio_for_active_server(&mut self) {
+        let key = self.server_key();
+        if !key.is_empty() {
+            if self.user_audio_settings.is_empty() {
+                self.persisted_user_audio_by_server.remove(&key);
+            } else {
+                self.persisted_user_audio_by_server
+                    .insert(key, self.user_audio_settings.clone());
+            }
+        }
+        self.persist_audio_preferences_if_configured();
+    }
+
+    fn is_remote_human_speaker(&self, identity: &str) -> bool {
+        if validate_speaker_identity(identity).is_err() {
+            return false;
+        }
+        if is_hidden_mixer_participant(identity, DEFAULT_MIXER_IDENTITY) {
+            return false;
+        }
+        if self.effective_local_identity() == Some(identity)
+            || self.active_join_token_identity.as_deref() == Some(identity)
+        {
+            return false;
+        }
+        true
+    }
+
+    fn audio_mix_now_ms(&self) -> u64 {
+        self.audio_mix_origin.elapsed().as_millis() as u64
+    }
+
+    /// Updates a participant's volume (`0.0..=3.0`) with magnetic snapping around
+    /// `100%`, persisted per `(server, remote_user)` and debounced (`~50 ms`) to
+    /// the server when routed through `Server Mix`.
     pub fn set_user_volume(&mut self, identity: &str, raw_volume: f64) -> f64 {
+        let now_ms = self.audio_mix_now_ms();
+        self.set_user_volume_at(identity, raw_volume, now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_user_volume`].
+    pub fn set_user_volume_at(&mut self, identity: &str, raw_volume: f64, now_ms: u64) -> f64 {
         let snapped = snap_user_volume(raw_volume);
         let entry = self
             .user_audio_settings
@@ -7074,11 +8303,31 @@ impl MumboSessionState {
         if entry.is_default() {
             self.user_audio_settings.remove(identity);
         }
+        self.sync_persisted_user_audio_for_active_server();
+
+        if self.is_voice_connected() && self.is_remote_human_speaker(identity) {
+            let _ = self.voice.push_audio_mix_event_at(
+                AudioMixEvent::SetSpeakerVolume {
+                    identity: identity.to_string(),
+                    volume: snapped as f32,
+                },
+                now_ms,
+            );
+            self.process_drained_audio_mix_actions(now_ms, false, BTreeSet::new(), false);
+        }
         snapped
     }
 
-    /// Updates a participant's local mute override keyed by stable `identity`.
+    /// Updates a participant's mute override keyed by stable `identity`, persisted
+    /// per `(server, remote_user)` and debounced (`~50 ms`) to the server when in
+    /// `Server Mix`.
     pub fn set_user_muted(&mut self, identity: &str, muted: bool) {
+        let now_ms = self.audio_mix_now_ms();
+        self.set_user_muted_at(identity, muted, now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_user_muted`].
+    pub fn set_user_muted_at(&mut self, identity: &str, muted: bool, now_ms: u64) {
         let entry = self
             .user_audio_settings
             .entry(identity.to_string())
@@ -7087,11 +8336,1214 @@ impl MumboSessionState {
         if entry.is_default() {
             self.user_audio_settings.remove(identity);
         }
+        self.sync_persisted_user_audio_for_active_server();
+
+        if self.is_voice_connected() && self.is_remote_human_speaker(identity) {
+            let _ = self.voice.push_audio_mix_event_at(
+                AudioMixEvent::SetSpeakerMuted {
+                    identity: identity.to_string(),
+                    muted,
+                },
+                now_ms,
+            );
+            self.process_drained_audio_mix_actions(now_ms, false, BTreeSet::new(), false);
+        }
     }
 
-    /// Restores a participant's local volume (`100%`) and mute (`false`) to defaults.
+    /// Updates a remote participant's persisted manual split override
+    /// (`Independent Track` vs `Server Mix`) for the active server and initiates
+    /// an immediate anti-double-audio split-out or re-fold handshake when in voice.
+    pub fn set_user_manual_split(&mut self, identity: &str, manual_split: bool) {
+        let now_ms = self.audio_mix_now_ms();
+        self.set_user_manual_split_at(identity, manual_split, now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_user_manual_split`].
+    pub fn set_user_manual_split_at(&mut self, identity: &str, manual_split: bool, now_ms: u64) {
+        if !self.is_remote_human_speaker(identity) {
+            return;
+        }
+        let had_failed = self.audio_mix_failed_speakers.remove(identity).is_some();
+        let prev_manual = self.user_audio_setting(identity).manual_split;
+        let has_fx = self.has_enabled_remote_user_effects(identity);
+        let prev_desired = prev_manual || has_fx;
+        let next_desired = manual_split || has_fx;
+
+        let entry = self
+            .user_audio_settings
+            .entry(identity.to_string())
+            .or_default();
+        entry.manual_split = manual_split;
+        if entry.is_default() {
+            self.user_audio_settings.remove(identity);
+        }
+        self.sync_persisted_user_audio_for_active_server();
+
+        self.reconcile_speaker_split_transition(
+            identity,
+            prev_desired,
+            next_desired,
+            had_failed,
+            now_ms,
+        );
+    }
+
+    /// Restores a participant's volume (`100%`), mute (`false`), and manual split
+    /// (`false`) to defaults, re-folding when no enabled local effects remain.
     pub fn reset_user_audio_setting(&mut self, identity: &str) {
+        let now_ms = self.audio_mix_now_ms();
+        self.reset_user_audio_setting_at(identity, now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::reset_user_audio_setting`].
+    pub fn reset_user_audio_setting_at(&mut self, identity: &str, now_ms: u64) {
+        let prev = self.user_audio_setting(identity);
+        let has_fx = self.has_enabled_remote_user_effects(identity);
+        let prev_desired = prev.manual_split || has_fx;
         self.user_audio_settings.remove(identity);
+        self.audio_mix_failed_speakers.remove(identity);
+        self.sync_persisted_user_audio_for_active_server();
+
+        if self.is_voice_connected() && self.is_remote_human_speaker(identity) {
+            if prev.muted {
+                let _ = self.voice.push_audio_mix_event_at(
+                    AudioMixEvent::SetSpeakerMuted {
+                        identity: identity.to_string(),
+                        muted: false,
+                    },
+                    now_ms,
+                );
+                self.process_drained_audio_mix_actions(now_ms, false, BTreeSet::new(), false);
+            }
+            if (prev.volume - 1.0).abs() > f64::EPSILON {
+                let _ = self.voice.push_audio_mix_event_at(
+                    AudioMixEvent::SetSpeakerVolume {
+                        identity: identity.to_string(),
+                        volume: 1.0,
+                    },
+                    now_ms,
+                );
+                self.process_drained_audio_mix_actions(now_ms, false, BTreeSet::new(), false);
+            }
+            self.reconcile_speaker_split_transition(identity, prev_desired, has_fx, false, now_ms);
+        }
+    }
+
+    /// Resets all active-channel audio-mix preferences via
+    /// `DELETE /api/v1/channels/{id}/audio-mix/preferences` (strictly unsubscribing
+    /// split raw tracks before queuing the DELETE to prevent double audio).
+    pub fn reset_channel_audio_mix_preferences(&mut self) {
+        let now_ms = self.audio_mix_now_ms();
+        self.reset_channel_audio_mix_preferences_at(now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::reset_channel_audio_mix_preferences`].
+    pub fn reset_channel_audio_mix_preferences_at(&mut self, now_ms: u64) {
+        let split_ids: Vec<String> = self
+            .voice
+            .audio_mix_status()
+            .split_identities
+            .into_iter()
+            .chain(self.audio_mix_pending_splits.iter().cloned())
+            .collect();
+        for id in split_ids {
+            if !self.has_enabled_remote_user_effects(&id) {
+                let _ = self
+                    .voice
+                    .push_audio_mix_event_at(AudioMixEvent::RequestRefold { identity: id }, now_ms);
+            }
+        }
+        let _ = self.voice.drain_audio_mix_actions();
+        self.user_audio_settings.clear();
+        self.sync_persisted_user_audio_for_active_server();
+        self.audio_mix_pending_splits.clear();
+        self.audio_mix_failed_speakers.clear();
+        self.audio_mix_pending_push = None;
+        if self.is_voice_connected() && self.audio_mix_server_supported_for_room {
+            self.audio_mix_pending_delete = true;
+        }
+    }
+
+    /// Returns local audio effects configured on `remoteUser:<identity>`.
+    pub fn remote_user_effects(&self, identity: &str) -> &[RemoteUserEffect] {
+        let key = remote_user_track_key(identity);
+        self.remote_user_effects
+            .get(&key)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Returns `true` when at least one enabled local effect exists on `remoteUser:<identity>`.
+    pub fn has_enabled_remote_user_effects(&self, identity: &str) -> bool {
+        self.remote_user_effects(identity)
+            .iter()
+            .any(|fx| fx.enabled)
+    }
+
+    /// Adds a local effect to `remoteUser:<identity>`. Adding an enabled effect
+    /// automatically splits that speaker out from `Server Mix`.
+    pub fn add_remote_user_effect(
+        &mut self,
+        identity: &str,
+        name: impl Into<String>,
+        enabled: bool,
+    ) -> String {
+        let now_ms = self.audio_mix_now_ms();
+        self.add_remote_user_effect_at(identity, name, enabled, now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::add_remote_user_effect`].
+    pub fn add_remote_user_effect_at(
+        &mut self,
+        identity: &str,
+        name: impl Into<String>,
+        enabled: bool,
+        now_ms: u64,
+    ) -> String {
+        let clean_id = parse_remote_user_track_key(identity).unwrap_or(identity.trim());
+        let key = remote_user_track_key(clean_id);
+        let prev_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        let fx_id = format!("fx-{}", self.next_remote_effect_id);
+        self.next_remote_effect_id = self.next_remote_effect_id.wrapping_add(1);
+        let label = name.into();
+        let effect_name = if label.trim().is_empty() {
+            "Vocal EQ".to_string()
+        } else {
+            label.trim().to_string()
+        };
+        self.remote_user_effects
+            .entry(key)
+            .or_default()
+            .push(RemoteUserEffect {
+                id: fx_id.clone(),
+                name: effect_name,
+                enabled,
+            });
+        let next_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        self.reconcile_speaker_split_transition(
+            clean_id,
+            prev_desired,
+            next_desired,
+            false,
+            now_ms,
+        );
+        fx_id
+    }
+
+    /// Enables or bypasses an existing local effect on `remoteUser:<identity>`.
+    /// Automatically splits on first enabled effect and auto re-folds when the
+    /// last enabled effect is bypassed while manual split is off.
+    pub fn set_remote_user_effect_enabled(
+        &mut self,
+        identity: &str,
+        effect_id: &str,
+        enabled: bool,
+    ) -> bool {
+        let now_ms = self.audio_mix_now_ms();
+        self.set_remote_user_effect_enabled_at(identity, effect_id, enabled, now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::set_remote_user_effect_enabled`].
+    pub fn set_remote_user_effect_enabled_at(
+        &mut self,
+        identity: &str,
+        effect_id: &str,
+        enabled: bool,
+        now_ms: u64,
+    ) -> bool {
+        let clean_id = parse_remote_user_track_key(identity).unwrap_or(identity.trim());
+        let key = remote_user_track_key(clean_id);
+        let prev_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        let mut found = false;
+        if let Some(list) = self.remote_user_effects.get_mut(&key) {
+            if let Some(fx) = list.iter_mut().find(|fx| fx.id == effect_id) {
+                fx.enabled = enabled;
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+        let next_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        self.reconcile_speaker_split_transition(
+            clean_id,
+            prev_desired,
+            next_desired,
+            false,
+            now_ms,
+        );
+        true
+    }
+
+    /// Removes a local effect from `remoteUser:<identity>`, auto re-folding into
+    /// `Server Mix` when no enabled effects remain and manual split is off.
+    pub fn remove_remote_user_effect(&mut self, identity: &str, effect_id: &str) -> bool {
+        let now_ms = self.audio_mix_now_ms();
+        self.remove_remote_user_effect_at(identity, effect_id, now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::remove_remote_user_effect`].
+    pub fn remove_remote_user_effect_at(
+        &mut self,
+        identity: &str,
+        effect_id: &str,
+        now_ms: u64,
+    ) -> bool {
+        let clean_id = parse_remote_user_track_key(identity).unwrap_or(identity.trim());
+        let key = remote_user_track_key(clean_id);
+        let prev_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        let removed = if let Some(list) = self.remote_user_effects.get_mut(&key) {
+            let before = list.len();
+            list.retain(|fx| fx.id != effect_id);
+            let changed = list.len() != before;
+            if list.is_empty() {
+                self.remote_user_effects.remove(&key);
+            }
+            changed
+        } else {
+            false
+        };
+        if !removed {
+            return false;
+        }
+        let next_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        self.reconcile_speaker_split_transition(
+            clean_id,
+            prev_desired,
+            next_desired,
+            false,
+            now_ms,
+        );
+        true
+    }
+
+    /// Clears all local effects on `remoteUser:<identity>`, auto re-folding when
+    /// manual split is off.
+    pub fn clear_remote_user_effects(&mut self, identity: &str) {
+        let now_ms = self.audio_mix_now_ms();
+        self.clear_remote_user_effects_at(identity, now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::clear_remote_user_effects`].
+    pub fn clear_remote_user_effects_at(&mut self, identity: &str, now_ms: u64) {
+        let clean_id = parse_remote_user_track_key(identity).unwrap_or(identity.trim());
+        let key = remote_user_track_key(clean_id);
+        let prev_desired = self.user_audio_setting(clean_id).manual_split
+            || self.has_enabled_remote_user_effects(clean_id);
+        self.remote_user_effects.remove(&key);
+        let next_desired = self.user_audio_setting(clean_id).manual_split;
+        self.reconcile_speaker_split_transition(
+            clean_id,
+            prev_desired,
+            next_desired,
+            false,
+            now_ms,
+        );
+    }
+
+    fn reconcile_speaker_split_transition(
+        &mut self,
+        identity: &str,
+        prev_desired: bool,
+        next_desired: bool,
+        force_retry: bool,
+        now_ms: u64,
+    ) {
+        if !self.is_voice_connected() || !self.is_remote_human_speaker(identity) {
+            return;
+        }
+        let status = self.voice.audio_mix_status();
+        let already_split = status.split_identities.iter().any(|s| s == identity);
+        if next_desired && (!prev_desired || force_retry || !already_split) {
+            if status.effective_mode == DownlinkAudioMode::Mixed {
+                self.audio_mix_pending_splits.insert(identity.to_string());
+            }
+            if self
+                .voice
+                .push_audio_mix_event_at(
+                    AudioMixEvent::RequestSplit {
+                        identity: identity.to_string(),
+                    },
+                    now_ms,
+                )
+                .is_ok()
+            {
+                let mut targets = BTreeSet::new();
+                targets.insert(identity.to_string());
+                self.process_drained_audio_mix_actions(now_ms, true, targets, false);
+            }
+        } else if !next_desired && (prev_desired || already_split) {
+            self.audio_mix_pending_splits.remove(identity);
+            self.audio_mix_failed_speakers.remove(identity);
+            if self
+                .voice
+                .push_audio_mix_event_at(
+                    AudioMixEvent::RequestRefold {
+                        identity: identity.to_string(),
+                    },
+                    now_ms,
+                )
+                .is_ok()
+            {
+                self.process_drained_audio_mix_actions(now_ms, true, BTreeSet::new(), false);
+            }
+        }
+    }
+
+    fn reset_audio_mix_room_state(&mut self) {
+        self.audio_mix_session_gen = self.audio_mix_session_gen.wrapping_add(1);
+        self.audio_mix_is_e2ee_channel = false;
+        self.audio_mix_server_supported_for_room = false;
+        self.audio_mix_mixer_healthy = true;
+        self.audio_mix_mode_switch_in_flight = false;
+        self.audio_mix_sample_rate_hz = DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ;
+        self.audio_mix_channels = DEFAULT_AUDIO_MIX_CHANNELS;
+        self.audio_mix_pending_splits.clear();
+        self.audio_mix_failed_speakers.clear();
+        self.audio_mix_pending_push = None;
+        self.audio_mix_pending_delete = false;
+        self.audio_mix_network_in_flight = false;
+        self.audio_mix_pending_server_revisions.clear();
+        self.audio_mix_next_ack_poll_ms = None;
+        self.audio_mix_known_remote_participants.clear();
+        self.audio_mix_last_ack_timeout_count = 0;
+    }
+
+    fn build_hydrated_speaker_preferences(
+        &self,
+        own_identity: &str,
+    ) -> BTreeMap<String, SpeakerMixPreference> {
+        let mut out = BTreeMap::new();
+        let mut candidate_ids = BTreeSet::new();
+        for id in self.user_audio_settings.keys() {
+            candidate_ids.insert(id.clone());
+        }
+        for (track_key, effects) in &self.remote_user_effects {
+            if effects.iter().any(|fx| fx.enabled) {
+                if let Some(id) = parse_remote_user_track_key(track_key) {
+                    candidate_ids.insert(id.to_string());
+                }
+            }
+        }
+        for id in candidate_ids {
+            if out.len() >= MAX_SPEAKER_PREFERENCES {
+                break;
+            }
+            if id == own_identity
+                || validate_speaker_identity(&id).is_err()
+                || is_hidden_mixer_participant(&id, DEFAULT_MIXER_IDENTITY)
+            {
+                continue;
+            }
+            let setting = self.user_audio_setting(&id);
+            let split = setting.manual_split || self.has_enabled_remote_user_effects(&id);
+            let pref = SpeakerMixPreference {
+                volume: clamp_speaker_volume(setting.volume as f32),
+                muted: setting.muted,
+                split,
+            };
+            if !setting.is_default() || split {
+                out.insert(id, pref);
+            }
+        }
+        out
+    }
+
+    fn configure_audio_mix_for_active_room(&mut self, channel_id: &str, token: &JoinTokenResponse) {
+        self.reset_audio_mix_room_state();
+        let now_ms = self.audio_mix_now_ms();
+        let channel_e2ee = token.e2ee_enabled
+            || (!token.e2ee_mode.trim().is_empty() && token.e2ee_mode.trim() != "none")
+            || self
+                .channel_capabilities
+                .get(channel_id)
+                .is_some_and(|c| c.e2ee_enabled)
+            || token
+                .audio_mix
+                .as_ref()
+                .is_some_and(|m| m.reason == AudioMixReason::E2ee);
+        let server_supports = self.server_capabilities.supports_server_audio_mix()
+            || self
+                .server_info
+                .as_ref()
+                .and_then(|i| i.capabilities.as_ref())
+                .is_some_and(|c| c.server_audio_mix)
+            || token.audio_mix.is_some();
+
+        let token_config = match token.audio_mix.clone() {
+            Some(mut cfg) => {
+                if cfg.mixer_identity.trim().is_empty() {
+                    cfg.mixer_identity = DEFAULT_MIXER_IDENTITY.to_string();
+                }
+                if cfg.mix_track_name.is_empty() && !token.identity.trim().is_empty() {
+                    cfg.mix_track_name = mix_track_name_for(token.identity.trim());
+                }
+                if cfg.sample_rate_hz == 0 {
+                    cfg.sample_rate_hz = DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ;
+                }
+                if cfg.channels == 0 {
+                    cfg.channels = DEFAULT_AUDIO_MIX_CHANNELS;
+                }
+                cfg
+            }
+            None => TokenAudioMixConfig {
+                mode: DownlinkAudioMode::Direct,
+                reason: if channel_e2ee {
+                    AudioMixReason::E2ee
+                } else {
+                    AudioMixReason::Default
+                },
+                mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
+                mix_track_name: String::new(),
+                sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                channels: DEFAULT_AUDIO_MIX_CHANNELS,
+            },
+        };
+
+        self.audio_mix_is_e2ee_channel = channel_e2ee;
+        self.audio_mix_server_supported_for_room = server_supports && !channel_e2ee;
+        self.audio_mix_mixer_healthy = token_config.reason != AudioMixReason::MixerUnavailable;
+        self.audio_mix_sample_rate_hz = token_config.sample_rate_hz;
+        self.audio_mix_channels = token_config.channels;
+
+        let speakers = self.build_hydrated_speaker_preferences(&token.identity);
+        let split_targets: BTreeSet<String> = speakers
+            .iter()
+            .filter(|&(_, p)| p.split)
+            .map(|(id, _)| id.clone())
+            .collect();
+
+        let config = AudioMixSessionConfig {
+            token_config,
+            e2ee_active: channel_e2ee,
+            has_e2ee_key: channel_e2ee,
+            own_identity: Some(token.identity.clone()),
+            server_audio_mix_supported: Some(server_supports && !channel_e2ee),
+            speakers,
+        };
+        if self.voice.configure_audio_mix(config).is_ok() {
+            let effective_mixed =
+                self.voice.audio_mix_status().effective_mode == DownlinkAudioMode::Mixed;
+            if effective_mixed {
+                for id in &split_targets {
+                    if self.voice.participants().iter().any(|p| p.identity == *id) {
+                        self.audio_mix_pending_splits.insert(id.clone());
+                    }
+                }
+            }
+            self.process_drained_audio_mix_actions(now_ms, true, split_targets, false);
+        }
+        self.audio_mix_last_ack_timeout_count = self.voice.audio_mix_ack_timeout_count();
+    }
+
+    fn process_drained_audio_mix_actions(
+        &mut self,
+        now_ms: u64,
+        immediate_push: bool,
+        split_targets: BTreeSet<String>,
+        is_mode_switch: bool,
+    ) {
+        let actions = self.voice.drain_audio_mix_actions();
+        for action in actions {
+            match action {
+                AudioMixAction::PushPreferences {
+                    revision,
+                    mode,
+                    speakers,
+                } => {
+                    let due_at_ms = if immediate_push {
+                        0
+                    } else {
+                        now_ms.saturating_add(AUDIO_MIX_PREF_DEBOUNCE_MS)
+                    };
+                    let mut merged_targets = split_targets.clone();
+                    let mut merged_mode_switch = is_mode_switch;
+                    let mut effective_due = due_at_ms;
+                    if let Some(prev) = self.audio_mix_pending_push.take() {
+                        merged_targets.extend(prev.split_targets);
+                        merged_mode_switch |= prev.is_mode_switch;
+                        if !immediate_push && prev.due_at_ms <= now_ms {
+                            effective_due = prev.due_at_ms;
+                        }
+                    }
+                    self.audio_mix_pending_delete = false;
+                    self.audio_mix_pending_push = Some(PendingAudioMixPush {
+                        local_revision: revision,
+                        mode,
+                        speakers,
+                        split_targets: merged_targets,
+                        is_mode_switch: merged_mode_switch,
+                        due_at_ms: effective_due,
+                    });
+                }
+                AudioMixAction::ApplyLocalGain { identity, gain } => {
+                    let _ = self.voice.set_remote_speaker_local_gain(&identity, gain);
+                }
+                AudioMixAction::SubscribeDirect { identity } => {
+                    self.audio_mix_pending_splits.remove(&identity);
+                }
+                AudioMixAction::UnsubscribeDirect { identity } => {
+                    self.audio_mix_pending_splits.remove(&identity);
+                }
+                AudioMixAction::FallbackToDirect { reason } => {
+                    self.audio_mix_mode_switch_in_flight = false;
+                    self.audio_mix_pending_splits.clear();
+                    self.audio_mix_next_ack_poll_ms = None;
+                    if reason == AudioMixReason::E2ee {
+                        self.audio_mix_is_e2ee_channel = true;
+                    } else if reason == AudioMixReason::MixerUnavailable {
+                        self.audio_mix_mixer_healthy = false;
+                    }
+                }
+                AudioMixAction::ReturnToMixed => {
+                    self.audio_mix_mode_switch_in_flight = false;
+                    self.audio_mix_mixer_healthy = true;
+                }
+                AudioMixAction::SubscribeMix | AudioMixAction::UnsubscribeMix => {}
+            }
+        }
+        // Check if coordinator exited pending mode switch cleanly (e.g. grace timeout).
+        let status = self.voice.audio_mix_status();
+        if status.effective_mode == DownlinkAudioMode::Mixed {
+            self.audio_mix_mode_switch_in_flight = false;
+            self.audio_mix_mixer_healthy = true;
+            for split_id in &status.split_identities {
+                self.audio_mix_pending_splits.remove(split_id);
+            }
+        } else if self.audio_mix_mode_switch_in_flight
+            && status.reason == AudioMixReason::MixerUnavailable
+        {
+            self.audio_mix_mode_switch_in_flight = false;
+            self.audio_mix_mixer_healthy = false;
+        }
+    }
+
+    /// Advances the audio-mix coordinator timer (`Tick`), reconciles late-joining
+    /// persisted-split participants, and drains any transport-emitted actions.
+    pub fn tick_audio_mix(&mut self) {
+        let now_ms = self.audio_mix_now_ms();
+        self.tick_audio_mix_at(now_ms);
+    }
+
+    /// Deterministic clock-injected variant of [`Self::tick_audio_mix`].
+    pub fn tick_audio_mix_at(&mut self, now_ms: u64) {
+        if !self.is_voice_connected() {
+            return;
+        }
+
+        // First drain any actions already emitted by async transport events
+        // (e.g., RemoteParticipantJoined, MixerPresence, MixTrackSubscribed).
+        self.process_drained_audio_mix_actions(now_ms, true, BTreeSet::new(), false);
+
+        // Hydrate any newly arrived remote participants whose persisted per-server
+        // split preference or enabled local effects require split-out.
+        let current_remotes: BTreeSet<String> = self
+            .voice
+            .participants()
+            .iter()
+            .filter(|p| !p.is_local && self.is_remote_human_speaker(&p.identity))
+            .map(|p| p.identity.clone())
+            .collect();
+        let newly_joined: Vec<String> = current_remotes
+            .difference(&self.audio_mix_known_remote_participants)
+            .cloned()
+            .collect();
+        let departed: Vec<String> = self
+            .audio_mix_known_remote_participants
+            .difference(&current_remotes)
+            .cloned()
+            .collect();
+        for id in departed {
+            self.audio_mix_pending_splits.remove(&id);
+            self.audio_mix_failed_speakers.remove(&id);
+        }
+        self.audio_mix_known_remote_participants = current_remotes;
+
+        if !newly_joined.is_empty() {
+            let status = self.voice.audio_mix_status();
+            let mut late_hydrate = BTreeMap::new();
+            let mut late_split_targets = BTreeSet::new();
+            for id in newly_joined {
+                let setting = self.user_audio_setting(&id);
+                let wants_split = setting.manual_split || self.has_enabled_remote_user_effects(&id);
+                if wants_split
+                    && status.effective_mode == DownlinkAudioMode::Mixed
+                    && !status.split_identities.iter().any(|s| s == &id)
+                    && !self.audio_mix_pending_splits.contains(&id)
+                {
+                    self.audio_mix_pending_splits.insert(id.clone());
+                    late_split_targets.insert(id.clone());
+                    late_hydrate.insert(
+                        id,
+                        SpeakerMixPreference {
+                            volume: clamp_speaker_volume(setting.volume as f32),
+                            muted: setting.muted,
+                            split: true,
+                        },
+                    );
+                } else if !setting.is_default()
+                    && status.effective_mode == DownlinkAudioMode::Direct
+                {
+                    let gain = if setting.muted {
+                        0.0
+                    } else {
+                        clamp_speaker_volume(setting.volume as f32)
+                    };
+                    let _ = self.voice.set_remote_speaker_local_gain(&id, gain);
+                }
+            }
+            if !late_hydrate.is_empty()
+                && self
+                    .voice
+                    .push_audio_mix_event_at(
+                        AudioMixEvent::HydrateSpeakerPreferences {
+                            speakers: late_hydrate,
+                        },
+                        now_ms,
+                    )
+                    .is_ok()
+            {
+                self.process_drained_audio_mix_actions(now_ms, true, late_split_targets, false);
+            }
+        }
+
+        // Advance coordinator monotonic timers (per-speaker split ACK timeout,
+        // 3s startup/mode-switch grace, 10s return-to-mixed stability).
+        let _ = self
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::Tick, now_ms);
+        self.process_drained_audio_mix_actions(now_ms, true, BTreeSet::new(), false);
+
+        let timeout_count = self.voice.audio_mix_ack_timeout_count();
+        if timeout_count > self.audio_mix_last_ack_timeout_count {
+            self.audio_mix_last_ack_timeout_count = timeout_count;
+            let status = self.voice.audio_mix_status();
+            for id in &status.split_identities {
+                self.audio_mix_pending_splits.remove(id);
+            }
+        }
+    }
+
+    /// Returns at most one due off-lock HTTP operation (`PUT`, `GET`, or `DELETE`
+    /// `/api/v1/channels/{id}/audio-mix/preferences`) when ready.
+    pub fn take_due_audio_mix_network_work(&mut self) -> Option<AudioMixNetworkWork> {
+        let now_ms = self.audio_mix_now_ms();
+        self.take_due_audio_mix_network_work_at(now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::take_due_audio_mix_network_work`].
+    pub fn take_due_audio_mix_network_work_at(
+        &mut self,
+        now_ms: u64,
+    ) -> Option<AudioMixNetworkWork> {
+        if self.audio_mix_network_in_flight
+            || !self.is_voice_connected()
+            || !self.audio_mix_server_supported_for_room
+        {
+            return None;
+        }
+        let client = self.api_client.clone()?;
+        let channel_id = self.voice.active_channel_id()?.to_string();
+        let join_token = self.active_join_token.clone()?;
+        let session_gen = self.audio_mix_session_gen;
+        let epoch = self.connection_epoch;
+
+        if self.audio_mix_pending_delete {
+            self.audio_mix_pending_delete = false;
+            self.audio_mix_network_in_flight = true;
+            return Some(AudioMixNetworkWork::Delete {
+                session_gen,
+                epoch,
+                channel_id,
+                client,
+                join_token,
+            });
+        }
+
+        if let Some(pending) = self.audio_mix_pending_push.as_ref() {
+            if now_ms >= pending.due_at_ms {
+                let push = self.audio_mix_pending_push.take()?;
+                self.audio_mix_network_in_flight = true;
+                return Some(AudioMixNetworkWork::Put {
+                    session_gen,
+                    epoch,
+                    channel_id,
+                    local_revision: push.local_revision,
+                    mode: push.mode,
+                    speakers: push.speakers,
+                    split_targets: push.split_targets,
+                    is_mode_switch: push.is_mode_switch,
+                    client,
+                    join_token,
+                });
+            }
+            return None;
+        }
+
+        let awaiting_ack = !self.audio_mix_pending_server_revisions.is_empty()
+            && (!self.audio_mix_pending_splits.is_empty()
+                || self.audio_mix_mode_switch_in_flight
+                || self.voice.audio_mix_status().pending_revision.is_some());
+        if awaiting_ack {
+            if let Some(poll_due) = self.audio_mix_next_ack_poll_ms {
+                if now_ms >= poll_due {
+                    self.audio_mix_next_ack_poll_ms = None;
+                    self.audio_mix_network_in_flight = true;
+                    return Some(AudioMixNetworkWork::GetAck {
+                        session_gen,
+                        epoch,
+                        channel_id,
+                        client,
+                        join_token,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    /// Commits a completed off-lock audio-mix HTTP outcome only if the session
+    /// generation and connection epoch still match the active room.
+    pub fn apply_audio_mix_network_outcome(&mut self, outcome: AudioMixNetworkOutcome) -> bool {
+        let now_ms = self.audio_mix_now_ms();
+        self.apply_audio_mix_network_outcome_at(outcome, now_ms)
+    }
+
+    /// Deterministic clock-injected variant of [`Self::apply_audio_mix_network_outcome`].
+    pub fn apply_audio_mix_network_outcome_at(
+        &mut self,
+        outcome: AudioMixNetworkOutcome,
+        now_ms: u64,
+    ) -> bool {
+        let (session_gen, epoch) = match &outcome {
+            AudioMixNetworkOutcome::Put {
+                session_gen, epoch, ..
+            }
+            | AudioMixNetworkOutcome::GetAck {
+                session_gen, epoch, ..
+            }
+            | AudioMixNetworkOutcome::Delete {
+                session_gen, epoch, ..
+            } => (*session_gen, *epoch),
+        };
+        if session_gen != self.audio_mix_session_gen || epoch != self.connection_epoch {
+            return false;
+        }
+        self.audio_mix_network_in_flight = false;
+
+        match outcome {
+            AudioMixNetworkOutcome::Put {
+                local_revision,
+                split_targets,
+                is_mode_switch,
+                result,
+                http_status,
+                error_code,
+                ..
+            } => match result {
+                Ok(prefs) => {
+                    for id in &split_targets {
+                        self.audio_mix_failed_speakers.remove(id);
+                    }
+                    let server_rev = if prefs.revision > 0 {
+                        prefs.revision
+                    } else {
+                        local_revision
+                    };
+                    self.audio_mix_pending_server_revisions
+                        .push((local_revision, server_rev));
+                    self.reconcile_server_audio_mix_preferences(&prefs, now_ms);
+                }
+                Err(err_msg) => {
+                    if http_status == Some(409)
+                        && error_code.as_deref() == Some("e2ee_mix_forbidden")
+                    {
+                        self.audio_mix_is_e2ee_channel = true;
+                        self.audio_mix_server_supported_for_room = false;
+                        self.audio_mix_mode_switch_in_flight = false;
+                        self.audio_mix_pending_splits.clear();
+                        let _ = self.voice.push_audio_mix_event_at(
+                            AudioMixEvent::SetMode {
+                                mode: DownlinkAudioMode::Direct,
+                            },
+                            now_ms,
+                        );
+                        let _ = self.voice.drain_audio_mix_actions();
+                        return true;
+                    }
+                    if matches!(http_status, Some(404 | 501))
+                        && error_code.as_deref() != Some("channel_not_found")
+                    {
+                        // Legacy server lacking audio-mix endpoint: degrade quietly.
+                        self.audio_mix_server_supported_for_room = false;
+                        self.audio_mix_mode_switch_in_flight = false;
+                        self.audio_mix_pending_splits.clear();
+                        return true;
+                    }
+                    if is_mode_switch {
+                        // Direct -> Mixed hot-switch failed: stay cleanly in Direct.
+                        self.audio_mix_mode_switch_in_flight = false;
+                        self.audio_mix_next_ack_poll_ms = None;
+                        return true;
+                    }
+                    if !split_targets.is_empty() {
+                        // Scoped single-speaker failure isolation: NEVER drop the room
+                        // to Direct and NEVER subscribe raw tracks prematurely!
+                        let confirmed_splits = self.voice.audio_mix_status().split_identities;
+                        for speaker_id in split_targets {
+                            self.audio_mix_pending_splits.remove(&speaker_id);
+                            self.audio_mix_failed_speakers
+                                .insert(speaker_id.clone(), err_msg.clone());
+                            if !confirmed_splits.iter().any(|s| s == &speaker_id) {
+                                let _ = self.voice.push_audio_mix_event_at(
+                                    AudioMixEvent::RequestRefold {
+                                        identity: speaker_id,
+                                    },
+                                    now_ms,
+                                );
+                                let _ = self.voice.drain_audio_mix_actions();
+                            }
+                        }
+                    }
+                }
+            },
+            AudioMixNetworkOutcome::GetAck {
+                result,
+                http_status,
+                ..
+            } => match result {
+                Ok(prefs) => {
+                    self.reconcile_server_audio_mix_preferences(&prefs, now_ms);
+                }
+                Err(_) => {
+                    if matches!(http_status, Some(404 | 501)) {
+                        self.audio_mix_server_supported_for_room = false;
+                        self.audio_mix_next_ack_poll_ms = None;
+                        self.audio_mix_mode_switch_in_flight = false;
+                    } else if !self.audio_mix_pending_server_revisions.is_empty() {
+                        self.audio_mix_next_ack_poll_ms =
+                            Some(now_ms.saturating_add(AUDIO_MIX_ACK_POLL_INTERVAL_MS));
+                    }
+                }
+            },
+            AudioMixNetworkOutcome::Delete { result, .. } => {
+                if let Ok(prefs) = result {
+                    self.reconcile_server_audio_mix_preferences(&prefs, now_ms);
+                }
+            }
+        }
+        true
+    }
+
+    fn reconcile_server_audio_mix_preferences(&mut self, prefs: &AudioMixPreferences, now_ms: u64) {
+        if prefs.reason == AudioMixReason::E2ee {
+            self.audio_mix_is_e2ee_channel = true;
+            self.audio_mix_mode_switch_in_flight = false;
+            self.audio_mix_pending_splits.clear();
+            self.audio_mix_next_ack_poll_ms = None;
+            return;
+        }
+        if prefs.reason == AudioMixReason::MixerUnavailable
+            && prefs.sync_state == AudioMixSyncState::Unavailable
+        {
+            self.audio_mix_mixer_healthy = false;
+        } else if prefs.sync_state == AudioMixSyncState::Applied {
+            self.audio_mix_mixer_healthy = true;
+        }
+
+        // Map server `applied_revision` back to local coordinator revisions so a
+        // high pre-existing server revision on reconnect NEVER prematurely ACKs a
+        // newly queued local revision.
+        let mut highest_acked_local: Option<u64> = None;
+        self.audio_mix_pending_server_revisions
+            .retain(|&(local_rev, server_rev)| {
+                if prefs.applied_revision >= server_rev
+                    || (prefs.sync_state == AudioMixSyncState::Applied
+                        && prefs.revision >= server_rev
+                        && prefs.applied_revision >= prefs.revision)
+                {
+                    highest_acked_local =
+                        Some(highest_acked_local.map_or(local_rev, |prev| prev.max(local_rev)));
+                    false
+                } else {
+                    true
+                }
+            });
+
+        if let Some(acked_local) = highest_acked_local {
+            let _ = self.voice.push_audio_mix_event_at(
+                AudioMixEvent::PreferencesAcked {
+                    applied_revision: acked_local,
+                },
+                now_ms,
+            );
+            self.process_drained_audio_mix_actions(now_ms, true, BTreeSet::new(), false);
+        }
+
+        let still_waiting = !self.audio_mix_pending_server_revisions.is_empty()
+            && (!self.audio_mix_pending_splits.is_empty()
+                || self.audio_mix_mode_switch_in_flight
+                || self.voice.audio_mix_status().pending_revision.is_some());
+        if still_waiting {
+            self.audio_mix_next_ack_poll_ms =
+                Some(now_ms.saturating_add(AUDIO_MIX_ACK_POLL_INTERVAL_MS));
+        } else {
+            self.audio_mix_next_ack_poll_ms = None;
+        }
+    }
+
+    /// Synchronously executes one due audio-mix HTTP operation at `now_ms`
+    /// (deterministic helper for offline integration tests).
+    pub fn flush_due_audio_mix_network_work_at(&mut self, now_ms: u64) -> bool {
+        let Some(work) = self.take_due_audio_mix_network_work_at(now_ms) else {
+            return false;
+        };
+        let outcome = work.execute();
+        self.apply_audio_mix_network_outcome_at(outcome, now_ms)
+    }
+
+    /// Returns `true` when the active voice join token is approaching expiry
+    /// and should be refreshed with the user's latest `preferred_audio_mix_mode`.
+    pub fn should_refresh_join_token(&self) -> bool {
+        if !self.is_voice_connected()
+            || self.active_join_token_refresh_in_flight
+            || self.switch_status.phase.is_in_flight()
+        {
+            return false;
+        }
+        let Some(expires_at_ms) = self.active_join_token_expires_at_ms else {
+            return false;
+        };
+        let now_ms = (self.now_provider)();
+        expires_at_ms.saturating_sub(now_ms) <= JOIN_TOKEN_REFRESH_LEAD_MS
+    }
+
+    /// Builds a [`JoinTokenRefreshWork`] dynamically reading the user's LATEST
+    /// `preferred_downlink_audio_mode` right at dispatch time (never frozen
+    /// before sleeping).
+    pub fn take_due_join_token_refresh(&mut self) -> Option<JoinTokenRefreshWork> {
+        if !self.should_refresh_join_token() {
+            return None;
+        }
+        let client = self.api_client.clone()?;
+        let channel_id = self.voice.active_channel_id()?.to_string();
+        let (identity, display_name) = self.local_sender_identity_and_display_name();
+        let auth_bearer = self.current_auth_access_token().ok().flatten();
+        let preferred_audio_mix_mode = self.audio_settings.preferred_downlink_audio_mode;
+        self.active_join_token_refresh_in_flight = true;
+        Some(JoinTokenRefreshWork {
+            epoch: self.connection_epoch,
+            scope_gen: self.session_scope_generation,
+            channel_id,
+            client,
+            request: RefreshJoinTokenRequest {
+                identity,
+                display_name,
+                metadata: String::new(),
+                password: None,
+                previous_token: self.active_join_token.clone(),
+                preferred_audio_mix_mode,
+            },
+            auth_bearer,
+        })
+    }
+
+    /// Applies a refreshed join token only if the epoch, scope, and active
+    /// channel still match.
+    pub fn apply_refreshed_join_token(
+        &mut self,
+        epoch: u64,
+        scope_gen: u64,
+        channel_id: &str,
+        token: &JoinTokenResponse,
+    ) -> bool {
+        self.active_join_token_refresh_in_flight = false;
+        if epoch != self.connection_epoch
+            || scope_gen != self.session_scope_generation
+            || self.voice.active_channel_id() != Some(channel_id)
+        {
+            return false;
+        }
+        if let Some(mut old) = self.active_join_token.take() {
+            mumbo_voice::zeroize_string(&mut old);
+        }
+        self.active_join_token = Some(token.token.clone());
+        self.active_join_token_expires_at_ms = parse_rfc3339_millis(&token.expires_at);
+        if let Some(ref mix) = token.audio_mix {
+            if mix.reason == AudioMixReason::E2ee {
+                self.audio_mix_is_e2ee_channel = true;
+                self.audio_mix_server_supported_for_room = false;
+            } else if mix.reason == AudioMixReason::MixerUnavailable {
+                self.audio_mix_mixer_healthy = false;
+            }
+        }
+        true
+    }
+
+    /// Clears the in-flight join-token refresh guard after a failed refresh attempt.
+    pub fn fail_join_token_refresh(&mut self, epoch: u64, scope_gen: u64) {
+        if epoch == self.connection_epoch && scope_gen == self.session_scope_generation {
+            self.active_join_token_refresh_in_flight = false;
+        }
+    }
+
+    /// Computes a strictly redacted [`DownlinkAudioStatusSnapshot`] for UI rendering.
+    pub fn downlink_audio_status(&self) -> DownlinkAudioStatusSnapshot {
+        let raw = self.voice.audio_mix_status();
+        let in_voice = self.is_voice_connected();
+        let server_supports = self.server_capabilities.supports_server_audio_mix()
+            || self
+                .server_info
+                .as_ref()
+                .and_then(|i| i.capabilities.as_ref())
+                .is_some_and(|c| c.server_audio_mix)
+            || self.audio_mix_server_supported_for_room;
+        let active_ch_e2ee = self.audio_mix_is_e2ee_channel
+            || self
+                .voice
+                .active_channel_id()
+                .and_then(|id| self.channel_capabilities.get(id))
+                .is_some_and(|c| c.e2ee_enabled)
+            || raw.reason == AudioMixReason::E2ee;
+        let split_identities: BTreeSet<String> = raw.split_identities.into_iter().collect();
+        let remote_human_count = self
+            .voice
+            .participants()
+            .iter()
+            .filter(|p| {
+                !p.is_local && !is_hidden_mixer_participant(&p.identity, DEFAULT_MIXER_IDENTITY)
+            })
+            .count();
+        let (mixed_track_count, split_track_count, direct_track_count, total_active_audio_tracks) =
+            if !in_voice {
+                (0, 0, 0, 0)
+            } else if raw.effective_mode == DownlinkAudioMode::Mixed {
+                let mix_count = 1usize;
+                let splits = split_identities.len();
+                (mix_count, splits, 0, mix_count + splits)
+            } else {
+                let direct_count = self
+                    .voice
+                    .subscribed_direct_track_count()
+                    .max(remote_human_count);
+                (0, 0, direct_count, direct_count)
+            };
+
+        DownlinkAudioStatusSnapshot {
+            requested_mode: if in_voice {
+                raw.requested_mode
+            } else {
+                self.audio_settings.preferred_downlink_audio_mode
+            },
+            effective_mode: if in_voice {
+                raw.effective_mode
+            } else {
+                DownlinkAudioMode::Direct
+            },
+            reason: if active_ch_e2ee {
+                AudioMixReason::E2ee
+            } else {
+                raw.reason
+            },
+            server_supports_audio_mix: server_supports,
+            is_e2ee_channel: active_ch_e2ee,
+            is_mixer_healthy: self.audio_mix_mixer_healthy
+                && raw.reason != AudioMixReason::MixerUnavailable,
+            is_mode_switch_in_flight: self.audio_mix_mode_switch_in_flight,
+            split_identities,
+            pending_split_identities: self.audio_mix_pending_splits.clone(),
+            failed_split_errors: self.audio_mix_failed_speakers.clone(),
+            mixed_track_count,
+            split_track_count,
+            direct_track_count,
+            total_active_audio_tracks,
+            sample_rate_hz: self.audio_mix_sample_rate_hz,
+            channels: self.audio_mix_channels,
+            applied_revision: raw.applied_revision,
+            pending_revision: raw.pending_revision,
+        }
+    }
+
+    /// Builds the ordered list of remote human mixer tracks (strictly excluding
+    /// local user and hidden `mumbo-mixer`).
+    pub fn remote_mixer_tracks(&self) -> Vec<RemoteMixerTrackState> {
+        let status = self.downlink_audio_status();
+        let mut tracks: Vec<RemoteMixerTrackState> = self
+            .voice
+            .participants()
+            .iter()
+            .filter(|p| {
+                !p.is_local && !is_hidden_mixer_participant(&p.identity, DEFAULT_MIXER_IDENTITY)
+            })
+            .map(|p| {
+                let setting = self.user_audio_setting(&p.identity);
+                let effects = self.remote_user_effects(&p.identity).to_vec();
+                let enabled_effect_count = effects.iter().filter(|fx| fx.enabled).count();
+                let display_name = self
+                    .social_aliases
+                    .get(&p.identity)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .or_else(|| (!p.display_name.trim().is_empty()).then(|| p.display_name.clone()))
+                    .unwrap_or_else(|| p.identity.clone());
+                RemoteMixerTrackState {
+                    track_key: remote_user_track_key(&p.identity),
+                    identity: p.identity.clone(),
+                    display_name,
+                    volume: setting.volume,
+                    muted: setting.muted,
+                    manual_split: setting.manual_split,
+                    effects,
+                    enabled_effect_count,
+                    is_split: status.split_identities.contains(&p.identity),
+                    is_pending: status.pending_split_identities.contains(&p.identity),
+                    scoped_error: status.failed_split_errors.get(&p.identity).cloned(),
+                    is_speaking: p.is_speaking,
+                }
+            })
+            .collect();
+        tracks.sort_by(|a, b| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+                .then_with(|| a.identity.cmp(&b.identity))
+        });
+        tracks
+    }
+
+    /// Resolves the Preferences -> Audio `Downlink Audio Mode` picker state.
+    pub fn downlink_audio_picker_state(&self) -> DownlinkAudioPickerState {
+        let status = self.downlink_audio_status();
+        DownlinkAudioPickerState::resolve(
+            self.audio_settings.preferred_downlink_audio_mode,
+            &status,
+            self.is_connected,
+            self.is_voice_connected(),
+            status.server_supports_audio_mix,
+            status.is_e2ee_channel,
+        )
+    }
+
+    /// Resolves the per-user Popover / Audio Mixer control state for `identity`.
+    pub fn per_user_audio_mix_control_state(&self, identity: &str) -> PerUserAudioMixControlState {
+        let status = self.downlink_audio_status();
+        let setting = self.user_audio_setting(identity);
+        PerUserAudioMixControlState::resolve(
+            identity,
+            &status,
+            self.audio_settings.preferred_downlink_audio_mode,
+            self.is_connected,
+            status.server_supports_audio_mix,
+            status.is_e2ee_channel,
+            setting.manual_split,
+            self.has_enabled_remote_user_effects(identity),
+        )
     }
 
     pub fn recent_bookmarks(&self) -> &[ServerBookmark] {
@@ -7581,13 +10033,14 @@ impl MumboSessionState {
             .summary
             .as_ref()
             .map(|s| s.preferred_display_label());
-        let bundle = fetch_connect_bundle_with_auth(
+        let bundle = fetch_connect_bundle_with_auth_and_mix_mode(
             &client,
             &bookmark,
             auto_join_channel_id,
             auth_bearer,
             auth_identity,
             auth_display,
+            self.audio_settings.preferred_downlink_audio_mode,
         )?;
         let channel_exists = auto_join_channel_id
             .map(str::trim)
@@ -8215,6 +10668,8 @@ impl MumboSessionState {
         let server_name = info.name.clone();
 
         self.invalidate_switch_for_teardown();
+        self.reset_audio_mix_room_state();
+        self.voice.reset_audio_mix();
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
@@ -8227,7 +10682,13 @@ impl MumboSessionState {
         self.last_ping_ms
             .insert(bookmark.base_url.clone(), elapsed_ms);
         self.api_client = Some(client);
+        let next_server_key = normalize_server_key(&bookmark.base_url);
         self.active_bookmark = Some(bookmark);
+        self.user_audio_settings = self
+            .persisted_user_audio_by_server
+            .get(&next_server_key)
+            .cloned()
+            .unwrap_or_default();
 
         let mut warning_toast: Option<String> = None;
         if let Some(auth) = pre_auth {
@@ -8296,7 +10757,7 @@ impl MumboSessionState {
         }
 
         self.server_info = Some(info);
-        self.presence = presence;
+        self.presence = filter_hidden_mixer_presence(presence);
         self.latency_ms = Some(elapsed_ms);
         self.last_join_timing = JoinTimingDiagnostics {
             server_connect_ms: Some(elapsed_ms),
@@ -8333,7 +10794,7 @@ impl MumboSessionState {
     /// Commits refreshed presence fetched outside the session lock without
     /// cancelling or blocking any active channel switch.
     pub fn apply_refreshed_presence(&mut self, presence: Vec<PresenceParticipant>) {
-        self.presence = presence;
+        self.presence = filter_hidden_mixer_presence(presence);
     }
 
     /// Commits refreshed presence only when it differs from the current list.
@@ -8342,10 +10803,11 @@ impl MumboSessionState {
         &mut self,
         presence: Vec<PresenceParticipant>,
     ) -> bool {
-        if self.presence == presence {
+        let filtered = filter_hidden_mixer_presence(presence);
+        if self.presence == filtered {
             return false;
         }
-        self.presence = presence;
+        self.presence = filtered;
         true
     }
 
@@ -8390,6 +10852,12 @@ impl MumboSessionState {
     /// Immediately moves `switch_status` into `RequestingToken` (`progress: 0.15`)
     /// so the UI can show 0ms optimistic feedback before token fetch begins.
     pub fn begin_channel_switch(&mut self, channel_id: &str) -> u64 {
+        // Cancel any pending debounced audio-mix preference pushes / ACK polls
+        // from the old room immediately so stale room updates never leak across
+        // a channel switch.
+        self.audio_mix_pending_push = None;
+        self.audio_mix_pending_delete = false;
+        self.audio_mix_next_ack_poll_ms = None;
         let (target_name, target_room_name) = self
             .channels
             .iter()
@@ -8497,6 +10965,8 @@ impl MumboSessionState {
 
     fn clear_active_join_token(&mut self) {
         let had_identity = self.active_join_token_identity.take().is_some();
+        self.active_join_token_expires_at_ms = None;
+        self.active_join_token_refresh_in_flight = false;
         if let Some(mut tok) = self.active_join_token.take() {
             mumbo_voice::zeroize_string(&mut tok);
             self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
@@ -8607,19 +11077,21 @@ impl MumboSessionState {
                     identity.as_deref(),
                     action.as_deref(),
                 ) {
-                    let display = participants
-                        .iter()
-                        .find(|p| p.identity == id)
-                        .or_else(|| self.presence.iter().find(|p| p.identity == id))
-                        .map(|p| p.display_name.clone())
-                        .unwrap_or_else(|| id.to_string());
-                    match act {
-                        "join" => self.append_system_message(ch, format!("{display} joined")),
-                        "leave" => self.append_system_message(ch, format!("{display} left")),
-                        _ => {}
+                    if !is_hidden_mixer_participant(id, DEFAULT_MIXER_IDENTITY) {
+                        let display = participants
+                            .iter()
+                            .find(|p| p.identity == id)
+                            .or_else(|| self.presence.iter().find(|p| p.identity == id))
+                            .map(|p| p.display_name.clone())
+                            .unwrap_or_else(|| id.to_string());
+                        match act {
+                            "join" => self.append_system_message(ch, format!("{display} joined")),
+                            "leave" => self.append_system_message(ch, format!("{display} left")),
+                            _ => {}
+                        }
                     }
                 }
-                self.presence = participants.clone();
+                self.presence = filter_hidden_mixer_presence(participants.clone());
                 self.event_sequence_applied = self.event_sequence_applied.wrapping_add(1);
                 true
             }
@@ -8986,6 +11458,7 @@ impl MumboSessionState {
     /// [`VoiceTransport`] (such as `LiveKitVoiceAdapter` room events).
     pub fn sync_voice_state(&mut self) {
         self.voice.sync_from_backend();
+        self.tick_audio_mix();
         let has_active_live = self.ephemeral_whip_session.is_some()
             || self.watched_stream_id.is_some()
             || !self.subscribed_stream_ids.is_empty()
@@ -9402,6 +11875,8 @@ impl MumboSessionState {
             self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
             self.invalidate_switch_for_teardown();
+            self.reset_audio_mix_room_state();
+            self.voice.reset_audio_mix();
             self.voice.disconnect()?;
         } else if self.switch_status.phase.is_in_flight()
             && self.switch_status.target_channel_id.as_deref() == Some(channel_id)
@@ -9503,10 +11978,12 @@ impl MumboSessionState {
                 self.clear_active_join_token();
                 self.active_join_token = Some(token.token.clone());
                 self.active_join_token_identity = next_identity;
+                self.active_join_token_expires_at_ms = parse_rfc3339_millis(&token.expires_at);
                 if (token_changed && !had_token) || identity_changed {
                     self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
                 }
                 self.active_voice_url = Some(token.url.clone());
+                self.configure_audio_mix_for_active_room(channel_id, token);
                 self.sync_local_speaking_context();
                 self.selected_channel_id = Some(channel_id.to_string());
                 let transport_status = self.voice.channel_switch_status();
@@ -9552,6 +12029,8 @@ impl MumboSessionState {
                     self.active_node_routing = JoinTokenNodeRouting::default();
                     self.clear_active_join_token();
                     self.active_voice_url = None;
+                    self.reset_audio_mix_room_state();
+                    self.voice.reset_audio_mix();
                 }
                 self.active_switch_transport_gen = 0;
                 self.switch_status.phase = ChannelSwitchPhase::Failed;
@@ -9586,6 +12065,8 @@ impl MumboSessionState {
         self.force_stop_local_mic_preview();
         let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
         self.invalidate_switch_for_teardown();
+        self.reset_audio_mix_room_state();
+        self.voice.reset_audio_mix();
         self.voice.disconnect()?;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.session_scope_generation = self.session_scope_generation.wrapping_add(1);
@@ -9652,7 +12133,7 @@ impl MumboSessionState {
     /// Refreshes live participant presence from the control plane.
     pub fn refresh_presence(&mut self) -> Result<(), SessionError> {
         let client = self.require_client()?.clone();
-        self.presence = client.list_presence()?;
+        self.presence = filter_hidden_mixer_presence(client.list_presence()?);
         Ok(())
     }
 
@@ -9684,6 +12165,8 @@ impl MumboSessionState {
             self.force_stop_local_mic_preview();
             let _ = self.force_release_ptt(PttReleaseReason::Disconnected);
             self.invalidate_switch_for_teardown();
+            self.reset_audio_mix_room_state();
+            self.voice.reset_audio_mix();
             self.voice.disconnect()?;
         } else if self.switch_status.phase.is_in_flight()
             && self.switch_status.target_channel_id.as_deref() == Some(channel_id)
@@ -9735,7 +12218,9 @@ impl MumboSessionState {
                     metadata: String::new(),
                     password: None,
                     passphrase: None,
-                    preferred_audio_mix_mode: None,
+                    preferred_audio_mix_mode: Some(
+                        self.audio_settings.preferred_downlink_audio_mode,
+                    ),
                 },
                 auth_bearer.as_deref(),
             ) {
@@ -9767,6 +12252,8 @@ impl MumboSessionState {
             self.append_system_message(&ch, "Left voice");
         }
         self.invalidate_switch_for_teardown();
+        self.reset_audio_mix_room_state();
+        self.voice.reset_audio_mix();
         self.voice.disconnect()?;
         Ok(())
     }
@@ -9866,6 +12353,20 @@ impl MumboSessionState {
             .as_ref()
             .map(|t| self.direct_messages_for_peer(&t.identity).to_vec())
             .unwrap_or_default();
+        let downlink_audio = self.downlink_audio_status();
+        let mixer_tracks: Vec<MixerTrackState> = self
+            .mixer_tracks
+            .iter()
+            .cloned()
+            .map(|mut t| {
+                t.downlink_mode = downlink_audio.effective_mode;
+                t.fallback_reason = downlink_audio.reason;
+                t.split_speaker_count = downlink_audio.split_track_count;
+                t.total_active_audio_tracks = downlink_audio.total_active_audio_tracks;
+                t
+            })
+            .collect();
+        let remote_mixer_tracks = self.remote_mixer_tracks();
         SessionSnapshot {
             is_connected: self.is_connected,
             server_info: self.server_info.clone(),
@@ -9907,7 +12408,8 @@ impl MumboSessionState {
             local_processor_active: self.local_processor_active,
             local_gate_open,
             local_speaking,
-            mixer_tracks: self.mixer_tracks.clone(),
+            mixer_tracks,
+            remote_mixer_tracks,
             selected_mixer_track: self.selected_mixer_track,
             audio_settings: self.audio_settings.clone(),
             audio_role: self.audio_settings.audio_role,
@@ -9919,6 +12421,7 @@ impl MumboSessionState {
                 }
                 status
             },
+            downlink_audio,
             user_audio_settings: self.user_audio_settings.clone(),
             messages,
             ptt_backend: self.ptt_controller.backend(),
@@ -10160,6 +12663,7 @@ pub struct VoicePollTelemetry {
     pub live_tracks: LiveTracksSnapshot,
     pub live_error: Option<String>,
     pub active_routing: ActiveSplitRoutingSnapshot,
+    pub downlink_audio: DownlinkAudioStatusSnapshot,
 }
 
 /// Classification of what changed between two 50 ms voice poll ticks.
@@ -10225,6 +12729,7 @@ impl VoicePollTelemetry {
             live_tracks: s.live_tracks.clone(),
             live_error: s.live_error.clone(),
             active_routing: s.active_routing.clone(),
+            downlink_audio: s.downlink_audio.clone(),
         }
     }
 
@@ -10253,6 +12758,7 @@ impl VoicePollTelemetry {
             || self.live_tracks != next.live_tracks
             || self.live_error != next.live_error
             || self.active_routing != next.active_routing
+            || self.downlink_audio != next.downlink_audio
             || self.meter.is_muted != next.meter.is_muted
             || self.meter.is_deafened != next.meter.is_deafened;
         if structural_changed {
@@ -10375,6 +12881,7 @@ impl MumboSessionState {
             live_tracks: self.voice.live_tracks_snapshot(),
             live_error: self.live_error.clone(),
             active_routing: self.active_routing_snapshot(),
+            downlink_audio: self.downlink_audio_status(),
         }
     }
 
@@ -10973,7 +13480,8 @@ mod tests {
             session.user_audio_setting("alice"),
             UserAudioSetting {
                 volume: 1.5,
-                muted: true
+                muted: true,
+                manual_split: false,
             }
         );
         session.reset_user_audio_setting("alice");
@@ -17778,5 +20286,832 @@ mod server_status_probe_tests {
             Some("alice")
         );
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
+
+#[cfg(test)]
+mod audio_mix_tests {
+    use super::*;
+    use crate::api::{HttpRequest, HttpResponse};
+    use crate::voice::{MockVoiceTransport, AUDIO_MIX_ACK_TIMEOUT_MS, AUDIO_MIX_GRACE_MS};
+    use std::sync::{Arc, Mutex};
+
+    struct ScriptedHttp {
+        responses: Mutex<std::collections::VecDeque<HttpResponse>>,
+        recorded: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl ScriptedHttp {
+        fn new(responses: Vec<HttpResponse>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(responses.into()),
+                recorded: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn recorded(&self) -> Vec<HttpRequest> {
+            self.recorded.lock().unwrap().clone()
+        }
+    }
+
+    impl HttpTransport for ScriptedHttp {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, ApiError> {
+            self.recorded.lock().unwrap().push(request.clone());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| ApiError::Transport("no scripted HTTP response".to_string()))
+        }
+    }
+
+    fn json_resp(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn make_mixed_token(
+        channel_id: &str,
+        mode: DownlinkAudioMode,
+        reason: AudioMixReason,
+        e2ee: bool,
+        expires_at: &str,
+    ) -> JoinTokenResponse {
+        JoinTokenResponse {
+            url: "ws://127.0.0.1:7880".to_string(),
+            token: format!("jwt-{channel_id}-secret"),
+            channel_id: channel_id.to_string(),
+            room_name: format!("mumbo-{channel_id}"),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            audio_profile: Some("voice".to_string()),
+            audio_preset: None,
+            allow_screen_share: false,
+            allow_video: false,
+            e2ee_enabled: e2ee,
+            e2ee_mode: if e2ee {
+                "sframe_shared_key".to_string()
+            } else {
+                "none".to_string()
+            },
+            expires_at: expires_at.to_string(),
+            audio_mix: Some(TokenAudioMixConfig {
+                mode,
+                reason,
+                mixer_identity: DEFAULT_MIXER_IDENTITY.to_string(),
+                mix_track_name: mix_track_name_for("alice"),
+                sample_rate_hz: DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+                channels: DEFAULT_AUDIO_MIX_CHANNELS,
+            }),
+        }
+    }
+
+    fn connected_session_with_http(
+        http: Arc<ScriptedHttp>,
+        server_url: &str,
+        server_audio_mix: bool,
+    ) -> MumboSessionState {
+        let mut session = MumboSessionState::with_http_transport(
+            Box::new(MockVoiceTransport::new()),
+            Some(http.clone()),
+        );
+        let client = MumboApiClient::with_transport(server_url, http).unwrap();
+        let bookmark = ServerBookmark {
+            id: "test-bm".to_string(),
+            name: "Test".to_string(),
+            base_url: server_url.to_string(),
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            auth_mode: BookmarkAuthMode::Guest,
+            saved_username: None,
+            remember_password: false,
+        };
+        let info = ServerInfo {
+            name: "Test".to_string(),
+            version: "0.2.0".to_string(),
+            protocol_version: "1".to_string(),
+            livekit_url: "ws://127.0.0.1:7880".to_string(),
+            root_channel_id: "root".to_string(),
+            channel_count: 2,
+            mcp_endpoint: None,
+            capabilities: server_audio_mix.then_some(mumbo_core::ServerCapabilities {
+                server_audio_mix: true,
+                default_downlink_audio_mode: Some(DownlinkAudioMode::Mixed),
+            }),
+        };
+        let channels = vec![
+            Channel {
+                id: "root".to_string(),
+                parent_id: None,
+                name: "Lobby".to_string(),
+                description: String::new(),
+                position: 0,
+                max_users: 0,
+                allow_screen_share: false,
+                allow_video: false,
+                temporary: false,
+                room_name: "mumbo-root".to_string(),
+                e2ee_enabled: false,
+                e2ee_mode: "none".to_string(),
+                has_password: false,
+                created_at: "2027-01-01T00:00:00Z".to_string(),
+                my_permissions: None,
+            },
+            Channel {
+                id: "e2ee-ch".to_string(),
+                parent_id: None,
+                name: "Encrypted".to_string(),
+                description: String::new(),
+                position: 1,
+                max_users: 0,
+                allow_screen_share: false,
+                allow_video: false,
+                temporary: false,
+                room_name: "mumbo-e2ee-ch".to_string(),
+                e2ee_enabled: true,
+                e2ee_mode: "sframe_shared_key".to_string(),
+                has_password: false,
+                created_at: "2027-01-01T00:00:00Z".to_string(),
+                my_permissions: None,
+            },
+        ];
+        let gen = session.begin_connect_attempt();
+        assert!(session
+            .apply_connected_with_pre_auth(gen, client, bookmark, info, channels, vec![], 12, None)
+            .unwrap());
+        session.set_server_capabilities(ServerCapabilities {
+            server_audio_mix: server_audio_mix.then_some(true),
+            default_downlink_audio_mode: server_audio_mix.then(|| "mixed".to_string()),
+            ..ServerCapabilities::default()
+        });
+        session
+    }
+
+    #[test]
+    fn audio_mix_debounced_volume_mute_coalesces_50ms_and_cancels_on_room_switch() {
+        let http = ScriptedHttp::new(vec![json_resp(
+            200,
+            r#"{"mode":"mixed","reason":"default","revision":1,"applied_revision":1,"sync_state":"applied","speakers":{"bob":{"volume":2.1,"muted":true,"split":false}}}"#,
+        )]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix".to_string(),
+            },
+            10,
+        );
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixTrackSubscribed, 12);
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            15,
+        );
+        session.tick_audio_mix_at(16);
+
+        // Rapid slider drags + mute toggle within <50ms must coalesce into a single PUT.
+        session.set_user_volume_at("bob", 1.2, 100);
+        session.set_user_volume_at("bob", 1.5, 115);
+        session.set_user_volume_at("bob", 2.1, 130);
+        session.set_user_muted_at("bob", true, 140);
+
+        // Before 140 + 50ms debounce window expires: nothing dispatched.
+        assert!(!session.flush_due_audio_mix_network_work_at(180));
+        assert!(http.recorded().is_empty());
+
+        // At t = 190ms (140 + 50): single coalesced PUT fires with final values.
+        assert!(session.flush_due_audio_mix_network_work_at(190));
+        let reqs = http.recorded();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "PUT");
+        assert!(reqs[0]
+            .url
+            .ends_with("/api/v1/channels/root/audio-mix/preferences"));
+        let body = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
+        assert!(body.contains("\"muted\":true"));
+        assert!(body.contains("2.1"));
+
+        // Non-split speaker in Mixed mode never writes local gain directly.
+        assert_eq!(session.voice.remote_speaker_local_gain("bob"), None);
+
+        // Pending debounce is cancelled immediately on channel switch / leave.
+        session.set_user_volume_at("bob", 0.5, 250);
+        let _ = session.begin_channel_switch("e2ee-ch");
+        assert!(session.take_due_audio_mix_network_work_at(500).is_none());
+    }
+
+    #[test]
+    fn audio_mix_persisted_per_server_split_hydrates_on_join_late_join_and_disk_roundtrip() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mumbo-linux-audio-mix-prefs-{}-{}",
+            std::process::id(),
+            current_unix_ms()
+        ));
+        let prefs_path = tmp_dir.join("audio_preferences.json");
+
+        let http_a = ScriptedHttp::new(vec![
+            // Join hydration PUT returns server_rev=6 while applied=5 (reconnected room!).
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":6,"applied_revision":5,"sync_state":"pending","speakers":{"bob":{"volume":1.6,"muted":false,"split":true}}}"#,
+            ),
+            // Late-join hydration PUT returns server_rev=7, applied=6 (still pending -> must NOT subscribe raw track yet!).
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":7,"applied_revision":6,"sync_state":"pending","speakers":{"bob":{"volume":1.6,"muted":false,"split":true}}}"#,
+            ),
+            // Follow-up GET ACK returns applied_revision=7 -> NOW bob subscribes cleanly!
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":7,"applied_revision":7,"sync_state":"applied","speakers":{"bob":{"volume":1.6,"muted":false,"split":true}}}"#,
+            ),
+        ]);
+        let mut session =
+            connected_session_with_http(http_a.clone(), "http://server-a.local:8080", true);
+        session.set_audio_preferences_path(Some(prefs_path.clone()));
+        session.set_user_volume_at("bob", 1.6, 10);
+        session.set_user_manual_split_at("bob", true, 12);
+
+        // Verify disk persistence round-trip & isolation across servers.
+        let (loaded_mode, loaded_map) = load_audio_preferences_from_path(&prefs_path).unwrap();
+        assert_eq!(loaded_mode, DownlinkAudioMode::Mixed);
+        let server_a_key = normalize_server_key("http://server-a.local:8080");
+        assert!(loaded_map[&server_a_key]["bob"].manual_split);
+        assert!((loaded_map[&server_a_key]["bob"].volume - 1.6).abs() < 1e-6);
+
+        // Join channel in Mixed mode -> immediately hydrates persisted bob preference.
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        assert!(session.flush_due_audio_mix_network_work_at(20));
+
+        // Even though server returned applied_revision=5 (> local_rev 1), server_rev was 6 so
+        // local_rev 1 was NOT prematurely ACKed!
+        assert!(!session
+            .downlink_audio_status()
+            .split_identities
+            .contains("bob"));
+
+        // Bob late-joins the room -> triggers hydration PUT and waits for server_rev=7 ACK.
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            30,
+        );
+        session.tick_audio_mix_at(35);
+        assert!(session.flush_due_audio_mix_network_work_at(35));
+        assert!(
+            !session
+                .downlink_audio_status()
+                .split_identities
+                .contains("bob"),
+            "anti-double-audio: bob must remain unsubscribed while server_rev=7 is pending"
+        );
+
+        // Poll GET at +100ms receives applied_revision=7 -> coordinator emits SubscribeDirect!
+        assert!(session.flush_due_audio_mix_network_work_at(140));
+        assert!(session
+            .downlink_audio_status()
+            .split_identities
+            .contains("bob"));
+
+        // Once direct track subscribes, local gain is seeded to persisted 1.6.
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::DirectTrackSubscribed {
+                identity: "bob".to_string(),
+            },
+            150,
+        );
+        session.tick_audio_mix_at(155);
+        assert!((session.voice.remote_speaker_local_gain("bob").unwrap() - 1.6).abs() < 1e-4);
+
+        // Connecting to a different server isolates server A's split preference.
+        let http_b = ScriptedHttp::new(vec![]);
+        let mut session_b = connected_session_with_http(http_b, "http://server-b.local:8080", true);
+        session_b.set_audio_preferences_path(Some(prefs_path.clone()));
+        session_b.load_audio_preferences_from_disk().unwrap();
+        assert!(!session_b.user_audio_setting("bob").manual_split);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn audio_mix_auto_split_on_remote_user_effects_and_auto_refold_anti_double_audio() {
+        let http = ScriptedHttp::new(vec![
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":1,"applied_revision":1,"sync_state":"applied","speakers":{"bob":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":2,"applied_revision":2,"sync_state":"applied","speakers":{"bob":{"volume":1.0,"muted":false,"split":false}}}"#,
+            ),
+        ]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            10,
+        );
+        session.tick_audio_mix_at(12);
+
+        // Adding enabled local FX on remoteUser:bob triggers automatic split-out.
+        let fx_id = session.add_remote_user_effect_at("remoteUser:bob", "Vocal De-Esser", true, 20);
+        assert!(session.has_enabled_remote_user_effects("bob"));
+        // Pending before ACK: raw track is NOT subscribed yet (anti-double-audio).
+        assert!(session
+            .downlink_audio_status()
+            .pending_split_identities
+            .contains("bob"));
+        assert!(!session
+            .downlink_audio_status()
+            .split_identities
+            .contains("bob"));
+
+        // Dispatch PUT and receive ACK -> bob transitions to split.
+        assert!(session.flush_due_audio_mix_network_work_at(20));
+        assert!(session
+            .downlink_audio_status()
+            .split_identities
+            .contains("bob"));
+        let ctrl = session.per_user_audio_mix_control_state("bob");
+        assert_eq!(ctrl.badge_kind, AudioMixBadgeKind::SplitTrackLocalFx);
+        assert!(ctrl.is_toggle_disabled);
+        assert_eq!(
+            ctrl.tooltip,
+            Some("Disable or remove local effects to return to Server Mix.")
+        );
+
+        // Bypassing/removing last enabled FX while manual_split == false auto re-folds:
+        // raw track is unsubscribed FIRST, THEN PUT { split: false } is dispatched.
+        assert!(session.remove_remote_user_effect_at("bob", &fx_id, 40));
+        assert!(
+            !session
+                .downlink_audio_status()
+                .split_identities
+                .contains("bob"),
+            "anti-double-audio: raw track must be dropped BEFORE PUT split:false"
+        );
+        assert!(session.flush_due_audio_mix_network_work_at(40));
+        let reqs = http.recorded();
+        assert_eq!(reqs.len(), 2);
+        let body2 = String::from_utf8(reqs[1].body.clone().unwrap()).unwrap();
+        assert!(body2.contains("\"split\":false"));
+    }
+
+    #[test]
+    fn audio_mix_live_hot_switch_mixed_direct_zero_reconnect_and_grace_timeout() {
+        let http = ScriptedHttp::new(vec![
+            // Join hydration PUT (carol is manually split).
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":1,"applied_revision":1,"sync_state":"applied","speakers":{"carol":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+            // Mixed -> Direct PUT.
+            json_resp(
+                200,
+                r#"{"mode":"direct","reason":"client_override","revision":2,"applied_revision":2,"sync_state":"applied","speakers":{"carol":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+            // Direct -> Mixed PUT.
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":3,"applied_revision":3,"sync_state":"applied","speakers":{"carol":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+            // Second Mixed -> Direct PUT, then Direct -> Mixed that will time out at grace.
+            json_resp(
+                200,
+                r#"{"mode":"direct","reason":"client_override","revision":4,"applied_revision":4,"sync_state":"applied","speakers":{"carol":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":5,"applied_revision":4,"sync_state":"pending","speakers":{"carol":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+        ]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        session.set_user_manual_split_at("carol", true, 5);
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix_1".to_string(),
+            },
+            10,
+        );
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixTrackSubscribed, 12);
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            14,
+        );
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "carol".to_string(),
+            },
+            14,
+        );
+        session.tick_audio_mix_at(15);
+        assert!(session.flush_due_audio_mix_network_work_at(15));
+        assert_eq!(
+            format_downlink_audio_stats_primary(&session.downlink_audio_status()),
+            "Mixed: 1 track (+1 split)"
+        );
+
+        let token_before = session.active_join_token().unwrap().to_string();
+
+        // Live hot-switch Mixed -> Direct (zero reconnect, zero token re-mint).
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Direct, 50);
+        assert!(session.flush_due_audio_mix_network_work_at(50));
+        assert_eq!(session.active_join_token(), Some(token_before.as_str()));
+        let direct_status = session.downlink_audio_status();
+        assert_eq!(direct_status.effective_mode, DownlinkAudioMode::Direct);
+        assert_eq!(direct_status.reason, AudioMixReason::ClientOverride);
+        assert_eq!(
+            format_downlink_audio_fallback_reason(&direct_status),
+            Some("Client Override")
+        );
+
+        // Non-E2EE Direct Per-User keeps per-user split preference editable + 1-click Switch to Server Mixed!
+        let bob_ctrl = session.per_user_audio_mix_control_state("bob");
+        assert!(matches!(
+            bob_ctrl.interaction_mode,
+            PerUserAudioMixInteractionMode::DirectClientOverride {
+                persisted_manual_split: false,
+                ..
+            }
+        ));
+        assert!(bob_ctrl.shows_quick_switch_to_mixed);
+        assert!(!bob_ctrl.is_toggle_disabled);
+
+        // Live hot-switch Direct -> Mixed preserves carol's persisted split!
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Mixed, 100);
+        assert!(session.downlink_audio_status().is_mode_switch_in_flight);
+        assert!(session.flush_due_audio_mix_network_work_at(100));
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixTrackSubscribed, 110);
+        session.tick_audio_mix_at(115);
+        let back_mixed = session.downlink_audio_status();
+        assert_eq!(back_mixed.effective_mode, DownlinkAudioMode::Mixed);
+        assert!(!back_mixed.is_mode_switch_in_flight);
+        assert!(back_mixed.split_identities.contains("carol"));
+
+        // Grace timeout (3000ms) when mix track never arrives keeps room cleanly in Direct.
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Direct, 200);
+        assert!(session.flush_due_audio_mix_network_work_at(200));
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackUnpublished {
+                sid: Some("TR_mix_1".to_string()),
+            },
+            210,
+        );
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Mixed, 300);
+        assert!(session.flush_due_audio_mix_network_work_at(300));
+        session.tick_audio_mix_at(300 + AUDIO_MIX_GRACE_MS + 10);
+        let timed_out = session.downlink_audio_status();
+        assert_eq!(timed_out.effective_mode, DownlinkAudioMode::Direct);
+        assert!(!timed_out.is_mode_switch_in_flight);
+    }
+
+    #[test]
+    fn audio_mix_single_speaker_ack_timeout_and_http_error_strictly_isolated() {
+        let http = ScriptedHttp::new(vec![
+            // bob split PUT fails with HTTP 500 -> strictly isolated to bob!
+            json_resp(
+                500,
+                r#"{"error":{"code":"internal_error","message":"transient mixer error"}}"#,
+            ),
+            // carol split PUT succeeds as pending (never ACKed -> hits ACK timeout).
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":1,"applied_revision":0,"sync_state":"pending","speakers":{"carol":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+        ]);
+        let mut session = connected_session_with_http(http, "http://127.0.0.1:8080", true);
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix_1".to_string(),
+            },
+            10,
+        );
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixTrackSubscribed, 12);
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            14,
+        );
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "carol".to_string(),
+            },
+            14,
+        );
+        session.tick_audio_mix_at(15);
+
+        // 1. Single-speaker HTTP failure for bob: bob records scoped error & stays unsubscribed,
+        //    room stays Mixed (NEVER drops to Direct!).
+        session.set_user_manual_split_at("bob", true, 20);
+        assert!(session.flush_due_audio_mix_network_work_at(20));
+        let st1 = session.downlink_audio_status();
+        assert_eq!(st1.effective_mode, DownlinkAudioMode::Mixed);
+        assert!(st1.failed_split_errors.contains_key("bob"));
+        assert!(!st1.split_identities.contains("bob"));
+        assert!(!st1.failed_split_errors.contains_key("carol"));
+
+        // 2. Single-speaker ACK timeout for carol: strictly isolated to carol, room stays Mixed!
+        session.set_user_manual_split_at("carol", true, 50);
+        assert!(session.flush_due_audio_mix_network_work_at(50));
+        session.tick_audio_mix_at(50 + AUDIO_MIX_ACK_TIMEOUT_MS + 10);
+        let st2 = session.downlink_audio_status();
+        assert_eq!(
+            st2.effective_mode,
+            DownlinkAudioMode::Mixed,
+            "single-speaker ACK timeout MUST NEVER drop the whole room to Direct"
+        );
+        assert!(st2.split_identities.contains("carol"));
+    }
+
+    #[test]
+    fn audio_mix_cross_room_e2ee_reset_mixer_disconnect_and_legacy_fallback() {
+        let http = ScriptedHttp::new(vec![]);
+        let mut session = connected_session_with_http(http, "http://127.0.0.1:8080", true);
+
+        // 1. Join E2EE channel -> fail closed to Direct(E2ee) and disable picker.
+        let e2ee_tok = make_mixed_token(
+            "e2ee-ch",
+            DownlinkAudioMode::Direct,
+            AudioMixReason::E2ee,
+            true,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("e2ee-ch", &e2ee_tok).unwrap();
+        let e2ee_picker = session.downlink_audio_picker_state();
+        assert!(e2ee_picker.is_disabled);
+        assert_eq!(
+            e2ee_picker.disabled_reason,
+            Some(DownlinkAudioPickerDisabledReason::E2ee)
+        );
+        assert_eq!(
+            format_downlink_audio_fallback_reason(&session.downlink_audio_status()),
+            Some("E2EE")
+        );
+
+        // 2. Switch to non-E2EE channel -> MUST reset old-room E2EE lock cleanly!
+        let mixed_tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &mixed_tok).unwrap();
+        let ok_picker = session.downlink_audio_picker_state();
+        assert!(!ok_picker.is_disabled);
+        assert_eq!(
+            session.downlink_audio_status().effective_mode,
+            DownlinkAudioMode::Mixed
+        );
+
+        // 3. Mixer disconnects -> seamless fallback to Direct (Mixer Unavailable).
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixerPresence { present: false }, 100);
+        session.tick_audio_mix_at(105);
+        let fallback_status = session.downlink_audio_status();
+        assert_eq!(fallback_status.effective_mode, DownlinkAudioMode::Direct);
+        assert_eq!(fallback_status.reason, AudioMixReason::MixerUnavailable);
+        assert_eq!(
+            format_downlink_audio_fallback_reason(&fallback_status),
+            Some("Mixer Unavailable")
+        );
+        assert_eq!(
+            session.downlink_audio_picker_state().disabled_reason,
+            Some(DownlinkAudioPickerDisabledReason::MixerUnavailable)
+        );
+
+        // 4. Legacy server (no server_audio_mix capability, no audio_mix token block).
+        let legacy_http = ScriptedHttp::new(vec![]);
+        let mut legacy =
+            connected_session_with_http(legacy_http, "http://legacy.local:8080", false);
+        let mut legacy_tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Direct,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        legacy_tok.audio_mix = None;
+        legacy.apply_join_token("root", &legacy_tok).unwrap();
+        assert_eq!(
+            legacy.downlink_audio_picker_state().disabled_reason,
+            Some(DownlinkAudioPickerDisabledReason::ServerUnsupported)
+        );
+        assert_eq!(
+            legacy.downlink_audio_status().effective_mode,
+            DownlinkAudioMode::Direct
+        );
+    }
+
+    #[test]
+    fn audio_mix_dynamic_join_token_refresh_reads_latest_user_preference() {
+        let http = ScriptedHttp::new(vec![
+            // PUT for Mixed -> Direct hot-switch
+            json_resp(
+                200,
+                r#"{"mode":"direct","reason":"client_override","revision":1,"applied_revision":1,"sync_state":"applied","speakers":{}}"#,
+            ),
+            // POST /token/refresh response
+            json_resp(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-refreshed-2","channel_id":"root","room_name":"mumbo-root","identity":"alice","display_name":"Alice","expires_at":"2027-01-02T06:00:00Z","audio_mix":{"mode":"direct","reason":"client_override","mixer_identity":"mumbo-mixer","mix_track_name":"mumbo-mix:alice","sample_rate_hz":48000,"channels":2}}"#,
+            ),
+        ]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        let now_ms = parse_rfc3339_millis("2027-01-02T04:59:30Z").unwrap();
+        session.set_now_provider(Arc::new(move || now_ms));
+
+        // Join initially with preferred_mode = Mixed and token expiring in 30s (within 60s refresh window).
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2027-01-02T05:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+
+        // User changes preference to Direct BEFORE the refresh runs!
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Direct, 10);
+        assert!(session.flush_due_audio_mix_network_work_at(10));
+
+        // Dynamic refresh MUST pick up the latest preference ("direct"), NEVER stale "mixed".
+        let work = session
+            .take_due_join_token_refresh()
+            .expect("refresh due within lead window");
+        assert_eq!(
+            work.request.preferred_audio_mix_mode,
+            DownlinkAudioMode::Direct
+        );
+        let work_dbg = format!("{work:?}");
+        assert!(!work_dbg.contains("jwt-root-secret"));
+
+        let (refreshed, _, _) = work
+            .client
+            .refresh_join_token(&work.channel_id, &work.request, work.auth_bearer.as_deref())
+            .unwrap();
+        assert!(session.apply_refreshed_join_token(
+            work.epoch,
+            work.scope_gen,
+            &work.channel_id,
+            &refreshed
+        ));
+        assert_eq!(session.active_join_token(), Some("jwt-refreshed-2"));
+
+        let reqs = http.recorded();
+        let refresh_req = reqs
+            .iter()
+            .find(|r| r.url.ends_with("/api/v1/channels/root/token/refresh"))
+            .expect("refresh POST recorded");
+        let refresh_body = String::from_utf8(refresh_req.body.clone().unwrap()).unwrap();
+        assert!(refresh_body.contains("\"preferred_audio_mix_mode\":\"direct\""));
+    }
+
+    #[test]
+    fn audio_mix_stats_formatting_and_delete_preferences_reset() {
+        let mut st = DownlinkAudioStatusSnapshot {
+            effective_mode: DownlinkAudioMode::Mixed,
+            mixed_track_count: 1,
+            split_track_count: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_downlink_audio_stats_primary(&st),
+            "Mixed: 1 track (+0 split)"
+        );
+        assert_eq!(format_downlink_audio_fallback_reason(&st), None);
+
+        st.split_track_count = 2;
+        assert_eq!(
+            format_downlink_audio_stats_primary(&st),
+            "Mixed: 1 track (+2 split)"
+        );
+
+        st.effective_mode = DownlinkAudioMode::Direct;
+        st.direct_track_count = 1;
+        st.reason = AudioMixReason::E2ee;
+        assert_eq!(format_downlink_audio_stats_primary(&st), "Direct: 1 track");
+        assert_eq!(format_downlink_audio_fallback_reason(&st), Some("E2EE"));
+
+        st.direct_track_count = 4;
+        st.reason = AudioMixReason::MixerUnavailable;
+        assert_eq!(format_downlink_audio_stats_primary(&st), "Direct: 4 tracks");
+        assert_eq!(
+            format_downlink_audio_fallback_reason(&st),
+            Some("Mixer Unavailable")
+        );
+
+        // DELETE /audio-mix/preferences resets server state cleanly after unsubscribing splits.
+        let http = ScriptedHttp::new(vec![json_resp(
+            200,
+            r#"{"mode":"mixed","reason":"default","revision":3,"applied_revision":3,"sync_state":"applied","speakers":{}}"#,
+        )]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Mixed,
+            AudioMixReason::Default,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        session.reset_channel_audio_mix_preferences_at(50);
+        assert!(session.flush_due_audio_mix_network_work_at(50));
+        let reqs = http.recorded();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "DELETE");
+        assert!(reqs[0]
+            .url
+            .ends_with("/api/v1/channels/root/audio-mix/preferences"));
+
+        // Verify MixerTrackState and SessionSnapshot expose downlink audio metrics cleanly.
+        let snap = session.snapshot();
+        assert_eq!(snap.mixer_tracks[0].downlink_mode, DownlinkAudioMode::Mixed);
+        assert_eq!(snap.mixer_tracks[0].total_active_audio_tracks, 1);
+
+        // Verify remote_user_track_key & hidden mixer filtering in presence.
+        assert_eq!(remote_user_track_key("bob"), "remoteUser:bob");
+        assert_eq!(parse_remote_user_track_key("remoteUser:bob"), Some("bob"));
+        session.apply_refreshed_presence(vec![
+            PresenceParticipant {
+                identity: "mumbo-mixer".to_string(),
+                display_name: "Mixer".to_string(),
+                channel_id: "root".to_string(),
+                room_name: "mumbo-root".to_string(),
+                is_muted: false,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: String::new(),
+            },
+            PresenceParticipant {
+                identity: "bob".to_string(),
+                display_name: "Bob".to_string(),
+                channel_id: "root".to_string(),
+                room_name: "mumbo-root".to_string(),
+                is_muted: false,
+                server_muted: false,
+                server_deafened: false,
+                joined_at: String::new(),
+            },
+        ]);
+        let snap2 = session.snapshot();
+        assert_eq!(snap2.presence.len(), 1);
+        assert_eq!(snap2.presence[0].identity, "bob");
     }
 }

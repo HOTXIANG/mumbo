@@ -18,8 +18,9 @@ use mumbo_core::{
     PublicStatusResponse, ServerInfo,
 };
 pub use mumbo_core::{
-    SetTypingRequest, TypingStatusResponse, TypingUpdatedEvent, TypingUpdatedPayload,
-    TYPING_UPDATED_EVENT_TYPE,
+    AudioMixPreferences, AudioMixPreferencesUpdate, AudioMixReason, AudioMixSyncState,
+    DownlinkAudioMode, SetTypingRequest, SpeakerMixPreference, TokenAudioMixConfig,
+    TypingStatusResponse, TypingUpdatedEvent, TypingUpdatedPayload, TYPING_UPDATED_EVENT_TYPE,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -61,6 +62,10 @@ pub struct ServerCapabilities {
     pub guest_direct_messages: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admin_api_available: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_audio_mix: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_downlink_audio_mode: Option<String>,
 }
 
 impl ServerCapabilities {
@@ -71,6 +76,31 @@ impl ServerCapabilities {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
+    }
+
+    /// Returns `true` when the server explicitly advertises `capabilities.server_audio_mix: true`.
+    pub fn supports_server_audio_mix(&self) -> bool {
+        self.server_audio_mix == Some(true)
+    }
+
+    /// Returns the trimmed, lowercased `default_downlink_audio_mode` when present and non-empty.
+    pub fn normalized_default_downlink_audio_mode(&self) -> Option<String> {
+        self.default_downlink_audio_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+    }
+
+    /// Resolves the server's advertised default downlink mode, falling back
+    /// safely to [`DownlinkAudioMode::Direct`] for unknown modes or legacy servers.
+    pub fn default_downlink_mode(&self) -> DownlinkAudioMode {
+        match self.normalized_default_downlink_audio_mode().as_deref() {
+            Some("mixed") if self.supports_server_audio_mix() => DownlinkAudioMode::Mixed,
+            Some("direct") => DownlinkAudioMode::Direct,
+            None if self.supports_server_audio_mix() => DownlinkAudioMode::Mixed,
+            _ => DownlinkAudioMode::Direct,
+        }
     }
 
     /// Returns `true` only when the server explicitly advertises `allow_local_accounts: false`.
@@ -91,6 +121,41 @@ impl ServerCapabilities {
     /// Returns `true` when `auth_mode` requires a server passphrase during local registration.
     pub fn requires_passphrase_for_registration(&self) -> bool {
         self.normalized_auth_mode().as_deref() == Some("passphrase")
+    }
+}
+
+/// Request payload for `POST /api/v1/channels/{id}/token/refresh`.
+///
+/// Always serializes an explicit `preferred_audio_mix_mode` (`"mixed"` or
+/// `"direct"`) so the server never retains a stale preference across refreshes.
+/// `Debug` strictly redacts `password` and `previous_token`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefreshJoinTokenRequest {
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub metadata: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_token: Option<String>,
+    pub preferred_audio_mix_mode: DownlinkAudioMode,
+}
+
+impl fmt::Debug for RefreshJoinTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshJoinTokenRequest")
+            .field("identity", &self.identity)
+            .field("display_name", &self.display_name)
+            .field("metadata_len", &self.metadata.len())
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "previous_token",
+                &self.previous_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("preferred_audio_mix_mode", &self.preferred_audio_mix_mode)
+            .finish()
     }
 }
 
@@ -3056,8 +3121,9 @@ impl MumboApiClient {
         self.server_info_with_capabilities().map(|(info, _)| info)
     }
 
-    /// `GET /api/v1/server`, also parsing optional `server_loopback_enabled`
-    /// and tolerating missing/empty/null `livekit_url` on legacy servers.
+    /// `GET /api/v1/server`, also parsing optional `server_loopback_enabled`,
+    /// `capabilities.server_audio_mix`, and `capabilities.default_downlink_audio_mode`
+    /// while tolerating missing/empty/null `livekit_url` on legacy servers.
     pub fn server_info_with_capabilities(
         &self,
     ) -> Result<(ServerInfo, ServerCapabilities), ApiError> {
@@ -3073,6 +3139,22 @@ impl MumboApiClient {
                 _ => {}
             }
         }
+        let raw_caps_obj = raw.get("capabilities").and_then(|v| v.as_object());
+        let server_audio_mix = raw_caps_obj
+            .and_then(|c| c.get("server_audio_mix"))
+            .and_then(|v| v.as_bool())
+            .or_else(|| raw.get("server_audio_mix").and_then(|v| v.as_bool()));
+        let default_downlink_audio_mode = raw_caps_obj
+            .and_then(|c| c.get("default_downlink_audio_mode"))
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                raw.get("default_downlink_audio_mode")
+                    .and_then(|v| v.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        normalize_server_capabilities_json(&mut raw);
         let info: ServerInfo = serde_json::from_value(raw.clone())
             .map_err(|err| ApiError::Json(format!("decode server info: {err}")))?;
         let retention_policy = raw
@@ -3091,6 +3173,8 @@ impl MumboApiClient {
             allow_local_accounts: raw.get("allow_local_accounts").and_then(|v| v.as_bool()),
             guest_direct_messages: raw.get("guest_direct_messages").and_then(|v| v.as_bool()),
             admin_api_available: raw.get("admin_api_available").and_then(|v| v.as_bool()),
+            server_audio_mix,
+            default_downlink_audio_mode,
         };
         Ok((info, caps))
     }
@@ -3491,7 +3575,14 @@ impl MumboApiClient {
             headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
         }
         let encoded = percent_encode_path_segment(trimmed);
-        let body = serde_json::to_vec(request)
+        // Always send an explicit `preferred_audio_mix_mode` ("mixed" or "direct")
+        // so the server never retains a previously stored "direct" preference when
+        // the client expects "mixed" (ADR-0009 §3).
+        let mut normalized_req = request.clone();
+        if normalized_req.preferred_audio_mix_mode.is_none() {
+            normalized_req.preferred_audio_mix_mode = Some(DownlinkAudioMode::Mixed);
+        }
+        let body = serde_json::to_vec(&normalized_req)
             .map_err(|_| ApiError::Json("encode join token request failed".to_string()))?;
         let resp = self.transport.send(&HttpRequest {
             method: "POST".to_string(),
@@ -3504,24 +3595,184 @@ impl MumboApiClient {
             .header("server-timing")
             .map(parse_server_timing)
             .unwrap_or_default();
-        let raw: serde_json::Value = decode_json_response_with_secrets(
-            &resp,
-            &[
-                bearer,
-                request.password.as_deref(),
-                request.passphrase.as_deref(),
-            ],
-        )?;
+        let secrets = [
+            bearer,
+            request.password.as_deref(),
+            request.passphrase.as_deref(),
+        ];
+        let mut raw: serde_json::Value = decode_json_response_with_secrets(&resp, &secrets)?;
+        normalize_join_token_audio_mix_json(&mut raw);
         let token: JoinTokenResponse = serde_json::from_value(raw.clone()).map_err(|err| {
-            ApiError::Json(redact_error_message(
+            ApiError::Json(redact_error_messages(
                 &format!("decode response: {err}"),
-                bearer,
+                &secrets,
             ))
         })?;
         let routing: JoinTokenNodeRouting = serde_json::from_value::<JoinTokenNodeRouting>(raw)
             .unwrap_or_default()
             .normalized();
         Ok((token, routing, timing))
+    }
+
+    /// `POST /api/v1/channels/{id}/token/refresh`
+    ///
+    /// Always sends an explicit `preferred_audio_mix_mode` (`"mixed"` or
+    /// `"direct"`), decodes additive `audio_mix` metadata tolerantly, and
+    /// redacts auth bearer, `previous_token`, and channel password from errors.
+    pub fn refresh_join_token(
+        &self,
+        channel_id: &str,
+        request: &RefreshJoinTokenRequest,
+        auth_bearer_token: Option<&str>,
+    ) -> Result<(JoinTokenResponse, JoinTokenNodeRouting, TokenServerTiming), ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let bearer = auth_bearer_token.map(str::trim).filter(|s| !s.is_empty());
+        if bearer.is_none() && request.identity.trim().is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "identity must not be empty".to_string(),
+            ));
+        }
+        let mut headers = vec![
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Cache-Control".to_string(), "no-store".to_string()),
+        ];
+        if let Some(tok) = bearer {
+            headers.push(("Authorization".to_string(), build_bearer_header(tok)?));
+        }
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(request)
+            .map_err(|_| ApiError::Json("encode refresh token request failed".to_string()))?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "POST".to_string(),
+            url: format!("{}/api/v1/channels/{encoded}/token/refresh", self.base_url),
+            headers,
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        let timing = resp
+            .header("server-timing")
+            .map(parse_server_timing)
+            .unwrap_or_default();
+        let secrets = [
+            bearer,
+            request.previous_token.as_deref(),
+            request.password.as_deref(),
+        ];
+        let mut raw: serde_json::Value = decode_json_response_with_secrets(&resp, &secrets)?;
+        normalize_join_token_audio_mix_json(&mut raw);
+        let token: JoinTokenResponse = serde_json::from_value(raw.clone()).map_err(|err| {
+            ApiError::Json(redact_error_messages(
+                &format!("decode response: {err}"),
+                &secrets,
+            ))
+        })?;
+        let routing: JoinTokenNodeRouting = serde_json::from_value::<JoinTokenNodeRouting>(raw)
+            .unwrap_or_default()
+            .normalized();
+        Ok((token, routing, timing))
+    }
+
+    /// `GET /api/v1/channels/{id}/audio-mix/preferences` (authenticated with active join JWT).
+    pub fn get_audio_mix_preferences(
+        &self,
+        channel_id: &str,
+        join_bearer_token: &str,
+    ) -> Result<AudioMixPreferences, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(join_bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let resp = self.transport.send(&HttpRequest {
+            method: "GET".to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded}/audio-mix/preferences",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_audio_mix_preferences_response(&resp, join_bearer_token)
+    }
+
+    /// `PUT /api/v1/channels/{id}/audio-mix/preferences` (authenticated with active join JWT).
+    pub fn put_audio_mix_preferences(
+        &self,
+        channel_id: &str,
+        join_bearer_token: &str,
+        update: &AudioMixPreferencesUpdate,
+    ) -> Result<AudioMixPreferences, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        update
+            .validate()
+            .map_err(|err| ApiError::InvalidArgument(err.to_string()))?;
+        let auth_header = build_bearer_header(join_bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let body = serde_json::to_vec(update).map_err(|_| {
+            ApiError::Json("encode audio-mix preferences update failed".to_string())
+        })?;
+        let resp = self.transport.send(&HttpRequest {
+            method: "PUT".to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded}/audio-mix/preferences",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_audio_mix_preferences_response(&resp, join_bearer_token)
+    }
+
+    /// `DELETE /api/v1/channels/{id}/audio-mix/preferences` (authenticated with active join JWT).
+    pub fn delete_audio_mix_preferences(
+        &self,
+        channel_id: &str,
+        join_bearer_token: &str,
+    ) -> Result<AudioMixPreferences, ApiError> {
+        let trimmed = channel_id.trim();
+        if trimmed.is_empty() {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(join_bearer_token)?;
+        let encoded = percent_encode_path_segment(trimmed);
+        let resp = self.transport.send(&HttpRequest {
+            method: "DELETE".to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded}/audio-mix/preferences",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_audio_mix_preferences_response(&resp, join_bearer_token)
     }
 
     /// `POST /api/v1/channels/{id}/live/token` (requires active voice join JWT).
@@ -4784,8 +5035,78 @@ fn decode_json_response_with_secrets<T: DeserializeOwned>(
     secrets: &[Option<&str>],
 ) -> Result<T, ApiError> {
     ensure_success_with_secrets(resp, secrets)?;
-    serde_json::from_slice(&resp.body)
-        .map_err(|err| ApiError::Json(format!("decode response: {err}")))
+    serde_json::from_slice(&resp.body).map_err(|err| {
+        ApiError::Json(redact_error_messages(
+            &format!("decode response: {err}"),
+            secrets,
+        ))
+    })
+}
+
+fn redact_error_messages(message: &str, secrets: &[Option<&str>]) -> String {
+    let mut out = message.to_string();
+    for secret in secrets.iter().flatten() {
+        out = redact_error_message(&out, Some(secret));
+    }
+    out
+}
+
+fn normalize_audio_mix_mode_value(val: &mut serde_json::Value) {
+    if let Some(raw) = val.as_str() {
+        let lower = raw.trim().to_ascii_lowercase();
+        let normalized = if lower == "mixed" { "mixed" } else { "direct" };
+        *val = serde_json::Value::String(normalized.to_string());
+    }
+}
+
+fn normalize_server_capabilities_json(raw: &mut serde_json::Value) {
+    if let Some(caps) = raw.get_mut("capabilities").and_then(|v| v.as_object_mut()) {
+        if let Some(mode) = caps.get_mut("default_downlink_audio_mode") {
+            if !mode.is_null() {
+                normalize_audio_mix_mode_value(mode);
+            }
+        }
+    }
+}
+
+fn normalize_join_token_audio_mix_json(raw: &mut serde_json::Value) {
+    if let Some(mix) = raw.get_mut("audio_mix").and_then(|v| v.as_object_mut()) {
+        if let Some(mode) = mix.get_mut("mode") {
+            normalize_audio_mix_mode_value(mode);
+        }
+    }
+}
+
+fn decode_audio_mix_preferences_response(
+    resp: &HttpResponse,
+    join_bearer_token: &str,
+) -> Result<AudioMixPreferences, ApiError> {
+    ensure_success_with_secret(resp, Some(join_bearer_token))?;
+    if resp.status == 204 || resp.body.is_empty() {
+        return Ok(AudioMixPreferences::default());
+    }
+    let mut raw: serde_json::Value = serde_json::from_slice(&resp.body).map_err(|err| {
+        ApiError::Json(redact_error_message(
+            &format!("decode audio-mix preferences response: {err}"),
+            Some(join_bearer_token),
+        ))
+    })?;
+    if let Some(obj) = raw.as_object_mut() {
+        if let Some(mode) = obj.get_mut("mode") {
+            normalize_audio_mix_mode_value(mode);
+        }
+        if let Some(pref_mode) = obj.get_mut("preferred_mode") {
+            if !pref_mode.is_null() {
+                normalize_audio_mix_mode_value(pref_mode);
+            }
+        }
+    }
+    serde_json::from_value(raw).map_err(|err| {
+        ApiError::Json(redact_error_message(
+            &format!("decode audio-mix preferences: {err}"),
+            Some(join_bearer_token),
+        ))
+    })
 }
 
 #[allow(dead_code)]
@@ -8060,5 +8381,260 @@ mod tests {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer mbs_access_1"));
+    }
+
+    #[test]
+    fn server_capabilities_audio_mix_parsing_and_legacy_backward_compat() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"name":"Legacy","version":"0.1.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":1}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"Modern","version":"0.2.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":2,"capabilities":{"server_audio_mix":true,"default_downlink_audio_mode":"mixed","future_flag":true}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"name":"Future","version":"0.3.0","protocol_version":"1","livekit_url":"ws://127.0.0.1:7880","root_channel_id":"root","channel_count":3,"capabilities":{"server_audio_mix":true,"default_downlink_audio_mode":"spatial_v9"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock).unwrap();
+
+        let (legacy_info, legacy_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(legacy_info.name, "Legacy");
+        assert_eq!(legacy_caps.server_audio_mix, None);
+        assert_eq!(legacy_caps.default_downlink_audio_mode, None);
+        assert!(!legacy_caps.supports_server_audio_mix());
+        assert_eq!(
+            legacy_caps.default_downlink_mode(),
+            DownlinkAudioMode::Direct
+        );
+
+        let (modern_info, modern_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(modern_info.name, "Modern");
+        assert_eq!(modern_caps.server_audio_mix, Some(true));
+        assert_eq!(
+            modern_caps
+                .normalized_default_downlink_audio_mode()
+                .as_deref(),
+            Some("mixed")
+        );
+        assert!(modern_caps.supports_server_audio_mix());
+        assert_eq!(
+            modern_caps.default_downlink_mode(),
+            DownlinkAudioMode::Mixed
+        );
+
+        let (future_info, future_caps) = client.server_info_with_capabilities().unwrap();
+        assert_eq!(future_info.name, "Future");
+        assert!(future_caps.supports_server_audio_mix());
+        assert_eq!(
+            future_caps.default_downlink_mode(),
+            DownlinkAudioMode::Direct
+        );
+    }
+
+    #[test]
+    fn join_token_and_refresh_always_send_explicit_preferred_audio_mix_mode_and_redact() {
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-1","channel_id":"gen","room_name":"mumbo-gen","identity":"alice","display_name":"Alice","expires_at":"2027-01-02T05:00:00Z","audio_mix":{"mode":"mixed","reason":"default","mixer_identity":"mumbo-mixer","mix_track_name":"mumbo-mix:alice","sample_rate_hz":48000,"channels":2}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-2","channel_id":"gen","room_name":"mumbo-gen","identity":"alice","display_name":"Alice","expires_at":"2027-01-02T05:05:00Z","audio_mix":{"mode":"direct","reason":"client_override","mixer_identity":"mumbo-mixer","mix_track_name":"mumbo-mix:alice","sample_rate_hz":48000,"channels":2}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"url":"ws://127.0.0.1:7880","token":"jwt-3","channel_id":"gen","room_name":"mumbo-gen","identity":"alice","display_name":"Alice","expires_at":"2027-01-02T05:10:00Z","audio_mix":{"mode":"unknown_mode_v2","reason":"future_reason","mixer_identity":"mumbo-mixer","mix_track_name":"mumbo-mix:alice","sample_rate_hz":48000,"channels":2}}"#,
+            ),
+            json_response(
+                401,
+                r#"{"error":{"code":"invalid_previous_token","message":"rejected prev-secret-jwt pw-secret-1 auth-secret-1"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        // None still serializes explicit "mixed" so server never keeps stale "direct".
+        let tok_mixed = client
+            .request_join_token(
+                "gen",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                    preferred_audio_mix_mode: None,
+                },
+                None,
+            )
+            .unwrap();
+        let mix = tok_mixed.audio_mix.expect("decoded audio_mix");
+        assert_eq!(mix.mode, DownlinkAudioMode::Mixed);
+        assert_eq!(mix.reason, AudioMixReason::Default);
+        assert_eq!(mix.mixer_identity, "mumbo-mixer");
+        assert_eq!(mix.mix_track_name, "mumbo-mix:alice");
+        assert_eq!(mix.sample_rate_hz, 48_000);
+        assert_eq!(mix.channels, 2);
+
+        // Explicit Direct on join token.
+        let tok_direct = client
+            .request_join_token(
+                "gen",
+                &JoinTokenRequest {
+                    identity: "alice".to_string(),
+                    display_name: "Alice".to_string(),
+                    metadata: String::new(),
+                    password: None,
+                    passphrase: None,
+                    preferred_audio_mix_mode: Some(DownlinkAudioMode::Direct),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            tok_direct.audio_mix.as_ref().map(|m| (m.mode, m.reason)),
+            Some((DownlinkAudioMode::Direct, AudioMixReason::ClientOverride))
+        );
+
+        // Refresh endpoint sends explicit preferred_audio_mix_mode and tolerates unknown mode/reason.
+        let refresh_req = RefreshJoinTokenRequest {
+            identity: "alice".to_string(),
+            display_name: "Alice".to_string(),
+            metadata: String::new(),
+            password: Some("pw-secret-1".to_string()),
+            previous_token: Some("prev-secret-jwt".to_string()),
+            preferred_audio_mix_mode: DownlinkAudioMode::Mixed,
+        };
+        let dbg = format!("{refresh_req:?}");
+        assert!(!dbg.contains("prev-secret-jwt"));
+        assert!(!dbg.contains("pw-secret-1"));
+
+        let (refreshed, _, _) = client
+            .refresh_join_token("gen", &refresh_req, Some("auth-secret-1"))
+            .unwrap();
+        assert_eq!(
+            refreshed.audio_mix.as_ref().map(|m| (m.mode, m.reason)),
+            Some((DownlinkAudioMode::Direct, AudioMixReason::Unknown))
+        );
+
+        // Error response redacts bearer, previous_token, and password.
+        let err = client
+            .refresh_join_token("gen", &refresh_req, Some("auth-secret-1"))
+            .unwrap_err();
+        let err_text = format!("{err} | {err:?}");
+        assert!(!err_text.contains("prev-secret-jwt"));
+        assert!(!err_text.contains("pw-secret-1"));
+        assert!(!err_text.contains("auth-secret-1"));
+
+        let reqs = mock.recorded();
+        let body0 = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
+        let body1 = String::from_utf8(reqs[1].body.clone().unwrap()).unwrap();
+        let body2 = String::from_utf8(reqs[2].body.clone().unwrap()).unwrap();
+        assert!(body0.contains("\"preferred_audio_mix_mode\":\"mixed\""));
+        assert!(body1.contains("\"preferred_audio_mix_mode\":\"direct\""));
+        assert!(body2.contains("\"preferred_audio_mix_mode\":\"mixed\""));
+        assert!(reqs[2].url.ends_with("/api/v1/channels/gen/token/refresh"));
+    }
+
+    #[test]
+    fn audio_mix_preferences_get_put_delete_auth_validation_and_redaction() {
+        let mut speakers = std::collections::BTreeMap::new();
+        speakers.insert(
+            "bob".to_string(),
+            SpeakerMixPreference {
+                volume: 1.5,
+                muted: false,
+                split: true,
+            },
+        );
+        let mock = Arc::new(MockTransport::with_responses(vec![
+            json_response(
+                200,
+                r#"{"channel_id":"team room/1","mode":"mixed","reason":"default","revision":4,"applied_revision":3,"sync_state":"pending","speakers":{"bob":{"volume":1.5,"muted":false,"split":true}}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"channel_id":"team room/1","mode":"mixed","reason":"default","revision":4,"applied_revision":4,"sync_state":"applied","speakers":{"bob":{"volume":1.5,"muted":false,"split":true}}}"#,
+            ),
+            json_response(
+                200,
+                r#"{"channel_id":"team room/1","mode":"mixed","reason":"default","revision":5,"applied_revision":4,"sync_state":"pending","speakers":{}}"#,
+            ),
+            json_response(
+                401,
+                r#"{"error":{"code":"unauthorized","message":"bad bearer jwt-secret-mix-999"}}"#,
+            ),
+        ]));
+        let client = MumboApiClient::with_transport("http://127.0.0.1:8080", mock.clone()).unwrap();
+
+        // Client-side validation rejects out-of-range volume and reserved mixer identity before I/O.
+        let mut invalid_speakers = std::collections::BTreeMap::new();
+        invalid_speakers.insert("mumbo-mixer".to_string(), SpeakerMixPreference::default());
+        assert!(client
+            .put_audio_mix_preferences(
+                "team room/1",
+                "jwt-secret-mix-999",
+                &AudioMixPreferencesUpdate {
+                    identity: None,
+                    mode: Some(DownlinkAudioMode::Mixed),
+                    speakers: Some(invalid_speakers),
+                },
+            )
+            .is_err());
+
+        let put_res = client
+            .put_audio_mix_preferences(
+                "team room/1",
+                "jwt-secret-mix-999",
+                &AudioMixPreferencesUpdate {
+                    identity: None,
+                    mode: Some(DownlinkAudioMode::Mixed),
+                    speakers: Some(speakers),
+                },
+            )
+            .unwrap();
+        assert_eq!(put_res.revision, 4);
+        assert_eq!(put_res.applied_revision, 3);
+        assert_eq!(put_res.sync_state, AudioMixSyncState::Pending);
+
+        let get_res = client
+            .get_audio_mix_preferences("team room/1", "jwt-secret-mix-999")
+            .unwrap();
+        assert_eq!(get_res.applied_revision, 4);
+        assert_eq!(get_res.sync_state, AudioMixSyncState::Applied);
+
+        let del_res = client
+            .delete_audio_mix_preferences("team room/1", "jwt-secret-mix-999")
+            .unwrap();
+        assert_eq!(del_res.revision, 5);
+        assert!(del_res.speakers.is_empty());
+
+        let err = client
+            .get_audio_mix_preferences("team room/1", "jwt-secret-mix-999")
+            .unwrap_err();
+        let err_msg = format!("{err} | {err:?}");
+        assert!(!err_msg.contains("jwt-secret-mix-999"));
+
+        let reqs = mock.recorded();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[0].method, "PUT");
+        assert_eq!(reqs[1].method, "GET");
+        assert_eq!(reqs[2].method, "DELETE");
+        for req in &reqs {
+            assert!(req
+                .url
+                .ends_with("/api/v1/channels/team%20room%2F1/audio-mix/preferences"));
+            assert!(req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("authorization") && v == "Bearer jwt-secret-mix-999"
+            }));
+            assert!(req
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("cache-control") && v == "no-store"));
+        }
     }
 }
