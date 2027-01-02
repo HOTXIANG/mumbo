@@ -5,6 +5,9 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/rolling-preview.yml"
+      - "scripts/rolling_preview_gate.py"
+  schedule:
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,8 +18,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  should-release:
+    name: Check Rolling Preview Eligibility
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      should_build: ${{ steps.gate.outputs.should_build }}
+      last_published_sha: ${{ steps.gate.outputs.last_published_sha }}
+      reason: ${{ steps.gate.outputs.reason }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate change gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          REF_NAME: ${{ github.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 -B scripts/rolling_preview_gate.py \
+            --event-name "$EVENT_NAME" \
+            --ref "$REF_NAME" \
+            --head-sha "$HEAD_SHA" \
+            --repo "$REPO" \
+            --release-tag preview \
+            --github-output "$GITHUB_OUTPUT"
+
   build-windows:
     name: Build Windows Preview (x64)
+    needs: [should-release]
+    if: needs.should-release.outputs.should_build == 'true'
     runs-on: windows-latest
     steps:
       - name: Configure LF line endings on Windows
@@ -176,6 +213,8 @@ jobs:
 
   build-macos:
     name: Build macOS Preview (arm64)
+    needs: [should-release]
+    if: needs.should-release.outputs.should_build == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -290,6 +329,8 @@ jobs:
   # libmumbo_core.so and libmumbo_voice.so without newer GLIBC_ symbol errors.
   build-linux-core:
     name: Build Linux Core & Voice Native Libs (x64, glibc 2.35)
+    needs: [should-release]
+    if: needs.should-release.outputs.should_build == 'true'
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout
@@ -403,7 +444,8 @@ jobs:
   # ubuntu-latest has moved to Ubuntu 26.04 / glibc 2.43.)
   build-linux:
     name: Build Linux Preview (x64)
-    needs: [build-linux-core]
+    needs: [should-release, build-linux-core]
+    if: needs.should-release.outputs.should_build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -551,7 +593,8 @@ jobs:
 
   publish-rolling:
     name: Publish Rolling Preview Release
-    needs: [build-windows, build-macos, build-linux]
+    needs: [should-release, build-windows, build-macos, build-linux]
+    if: needs.should-release.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -610,7 +653,7 @@ jobs:
           } > release-notes.md
 
       - name: Update rolling preview GitHub Release
-        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v3
         with:
           tag_name: preview

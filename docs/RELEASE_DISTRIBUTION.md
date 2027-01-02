@@ -11,7 +11,7 @@ For detailed code-signing architecture, certificate rotation, iOS TestFlight, Wi
 | Workflow | Channel | Trigger | Artifacts | Purpose |
 | --- | --- | --- | --- | --- |
 | [`.github/workflows/release.yml`](../.github/workflows/release.yml) | `stable` | Tag push `v*.*.*` or `workflow_dispatch` | 6 `mumbo-server-*` binaries (with embedded admin UI), GHCR Docker image (tags only), macOS universal `.dmg` & `.zip`, Windows `x64` `.zip`, Linux `x64` `.tar.gz`, Android universal `.apk` (when signing secrets exist), Web `noarch` `.tar.gz`, `SHA256SUMS`, `update-manifest.json` | Public tagged releases and emergency `min_supported_version` updates |
-| [`.github/workflows/rolling-preview.yml`](../.github/workflows/rolling-preview.yml) | `preview` | PR changes to `rolling-preview.yml` or `workflow_dispatch` on `main` | Unsigned internal Windows, macOS (`arm64`), and Linux (`x64`) preview builds plus `preview` `update-manifest.json` | Internal MVP testing and continuous smoke verification |
+| [`.github/workflows/rolling-preview.yml`](../.github/workflows/rolling-preview.yml) | `preview` | 30-minute `schedule` on `main` (gated by `scripts/rolling_preview_gate.py`), `workflow_dispatch` on `main`, or PR changes to `rolling-preview.yml` / `scripts/rolling_preview_gate.py` | Unsigned internal Windows, macOS (`arm64`), and Linux (`x64`) preview builds plus `preview` `update-manifest.json` | Internal MVP testing and continuous smoke verification |
 
 On `release.yml`, tagged `v*.*.*` runs strictly forbid `--allow-empty-artifacts`, verify `dist/update-manifest.json` via `scripts/generate_update_manifest.py --verify-only`, and assert that `macos`, `windows`, `linux`, and `web` (plus `android` when `apk_built == 'true'`) are present.
 
