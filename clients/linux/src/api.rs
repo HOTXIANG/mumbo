@@ -3631,12 +3631,12 @@ impl MumboApiClient {
                 "channel id must not be empty".to_string(),
             ));
         }
-        let bearer = auth_bearer_token.map(str::trim).filter(|s| !s.is_empty());
-        if bearer.is_none() && request.identity.trim().is_empty() {
+        if request.identity.trim().is_empty() {
             return Err(ApiError::InvalidArgument(
                 "identity must not be empty".to_string(),
             ));
         }
+        let bearer = auth_bearer_token.map(str::trim).filter(|s| !s.is_empty());
         let mut headers = vec![
             ("Content-Type".to_string(), "application/json".to_string()),
             ("Cache-Control".to_string(), "no-store".to_string()),
@@ -8538,6 +8538,16 @@ mod tests {
         assert!(body1.contains("\"preferred_audio_mix_mode\":\"direct\""));
         assert!(body2.contains("\"preferred_audio_mix_mode\":\"mixed\""));
         assert!(reqs[2].url.ends_with("/api/v1/channels/gen/token/refresh"));
+
+        // OpenAPI RefreshTokenRequest requires non-empty `identity` even with account Bearer.
+        let empty_id_req = RefreshJoinTokenRequest {
+            identity: "   ".to_string(),
+            ..refresh_req
+        };
+        assert!(matches!(
+            client.refresh_join_token("gen", &empty_id_req, Some("auth-secret-1")),
+            Err(ApiError::InvalidArgument(_))
+        ));
     }
 
     #[test]

@@ -2128,6 +2128,26 @@ impl VoiceTransport for MockVoiceTransport {
             AudioMixEvent::DirectTrackUnsubscribed { identity } => {
                 self.subscribed_direct_tracks.remove(identity);
             }
+            AudioMixEvent::RemoteParticipantJoined { identity } => {
+                if !self.is_hidden_mixer_identity(identity)
+                    && !self.participants.iter().any(|p| p.identity == *identity)
+                {
+                    self.participants.push(ParticipantState {
+                        identity: identity.clone(),
+                        display_name: identity.clone(),
+                        is_speaking: false,
+                        is_muted: false,
+                        is_deafened: false,
+                        is_local: false,
+                    });
+                }
+            }
+            AudioMixEvent::RemoteParticipantLeft { identity } => {
+                self.participants
+                    .retain(|p| p.is_local || p.identity != *identity);
+                self.subscribed_direct_tracks.remove(identity);
+                self.local_speaker_gains.remove(identity);
+            }
             _ => {}
         }
         let actions = self.audio_mix.handle_event(event, now_ms);
@@ -2551,9 +2571,11 @@ impl VoiceTransport for DesktopVoiceAdapter {
         if let Err(err) = self.inner.connect(params, options) {
             self.inner.reset_audio_mix();
             self.local_speaker_gains.clear();
+            self.configured_mixer_identity = DEFAULT_MIXER_IDENTITY.to_string();
             return Err(map_livekit_voice_error(err));
         }
         self.local_speaker_gains.clear();
+        self.configured_mixer_identity = DEFAULT_MIXER_IDENTITY.to_string();
         self.last_media_connect_ms = Some(connect_start.elapsed().as_millis() as u64);
         self.sync_from_inner();
         Ok(())
@@ -2589,6 +2611,7 @@ impl VoiceTransport for DesktopVoiceAdapter {
         }
         self.inner.reset_audio_mix();
         self.local_speaker_gains.clear();
+        self.configured_mixer_identity = DEFAULT_MIXER_IDENTITY.to_string();
         self.pending_node_routing = None;
         self.is_transmitting = false;
         self.sync_from_inner();
@@ -2626,6 +2649,7 @@ impl VoiceTransport for DesktopVoiceAdapter {
             .map_err(map_livekit_voice_error);
         if !matches!(result, Ok(false)) {
             self.local_speaker_gains.clear();
+            self.configured_mixer_identity = DEFAULT_MIXER_IDENTITY.to_string();
         }
         self.last_media_connect_ms = Some(switch_start.elapsed().as_millis() as u64);
         self.sync_from_inner();

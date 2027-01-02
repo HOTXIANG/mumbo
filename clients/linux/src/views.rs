@@ -15016,7 +15016,11 @@ fn build_user_audio_popover(
 
     let ctx_m = Rc::clone(ctx);
     let id_m = identity.to_string();
+    let sync_m = Rc::clone(&syncing);
     mute_switch.connect_active_notify(move |sw| {
+        if sync_m.get() {
+            return;
+        }
         if let Ok(mut guard) = ctx_m.session.lock() {
             guard.set_user_muted(&id_m, sw.is_active());
             let snap = guard.snapshot();
@@ -15040,16 +15044,33 @@ fn build_user_audio_popover(
         pop_r.popdown();
     });
 
-    if let Some(mix_show) = audio_mix_widgets {
-        let ctx_show = Rc::clone(ctx);
-        let id_show = identity.to_string();
-        pop.connect_show(move |_| {
-            let snap = ctx_show.latest_snapshot.borrow().clone();
-            refresh_per_user_audio_mix_widgets(&ctx_show, &mix_show, &id_show, &snap);
+    let ctx_show = Rc::clone(ctx);
+    let id_show = identity.to_string();
+    let scale_show = vol_scale.clone();
+    let val_show = vol_val.clone();
+    let mute_show = mute_switch.clone();
+    let sync_show = Rc::clone(&syncing);
+    let mix_show_opt = audio_mix_widgets.clone();
+    pop.connect_show(move |_| {
+        let snap = ctx_show.latest_snapshot.borrow().clone();
+        let current = snap.user_audio_setting(&id_show);
+        sync_show.set(true);
+        if (scale_show.value() - current.volume).abs() > 1e-4 {
+            scale_show.set_value(current.volume);
+        }
+        val_show.set_text(&format_volume_percent(current.volume));
+        if mute_show.is_active() != current.muted {
+            mute_show.set_active(current.muted);
+        }
+        sync_show.set(false);
+        if let Some(ref mix_show) = mix_show_opt {
+            refresh_per_user_audio_mix_widgets(&ctx_show, mix_show, &id_show, &snap);
             *ctx_show.active_user_audio_popover.borrow_mut() =
                 Some((id_show.clone(), mix_show.clone()));
-        });
+        }
+    });
 
+    if audio_mix_widgets.is_some() {
         let ctx_hide = Rc::clone(ctx);
         let id_hide = identity.to_string();
         pop.connect_closed(move |_| {
