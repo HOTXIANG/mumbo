@@ -171,11 +171,91 @@ func TestPreferenceUpdateResetAckMonotonic(t *testing.T) {
 	if SyncState(ReasonE2EE, p) != SyncUnavailable || SyncState(ReasonMixerUnavailable, p) != SyncUnavailable {
 		t.Fatal("forced direct must be unavailable")
 	}
+	if SyncState(ReasonClientOverride, p) != SyncApplied {
+		t.Fatal("client override must converge immediately to applied even when applied_revision < revision")
+	}
 	if _, err := m.Ack("room", "nobody", 1); !errors.Is(err, ErrRevisionAhead) {
 		t.Fatalf("ack unknown ahead err = %v", err)
 	}
 	if p, err := m.Ack("room", "nobody", 0); err != nil || p.Revision != 0 {
 		t.Fatalf("ack unknown zero = %+v err=%v", p, err)
+	}
+}
+
+func TestSyncState(t *testing.T) {
+	cases := []struct {
+		name   string
+		reason string
+		pref   Preference
+		want   string
+	}{
+		{
+			name:   "client_override_unacked_converges_immediately",
+			reason: ReasonClientOverride,
+			pref:   Preference{Mode: ModeDirect, Revision: 5, AppliedRevision: 0},
+			want:   SyncApplied,
+		},
+		{
+			name:   "client_override_partially_acked_converges_immediately",
+			reason: ReasonClientOverride,
+			pref:   Preference{Mode: ModeDirect, Revision: 5, AppliedRevision: 2},
+			want:   SyncApplied,
+		},
+		{
+			name:   "client_override_fully_acked",
+			reason: ReasonClientOverride,
+			pref:   Preference{Mode: ModeDirect, Revision: 5, AppliedRevision: 5},
+			want:   SyncApplied,
+		},
+		{
+			name:   "default_mixed_pending_when_applied_behind",
+			reason: ReasonDefault,
+			pref:   Preference{Mode: ModeMixed, Revision: 3, AppliedRevision: 2},
+			want:   SyncPending,
+		},
+		{
+			name:   "default_mixed_applied_when_zero",
+			reason: ReasonDefault,
+			pref:   Preference{Revision: 0, AppliedRevision: 0},
+			want:   SyncApplied,
+		},
+		{
+			name:   "default_mixed_applied_when_caught_up",
+			reason: ReasonDefault,
+			pref:   Preference{Mode: ModeMixed, Revision: 3, AppliedRevision: 3},
+			want:   SyncApplied,
+		},
+		{
+			name:   "e2ee_unavailable_even_when_caught_up",
+			reason: ReasonE2EE,
+			pref:   Preference{Revision: 2, AppliedRevision: 2},
+			want:   SyncUnavailable,
+		},
+		{
+			name:   "e2ee_unavailable_when_behind",
+			reason: ReasonE2EE,
+			pref:   Preference{Revision: 2, AppliedRevision: 0},
+			want:   SyncUnavailable,
+		},
+		{
+			name:   "mixer_unavailable_even_when_caught_up",
+			reason: ReasonMixerUnavailable,
+			pref:   Preference{Revision: 2, AppliedRevision: 2},
+			want:   SyncUnavailable,
+		},
+		{
+			name:   "mixer_unavailable_when_behind",
+			reason: ReasonMixerUnavailable,
+			pref:   Preference{Revision: 2, AppliedRevision: 0},
+			want:   SyncUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SyncState(tc.reason, tc.pref); got != tc.want {
+				t.Fatalf("SyncState(%q, rev=%d, applied=%d) = %q, want %q", tc.reason, tc.pref.Revision, tc.pref.AppliedRevision, got, tc.want)
+			}
+		})
 	}
 }
 

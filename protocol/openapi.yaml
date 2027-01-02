@@ -786,9 +786,17 @@ paths:
       summary: Update the caller's downlink mode and per-speaker mix preferences
       description: |
         Updates the caller's preferred mode and/or replaces the whole per-speaker map
-        (when `speakers` is present). Each successful PUT atomically increments the
+        (when `speakers` is present). Listeners in a non-E2EE channel can live hot-switch
+        between `mode: "mixed"` and `mode: "direct"` via this endpoint without reconnecting
+        or re-minting a join token. Each successful PUT atomically increments the
         monotonic per-`(room_name, listener_identity)` `revision` and wakes mixer
-        assignment long-polls. When the bounded preference store is full, the
+        assignment long-polls. When the effective mode resolves to `direct` via
+        `reason: "client_override"`, `sync_state` immediately returns `"applied"` (even
+        when `applied_revision < revision`, including when the room drops to zero `mixed`
+        listeners and no mixer is assigned to call `/ack`); `mixed` listeners
+        (`reason: "default"`) continue to report `"applied"` vs `"pending"` based on
+        `applied_revision >= revision`, and forced `direct` (`e2ee` / `mixer_unavailable`)
+        stays `"unavailable"`. When the bounded preference store is full, the
         least-recently-updated record whose listener is not currently connected to the room
         and that has been idle for at least 10 minutes is evicted to make room (eviction wakes
         the owning mixer; revisions stay strictly increasing); live listeners are never
@@ -3797,6 +3805,12 @@ paths:
         healthy mixer iff `MUMBO_MIXER_ENABLED` and at least one worker covering that node has
         `now - last_seen_at <= MUMBO_MIXER_HEARTBEAT_TTL`.
 
+        The returned `assigned_rooms` list uses the exact same eligibility and zero-idle-mixer
+        rule as `GET /api/v1/internal/mixer/assignments`: only owned non-E2EE rooms with at
+        least one live non-mixer listener whose effective requested mode is `mixed` (or at
+        least one stored `mixed` listener when presence tracking is unavailable) are included;
+        all-`direct` rooms are omitted.
+
         Common internal errors: `503 mixer_auth_not_configured` when `MUMBO_MIXER_SHARED_SECRET`
         is unset (checked first), `401 unauthorized` for a missing/wrong bearer, and
         `503 mixer_disabled` when `MUMBO_MIXER_ENABLED=false`. All responses carry
@@ -3855,10 +3869,18 @@ paths:
       description: |
         Returns the non-E2EE voice rooms owned by `worker_id` (ADR-0009). Eligible rooms are
         channels whose ADR-0008 voice node is served by the worker, with at least one live
-        non-mixer participant (when presence tracking is available), strictly excluding E2EE
-        channels (`e2ee_enabled` or `e2ee_mode != none`), split live rooms (`mumbo-live-*`), and
-        loopback rooms (`mumbo-loopback-*`). Each room is deterministically owned by exactly
-        one healthy worker covering its node (rendezvous hashing on `worker_id` + `room_name`).
+        non-mixer listener whose effective requested mode is `mixed` (or at least one stored
+        `mixed` listener when presence tracking is unavailable), strictly excluding E2EE
+        channels (`e2ee_enabled` or `e2ee_mode != none`), split live rooms (`mumbo-live-*`),
+        loopback rooms (`mumbo-loopback-*`), and all-`direct` rooms (zero-idle-mixer rule).
+        Each room is deterministically owned by exactly one healthy worker covering its node
+        (rendezvous hashing on `worker_id` + `room_name`).
+
+        Same-room coexistence: whenever a room has at least one `mixed` listener, `listeners[]`
+        still includes all live non-mixer listeners in that room with their individual `mixed`
+        or `direct` `mode`, `revision`, `applied_revision`, and `speakers`, so `mumbo-mixer`
+        continues subscribing to `direct` listeners' microphones while publishing
+        `mumbo-mix:<identity>` only for `mixed` listeners.
 
         Long-poll: when `wait_ms > 0`, returns immediately if `since` is given and differs from
         the current `generation`; otherwise blocks until any change (preference PUT/DELETE,
@@ -8987,7 +9009,7 @@ components:
             `camera` when `allow_video` is `true`.
         preferred_audio_mix_mode:
           $ref: "#/components/schemas/AudioMixMode"
-          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. When omitted, the listener's previously stored preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`) is used, so the token, preferences, and mixer assignments never disagree; with no stored mode the default applies. E2EE channels always resolve to `direct`.
+          description: Preferred downlink audio mode (ADR-0009). Modern clients always send an explicit value (`mixed` or `direct`); any other non-empty value returns `400 invalid_audio_mix_mode`. A non-empty value is also stored as the listener's preferred mode. When omitted (legacy callers), the listener's previously stored preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`) is preserved so the token, preferences, and mixer assignments never disagree; with no stored mode the default applies. E2EE channels always resolve to `direct`.
 
     RefreshTokenRequest:
       type: object
@@ -9025,7 +9047,7 @@ components:
           description: Optional previously issued join JWT bound to the same `identity` and channel room (never logged, audited, or echoed)
         preferred_audio_mix_mode:
           $ref: "#/components/schemas/AudioMixMode"
-          description: Optional preferred downlink audio mode (ADR-0009). Any other non-empty value returns `400 invalid_audio_mix_mode`. Also stored as the listener's preferred mode. When omitted, the listener's previously stored preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`) is used, so the token, preferences, and mixer assignments never disagree; with no stored mode the default applies. E2EE channels always resolve to `direct`.
+          description: Preferred downlink audio mode (ADR-0009). Modern clients always send an explicit value (`mixed` or `direct`); any other non-empty value returns `400 invalid_audio_mix_mode`. A non-empty value is also stored as the listener's preferred mode. When omitted (legacy callers and older refreshes), the listener's previously stored preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`) is preserved so the token, preferences, and mixer assignments never disagree; with no stored mode the default applies. E2EE channels always resolve to `direct`.
 
     JoinTokenResponse:
       type: object
@@ -9129,8 +9151,10 @@ components:
         - unavailable
       description: |
         Mixer sync state of the caller's preferences: `unavailable` when the effective mode is
-        forced `direct` by `e2ee` / `mixer_unavailable`; otherwise `applied` when
-        `applied_revision >= revision`, else `pending`.
+        forced `direct` by `e2ee` / `mixer_unavailable`; `applied` when `reason` is
+        `client_override` (even if `applied_revision < revision`, e.g. when no mixer is
+        assigned to an all-`direct` room); otherwise (`reason: default` / `mixed` listeners)
+        `applied` when `applied_revision >= revision`, else `pending`.
 
     AudioMixDescriptor:
       type: object
@@ -9342,7 +9366,7 @@ components:
           type: array
           items:
             type: string
-          description: Room names currently owned by this worker.
+          description: Non-E2EE room names currently owned by this worker that have at least one live non-mixer listener requesting `mixed` (all-`direct` rooms are omitted).
 
     MixerListenerAssignment:
       type: object
@@ -9356,7 +9380,7 @@ components:
       properties:
         identity:
           type: string
-          description: Listener identity; the mixer publishes `mumbo-mix:<identity>` for it.
+          description: Listener identity; when `mode` is `mixed`, the mixer publishes `mumbo-mix:<identity>` for it (`direct` listeners remain listed while `>= 1` `mixed` listener is present so the mixer continues subscribing to their microphones).
         mode:
           $ref: "#/components/schemas/AudioMixMode"
         revision:

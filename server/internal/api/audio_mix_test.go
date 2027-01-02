@@ -502,19 +502,36 @@ func TestAudioMixPreferencesRevisionSyncAndDelete(t *testing.T) {
 		t.Fatalf("speakers = %+v", got.Speakers)
 	}
 	// Omitted speakers leave the map unchanged; mode is stored as preferred_mode.
+	// Live PUT { mode: "direct" } (client_override) converges immediately to
+	// sync_state: "applied" even before any mixer /ack.
 	got = put(map[string]any{"mode": "direct"})
-	if got.Revision != 2 || got.Mode != "direct" || got.Reason != "client_override" || got.PreferredMode != "direct" || len(got.Speakers) != 2 {
+	if got.Revision != 2 || got.AppliedRevision != 0 || got.Mode != "direct" || got.Reason != "client_override" || got.PreferredMode != "direct" || got.SyncState != "applied" || len(got.Speakers) != 2 {
 		t.Fatalf("mode PUT = %+v", got)
 	}
+	rec := env.request(t, http.MethodGet, path, nil, alice)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET after direct PUT: %d %s", rec.Code, rec.Body.String())
+	}
+	got = audioMixPreferencesResponse{}
+	decodeMixerJSON(t, rec, &got)
+	if got.Mode != "direct" || got.Reason != "client_override" || got.AppliedRevision != 0 || got.SyncState != "applied" {
+		t.Fatalf("GET after direct PUT = %+v", got)
+	}
 
-	ack := env.mixerCall(t, http.MethodPost, "/api/v1/internal/mixer/ack", map[string]any{"worker_id": "mixer-a", "room_name": env.plain.RoomName(), "listener_identity": "alice", "applied_revision": 2})
+	// Switching back live to mixed restores revision/ack tracking (pending until acked).
+	got = put(map[string]any{"mode": "mixed"})
+	if got.Revision != 3 || got.AppliedRevision != 0 || got.Mode != "mixed" || got.Reason != "default" || got.PreferredMode != "mixed" || got.SyncState != "pending" || len(got.Speakers) != 2 {
+		t.Fatalf("mode PUT mixed = %+v", got)
+	}
+
+	ack := env.mixerCall(t, http.MethodPost, "/api/v1/internal/mixer/ack", map[string]any{"worker_id": "mixer-a", "room_name": env.plain.RoomName(), "listener_identity": "alice", "applied_revision": 3})
 	if ack.Code != http.StatusOK {
 		t.Fatalf("ack: %d %s", ack.Code, ack.Body.String())
 	}
-	rec := env.request(t, http.MethodGet, path, nil, alice)
+	rec = env.request(t, http.MethodGet, path, nil, alice)
 	got = audioMixPreferencesResponse{}
 	decodeMixerJSON(t, rec, &got)
-	if got.AppliedRevision != 2 || got.SyncState != "applied" {
+	if got.AppliedRevision != 3 || got.SyncState != "applied" {
 		t.Fatalf("after ack = %+v", got)
 	}
 
@@ -525,7 +542,7 @@ func TestAudioMixPreferencesRevisionSyncAndDelete(t *testing.T) {
 	}
 	got = audioMixPreferencesResponse{}
 	decodeMixerJSON(t, rec, &got)
-	if got.Revision != 3 || got.AppliedRevision != 2 || got.SyncState != "pending" || len(got.Speakers) != 0 || got.PreferredMode != "" || got.Mode != "mixed" {
+	if got.Revision != 4 || got.AppliedRevision != 3 || got.SyncState != "pending" || len(got.Speakers) != 0 || got.PreferredMode != "" || got.Mode != "mixed" {
 		t.Fatalf("after DELETE = %+v", got)
 	}
 

@@ -711,12 +711,20 @@ func (m *Manager) DeleteRoom(room string) {
 }
 
 // SyncState derives the preference sync state for an effective mode/reason.
+// Listeners in client-override direct mode apply routing locally and do not
+// wait for a mixer ack (including when the room has zero mixed listeners and
+// no mixer is assigned), so ReasonClientOverride immediately returns
+// SyncApplied.
 func SyncState(reason string, p Preference) string {
-	if reason == ReasonE2EE || reason == ReasonMixerUnavailable {
+	switch reason {
+	case ReasonE2EE, ReasonMixerUnavailable:
 		return SyncUnavailable
-	}
-	if p.AppliedRevision >= p.Revision {
+	case ReasonClientOverride:
 		return SyncApplied
+	default:
+		if p.AppliedRevision >= p.Revision {
+			return SyncApplied
+		}
+		return SyncPending
 	}
-	return SyncPending
 }

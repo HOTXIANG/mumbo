@@ -328,7 +328,20 @@ func mixerEligibleRoom(ch channel.Channel) bool {
 	return true
 }
 
+// hasMixedListener reports whether at least one listener in the room has
+// effective requested mode "mixed". Rooms with zero mixed listeners are
+// skipped so mumbo-mixer never idles in all-direct rooms.
+func hasMixedListener(listeners []mixerListenerAssignment) bool {
+	for _, l := range listeners {
+		if l.Mode == audiomix.ModeMixed {
+			return true
+		}
+	}
+	return false
+}
+
 // computeMixerAssignments returns the deterministic set of rooms owned by worker.
+// Rooms with zero live non-mixer listeners requesting "mixed" are skipped.
 func (s *Server) computeMixerAssignments(worker audiomix.Worker, nodeFilter string) []mixerRoomAssignment {
 	out := []mixerRoomAssignment{}
 	if s.channels == nil || s.audioMix == nil {
@@ -373,6 +386,10 @@ func (s *Server) computeMixerAssignments(worker audiomix.Worker, nodeFilter stri
 		if s.audioMix.OwnerForRoom(nodeID, room) != worker.WorkerID {
 			continue
 		}
+		listeners := s.mixerListenersForRoom(room, live)
+		if !hasMixedListener(listeners) {
+			continue
+		}
 		wsURL := strings.TrimSpace(voiceRT.Node.WSURL)
 		if wsURL == "" {
 			wsURL = s.cfg.LiveKitURL
@@ -385,7 +402,7 @@ func (s *Server) computeMixerAssignments(worker audiomix.Worker, nodeFilter stri
 			AudioProfile:     channel.EffectiveAudioProfile(ch.AudioProfile),
 			MaxUsers:         ch.MaxUsers,
 			PrioritySpeakers: []string{},
-			Listeners:        s.mixerListenersForRoom(room, live),
+			Listeners:        listeners,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RoomName < out[j].RoomName })
