@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2027-01-01
-- **Issue:** #1035
+- **Issue:** #1035, #1044
 - **Related:** ADR `0008` (distributed media nodes, `docs/adr/0008-distributed-media-nodes.md`), ADR `0002` (native client SDKs).
 
 ## Context
@@ -38,7 +38,7 @@ Token mint/refresh (`POST /api/v1/channels/{id}/token`, `/token/refresh`) accept
 3. **Client override:** a `preferred_audio_mix_mode: "direct"` request yields `direct` with `reason: "client_override"`.
 4. **Default:** otherwise `mixed` with `reason: "default"`.
 
-A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferred mode (bumping the listener's `revision` only when it changes) so the mixer learns it. When the field is **omitted**, step 3 uses the listener's previously **stored** preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`), so a refresh never silently flips a `direct` listener back to `mixed` while the mixer keeps treating it as `direct`. The token, `GET .../audio-mix/preferences`, and mixer assignments therefore always agree; if an explicit request cannot be stored (store full with nothing evictable), the token reports the mode the mixer will actually apply instead of the unstored request.
+Clients **always** send an explicit `preferred_audio_mix_mode` (`"mixed"` or `"direct"`) on both initial token mint and token refresh so the requested downlink mode is unambiguous. A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferred mode (bumping the listener's `revision` only when it changes) so the mixer learns it. When the field is **omitted** (for legacy callers and older refresh flows), step 3 preserves the listener's previously **stored** preferred mode (from an earlier token request or `PUT .../audio-mix/preferences`), so a refresh never silently flips a `direct` listener back to `mixed` while the mixer keeps treating it as `direct` (falling back to `"mixed"` when none is stored). The token, `GET .../audio-mix/preferences`, and mixer assignments therefore always agree; if an explicit request cannot be stored (store full with nothing evictable), the token reports the mode the mixer will actually apply instead of the unstored request.
 
 `GET /api/v1/server` exposes a non-sensitive `capabilities` object: `server_audio_mix` is `true` only when the mixer is enabled, the shared secret is configured, and at least one worker heartbeat is healthy, and `default_downlink_audio_mode` is `mixed` if and only if `server_audio_mix` is `true`. The MCP `server_info` tool mirrors these fields plus a `mixer_healthy_workers` count. It never exposes worker IDs, addresses, secrets, or tokens.
 
@@ -58,7 +58,12 @@ A non-empty `preferred_audio_mix_mode` is also stored as the listener's preferre
 - `DELETE` resets mode and speakers to defaults and returns `200` with the reset state. When the caller has no stored preferences it is an allocation-free no-op (revision unchanged, no record created, no mixer wakeup), so it cannot be used to exhaust the store.
 - Revisions are allocated from a single server-wide monotonic counter, so each listener's `revision` is strictly increasing (values may skip) even across eviction and recreation.
 - The preference store is bounded; when full, the least-recently-updated record whose listener is **not currently connected** to the room (presence probe) and that has been idle for at least 10 minutes is evicted and the generation is bumped so the owning mixer refetches. Live listeners are never evicted; if nothing qualifies, writes return `503 audio_mix_store_full`. Known limitation: the eviction scan is O(n) under the store lock and only runs at capacity.
-- Every `PUT`/`DELETE` atomically increments a **monotonic** per-`(room_name, listener_identity)` `revision` (never decreasing) and wakes assignment long-polls. The owning mixer acknowledges applied state via `applied_revision`. `sync_state` is `unavailable` when the mode is forced `direct` by `e2ee` / `mixer_unavailable`, `applied` when `applied_revision >= revision`, and otherwise `pending`.
+- Every `PUT`/`DELETE` atomically increments a **monotonic** per-`(room_name, listener_identity)` `revision` (never decreasing) and wakes assignment long-polls.
+- **Live in-room mode hot-switching:** listeners in a non-E2EE channel may switch `"mixed" <-> "direct"` live via `PUT /api/v1/channels/{id}/audio-mix/preferences` (`{ "mode": "direct" }` or `{ "mode": "mixed" }`) without disconnecting from LiveKit or re-minting a join token.
+- The owning mixer acknowledges applied state via `applied_revision`. `sync_state` is:
+  - `unavailable` when the mode is forced `direct` by `e2ee` or `mixer_unavailable`;
+  - `applied` when `reason == "client_override"` (even if `applied_revision < revision`), so a live switch to `mode: "direct"` converges immediately instead of staying stuck in `pending` when the room drops to zero `mixed` listeners and no mixer is assigned to call `/ack`;
+  - `applied` when `applied_revision >= revision`, and otherwise `pending`, for `mixed` listeners (`reason == "default"`).
 
 Split-out and re-fold use the revision/ack handshake so a speaker is never heard twice:
 
@@ -83,7 +88,7 @@ Unregistered or expired workers receive `409 worker_not_registered`. A worker th
 - Workers declare the ADR-0008 `node_id`s they serve. Health is evaluated **per node**: a node has a healthy mixer if at least one worker covering it has heartbeated within the TTL.
 - Each eligible room is deterministically owned by exactly one healthy worker that covers the room's voice node, chosen by **rendezvous (highest-random-weight) hashing** on `worker_id + room_name`. Ownership moves automatically when workers join, expire, or change coverage.
 - Assignments carry the owning node's `ws_url`, and room tokens are minted with that node's minter, so mixers always connect to the SFU that actually hosts the voice room.
-- Only rooms with at least one live non-mixer participant are assigned (when presence tracking is available), which keeps idle rooms free of mixer sessions.
+- **Same-room coexistence & zero-idle-mixer rule:** listeners in the same non-E2EE voice room may independently choose `mode: "mixed"` or `mode: "direct"` and coexist seamlessly. Both `GET /api/v1/internal/mixer/assignments` and `POST /api/v1/internal/mixer/heartbeat` (`assigned_rooms`) assign a room to `mumbo-mixer` **only** when at least one live non-mixer listener (or stored preference listener when presence tracking is unavailable) has effective requested mode `"mixed"`. Rooms where every live listener requested `"direct"` are skipped so `mumbo-mixer` never joins and idles in all-direct rooms. Whenever `>= 1` live non-mixer listener requests `"mixed"`, `listeners[]` still includes **all** live non-mixer listeners in that room with their individual `"mixed"` / `"direct"` modes, `revision`, `applied_revision`, and `speakers`, so `mumbo-mixer` continues subscribing to `"direct"` listeners' microphones (letting `"mixed"` listeners hear them) while publishing `mumbo-mix:<listener_identity>` only for `"mixed"` listeners.
 
 ### 8. `mumbo-mixer` Exclusion List
 

@@ -154,6 +154,12 @@ func TestTokenRefreshFallsBackToStoredPreferredMode(t *testing.T) {
 	if got.Mode != "direct" {
 		t.Fatalf("GET prefs = %+v", got)
 	}
+	// With only direct listener bob live, zero-idle-mixer skips the room.
+	if resp := env.assignments(t, "worker_id=mixer-a"); len(resp.Assignments) != 0 {
+		t.Fatalf("all-direct room must not be assigned: %+v", resp.Assignments)
+	}
+	// Once mixed listener carol joins, the room is assigned and lists bob as direct.
+	env.webhook("carol", env.plain.RoomName(), "participant_joined")
 	foundBob := false
 	for _, l := range env.assignments(t, "worker_id=mixer-a").Assignments[0].Listeners {
 		if l.Identity == "bob" {

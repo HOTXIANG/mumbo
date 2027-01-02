@@ -510,6 +510,191 @@ func TestMixerExcludedFromPresenceCapacityCountsAndSSE(t *testing.T) {
 	expectErrorCode(t, env.request(t, http.MethodPost, "/api/v1/channels/"+env.plain.ID+"/participants/mumbo-mixer/move", map[string]any{"target_channel_id": env.idle.ID}, bearer(env.joinToken(t, "alice", env.plain.RoomName()))), http.StatusForbidden, "reserved_identity")
 }
 
+func TestMixerAssignmentsCoexistenceZeroIdleAndLiveHotSwitch(t *testing.T) {
+	env := newMixerTestEnv(t, nil)
+	env.heartbeat(t, "mixer-a")
+
+	// 1. Same-room coexistence: alice=mixed (with speakers["bob"].split=true) and bob=direct.
+	mintChannelToken(t, env, "/api/v1/channels/"+env.plain.ID+"/token", map[string]any{"identity": "alice", "preferred_audio_mix_mode": "mixed"})
+	mintChannelToken(t, env, "/api/v1/channels/"+env.plain.ID+"/token", map[string]any{"identity": "bob", "preferred_audio_mix_mode": "direct"})
+	env.webhook("alice", env.plain.RoomName(), "participant_joined")
+	env.webhook("bob", env.plain.RoomName(), "participant_joined")
+
+	alice := bearer(env.joinToken(t, "alice", env.plain.RoomName()))
+	putRec := env.request(t, http.MethodPut, env.prefsPath(env.plain), map[string]any{
+		"speakers": map[string]any{"bob": map[string]any{"volume": 1.5, "split": true}},
+	}, alice)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("alice split PUT: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	hb := env.heartbeat(t, "mixer-a")
+	if !slices.Equal(hb.AssignedRooms, []string{env.plain.RoomName()}) {
+		t.Fatalf("coexistence heartbeat assigned_rooms = %v, want [%s]", hb.AssignedRooms, env.plain.RoomName())
+	}
+	resp := env.assignments(t, "worker_id=mixer-a")
+	if len(resp.Assignments) != 1 || resp.Assignments[0].RoomName != env.plain.RoomName() {
+		t.Fatalf("coexistence assignments = %+v", resp.Assignments)
+	}
+	listeners := resp.Assignments[0].Listeners
+	if len(listeners) != 2 || listeners[0].Identity != "alice" || listeners[1].Identity != "bob" {
+		t.Fatalf("coexistence listeners = %+v", listeners)
+	}
+	if listeners[0].Mode != audiomix.ModeMixed || !listeners[0].Speakers["bob"].Split || listeners[0].Speakers["bob"].Volume != 1.5 {
+		t.Fatalf("alice coexistence listener = %+v", listeners[0])
+	}
+	if listeners[1].Mode != audiomix.ModeDirect {
+		t.Fatalf("bob coexistence listener = %+v", listeners[1])
+	}
+
+	// 2. Zero-idle-mixer drop: alice switches live to direct => 0 mixed listeners.
+	putRec = env.request(t, http.MethodPut, env.prefsPath(env.plain), map[string]any{"mode": "direct"}, alice)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("alice direct PUT: %d %s", putRec.Code, putRec.Body.String())
+	}
+	var alicePrefs audioMixPreferencesResponse
+	decodeMixerJSON(t, putRec, &alicePrefs)
+	if alicePrefs.Mode != audiomix.ModeDirect || alicePrefs.Reason != audiomix.ReasonClientOverride || alicePrefs.SyncState != audiomix.SyncApplied || alicePrefs.AppliedRevision >= alicePrefs.Revision {
+		t.Fatalf("alice live direct PUT = %+v", alicePrefs)
+	}
+	getRec := env.request(t, http.MethodGet, env.prefsPath(env.plain), nil, alice)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("alice GET: %d %s", getRec.Code, getRec.Body.String())
+	}
+	alicePrefs = audioMixPreferencesResponse{}
+	decodeMixerJSON(t, getRec, &alicePrefs)
+	if alicePrefs.SyncState != audiomix.SyncApplied {
+		t.Fatalf("alice GET after all-direct drop = %+v", alicePrefs)
+	}
+
+	resp = env.assignments(t, "worker_id=mixer-a")
+	if len(resp.Assignments) != 0 {
+		t.Fatalf("all-direct room must be dropped from assignments: %+v", resp.Assignments)
+	}
+	hb = env.heartbeat(t, "mixer-a")
+	if len(hb.AssignedRooms) != 0 {
+		t.Fatalf("all-direct room must be dropped from heartbeat assigned_rooms: %v", hb.AssignedRooms)
+	}
+
+	// 3. Live wake & re-assign: alice switches back to mixed => long-poll wakes immediately.
+	gen := resp.Generation
+	done := make(chan mixerAssignmentsResponse, 1)
+	go func() {
+		done <- env.assignments(t, fmt.Sprintf("worker_id=mixer-a&wait_ms=20000&since=%d", gen))
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	putRec = env.request(t, http.MethodPut, env.prefsPath(env.plain), map[string]any{"mode": "mixed"}, alice)
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("alice mixed PUT: %d %s", putRec.Code, putRec.Body.String())
+	}
+	alicePrefs = audioMixPreferencesResponse{}
+	decodeMixerJSON(t, putRec, &alicePrefs)
+	if alicePrefs.Mode != audiomix.ModeMixed || alicePrefs.Reason != audiomix.ReasonDefault || alicePrefs.SyncState != audiomix.SyncPending {
+		t.Fatalf("alice live mixed PUT = %+v", alicePrefs)
+	}
+
+	select {
+	case woken := <-done:
+		if woken.Generation <= gen || len(woken.Assignments) != 1 || woken.Assignments[0].RoomName != env.plain.RoomName() {
+			t.Fatalf("woken assignments = %+v", woken)
+		}
+		got := woken.Assignments[0].Listeners
+		if len(got) != 2 || got[0].Identity != "alice" || got[0].Mode != audiomix.ModeMixed || !got[0].Speakers["bob"].Split || got[1].Identity != "bob" || got[1].Mode != audiomix.ModeDirect {
+			t.Fatalf("re-assigned listeners = %+v", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("long-poll was not woken when alice switched back to mixed")
+	}
+
+	hb = env.heartbeat(t, "mixer-a")
+	if !slices.Equal(hb.AssignedRooms, []string{env.plain.RoomName()}) {
+		t.Fatalf("re-assigned heartbeat assigned_rooms = %v, want [%s]", hb.AssignedRooms, env.plain.RoomName())
+	}
+}
+
+func TestMixerAssignmentsZeroIdleWithoutPresence(t *testing.T) {
+	cfg := config.Config{
+		ListenAddr:        ":0",
+		LiveKitURL:        "ws://localhost:7880",
+		LiveKitAPIKey:     testAPIKey,
+		LiveKitAPISecret:  testAPISecret,
+		ServerName:        "Mumbo Mixer No Presence",
+		ServerVersion:     "0.1.0",
+		ProtocolVersion:   "1",
+		TokenTTL:          time.Hour,
+		ShutdownTimeout:   5 * time.Second,
+		MixerEnabled:      true,
+		MixerSharedSecret: testMixerSecret,
+		MixerHeartbeatTTL: 15 * time.Second,
+		MixerTokenTTL:     30 * time.Minute,
+	}
+	store := channel.NewStore()
+	plain, err := store.Create(channel.CreateRequest{Name: "Plain Voice"})
+	if err != nil {
+		t.Fatalf("create plain: %v", err)
+	}
+	minter, err := livekit.NewMinter(testAPIKey, testAPISecret, time.Hour)
+	if err != nil {
+		t.Fatalf("NewMinter: %v", err)
+	}
+	mgr := audiomix.NewManager(audiomix.Options{HeartbeatTTL: cfg.EffectiveMixerHeartbeatTTL()})
+	// Intentionally omit WithPresenceTracker so s.presence == nil.
+	h := NewHandlerWithOptions(cfg, store, minter, minter, nil, WithAudioMixManager(mgr))
+	env := &mixerTestEnv{h: h, cfg: cfg, store: store, mgr: mgr, minter: minter, plain: plain}
+
+	// Only a direct listener has stored preferences => room must be skipped.
+	if _, _, err := mgr.SetPreferredMode(plain.RoomName(), "bob", audiomix.ModeDirect); err != nil {
+		t.Fatalf("SetPreferredMode bob: %v", err)
+	}
+	hb := env.heartbeat(t, "mixer-a")
+	if len(hb.AssignedRooms) != 0 {
+		t.Fatalf("no-presence all-direct heartbeat assigned_rooms = %v, want empty", hb.AssignedRooms)
+	}
+	if resp := env.assignments(t, "worker_id=mixer-a"); len(resp.Assignments) != 0 {
+		t.Fatalf("no-presence all-direct assignments = %+v, want empty", resp.Assignments)
+	}
+
+	// Adding a mixed listener causes assignment with both listeners preserved.
+	if _, err := mgr.Update(plain.RoomName(), "alice", nil, map[string]audiomix.SpeakerPreference{"bob": {Volume: 1.0, Split: true}}); err != nil {
+		t.Fatalf("Update alice: %v", err)
+	}
+	hb = env.heartbeat(t, "mixer-a")
+	if !slices.Equal(hb.AssignedRooms, []string{plain.RoomName()}) {
+		t.Fatalf("no-presence coexistence heartbeat assigned_rooms = %v, want [%s]", hb.AssignedRooms, plain.RoomName())
+	}
+	resp := env.assignments(t, "worker_id=mixer-a")
+	if len(resp.Assignments) != 1 || len(resp.Assignments[0].Listeners) != 2 ||
+		resp.Assignments[0].Listeners[0].Identity != "alice" || resp.Assignments[0].Listeners[0].Mode != audiomix.ModeMixed ||
+		resp.Assignments[0].Listeners[1].Identity != "bob" || resp.Assignments[0].Listeners[1].Mode != audiomix.ModeDirect {
+		t.Fatalf("no-presence coexistence assignments = %+v", resp.Assignments)
+	}
+
+	// Switching alice to direct drops the room again on the s.presence == nil path.
+	direct := audiomix.ModeDirect
+	if _, err := mgr.Update(plain.RoomName(), "alice", &direct, nil); err != nil {
+		t.Fatalf("Update alice direct: %v", err)
+	}
+	if resp := env.assignments(t, "worker_id=mixer-a"); len(resp.Assignments) != 0 {
+		t.Fatalf("no-presence after all-direct drop assignments = %+v, want empty", resp.Assignments)
+	}
+	if hb := env.heartbeat(t, "mixer-a"); len(hb.AssignedRooms) != 0 {
+		t.Fatalf("no-presence after all-direct drop heartbeat assigned_rooms = %v, want empty", hb.AssignedRooms)
+	}
+}
+
+func TestHasMixedListener(t *testing.T) {
+	if hasMixedListener(nil) || hasMixedListener([]mixerListenerAssignment{}) {
+		t.Fatal("empty listeners must not have mixed listener")
+	}
+	if hasMixedListener([]mixerListenerAssignment{{Identity: "bob", Mode: audiomix.ModeDirect}}) {
+		t.Fatal("all-direct listeners must return false")
+	}
+	if !hasMixedListener([]mixerListenerAssignment{{Identity: "bob", Mode: audiomix.ModeDirect}, {Identity: "alice", Mode: audiomix.ModeMixed}}) {
+		t.Fatal("coexistence listeners must return true")
+	}
+}
+
 func TestMixerManagerConcurrentHeartbeatsAndReads(t *testing.T) {
 	env := newMixerTestEnv(t, nil)
 	env.webhook("alice", env.plain.RoomName(), "participant_joined")
