@@ -17,8 +17,12 @@
  * and Node 22+/24+ native type stripping.
  */
 
-import { sanitizeMentionIdentities } from "./attachments.ts";
-import type { ChannelMessageDTO } from "./attachments.ts";
+import {
+  isValidReactionEmoji,
+  sanitizeMentionIdentities,
+  sanitizeReactionSummaries,
+} from "./attachments.ts";
+import type { ChannelMessageDTO, MessageReactionsUpdatedPayload } from "./attachments.ts";
 import type {
   Channel,
   LiveStream,
@@ -39,8 +43,11 @@ export type PublicEventType =
   | "presence_updated"
   | "message_created"
   | "message_updated"
+  | "message_deleted"
   | "direct_message_created"
   | "direct_message_updated"
+  | "direct_message_deleted"
+  | "message_reactions_updated"
   | "read_cursor_updated"
   | "typing_updated"
   | "live_stream_started"
@@ -54,8 +61,11 @@ export const PUBLIC_EVENT_TYPES: readonly PublicEventType[] = Object.freeze([
   "presence_updated",
   "message_created",
   "message_updated",
+  "message_deleted",
   "direct_message_created",
   "direct_message_updated",
+  "direct_message_deleted",
+  "message_reactions_updated",
   "read_cursor_updated",
   "typing_updated",
   "live_stream_started",
@@ -241,6 +251,66 @@ export function sanitizeTypingUpdatedPayload(raw: unknown): TypingUpdatedPayload
 }
 
 /**
+ * Validates and sanitizes a `message_reactions_updated` event payload.
+ * Rejects objects carrying forbidden secret keys and intentionally omits
+ * `reacted_by_me` (which differs per viewer).
+ */
+export function sanitizeMessageReactionsUpdatedPayload(
+  raw: unknown,
+): MessageReactionsUpdatedPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const key of READ_CURSOR_FORBIDDEN_KEYS) {
+    if (key in obj && obj[key] !== undefined) {
+      throw new Error(`forbidden key in message_reactions_updated payload: ${key}`);
+    }
+  }
+  const message_id = typeof obj.message_id === "string" ? obj.message_id.trim() : "";
+  const scope =
+    typeof obj.scope === "string" && VALID_READ_CURSOR_SCOPES.has(obj.scope)
+      ? (obj.scope as MessageReactionsUpdatedPayload["scope"])
+      : null;
+  const emoji = typeof obj.emoji === "string" ? obj.emoji.trim() : "";
+  const actor = typeof obj.actor === "string" ? obj.actor.trim() : "";
+  const action =
+    obj.action === "added" || obj.action === "removed" ? obj.action : null;
+  const count =
+    typeof obj.count === "number" && Number.isFinite(obj.count) && obj.count >= 0
+      ? Math.floor(obj.count)
+      : null;
+  const updated_at = typeof obj.updated_at === "string" ? obj.updated_at : "";
+
+  if (!message_id || !scope || !emoji || !isValidReactionEmoji(emoji) || !actor || !action || count === null) {
+    return null;
+  }
+
+  const sanitized: MessageReactionsUpdatedPayload = {
+    message_id,
+    scope,
+    emoji,
+    count,
+    actor,
+    action,
+    updated_at,
+  };
+  if (typeof obj.channel_id === "string" && obj.channel_id.trim().length > 0) {
+    sanitized.channel_id = obj.channel_id.trim();
+  }
+  if (typeof obj.peer_identity === "string" && obj.peer_identity.trim().length > 0) {
+    sanitized.peer_identity = obj.peer_identity.trim();
+  }
+  if (scope === "channel" && !sanitized.channel_id) {
+    return null;
+  }
+  if (scope === "direct" && !sanitized.peer_identity) {
+    return null;
+  }
+  return sanitized;
+}
+
+/**
  * Validates and normalizes a `message_created` event message payload.
  */
 function sanitizeMessagePayload(raw: unknown): ChannelMessageDTO | null {
@@ -302,6 +372,12 @@ function sanitizeMessagePayload(raw: unknown): ChannelMessageDTO | null {
   }
   if (typeof obj.deleted_at === "string" && obj.deleted_at.trim().length > 0) {
     msg.deleted_at = obj.deleted_at.trim();
+  }
+  if (!msg.deleted_at && Array.isArray(obj.reactions)) {
+    const reactions = sanitizeReactionSummaries(obj.reactions);
+    if (reactions.length > 0) {
+      msg.reactions = reactions;
+    }
   }
   return msg;
 }
@@ -405,6 +481,7 @@ export interface PublicEvent {
   participants?: PresenceParticipant[];
   live_stream?: LiveStream;
   message?: ChannelMessageDTO;
+  reaction?: MessageReactionsUpdatedPayload;
   read_cursor?: ReadCursorUpdatedPayload;
   typing?: TypingUpdatedPayload;
 }
@@ -642,17 +719,21 @@ export function buildEventsStreamUrl(
  * strictly return `false`.
  */
 export function shouldAdvancePublicEventID(
-  event: Pick<PublicEvent, "id" | "type" | "read_cursor">,
+  event: Pick<PublicEvent, "id" | "type" | "read_cursor" | "reaction">,
   sseId?: string | null,
 ): boolean {
   if (
     event.type === "direct_message_created" ||
     event.type === "direct_message_updated" ||
+    event.type === "direct_message_deleted" ||
     event.type === "typing_updated"
   ) {
     return false;
   }
   if (event.type === "read_cursor_updated" && event.read_cursor?.scope === "direct") {
+    return false;
+  }
+  if (event.type === "message_reactions_updated" && event.reaction?.scope === "direct") {
     return false;
   }
   const trimmedSseId = typeof sseId === "string" ? sseId.trim() : "";
@@ -698,7 +779,11 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
       event.live_stream = sanitized;
     }
   }
-  if (event.type === "message_created" || event.type === "message_updated") {
+  if (
+    event.type === "message_created" ||
+    event.type === "message_updated" ||
+    event.type === "message_deleted"
+  ) {
     const sanitizedMsg = sanitizeMessagePayload(parsed.message);
     if (!sanitizedMsg) {
       throw new Error(`invalid ${event.type} event payload`);
@@ -708,7 +793,11 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
       event.channel_id = sanitizedMsg.channel_id;
     }
   }
-  if (event.type === "direct_message_created" || event.type === "direct_message_updated") {
+  if (
+    event.type === "direct_message_created" ||
+    event.type === "direct_message_updated" ||
+    event.type === "direct_message_deleted"
+  ) {
     const sanitizedMsg = sanitizeMessagePayload(parsed.message);
     if (!sanitizedMsg || sanitizedMsg.scope !== "direct" || !sanitizedMsg.recipient_identity) {
       throw new Error(`invalid ${event.type} event payload`);
@@ -718,6 +807,20 @@ function parsePublicEvent(raw: string, fallbackType?: string): PublicEvent {
     event.id = 0;
     event.message = sanitizedMsg;
     delete event.channel_id;
+  }
+  if (event.type === "message_reactions_updated") {
+    const sanitizedReaction = sanitizeMessageReactionsUpdatedPayload(parsed.reaction);
+    if (!sanitizedReaction) {
+      throw new Error("invalid message_reactions_updated event payload");
+    }
+    event.reaction = sanitizedReaction;
+    if (sanitizedReaction.scope === "direct") {
+      event.id = 0;
+      delete event.channel_id;
+      delete event.room_name;
+    } else if (!event.channel_id && sanitizedReaction.channel_id) {
+      event.channel_id = sanitizedReaction.channel_id;
+    }
   }
   if (event.type === "read_cursor_updated") {
     const sanitizedCursor = sanitizeReadCursorPayload(parsed.read_cursor);
@@ -871,6 +974,30 @@ export class MumboEventStreamClient {
   subscribeDirectMessageUpdatedEvents(listener: (event: PublicEvent) => void): () => void {
     return this.subscribe((event) => {
       if (event.type === "direct_message_updated") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeMessageDeletedEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "message_deleted") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeDirectMessageDeletedEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "direct_message_deleted") {
+        listener(event);
+      }
+    });
+  }
+
+  subscribeMessageReactionsUpdatedEvents(listener: (event: PublicEvent) => void): () => void {
+    return this.subscribe((event) => {
+      if (event.type === "message_reactions_updated") {
         listener(event);
       }
     });

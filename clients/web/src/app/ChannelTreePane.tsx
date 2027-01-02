@@ -54,7 +54,6 @@ import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import {
   IconBan,
   IconBroadcast,
-  IconChevronDown,
   IconChevronRight,
   IconHash,
   IconLink,
@@ -223,14 +222,14 @@ class ChannelRow extends Component<ChannelRowProps> {
       >
         <button
           type="button"
-          class={`chevron-btn${hasChildren ? "" : " hidden"}`}
+          class={`chevron-btn${hasChildren ? "" : " hidden"}${isExpanded ? " expanded" : ""}`}
           aria-label={isExpanded ? `Collapse ${name}` : `Expand ${name}`}
           onClick={(e) => {
             e.stopPropagation();
             onToggleCollapse();
           }}
         >
-          {isExpanded ? <IconChevronDown /> : <IconChevronRight />}
+          <IconChevronRight />
         </button>
 
         {presentation.leadingIcon === "hash" ? (
@@ -1068,7 +1067,11 @@ export function ChannelTreePane({
           </div>
         )}
 
-        {isExpanded && node.children.map((child) => renderNode(child, depth + 1))}
+        {isExpanded && node.children.length > 0 && (
+          <div class="channel-children">
+            {node.children.map((child) => renderNode(child, depth + 1))}
+          </div>
+        )}
       </div>
     );
   };
@@ -1180,12 +1183,11 @@ export function ChannelTreePane({
               }
               onClick={() => onToggleDirectSection?.()}
             >
-              <span class="dm-section-chevron" aria-hidden="true">
-                {state.directSectionCollapsed ? (
-                  <IconChevronRight size={11} />
-                ) : (
-                  <IconChevronDown size={11} />
-                )}
+              <span
+                class={`dm-section-chevron${!state.directSectionCollapsed ? " expanded" : ""}`}
+                aria-hidden="true"
+              >
+                <IconChevronRight size={11} />
               </span>
               <span class="dm-section-title">{dmLabels.sectionTitle}</span>
             </button>
