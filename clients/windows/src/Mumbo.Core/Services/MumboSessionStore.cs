@@ -137,6 +137,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private sealed record PendingSpeculativeJoinToken(
         ulong ScopeGeneration,
         string ChannelId,
+        DownlinkAudioMode PreferredAudioMixMode,
         CancellationTokenSource Cts,
         Task<SpeculativeTokenResult?> Task,
         DateTimeOffset CreatedAtUtc);
@@ -203,6 +204,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         new(StringComparer.Ordinal);
     private readonly Dictionary<string, ParticipantAudioPreference> _participantAudioPreferences =
         new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, ParticipantAudioPreference>> _perServerParticipantAudioPreferences =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly AudioMixSessionCoordinator _audioMixCoordinator;
+    private DownlinkAudioMode _preferredDownlinkAudioMode = DownlinkAudioMode.Mixed;
+    private CancellationTokenSource? _joinTokenRefreshCts;
+    private ulong _joinTokenRefreshGeneration;
+    internal Func<TimeSpan, CancellationToken, Task>? JoinTokenRefreshDelayScheduler { get; set; }
+    internal AudioMixSessionCoordinator AudioMixCoordinator => _audioMixCoordinator;
 
     private MumboApiClient? _apiClient;
     private string? _activeJoinToken;
@@ -561,6 +570,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         _serverLatencyDelay = serverLatencyDelay ?? Task.Delay;
         _postJoinRefreshDelay = resolvedPostJoinDelay;
         _postJoinRefreshDelayScheduler = postJoinRefreshDelayScheduler ?? Task.Delay;
+        _audioMixCoordinator = new AudioMixSessionCoordinator(
+            _transport,
+            GetParticipantAudioPreference,
+            SnapshotParticipantAudioPreferences,
+            () => Participants);
+        _audioMixCoordinator.StatusChanged += OnAudioMixCoordinatorStatusChanged;
         _transport.StateChanged += OnTransportStateChanged;
         if (_audioDeviceEnumerator is not null)
         {
@@ -2201,6 +2216,67 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         await SyncSystemDefaultEndpointPinningAsync(resolvedRole, cancellationToken).ConfigureAwait(false);
         RefreshAudioRoleStatusFromTransport();
 
+        DownlinkAudioMode restoredDownlinkMode = DownlinkAudioModeExtensions.ParseOrDefault(
+            prefs.DownlinkAudioMode,
+            DownlinkAudioMode.Mixed);
+        lock (_stateSync)
+        {
+            _preferredDownlinkAudioMode = restoredDownlinkMode;
+            if (prefs.PerServerParticipantAudio is { Count: > 0 } savedPerServer)
+            {
+                foreach ((string serverKey, Dictionary<string, ParticipantAudioPreference>? speakerMap) in savedPerServer)
+                {
+                    if (string.IsNullOrWhiteSpace(serverKey) || speakerMap is null)
+                    {
+                        continue;
+                    }
+
+                    string normalizedServerKey = NormalizeAudioMixServerKey(serverKey);
+                    if (!_perServerParticipantAudioPreferences.TryGetValue(normalizedServerKey, out Dictionary<string, ParticipantAudioPreference>? bucket))
+                    {
+                        bucket = new Dictionary<string, ParticipantAudioPreference>(StringComparer.Ordinal);
+                        _perServerParticipantAudioPreferences[normalizedServerKey] = bucket;
+                    }
+
+                    foreach ((string speakerId, ParticipantAudioPreference? pref) in speakerMap)
+                    {
+                        if (string.IsNullOrWhiteSpace(speakerId)
+                            || pref is null
+                            || AudioMixConstants.IsMixerIdentity(speakerId))
+                        {
+                            continue;
+                        }
+
+                        var clean = new ParticipantAudioPreference(
+                            Volume: ParticipantAudioPreference.NormalizeVolume(pref.Volume),
+                            IsLocalMuted: pref.IsLocalMuted,
+                            IsManualSplit: pref.IsManualSplit);
+                        if (!clean.IsDefault && !bucket.ContainsKey(speakerId))
+                        {
+                            bucket[speakerId] = clean;
+                        }
+                    }
+                }
+
+                string activeKey = GetCurrentAudioMixServerKeyLocked();
+                if (_perServerParticipantAudioPreferences.TryGetValue(activeKey, out Dictionary<string, ParticipantAudioPreference>? activeBucket))
+                {
+                    foreach ((string speakerId, ParticipantAudioPreference pref) in activeBucket)
+                    {
+                        if (!_participantAudioPreferences.ContainsKey(speakerId))
+                        {
+                            _participantAudioPreferences[speakerId] = pref;
+                        }
+                    }
+                }
+            }
+        }
+
+        _audioMixCoordinator.RestorePreferredMode(restoredDownlinkMode);
+        OnPropertyChanged(nameof(PreferredDownlinkAudioMode));
+        OnPropertyChanged(nameof(DownlinkAudioStatus));
+        OnPropertyChanged(nameof(DownlinkAudioStatsSummary));
+
         if (missingWarnings.Count > 0)
         {
             PushToast(
@@ -2614,7 +2690,45 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     private static string? NormalizeDeviceId(string? deviceId) =>
         AudioDeviceInfo.IsSystemDefaultSelection(deviceId) ? null : deviceId!.Trim();
 
-    private void SaveAudioDevicePreferences() =>
+    private void SaveAudioDevicePreferences()
+    {
+        DownlinkAudioMode downlinkMode;
+        Dictionary<string, Dictionary<string, ParticipantAudioPreference>>? perServerSnapshot = null;
+        lock (_stateSync)
+        {
+            downlinkMode = _preferredDownlinkAudioMode;
+            if (_perServerParticipantAudioPreferences.Count > 0)
+            {
+                var copy = new Dictionary<string, Dictionary<string, ParticipantAudioPreference>>(StringComparer.OrdinalIgnoreCase);
+                foreach ((string serverKey, Dictionary<string, ParticipantAudioPreference> map) in _perServerParticipantAudioPreferences)
+                {
+                    if (map.Count == 0)
+                    {
+                        continue;
+                    }
+
+                    var inner = new Dictionary<string, ParticipantAudioPreference>(StringComparer.Ordinal);
+                    foreach ((string speakerId, ParticipantAudioPreference pref) in map)
+                    {
+                        if (!pref.IsDefault && !AudioMixConstants.IsMixerIdentity(speakerId))
+                        {
+                            inner[speakerId] = pref;
+                        }
+                    }
+
+                    if (inner.Count > 0)
+                    {
+                        copy[serverKey] = inner;
+                    }
+                }
+
+                if (copy.Count > 0)
+                {
+                    perServerSnapshot = copy;
+                }
+            }
+        }
+
         _audioDevicePreferenceStore?.Save(new AudioDevicePreferences(
             InputDeviceId: _selectedInputDeviceId,
             OutputDeviceId: _selectedOutputDeviceId,
@@ -2622,7 +2736,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             AudioBitrateBps: _audioBitrateBps,
             HiResAudioEnabled: _hiResAudioEnabled,
             AutoGainControlEnabled: _autoGainControlEnabled,
-            AudioRole: AudioRoleDefaults.ToWireName(_audioRole)));
+            AudioRole: AudioRoleDefaults.ToWireName(_audioRole),
+            DownlinkAudioMode: downlinkMode.ToWireName(),
+            PerServerParticipantAudio: perServerSnapshot));
+    }
 
     private async Task<(bool Success, string? ErrorMessage)> TryApplyInputDeviceAsync(
         string? deviceId,
@@ -4999,6 +5116,189 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
     }
 
+    /// <summary>User's persisted preferred downlink audio mode (defaults to <see cref="DownlinkAudioMode.Mixed"/>).</summary>
+    public DownlinkAudioMode PreferredDownlinkAudioMode
+    {
+        get
+        {
+            lock (_stateSync)
+            {
+                return _preferredDownlinkAudioMode;
+            }
+        }
+    }
+
+    /// <summary>Whether the currently connected server advertises <c>capabilities.server_audio_mix == true</c>.</summary>
+    public bool ServerSupportsAudioMix => ServerInfo?.SupportsServerAudioMix == true;
+
+    /// <summary>Live redacted downlink audio-mix status for UI and diagnostics.</summary>
+    public AudioMixDownlinkStatus DownlinkAudioStatus => _audioMixCoordinator.Status;
+
+    /// <summary>Live downlink audio mode and track-count summary for <c>ConnectionStatsDialog</c>.</summary>
+    public DownlinkAudioStatsSummary DownlinkAudioStatsSummary
+    {
+        get
+        {
+            AudioMixDownlinkStatus status = _audioMixCoordinator.Status;
+            int remoteCount = Participants.Count(p =>
+                !p.IsLocal && !AudioMixConstants.IsMixerIdentity(p.Identity, status.MixerIdentity));
+            return AudioMixStatsFormatter.FromStatus(status, remoteCount);
+        }
+    }
+
+    /// <summary>Returns whether <paramref name="identity"/> has persisted manual track split enabled for the active server.</summary>
+    public bool IsParticipantManualSplit(string identity) =>
+        GetParticipantAudioPreference(identity).IsManualSplit;
+
+    /// <summary>Returns whether <paramref name="identity"/> currently has at least one enabled local DSP plugin.</summary>
+    public bool HasEnabledRemoteTrackPlugins(string identity) =>
+        _audioMixCoordinator.HasEnabledRemotePlugins(identity);
+
+    /// <summary>
+    /// Updates and persists the user's preferred downlink audio mode, performing a live in-room
+    /// <c>Mixed &lt;-&gt; Direct</c> hot-switch (zero reconnect, zero token re-mint) when in a voice channel.
+    /// </summary>
+    public async Task<bool> SetDownlinkAudioModeAsync(
+        DownlinkAudioMode mode,
+        CancellationToken cancellationToken = default)
+    {
+        lock (_stateSync)
+        {
+            _preferredDownlinkAudioMode = mode;
+        }
+
+        // Invalidate any speculative join token fetched for the previous preferred mode.
+        CancelAndClearSpeculativeJoinToken();
+        SaveAudioDevicePreferences();
+        OnPropertyChanged(nameof(PreferredDownlinkAudioMode));
+
+        bool switched = await _audioMixCoordinator
+            .SetPreferredModeAsync(mode, cancellationToken)
+            .ConfigureAwait(false);
+        OnPropertyChanged(nameof(DownlinkAudioStatus));
+        OnPropertyChanged(nameof(DownlinkAudioStatsSummary));
+        return switched;
+    }
+
+    /// <summary>
+    /// Persists a remote participant's manual split preference (<c>Independent Track</c> vs <c>Server Mix</c>)
+    /// per <c>(server, remote_user)</c> and executes anti-double-audio split-out / re-fold when in <c>Mixed</c> mode.
+    /// </summary>
+    public async Task SetParticipantManualSplitAsync(
+        string identity,
+        bool isManualSplit,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(identity) || AudioMixConstants.IsMixerIdentity(identity))
+        {
+            return;
+        }
+
+        lock (_stateSync)
+        {
+            ParticipantAudioPreference current = _participantAudioPreferences.TryGetValue(identity, out ParticipantAudioPreference? existing)
+                ? existing
+                : new ParticipantAudioPreference();
+            ParticipantAudioPreference next = current with { IsManualSplit = isManualSplit };
+            SetParticipantAudioPreferenceLocked(identity, next);
+        }
+
+        SaveAudioDevicePreferences();
+        await _audioMixCoordinator
+            .OnSpeakerManualSplitChangedAsync(identity, isManualSplit, cancellationToken)
+            .ConfigureAwait(false);
+        RebuildParticipantsByChannel();
+        OnPropertyChanged(nameof(DownlinkAudioStatus));
+        OnPropertyChanged(nameof(DownlinkAudioStatsSummary));
+    }
+
+    /// <summary>
+    /// Synchronizes per-track remote DSP plugin state (<c>remoteUser:&lt;identity&gt;</c>) with the
+    /// audio-mix coordinator so enabling plugins auto-splits and removing all enabled plugins auto re-folds
+    /// (unless manual split is pinned).
+    /// </summary>
+    public Task SyncAudioPluginRackStateAsync(
+        AudioPluginRackState rackState,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(rackState);
+        HashSet<string> enabledRemoteIds = rackState.GetRemoteIdentitiesWithEnabledPlugins();
+        return _audioMixCoordinator.SyncRemoteTrackPluginsAsync(enabledRemoteIds, cancellationToken);
+    }
+
+    /// <summary>
+    /// Resets server-side audio-mix preferences for the active channel via
+    /// <c>DELETE /api/v1/channels/{id}/audio-mix/preferences</c>.
+    /// </summary>
+    public Task ResetAudioMixPreferencesAsync(CancellationToken cancellationToken = default) =>
+        _audioMixCoordinator.ResetAllPreferencesOnServerAsync(cancellationToken);
+
+    /// <summary>
+    /// Refreshes the active channel's join JWT via <c>POST /api/v1/channels/{id}/token/refresh</c>,
+    /// ALWAYS reading the latest <see cref="PreferredDownlinkAudioMode"/> dynamically and sending
+    /// explicit <c>preferred_audio_mix_mode</c> (<c>"mixed"</c> or <c>"direct"</c>).
+    /// </summary>
+    public async Task<JoinTokenResponse?> RefreshActiveJoinTokenAsync(CancellationToken cancellationToken = default)
+    {
+        MumboApiClient? client;
+        string? channelId;
+        string? previousToken;
+        string identity;
+        string displayName;
+        string? bearerAccessToken;
+        DownlinkAudioMode latestPreferredMode;
+
+        lock (_stateSync)
+        {
+            if (_disposed || !_isConnected)
+            {
+                return null;
+            }
+
+            client = _apiClient;
+            channelId = _activeJoinTokenChannelId ?? _transport.ActiveChannelId;
+            previousToken = _activeJoinToken;
+            identity = _activeJoinTokenIdentity ?? GetEffectiveLocalIdentityUnderLock() ?? string.Empty;
+            displayName = _activeAuthSession?.User.DisplayName
+                ?? _activeBookmark?.DisplayName
+                ?? identity;
+            bearerAccessToken = _activeAuthSession?.AccessToken;
+            // Stage 2 red line: dynamically read latest user preference right before sending refresh.
+            latestPreferredMode = _preferredDownlinkAudioMode;
+        }
+
+        if (client is null || string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(identity))
+        {
+            return null;
+        }
+
+        var refreshRequest = new RefreshJoinTokenRequest(
+            Identity: identity,
+            DisplayName: displayName,
+            PreferredAudioMixMode: latestPreferredMode.ToWireName(),
+            PreviousToken: previousToken);
+
+        JoinTokenResponse refreshed = await client
+            .RefreshJoinTokenAsync(channelId, refreshRequest, cancellationToken, bearerAccessToken)
+            .ConfigureAwait(false);
+
+        bool stillSameChannel;
+        lock (_stateSync)
+        {
+            stillSameChannel = !_disposed
+                && string.Equals(_activeJoinTokenChannelId ?? _transport.ActiveChannelId, channelId, StringComparison.Ordinal);
+        }
+
+        if (!stillSameChannel)
+        {
+            return refreshed;
+        }
+
+        SetActiveJoinToken(refreshed.Token, channelId, refreshed.Identity);
+        ScheduleJoinTokenRefresh(channelId, refreshed);
+        return refreshed;
+    }
+
     public ParticipantAudioPreference GetParticipantAudioPreference(string identity)
     {
         if (string.IsNullOrWhiteSpace(identity))
@@ -5016,73 +5316,264 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
     public void SetParticipantVolume(string identity, double volume)
     {
-        if (string.IsNullOrWhiteSpace(identity))
+        if (string.IsNullOrWhiteSpace(identity) || AudioMixConstants.IsMixerIdentity(identity))
         {
             return;
         }
 
         double normalized = ParticipantAudioPreference.NormalizeVolume(volume);
+        ParticipantAudioPreference next;
         lock (_stateSync)
         {
             ParticipantAudioPreference current = _participantAudioPreferences.TryGetValue(identity, out ParticipantAudioPreference? existing)
                 ? existing
                 : new ParticipantAudioPreference();
-            ParticipantAudioPreference next = current with { Volume = normalized };
-            if (next.IsDefault)
-            {
-                _participantAudioPreferences.Remove(identity);
-            }
-            else
-            {
-                _participantAudioPreferences[identity] = next;
-            }
+            next = current with { Volume = normalized };
+            SetParticipantAudioPreferenceLocked(identity, next);
         }
 
+        SaveAudioDevicePreferences();
+        _audioMixCoordinator.OnSpeakerVolumeOrMuteChanged(identity, next);
         RebuildParticipantsByChannel();
     }
 
     public void SetParticipantLocalMuted(string identity, bool isLocalMuted)
     {
-        if (string.IsNullOrWhiteSpace(identity))
+        if (string.IsNullOrWhiteSpace(identity) || AudioMixConstants.IsMixerIdentity(identity))
         {
             return;
         }
 
+        ParticipantAudioPreference next;
         lock (_stateSync)
         {
             ParticipantAudioPreference current = _participantAudioPreferences.TryGetValue(identity, out ParticipantAudioPreference? existing)
                 ? existing
                 : new ParticipantAudioPreference();
-            ParticipantAudioPreference next = current with { IsLocalMuted = isLocalMuted };
-            if (next.IsDefault)
-            {
-                _participantAudioPreferences.Remove(identity);
-            }
-            else
-            {
-                _participantAudioPreferences[identity] = next;
-            }
+            next = current with { IsLocalMuted = isLocalMuted };
+            SetParticipantAudioPreferenceLocked(identity, next);
         }
 
+        SaveAudioDevicePreferences();
+        _audioMixCoordinator.OnSpeakerVolumeOrMuteChanged(identity, next);
         RebuildParticipantsByChannel();
     }
 
     public void ResetParticipantAudio(string identity)
     {
-        if (string.IsNullOrWhiteSpace(identity))
+        if (string.IsNullOrWhiteSpace(identity) || AudioMixConstants.IsMixerIdentity(identity))
         {
             return;
         }
 
-        bool removed;
+        bool changed;
         lock (_stateSync)
         {
-            removed = _participantAudioPreferences.Remove(identity);
+            changed = _participantAudioPreferences.Remove(identity);
+            string serverKey = GetCurrentAudioMixServerKeyLocked();
+            if (_perServerParticipantAudioPreferences.TryGetValue(serverKey, out Dictionary<string, ParticipantAudioPreference>? bucket))
+            {
+                changed |= bucket.Remove(identity);
+            }
         }
 
-        if (removed)
+        if (changed)
         {
+            SaveAudioDevicePreferences();
+            _audioMixCoordinator.OnSpeakerAudioReset(identity);
             RebuildParticipantsByChannel();
+        }
+    }
+
+    private IReadOnlyDictionary<string, ParticipantAudioPreference> SnapshotParticipantAudioPreferences()
+    {
+        lock (_stateSync)
+        {
+            return new Dictionary<string, ParticipantAudioPreference>(_participantAudioPreferences, StringComparer.Ordinal);
+        }
+    }
+
+    private void SetParticipantAudioPreferenceLocked(string identity, ParticipantAudioPreference next)
+    {
+        string serverKey = GetCurrentAudioMixServerKeyLocked();
+        if (next.IsDefault)
+        {
+            _participantAudioPreferences.Remove(identity);
+            if (_perServerParticipantAudioPreferences.TryGetValue(serverKey, out Dictionary<string, ParticipantAudioPreference>? bucket))
+            {
+                bucket.Remove(identity);
+            }
+        }
+        else
+        {
+            _participantAudioPreferences[identity] = next;
+            if (!_perServerParticipantAudioPreferences.TryGetValue(serverKey, out Dictionary<string, ParticipantAudioPreference>? bucket))
+            {
+                bucket = new Dictionary<string, ParticipantAudioPreference>(StringComparer.Ordinal);
+                _perServerParticipantAudioPreferences[serverKey] = bucket;
+            }
+
+            bucket[identity] = next;
+        }
+    }
+
+    private void SwitchParticipantAudioPreferencesToServerLocked(string? baseUrl, bool switchingServer)
+    {
+        string targetKey = NormalizeAudioMixServerKey(baseUrl);
+        if (switchingServer)
+        {
+            _participantAudioPreferences.Clear();
+        }
+
+        if (_perServerParticipantAudioPreferences.TryGetValue(targetKey, out Dictionary<string, ParticipantAudioPreference>? bucket))
+        {
+            foreach ((string speakerId, ParticipantAudioPreference pref) in bucket)
+            {
+                if (!pref.IsDefault && !AudioMixConstants.IsMixerIdentity(speakerId))
+                {
+                    _participantAudioPreferences[speakerId] = pref;
+                }
+            }
+        }
+    }
+
+    private string GetCurrentAudioMixServerKeyLocked() =>
+        NormalizeAudioMixServerKey(_activeBookmark?.BaseUrl);
+
+    private static string NormalizeAudioMixServerKey(string? baseUrl)
+    {
+        if (string.IsNullOrWhiteSpace(baseUrl))
+        {
+            return "default";
+        }
+
+        string canonical = ServerUrlNormalizer.CredentialScopeKey(baseUrl);
+        return string.IsNullOrWhiteSpace(canonical) ? baseUrl.Trim().ToLowerInvariant() : canonical;
+    }
+
+    private void OnAudioMixCoordinatorStatusChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(DownlinkAudioStatus));
+        OnPropertyChanged(nameof(DownlinkAudioStatsSummary));
+    }
+
+    internal static TimeSpan? ComputeJoinTokenRefreshDelay(JoinTokenResponse token, DateTimeOffset nowUtc)
+    {
+        if (token.TokenTtlSeconds is int ttlSeconds && ttlSeconds > 0)
+        {
+            double seconds = Math.Max(5.0, ttlSeconds * 0.75);
+            return TimeSpan.FromSeconds(seconds);
+        }
+
+        if (!string.IsNullOrWhiteSpace(token.ExpiresAt)
+            && DateTimeOffset.TryParse(
+                token.ExpiresAt,
+                System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                out DateTimeOffset expiresAtUtc))
+        {
+            DateTimeOffset referenceNow = nowUtc;
+            if (!string.IsNullOrWhiteSpace(token.ServerTime)
+                && DateTimeOffset.TryParse(
+                    token.ServerTime,
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                    out DateTimeOffset serverTimeUtc))
+            {
+                referenceNow = serverTimeUtc;
+            }
+
+            TimeSpan remaining = expiresAtUtc - referenceNow;
+            if (remaining > TimeSpan.FromSeconds(10))
+            {
+                double seconds = Math.Max(5.0, remaining.TotalSeconds * 0.75);
+                return TimeSpan.FromSeconds(seconds);
+            }
+        }
+
+        return null;
+    }
+
+    private void ScheduleJoinTokenRefresh(string channelId, JoinTokenResponse token)
+    {
+        TimeSpan? delay = ComputeJoinTokenRefreshDelay(token, _nowProvider());
+        CancellationTokenSource? previous;
+        CancellationTokenSource? next = null;
+        ulong refreshGen;
+
+        lock (_stateSync)
+        {
+            previous = _joinTokenRefreshCts;
+            _joinTokenRefreshCts = null;
+            refreshGen = ++_joinTokenRefreshGeneration;
+            if (!_disposed && delay is { } d && d > TimeSpan.Zero)
+            {
+                next = new CancellationTokenSource();
+                _joinTokenRefreshCts = next;
+            }
+        }
+
+        TryCancel(previous);
+        previous?.Dispose();
+
+        if (next is not null && delay is { } waitDelay)
+        {
+            _ = RunScheduledJoinTokenRefreshAsync(channelId, refreshGen, waitDelay, next);
+        }
+    }
+
+    private void CancelJoinTokenRefresh()
+    {
+        CancellationTokenSource? previous;
+        lock (_stateSync)
+        {
+            _joinTokenRefreshGeneration++;
+            previous = _joinTokenRefreshCts;
+            _joinTokenRefreshCts = null;
+        }
+
+        TryCancel(previous);
+        previous?.Dispose();
+    }
+
+    private async Task RunScheduledJoinTokenRefreshAsync(
+        string channelId,
+        ulong refreshGen,
+        TimeSpan delay,
+        CancellationTokenSource cts)
+    {
+        try
+        {
+            Func<TimeSpan, CancellationToken, Task> scheduler = JoinTokenRefreshDelayScheduler ?? Task.Delay;
+            await scheduler(delay, cts.Token).ConfigureAwait(false);
+
+            bool stillCurrent;
+            lock (_stateSync)
+            {
+                stillCurrent = !_disposed
+                    && _joinTokenRefreshGeneration == refreshGen
+                    && string.Equals(_activeJoinTokenChannelId ?? _transport.ActiveChannelId, channelId, StringComparison.Ordinal);
+            }
+
+            if (!stillCurrent)
+            {
+                return;
+            }
+
+            // Dynamically reads latest PreferredDownlinkAudioMode AFTER delay completes.
+            _ = await RefreshActiveJoinTokenAsync(cts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Expected on leave, channel switch, disconnect, or newer refresh.
+        }
+        catch
+        {
+            // Non-fatal background token refresh failure.
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 
@@ -6555,6 +7046,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             Task<IReadOnlyList<Channel>> channelsTask = client.ListChannelsAsync(cancellationToken);
             Task<IReadOnlyList<PresenceParticipant>?> presenceTask = TryListPresenceAsync(client, cancellationToken);
 
+            DownlinkAudioMode speculativeMixMode = PreferredDownlinkAudioMode;
             if (normalizedAutoJoinTarget is not null && !skipSpeculativeForLockedVault)
             {
                 speculativeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -6562,6 +7054,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     client,
                     normalizedBookmark,
                     normalizedAutoJoinTarget,
+                    speculativeMixMode,
                     speculativeCts.Token,
                     initialBearerAccessToken,
                     initialEffectiveIdentity,
@@ -6592,6 +7085,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             // Tear down previous server resources only AFTER target auth + initial fetch succeeded.
             CancelActiveSwitch();
             CancelAndClearSpeculativeJoinToken();
+            CancelJoinTokenRefresh();
+            _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: false);
             WipeEphemeralWhipSession();
             ResetLiveStageLocalState(clearChannelStreams: true);
             await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken).ConfigureAwait(false);
@@ -6687,7 +7182,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _apiClient = client;
             _lastEventId = null;
             ActiveBookmark = normalizedBookmark;
+            lock (_stateSync)
+            {
+                SwitchParticipantAudioPreferencesToServerLocked(normalizedBookmark.BaseUrl, switchingServerOrIdentity);
+            }
             ServerInfo = info;
+            _audioMixCoordinator.SetServerCapabilities(info.SupportsServerAudioMix);
+            OnPropertyChanged(nameof(ServerSupportsAudioMix));
             LatencyMs = healthLatencyMs;
             IsConnected = true;
 
@@ -6709,6 +7210,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     SetSpeculativeJoinToken(new PendingSpeculativeJoinToken(
                         ScopeGeneration: connectedScopeGen,
                         ChannelId: normalizedAutoJoinTarget,
+                        PreferredAudioMixMode: speculativeMixMode,
                         Cts: speculativeCts,
                         Task: speculativeTask,
                         CreatedAtUtc: DateTimeOffset.UtcNow));
@@ -6885,6 +7387,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         MumboApiClient client,
         ServerBookmark bookmark,
         string channelId,
+        DownlinkAudioMode preferredAudioMixMode,
         CancellationToken cancellationToken,
         string? bearerAccessToken = null,
         string? effectiveIdentity = null,
@@ -6900,7 +7403,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 : (string.IsNullOrWhiteSpace(bookmark.DisplayName) ? identity : bookmark.DisplayName);
             var tokenRequest = new JoinTokenRequest(
                 Identity: identity,
-                DisplayName: displayName);
+                DisplayName: displayName,
+                PreferredAudioMixMode: preferredAudioMixMode.ToWireName());
             var sw = Stopwatch.StartNew();
             (JoinTokenResponse token, ServerTimingMetrics timing) = await client
                 .RequestJoinTokenWithTimingAsync(channelId, tokenRequest, cancellationToken, bearerAccessToken)
@@ -6958,11 +7462,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     {
         PendingSpeculativeJoinToken? taken;
         ulong currentScopeGen;
+        DownlinkAudioMode currentPreferredMode;
         lock (_stateSync)
         {
             taken = _speculativeJoinToken;
             _speculativeJoinToken = null;
             currentScopeGen = _sessionScopeGeneration;
+            currentPreferredMode = _preferredDownlinkAudioMode;
         }
 
         if (taken is null)
@@ -6972,6 +7478,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         bool matches = taken.ScopeGeneration == currentScopeGen
             && string.Equals(taken.ChannelId, channelId, StringComparison.Ordinal)
+            && taken.PreferredAudioMixMode == currentPreferredMode
             && DateTimeOffset.UtcNow - taken.CreatedAtUtc <= SpeculativeTokenTtl;
         if (matches)
         {
@@ -6994,6 +7501,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
         IsBusy = false;
         CancelActiveSwitch();
+        CancelJoinTokenRefresh();
+        _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: false);
         CancelPrewarm();
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
@@ -7338,6 +7847,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (!reminted)
             {
                 // Never leave a stale Guest join token bound or reuse it for SSE/DM after signing in.
+                CancelJoinTokenRefresh();
+                _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                 await _transport.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
                 bool afterDisconnectCurrent;
                 lock (_stateSync)
@@ -7900,6 +8411,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 if (channelExists && !string.IsNullOrWhiteSpace(activeChannelId))
                 {
                     // Disconnect the signed-in voice session FIRST so rejoining as Guest cannot warm-switch.
+                    CancelJoinTokenRefresh();
+                    _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                     await _transport.DisconnectAsync(cancellationToken).ConfigureAwait(false);
                     bool stillCurrentAfterDisconnect;
                     lock (_stateSync)
@@ -7931,6 +8444,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
                         if (!rejoined)
                         {
+                            CancelJoinTokenRefresh();
+                            _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                             await _transport.DisconnectAsync(CancellationToken.None).ConfigureAwait(false);
                             ClearJoinTokenAndAttachmentState(restartEventStream: true, clearFocusedDirectPeer: false);
                             _activeVoiceServerUrl = null;
@@ -8049,6 +8564,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (ActiveChannelId == channelId || SwitchingChannelId == channelId)
             {
                 CancelActiveSwitch();
+                CancelJoinTokenRefresh();
+                _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                 WipeEphemeralWhipSession();
                 ResetLiveStageLocalState(clearChannelStreams: false);
                 ClearJoinTokenAndAttachmentState();
@@ -8261,9 +8778,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (token is null)
             {
+                // Stage 2 red line: dynamically read latest user preference and ALWAYS pass explicit mode.
+                DownlinkAudioMode explicitPreferredMode = PreferredDownlinkAudioMode;
                 var tokenRequest = new JoinTokenRequest(
                     Identity: requestIdentity,
-                    DisplayName: requestDisplayName);
+                    DisplayName: requestDisplayName,
+                    PreferredAudioMixMode: explicitPreferredMode.ToWireName());
 
                 var tokenSw = Stopwatch.StartNew();
                 (token, serverTiming) = await client
@@ -8364,6 +8884,12 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 }
             }
 
+            // Pre-populate hydrated per-speaker preferences before media connect so the native
+            // router configures audio-mix prior to room subscription discovery.
+            _transport.SetMixTrackPlayoutMuted(false);
+            _transport.SetInitialAudioMixSpeakers(
+                _audioMixCoordinator.BuildInitialSpeakerMap(token.Identity, token.AudioMix?.ResolvedMixerIdentity));
+
             var mediaSw = Stopwatch.StartNew();
             if (warmSwitchAllowed)
             {
@@ -8420,6 +8946,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 warmAudioRetained: warmSwitchAllowed);
 
             // Atomically swap join token and clear prior room's attachment cache to prevent cross-room leakage.
+            CancelJoinTokenRefresh();
             WipeEphemeralWhipSession();
             ResetLiveStageLocalState(clearChannelStreams: false);
             ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: false);
@@ -8427,6 +8954,16 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             _activeVoiceServerUrl = token.Url;
             ApplyActiveChannelNodeMetadata(token);
             SelectedChannelId = channelId;
+
+            await _audioMixCoordinator.EnterRoomAsync(
+                channelId,
+                token,
+                ActiveChannel,
+                ServerSupportsAudioMix,
+                client,
+                () => GetActiveJoinToken(),
+                switchToken).ConfigureAwait(false);
+            ScheduleJoinTokenRefresh(channelId, token);
 
             string displayChannelName = ActiveChannel?.Name ?? targetDisplayName;
             double timeToEnterMs = joinStopwatch.Elapsed.TotalMilliseconds;
@@ -8488,6 +9025,13 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (OperationCanceledException)
         {
+            _transport.SetMixTrackPlayoutMuted(false);
+            if (_transport.ConnectionState == VoiceConnectionState.Disconnected)
+            {
+                CancelJoinTokenRefresh();
+                _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
+            }
+
             if (pendingSpeculative is not null)
             {
                 TryCancel(pendingSpeculative.Cts);
@@ -8505,6 +9049,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
         catch (Exception ex)
         {
+            _transport.SetMixTrackPlayoutMuted(false);
             if (pendingSpeculative is not null)
             {
                 TryCancel(pendingSpeculative.Cts);
@@ -8520,6 +9065,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             string safeError = ChannelSwitchStatus.SanitizeError(ex.Message);
             if (_transport.ConnectionState == VoiceConnectionState.Disconnected)
             {
+                CancelJoinTokenRefresh();
+                _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                 ClearJoinTokenAndAttachmentState(clearFocusedDirectPeer: !forceRemint);
                 _activeVoiceServerUrl = null;
             }
@@ -8659,6 +9206,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
     public async Task LeaveChannelAsync(CancellationToken cancellationToken = default)
     {
         CancelActiveSwitch();
+        CancelJoinTokenRefresh();
+        _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
         CancelAndClearSpeculativeJoinToken();
         WipeEphemeralWhipSession();
         ResetLiveStageLocalState(clearChannelStreams: false);
@@ -9168,6 +9717,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         _attachmentCache.Clear();
 
         TryCancel(switchCts);
+        CancelJoinTokenRefresh();
+        _audioMixCoordinator.StatusChanged -= OnAudioMixCoordinatorStatusChanged;
+        _audioMixCoordinator.Dispose();
         CancelAndDisposeWhenDone(pollCts, pollTask);
         CancelAndDisposeWhenDone(latencyPollCts, latencyPollTask);
         _transport.StateChanged -= OnTransportStateChanged;
@@ -9486,6 +10038,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     if (ActiveChannelId == deletedId || SwitchingChannelId == deletedId)
                     {
                         CancelActiveSwitch();
+                        CancelJoinTokenRefresh();
+                        _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                         WipeEphemeralWhipSession();
                         ResetLiveStageLocalState(clearChannelStreams: false);
                         await TeardownSplitStreamRoomAsync(clearRoutingMetadata: true, cancellationToken)
@@ -10055,7 +10609,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         foreach (PresenceParticipant participant in serverParticipants)
         {
             if (string.IsNullOrWhiteSpace(participant.ChannelId)
-                || string.IsNullOrWhiteSpace(participant.Identity))
+                || string.IsNullOrWhiteSpace(participant.Identity)
+                || AudioMixConstants.IsMixerIdentity(participant.Identity))
             {
                 continue;
             }
@@ -10107,7 +10662,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             var bucket = new Dictionary<string, ParticipantState>(StringComparer.Ordinal);
             foreach (ParticipantState participant in liveParticipants)
             {
-                if (string.IsNullOrWhiteSpace(participant.Identity))
+                if (string.IsNullOrWhiteSpace(participant.Identity)
+                    || AudioMixConstants.IsMixerIdentity(participant.Identity))
                 {
                     continue;
                 }
@@ -11083,6 +11639,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (!preserveDuringWarmSwitch)
             {
+                CancelJoinTokenRefresh();
+                _audioMixCoordinator.LeaveOrResetRoom(preserveServerCapability: IsConnected);
                 WipeEphemeralWhipSession();
                 ResetLiveStageLocalState(clearChannelStreams: false);
                 bool hasTransportStream = _transport.ActiveStreamServerUrl is not null
@@ -11147,6 +11705,11 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         float localInputMonitorLevel = LocalInputMonitorLevel;
         float localInputMonitorDbfs = LocalInputMonitorDbfs;
         IReadOnlyList<ParticipantState> participants = _transport.Participants;
+        if (voiceState == VoiceConnectionState.Connected)
+        {
+            _audioMixCoordinator.OnRemoteParticipantsObserved(participants);
+            _audioMixCoordinator.SyncFromTransportStatus();
+        }
         RefreshAudioRoleStatusFromTransport();
 
         if (_lastVoiceState != voiceState)
@@ -16871,6 +17434,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             if (code == MumboVoiceNative.StatusOk)
             {
+                _audioMixCoordinator.NotifyE2eeActivated();
                 PushToast("E2EE configured", $"{mode.ToDisplayName()} enabled (slot {clampedIndex}).", ToastSeverity.Success);
             }
             else

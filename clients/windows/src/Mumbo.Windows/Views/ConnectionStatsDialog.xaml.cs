@@ -6,6 +6,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Services;
 using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
@@ -23,7 +24,8 @@ public sealed record ConnectionStatsSnapshot(
     int ParticipantCount = 0,
     bool E2eeEnabled = false,
     string E2eeMode = "none",
-    VoiceConnectionState ConnectionState = VoiceConnectionState.Disconnected)
+    VoiceConnectionState ConnectionState = VoiceConnectionState.Disconnected,
+    DownlinkAudioStatsSummary? DownlinkAudio = null)
 {
     /// <summary>Creates a diagnostics snapshot from the live <see cref="MumboSessionStore"/> state.</summary>
     public static ConnectionStatsSnapshot FromStore(
@@ -55,7 +57,8 @@ public sealed record ConnectionStatsSnapshot(
             ParticipantCount: store.Participants.Count,
             E2eeEnabled: activeChannel?.E2eeEnabled ?? false,
             E2eeMode: activeChannel?.E2eeMode ?? "none",
-            ConnectionState: store.VoiceState);
+            ConnectionState: store.VoiceState,
+            DownlinkAudio: store.DownlinkAudioStatsSummary);
     }
 }
 
@@ -225,6 +228,33 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
             ? snapshot.AudioCodec.Trim()
             : "—";
 
+        // Downlink Audio Mode & Track Count (ADR-0009)
+        bool isZh = AudioMixLocalization.IsChineseUiCulture;
+        DownlinkAudioLabelText.Text = AudioMixLocalization.Get("AudioMixSectionTitle");
+        DownlinkAudioStatsSummary downlinkSummary = snapshot.DownlinkAudio
+            ?? new DownlinkAudioStatsSummary(
+                EffectiveMode: DownlinkAudioMode.Direct,
+                Reason: snapshot.E2eeEnabled ? AudioMixReason.E2ee : AudioMixReason.Default,
+                RawReason: snapshot.E2eeEnabled ? "e2ee" : "default",
+                SplitTrackCount: 0,
+                DirectTrackCount: Math.Max(0, snapshot.ParticipantCount - 1),
+                MixTrackCount: 0);
+        DownlinkAudioValueText.Text = downlinkSummary.FormatPrimary(isZh);
+        string? reasonLabel = downlinkSummary.FormatFallbackReason(isZh);
+        if (!string.IsNullOrWhiteSpace(reasonLabel))
+        {
+            DownlinkAudioReasonText.Text = reasonLabel;
+            DownlinkAudioReasonText.Foreground = downlinkSummary.IsWarningReason
+                ? AudioMixBadgeFactory.CreateOrangeWarningBrush()
+                : _neutralAccentBrush;
+            DownlinkAudioReasonText.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            DownlinkAudioReasonText.Text = string.Empty;
+            DownlinkAudioReasonText.Visibility = Visibility.Collapsed;
+        }
+
         // Server URL
         string displayUrl = !string.IsNullOrWhiteSpace(snapshot.ServerUrl)
             ? snapshot.ServerUrl.Trim()
@@ -294,7 +324,9 @@ public sealed partial class ConnectionStatsDialog : ContentDialog
                 string.Equals(e.PropertyName, nameof(MumboSessionStore.ActiveChannelId), StringComparison.Ordinal) ||
                 string.Equals(e.PropertyName, nameof(MumboSessionStore.Participants), StringComparison.Ordinal) ||
                 string.Equals(e.PropertyName, nameof(MumboSessionStore.VoiceState), StringComparison.Ordinal) ||
-                string.Equals(e.PropertyName, nameof(MumboSessionStore.ServerInfo), StringComparison.Ordinal))
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.ServerInfo), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.DownlinkAudioStatus), StringComparison.Ordinal) ||
+                string.Equals(e.PropertyName, nameof(MumboSessionStore.DownlinkAudioStatsSummary), StringComparison.Ordinal))
             {
                 UpdateSnapshot(ConnectionStatsSnapshot.FromStore(
                     store,

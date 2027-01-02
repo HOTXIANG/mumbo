@@ -82,7 +82,7 @@
 
             <Border Height="1" Background="{ThemeResource FlyoutDividerBrush}" />
 
-            <!-- Per-User Volume Slider (0–200%) -->
+            <!-- Per-User Volume Slider (0–300%) -->
             <StackPanel Spacing="6">
                 <Grid ColumnSpacing="6">
                     <Grid.ColumnDefinitions>
@@ -117,7 +117,7 @@
 
                 <Slider x:Name="VolumeSlider"
                         Minimum="0"
-                        Maximum="200"
+                        Maximum="300"
                         Value="100"
                         StepFrequency="1"
                         TickPlacement="None"
@@ -160,6 +160,149 @@
                                   Toggled="LocalMuteToggle_Toggled" />
                 </Grid>
             </Border>
+
+            <Border Height="1" Background="{ThemeResource FlyoutDividerBrush}" />
+
+            <!-- Downlink Audio Routing & Split-Out Section (ADR-0009, Apple benchmark parity) -->
+            <StackPanel x:Name="DownlinkAudioSection" Spacing="8">
+                <Grid ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+
+                    <TextBlock x:Name="DownlinkAudioHeaderText"
+                               Grid.Column="0"
+                               Text="Downlink Audio"
+                               FontSize="11.5"
+                               FontWeight="Medium"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}"
+                               VerticalAlignment="Center" />
+
+                    <ContentPresenter x:Name="DownlinkRouteBadgeHost"
+                                      Grid.Column="1"
+                                      VerticalAlignment="Center" />
+                </Grid>
+
+                <!-- Active Mixed or Disabled Split Toggle Button -->
+                <Button x:Name="SplitTrackActionButton"
+                        HorizontalAlignment="Stretch"
+                        CornerRadius="8"
+                        Padding="10,6"
+                        Click="SplitTrackActionButton_Click">
+                    <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                        <FontIcon x:Name="SplitTrackActionIcon" Glyph="&#xE9E9;" FontSize="12" VerticalAlignment="Center" />
+                        <TextBlock x:Name="SplitTrackActionText"
+                                   Text="Split Track"
+                                   FontSize="12"
+                                   FontWeight="Medium"
+                                   VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+
+                <!-- Non-E2EE Direct Per-User: Editable Segmented Routing + Switch to Server Mixed CTA -->
+                <StackPanel x:Name="DirectOverridePanel" Spacing="8" Visibility="Collapsed">
+                    <TextBlock x:Name="PerUserRoutingLabelText"
+                               Text="Per-User Audio Routing"
+                               FontSize="11"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}" />
+
+                    <Border CornerRadius="8"
+                            Padding="2"
+                            Background="{ThemeResource FlyoutPillBgBrush}"
+                            BorderBrush="{ThemeResource FlyoutBorderBrush}"
+                            BorderThickness="1">
+                        <Grid ColumnSpacing="2">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="DirectOverrideServerMixButton"
+                                    Grid.Column="0"
+                                    HorizontalAlignment="Stretch"
+                                    CornerRadius="6"
+                                    BorderThickness="0"
+                                    Padding="6,5"
+                                    FontSize="11"
+                                    Content="Server Mix"
+                                    Click="DirectOverrideServerMixButton_Click" />
+                            <Button x:Name="DirectOverrideIndependentButton"
+                                    Grid.Column="1"
+                                    HorizontalAlignment="Stretch"
+                                    CornerRadius="6"
+                                    BorderThickness="0"
+                                    Padding="6,5"
+                                    FontSize="11"
+                                    Content="Independent Track"
+                                    Click="DirectOverrideIndependentButton_Click" />
+                        </Grid>
+                    </Border>
+
+                    <TextBlock x:Name="DirectOverrideHintText"
+                               Text="Your default mode is Direct Per-User (all tracks independent). Switch default to Server Mixed to mix non-split users."
+                               FontSize="10.5"
+                               TextWrapping="Wrap"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}" />
+
+                    <Button x:Name="SwitchToServerMixedButton"
+                            HorizontalAlignment="Stretch"
+                            CornerRadius="8"
+                            Padding="10,7"
+                            Background="{ThemeResource FlyoutAccentBrush}"
+                            Foreground="White"
+                            BorderThickness="0"
+                            Click="SwitchToServerMixedButton_Click">
+                        <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Center">
+                            <FontIcon Glyph="&#xE8D6;" FontSize="12" Foreground="White" VerticalAlignment="Center" />
+                            <TextBlock x:Name="SwitchToServerMixedText"
+                                       Text="Switch to Server Mixed"
+                                       FontSize="12"
+                                       FontWeight="SemiBold"
+                                       Foreground="White"
+                                       VerticalAlignment="Center" />
+                        </StackPanel>
+                    </Button>
+                </StackPanel>
+
+                <!-- Optional Note / Disabled Reason / FX Hint -->
+                <Grid x:Name="DownlinkNoteRow" ColumnSpacing="5" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon x:Name="DownlinkNoteIcon"
+                              Grid.Column="0"
+                              Glyph="&#xE72E;"
+                              FontSize="11"
+                              VerticalAlignment="Top"
+                              Margin="0,1,0,0"
+                              Visibility="Collapsed" />
+                    <TextBlock x:Name="DownlinkNoteText"
+                               Grid.Column="1"
+                               FontSize="10.5"
+                               TextWrapping="Wrap"
+                               Foreground="{ThemeResource FlyoutMutedTextBrush}" />
+                </Grid>
+
+                <!-- Scoped Single-Speaker Error Warning -->
+                <Grid x:Name="DownlinkErrorRow" ColumnSpacing="5" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <FontIcon Grid.Column="0"
+                              Glyph="&#xE7BA;"
+                              FontSize="11"
+                              Foreground="#FFFF9F0A"
+                              VerticalAlignment="Top"
+                              Margin="0,1,0,0" />
+                    <TextBlock x:Name="DownlinkErrorText"
+                               Grid.Column="1"
+                               FontSize="10.5"
+                               TextWrapping="Wrap"
+                               Foreground="#FFFF9F0A" />
+                </Grid>
+            </StackPanel>
 
             <Border Height="1" Background="{ThemeResource FlyoutDividerBrush}" />
 

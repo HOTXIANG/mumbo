@@ -151,4 +151,31 @@
   <data name="DiagnosticsExportFailed" xml:space="preserve"><value>无法导出脱敏诊断包。</value></data>
   <data name="DiagnosticsExportFallbackNotice" xml:space="preserve"><value>文件选择器不可用 — 已将脱敏诊断包保存至日志目录。</value></data>
   <data name="DiagnosticsBundleFileTypeLabel" xml:space="preserve"><value>Mumbo 脱敏诊断包</value></data>
+  <data name="AudioMixSectionTitle" xml:space="preserve"><value>下行音频</value></data>
+  <data name="AudioMixModeLabel" xml:space="preserve"><value>下行音频模式</value></data>
+  <data name="AudioMixModeMixedDefault" xml:space="preserve"><value>服务端混音（默认）</value></data>
+  <data name="AudioMixModeDirectPerUser" xml:space="preserve"><value>逐人直连</value></data>
+  <data name="AudioMixBadgeServerMix" xml:space="preserve"><value>服务端混音</value></data>
+  <data name="AudioMixBadgeSplitTrackLocalFx" xml:space="preserve"><value>独立轨 · 本地音效</value></data>
+  <data name="AudioMixOptionIndependentTrack" xml:space="preserve"><value>独立音轨</value></data>
+  <data name="AudioMixActionSplitTrack" xml:space="preserve"><value>拆出独立轨</value></data>
+  <data name="AudioMixActionReturnToServerMix" xml:space="preserve"><value>回到服务端混音</value></data>
+  <data name="AudioMixActionSwitchToServerMixed" xml:space="preserve"><value>切换至服务端混音</value></data>
+  <data name="AudioMixPerUserRoutingLabel" xml:space="preserve"><value>单用户音频路由</value></data>
+  <data name="AudioMixSplitForLocalFxNote" xml:space="preserve"><value>已从服务端混音拆出以应用本地音效</value></data>
+  <data name="AudioMixDirectOverrideHint" xml:space="preserve"><value>你当前的默认模式为逐人直连（全部独立音轨）。将默认模式切换为服务端混音后，未拆轨用户将合并混音。</value></data>
+  <data name="AudioMixFootnoteE2ee" xml:space="preserve"><value>端到端加密频道始终使用逐人直连音频。</value></data>
+  <data name="AudioMixFootnoteServerUnsupported" xml:space="preserve"><value>此服务器未启用服务端混音能力。</value></data>
+  <data name="AudioMixFootnoteMixerUnavailable" xml:space="preserve"><value>服务端混音器当前不可用，已回退至逐人直连音频。</value></data>
+  <data name="AudioMixFootnoteMixed" xml:space="preserve"><value>接收单条 48 kHz 立体声服务端混音以降低带宽与 CPU 占用；启用单用户音效时会自动拆轨。</value></data>
+  <data name="AudioMixFootnoteDirect" xml:space="preserve"><value>独立订阅每位远端发言者音轨；房内实时切换无需重连。</value></data>
+  <data name="AudioMixDisableFxToReturnHint" xml:space="preserve"><value>停用或移除本地音效后即可回到服务端混音。</value></data>
+  <data name="AudioMixTrackInServerMixFxHint" xml:space="preserve"><value>当前处于服务端混音——拆轨后本地音效才会生效。</value></data>
+  <data name="AudioMixSwitchingMode" xml:space="preserve"><value>正在切换下行模式…</value></data>
+  <data name="AudioMixReasonE2ee" xml:space="preserve"><value>端到端加密</value></data>
+  <data name="AudioMixReasonMixerUnavailable" xml:space="preserve"><value>混音器不可用</value></data>
+  <data name="AudioMixReasonClientOverride" xml:space="preserve"><value>客户端覆盖</value></data>
+  <data name="AudioMixRemoteUsersHeading" xml:space="preserve"><value>远端用户</value></data>
+  <data name="AudioMixA11yServerMix" xml:space="preserve"><value>服务端混音</value></data>
+  <data name="AudioMixA11ySplitTrackLocalFx" xml:space="preserve"><value>独立轨，本地音效</value></data>
 </root>

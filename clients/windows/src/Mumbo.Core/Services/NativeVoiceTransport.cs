@@ -50,6 +50,10 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private readonly Func<nint, string, int> _connectStreamRoomNative;
     private readonly Func<nint, int> _disconnectStreamRoomNative;
     private readonly Func<nint, string?> _streamRoomStatusJsonNative;
+    private readonly Func<nint, string, int> _audioMixConfigureNative;
+    private readonly Func<nint, string, int> _audioMixEventNative;
+    private readonly Func<nint, string?> _audioMixPollActionsNative;
+    private readonly Func<nint, string?> _audioMixStatusJsonNative;
     private readonly Func<string?>? _stateJsonProvider;
 
     internal delegate int PollVideoFrameRgbaDelegate(
@@ -80,6 +84,15 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private bool _liveStageSupported;
     private bool _streamRoomSupported = true;
     private bool _audioRoleSupported = true;
+    private bool _audioMixSupported = true;
+    private AudioMixNativeStatus _audioMixStatus = AudioMixNativeStatus.Default;
+    private string _configuredMixerIdentity = AudioMixConstants.DefaultMixerIdentity;
+    private string _configuredMixTrackName = string.Empty;
+    private bool _mixTrackSubscribed;
+    private bool _isMixTrackPlayoutMuted;
+    private readonly HashSet<string> _subscribedDirectIdentities = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, float> _localParticipantGains = new(StringComparer.Ordinal);
+    private Dictionary<string, SpeakerMixPreference>? _initialAudioMixSpeakers;
     private ulong _activeSwitchGeneration;
     private ulong _localNextSwitchGeneration;
     private string? _activeServerUrl;
@@ -147,9 +160,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectStreamRoomNative = MumboVoiceNative.ConnectStreamRoom;
         _disconnectStreamRoomNative = MumboVoiceNative.DisconnectStreamRoom;
         _streamRoomStatusJsonNative = MumboVoiceNative.GetStreamRoomStatusJson;
+        _audioMixConfigureNative = MumboVoiceNative.AudioMixConfigureJson;
+        _audioMixEventNative = MumboVoiceNative.AudioMixEventJson;
+        _audioMixPollActionsNative = MumboVoiceNative.PollAudioMixActionsJson;
+        _audioMixStatusJsonNative = MumboVoiceNative.GetAudioMixStatusJson;
         _warmSwitchSupported = true;
         _liveStageSupported = true;
         _streamRoomSupported = true;
+        _audioMixSupported = true;
         _pollInterval = DefaultPollInterval;
     }
 
@@ -180,7 +198,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, string?>? audioRoleStatusJsonNative = null,
         Func<nint, string, int>? connectStreamRoomNative = null,
         Func<nint, int>? disconnectStreamRoomNative = null,
-        Func<nint, string?>? streamRoomStatusJsonNative = null)
+        Func<nint, string?>? streamRoomStatusJsonNative = null,
+        Func<nint, string, int>? audioMixConfigureNative = null,
+        Func<nint, string, int>? audioMixEventNative = null,
+        Func<nint, string?>? audioMixPollActionsNative = null,
+        Func<nint, string?>? audioMixStatusJsonNative = null)
     {
         _handle = handle;
         _connectNative = connectNative ?? throw new ArgumentNullException(nameof(connectNative));
@@ -222,6 +244,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectStreamRoomNative = connectStreamRoomNative ?? ((_, _) => MumboVoiceNative.StatusOk);
         _disconnectStreamRoomNative = disconnectStreamRoomNative ?? (_ => MumboVoiceNative.StatusOk);
         _streamRoomStatusJsonNative = streamRoomStatusJsonNative ?? (_ => null);
+        _audioMixSupported = audioMixConfigureNative is not null
+            || audioMixEventNative is not null
+            || audioMixPollActionsNative is not null
+            || audioMixStatusJsonNative is not null;
+        _audioMixConfigureNative = audioMixConfigureNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _audioMixEventNative = audioMixEventNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _audioMixPollActionsNative = audioMixPollActionsNative ?? (_ => null);
+        _audioMixStatusJsonNative = audioMixStatusJsonNative ?? (_ => null);
         _stateJsonProvider = stateJsonProvider ?? (() => null);
         _pollInterval = DefaultPollInterval;
     }
@@ -258,10 +288,16 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectStreamRoomNative = (_, _) => MumboVoiceNative.StatusOk;
         _disconnectStreamRoomNative = _ => MumboVoiceNative.StatusOk;
         _streamRoomStatusJsonNative = _ => null;
+        _audioMixConfigureNative = (_, _) => MumboVoiceNative.StatusOk;
+        _audioMixEventNative = (_, _) => MumboVoiceNative.StatusOk;
+        _audioMixPollActionsNative = _ => null;
+        _audioMixStatusJsonNative = _ => null;
         _streamRoomSupported = false;
+        _audioMixSupported = false;
         _pollInterval = DefaultPollInterval;
         _fallback.StateChanged += OnFallbackStateChanged;
         _fallback.SwitchStatusChanged += OnFallbackSwitchStatusChanged;
+        _fallback.AudioMixActionsAvailable += OnFallbackAudioMixActionsAvailable;
     }
 
     internal NativeVoiceTransport(
@@ -284,7 +320,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         Func<nint, string?>? audioRoleStatusJsonNative = null,
         Func<nint, string, int>? connectStreamRoomNative = null,
         Func<nint, int>? disconnectStreamRoomNative = null,
-        Func<nint, string?>? streamRoomStatusJsonNative = null)
+        Func<nint, string?>? streamRoomStatusJsonNative = null,
+        Func<nint, string, int>? audioMixConfigureNative = null,
+        Func<nint, string, int>? audioMixEventNative = null,
+        Func<nint, string?>? audioMixPollActionsNative = null,
+        Func<nint, string?>? audioMixStatusJsonNative = null)
     {
         _connectNative = MumboVoiceNative.Connect;
         _disconnectNative = MumboVoiceNative.Disconnect;
@@ -319,6 +359,14 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         _connectStreamRoomNative = connectStreamRoomNative ?? ((_, _) => MumboVoiceNative.StatusOk);
         _disconnectStreamRoomNative = disconnectStreamRoomNative ?? (_ => MumboVoiceNative.StatusOk);
         _streamRoomStatusJsonNative = streamRoomStatusJsonNative ?? (_ => null);
+        _audioMixSupported = audioMixConfigureNative is not null
+            || audioMixEventNative is not null
+            || audioMixPollActionsNative is not null
+            || audioMixStatusJsonNative is not null;
+        _audioMixConfigureNative = audioMixConfigureNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _audioMixEventNative = audioMixEventNative ?? ((_, _) => MumboVoiceNative.StatusOk);
+        _audioMixPollActionsNative = audioMixPollActionsNative ?? (_ => null);
+        _audioMixStatusJsonNative = audioMixStatusJsonNative ?? (_ => null);
         _stateJsonProvider = stateJsonProvider ?? throw new ArgumentNullException(nameof(stateJsonProvider));
         TimeSpan resolvedInterval = pollInterval ?? DefaultPollInterval;
         if (resolvedInterval <= TimeSpan.Zero)
@@ -1229,6 +1277,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _isPostVadGateOpen = false;
                     _localMicPreviewActive = false;
                     _localMicPreviewLevel = 0f;
+                    _isMixTrackPlayoutMuted = false;
+                    ResetStaleRoomE2eeIfTargetNonE2eeLocked(token);
+                    ApplyTokenAudioMixMetadataLocked(token);
                     _lastSnapshotJson = null;
                     _nativeParticipants =
                     [
@@ -1242,6 +1293,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     ];
 
                     TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                    _ = TryRefreshAudioMixStatusLocked();
                     if (!TryRefreshAudioRoleStatusLocked())
                     {
                         _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
@@ -1276,6 +1328,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
         catch
         {
+            lock (_sync)
+            {
+                _isMixTrackPlayoutMuted = false;
+            }
+
             CancelAndDisposeWhenDone(staleCts, staleTask);
             if (finalStatus is not null)
             {
@@ -1450,6 +1507,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     _isPostVadGateOpen = false;
                     _localMicPreviewActive = false;
                     _localMicPreviewLevel = 0f;
+                    _isMixTrackPlayoutMuted = false;
+                    ResetStaleRoomE2eeIfTargetNonE2eeLocked(token);
+                    ApplyTokenAudioMixMetadataLocked(token);
                     _nativeParticipants =
                     [
                         new ParticipantState(
@@ -1462,6 +1522,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     ];
 
                     TrySyncFromNativeStateLocked(allowDisconnect: false, out _, out _);
+                    _ = TryRefreshAudioMixStatusLocked();
                     if (!TryRefreshAudioRoleStatusLocked())
                     {
                         _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
@@ -1476,6 +1537,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         }
         catch
         {
+            lock (_sync)
+            {
+                _isMixTrackPlayoutMuted = false;
+            }
+
             CancelAndDisposeWhenDone(previousCts, previousTask);
             if (disconnectedPrevious)
             {
@@ -1567,6 +1633,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _localMicPreviewLevel = 0f;
                 _localAudioLevel = 0f;
                 _activeAecMode = ActiveAecMode.None;
+                _e2eeStatus = E2eeStatusSnapshot.Disabled;
+                ResetAudioMixTrackingLocked();
                 if (!TryRefreshAudioRoleStatusLocked())
                 {
                     _audioRoleStatus = BuildFallbackAudioRoleStatusLocked();
@@ -2393,6 +2461,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         bool shouldStopPolling;
         CancellationTokenSource? pollCts = null;
         Task? pollTask = null;
+        IReadOnlyList<AudioMixNativeAction> drainedAudioMixActions = [];
 
         lock (_sync)
         {
@@ -2403,6 +2472,24 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             }
 
             TrySyncFromNativeStateLocked(allowDisconnect: true, out changed, out shouldStopPolling);
+            if (!shouldStopPolling)
+            {
+                if (TryRefreshAudioMixStatusLocked())
+                {
+                    changed = true;
+                }
+
+                drainedAudioMixActions = DrainNativeAudioMixActionsLocked();
+                if (drainedAudioMixActions.Count > 0)
+                {
+                    changed = true;
+                }
+            }
+            else
+            {
+                ResetAudioMixTrackingLocked();
+            }
+
             remoteDisconnected = shouldStopPolling && changed;
             if (shouldStopPolling)
             {
@@ -2413,6 +2500,11 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         if (shouldStopPolling)
         {
             CancelAndDisposeWhenDone(pollCts, pollTask);
+        }
+
+        if (drainedAudioMixActions.Count > 0)
+        {
+            RaiseAudioMixActionsAvailable(drainedAudioMixActions);
         }
 
         return changed;
@@ -2426,7 +2518,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         string? json,
         string? fallbackLocalIdentity,
         out NativeVoiceStateSnapshot? snapshot,
-        TransmitMode transmitMode = TransmitMode.VoiceActivity)
+        TransmitMode transmitMode = TransmitMode.VoiceActivity,
+        string? mixerIdentity = null)
     {
         snapshot = null;
         if (string.IsNullOrWhiteSpace(json))
@@ -2512,7 +2605,8 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     }
 
                     string? identity = ReadOptionalString(item, "identity");
-                    if (string.IsNullOrWhiteSpace(identity))
+                    if (string.IsNullOrWhiteSpace(identity)
+                        || AudioMixConstants.IsMixerIdentity(identity, mixerIdentity))
                     {
                         continue;
                     }
@@ -2647,6 +2741,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                 _localMicPreviewLevel = 0f;
                 _localAudioLevel = 0f;
                 _activeAecMode = ActiveAecMode.None;
+                ResetAudioMixTrackingLocked();
                 _lastSnapshotJson = null;
                 _nativeParticipants = [];
             }
@@ -2659,6 +2754,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             {
                 _fallback.StateChanged -= OnFallbackStateChanged;
                 _fallback.SwitchStatusChanged -= OnFallbackSwitchStatusChanged;
+                _fallback.AudioMixActionsAvailable -= OnFallbackAudioMixActionsAvailable;
                 if (_fallback is IDisposable disposableFallback)
                 {
                     disposableFallback.Dispose();
@@ -2718,7 +2814,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             return;
         }
 
-        if (!TryParseStateSnapshot(json, _localIdentity, out NativeVoiceStateSnapshot? snapshot, _transmitMode)
+        if (!TryParseStateSnapshot(json, _localIdentity, out NativeVoiceStateSnapshot? snapshot, _transmitMode, _configuredMixerIdentity)
             || snapshot is null)
         {
             return;
@@ -3186,6 +3282,9 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
     private void OnFallbackSwitchStatusChanged(object? sender, ChannelSwitchStatus status) =>
         RaiseSwitchStatusChanged(status);
 
+    private void OnFallbackAudioMixActionsAvailable(object? sender, IReadOnlyList<AudioMixNativeAction> actions) =>
+        RaiseAudioMixActionsAvailable(actions);
+
     private ChannelSwitchStatus? ReadSwitchStatusLocked()
     {
         if (!_warmSwitchSupported || _handle == nint.Zero)
@@ -3230,7 +3329,7 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         return null;
     }
 
-    private string BuildConnectPayloadJson(JoinTokenResponse token)
+    internal string BuildConnectPayloadJson(JoinTokenResponse token)
     {
         static bool IsKnownProfile(string? profile) => profile is "voice" or "low_bandwidth" or "music_hifi";
 
@@ -3245,6 +3344,25 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             ? AudioQualityDefaults.DefaultBitrateBps
             : AudioQualityDefaults.ClampBitrateBps(_audioBitrateBps);
         bool muted = _isMuted || _isDeafened;
+        Dictionary<string, SpeakerMixPreference>? sanitizedSpeakers = null;
+        if (_initialAudioMixSpeakers is { Count: > 0 } initial)
+        {
+            sanitizedSpeakers = new Dictionary<string, SpeakerMixPreference>(initial.Count, StringComparer.Ordinal);
+            foreach ((string id, SpeakerMixPreference pref) in initial)
+            {
+                if (AudioMixConstants.IsValidSpeakerIdentity(id, token.AudioMix?.ResolvedMixerIdentity)
+                    && !string.Equals(id, token.Identity, StringComparison.Ordinal))
+                {
+                    sanitizedSpeakers[id] = pref.Clamped();
+                }
+            }
+
+            if (sanitizedSpeakers.Count == 0)
+            {
+                sanitizedSpeakers = null;
+            }
+        }
+
         var payload = new
         {
             url = token.Url,
@@ -3259,6 +3377,16 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
             stream_node_region = token.StreamNodeRegion,
             stream_split = token.StreamSplit,
             live_room_name = token.LiveRoomName,
+            audio_mix = token.AudioMix is { } mix ? new
+            {
+                mode = mix.ParsedMode.ToWireName(),
+                reason = string.IsNullOrWhiteSpace(mix.Reason) ? mix.ParsedReason.ToWireName() : mix.Reason,
+                mixer_identity = mix.ResolvedMixerIdentity,
+                mix_track_name = mix.ResolveMixTrackName(token.Identity),
+                sample_rate_hz = mix.SampleRateHz > 0 ? mix.SampleRateHz : AudioMixConstants.DefaultSampleRateHz,
+                channels = mix.Channels > 0 ? mix.Channels : AudioMixConstants.DefaultChannels,
+            } : null,
+            audio_mix_speakers = sanitizedSpeakers ?? new Dictionary<string, SpeakerMixPreference>(StringComparer.Ordinal),
             options = new
             {
                 muted,
@@ -3851,6 +3979,34 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
                     Kdf: mode.ToKdfName(),
                     KeyIndex: keyIndex,
                     Epoch: 0);
+                // Enforce fail-closed Direct (e2ee) on the native audio-mix router immediately.
+                if (_audioMixSupported && _handle != nint.Zero && _connectionState == VoiceConnectionState.Connected)
+                {
+                    var e2eePayload = new AudioMixSessionConfigPayload(
+                        Mode: DownlinkAudioMode.Direct.ToWireName(),
+                        Reason: AudioMixReason.E2ee.ToWireName(),
+                        MixerIdentity: _configuredMixerIdentity,
+                        MixTrackName: _configuredMixTrackName,
+                        SampleRateHz: AudioMixConstants.DefaultSampleRateHz,
+                        Channels: AudioMixConstants.DefaultChannels,
+                        E2eeActive: true,
+                        HasE2eeKey: true,
+                        OwnIdentity: _localIdentity,
+                        ServerAudioMixSupported: false);
+                    try
+                    {
+                        _ = _audioMixConfigureNative(_handle, JsonSerializer.Serialize(e2eePayload));
+                        _ = TryRefreshAudioMixStatusLocked();
+                    }
+                    catch (EntryPointNotFoundException)
+                    {
+                        _audioMixSupported = false;
+                    }
+                    catch (DllNotFoundException)
+                    {
+                        _audioMixSupported = false;
+                    }
+                }
             }
             else
             {
@@ -4060,6 +4216,504 @@ public sealed class NativeVoiceTransport : IVoiceTransport, IDisposable
         RaiseStateChanged();
         return code;
     }
+
+    public event EventHandler<IReadOnlyList<AudioMixNativeAction>>? AudioMixActionsAvailable;
+
+    public AudioMixNativeStatus AudioMixStatus
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.AudioMixStatus;
+            }
+
+            lock (_sync)
+            {
+                return _audioMixStatus;
+            }
+        }
+    }
+
+    public bool SupportsAudioMixRouter
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.SupportsAudioMixRouter;
+            }
+
+            lock (_sync)
+            {
+                return _audioMixSupported && _handle != nint.Zero;
+            }
+        }
+    }
+
+    public bool IsMixTrackSubscribed
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsMixTrackSubscribed;
+            }
+
+            lock (_sync)
+            {
+                return _mixTrackSubscribed;
+            }
+        }
+    }
+
+    public bool IsMixTrackPlayoutMuted
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.IsMixTrackPlayoutMuted;
+            }
+
+            lock (_sync)
+            {
+                return _isMixTrackPlayoutMuted;
+            }
+        }
+    }
+
+    public IReadOnlySet<string> SubscribedDirectAudioIdentities
+    {
+        get
+        {
+            if (_fallback is not null)
+            {
+                return _fallback.SubscribedDirectAudioIdentities;
+            }
+
+            lock (_sync)
+            {
+                return new HashSet<string>(_subscribedDirectIdentities, StringComparer.Ordinal);
+            }
+        }
+    }
+
+    public void SetInitialAudioMixSpeakers(IReadOnlyDictionary<string, SpeakerMixPreference>? speakers)
+    {
+        if (_fallback is not null)
+        {
+            _fallback.SetInitialAudioMixSpeakers(speakers);
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (speakers is null || speakers.Count == 0)
+            {
+                _initialAudioMixSpeakers = null;
+                return;
+            }
+
+            var copy = new Dictionary<string, SpeakerMixPreference>(speakers.Count, StringComparer.Ordinal);
+            foreach ((string id, SpeakerMixPreference pref) in speakers)
+            {
+                if (AudioMixConstants.IsValidSpeakerIdentity(id, _configuredMixerIdentity))
+                {
+                    copy[id] = pref.Clamped();
+                }
+            }
+
+            _initialAudioMixSpeakers = copy.Count > 0 ? copy : null;
+        }
+    }
+
+    public async Task<int> ConfigureAudioMixAsync(
+        AudioMixSessionConfigPayload config,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.ConfigureAudioMixAsync(config, cancellationToken).ConfigureAwait(false);
+        }
+
+        string configJson = JsonSerializer.Serialize(config);
+        int code = MumboVoiceNative.ErrTransport;
+        IReadOnlyList<AudioMixNativeAction> drained = [];
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || !_audioMixSupported || _handle == nint.Zero)
+                {
+                    code = _handle == nint.Zero ? MumboVoiceNative.ErrNull : MumboVoiceNative.ErrTransport;
+                    return;
+                }
+
+                if (!string.IsNullOrWhiteSpace(config.MixerIdentity))
+                {
+                    _configuredMixerIdentity = config.MixerIdentity.Trim();
+                }
+
+                if (!string.IsNullOrWhiteSpace(config.MixTrackName))
+                {
+                    _configuredMixTrackName = config.MixTrackName;
+                }
+
+                try
+                {
+                    code = _audioMixConfigureNative(_handle, configJson);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _audioMixSupported = false;
+                    code = MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    _audioMixSupported = false;
+                    code = MumboVoiceNative.ErrTransport;
+                }
+
+                if (code == MumboVoiceNative.StatusOk)
+                {
+                    _ = TryRefreshAudioMixStatusLocked();
+                    drained = DrainNativeAudioMixActionsLocked();
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (drained.Count > 0)
+        {
+            RaiseAudioMixActionsAvailable(drained);
+        }
+
+        if (code == MumboVoiceNative.StatusOk)
+        {
+            RaiseStateChanged();
+        }
+
+        return code;
+    }
+
+    public async Task<int> PushAudioMixEventAsync(
+        AudioMixNativeEventPayload audioMixEvent,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(audioMixEvent);
+        cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
+
+        if (_fallback is not null)
+        {
+            return await _fallback.PushAudioMixEventAsync(audioMixEvent, cancellationToken).ConfigureAwait(false);
+        }
+
+        string eventJson = JsonSerializer.Serialize(audioMixEvent);
+        int code = MumboVoiceNative.ErrTransport;
+        IReadOnlyList<AudioMixNativeAction> drained = [];
+        await Task.Run(() =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_sync)
+            {
+                if (_disposed || !_audioMixSupported || _handle == nint.Zero)
+                {
+                    code = _handle == nint.Zero ? MumboVoiceNative.ErrNull : MumboVoiceNative.ErrTransport;
+                    return;
+                }
+
+                try
+                {
+                    code = _audioMixEventNative(_handle, eventJson);
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _audioMixSupported = false;
+                    code = MumboVoiceNative.ErrTransport;
+                }
+                catch (DllNotFoundException)
+                {
+                    _audioMixSupported = false;
+                    code = MumboVoiceNative.ErrTransport;
+                }
+
+                if (code == MumboVoiceNative.StatusOk)
+                {
+                    _ = TryRefreshAudioMixStatusLocked();
+                    drained = DrainNativeAudioMixActionsLocked();
+                }
+            }
+        }, cancellationToken).ConfigureAwait(false);
+
+        if (drained.Count > 0)
+        {
+            RaiseAudioMixActionsAvailable(drained);
+        }
+
+        if (code == MumboVoiceNative.StatusOk)
+        {
+            RaiseStateChanged();
+        }
+
+        return code;
+    }
+
+    public IReadOnlyList<AudioMixNativeAction> PollAudioMixActions()
+    {
+        if (_fallback is not null)
+        {
+            return _fallback.PollAudioMixActions();
+        }
+
+        lock (_sync)
+        {
+            if (_disposed || !_audioMixSupported || _handle == nint.Zero)
+            {
+                return [];
+            }
+
+            return DrainNativeAudioMixActionsLocked();
+        }
+    }
+
+    public AudioMixNativeStatus GetAudioMixStatus()
+    {
+        if (_fallback is not null)
+        {
+            return _fallback.GetAudioMixStatus();
+        }
+
+        lock (_sync)
+        {
+            if (_disposed || !_audioMixSupported || _handle == nint.Zero)
+            {
+                return _audioMixStatus;
+            }
+
+            _ = TryRefreshAudioMixStatusLocked();
+            return _audioMixStatus;
+        }
+    }
+
+    public void SetLocalParticipantGain(string identity, float linearGain)
+    {
+        if (_fallback is not null)
+        {
+            _fallback.SetLocalParticipantGain(identity, linearGain);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(identity))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (AudioMixConstants.IsMixerIdentity(identity, _configuredMixerIdentity))
+            {
+                return;
+            }
+
+            // Non-split speakers in Mixed mode MUST NOT modify unsubscribed local tracks.
+            if (_audioMixStatus.EffectiveMode == DownlinkAudioMode.Mixed
+                && !_audioMixStatus.SplitIdentities.Contains(identity, StringComparer.Ordinal)
+                && !_subscribedDirectIdentities.Contains(identity))
+            {
+                return;
+            }
+
+            _localParticipantGains[identity] = (float)AudioMixConstants.ClampSpeakerVolume(linearGain);
+        }
+    }
+
+    public void SetMixTrackPlayoutMuted(bool muted)
+    {
+        if (_fallback is not null)
+        {
+            _fallback.SetMixTrackPlayoutMuted(muted);
+            return;
+        }
+
+        lock (_sync)
+        {
+            _isMixTrackPlayoutMuted = muted;
+        }
+    }
+
+    public AudioMixRouteDecision EvaluateAudioTrackRoute(RemoteAudioPublicationDescriptor publication)
+    {
+        if (_fallback is not null)
+        {
+            return _fallback.EvaluateAudioTrackRoute(publication);
+        }
+
+        lock (_sync)
+        {
+            var policy = new AudioMixRoutePolicy(
+                EffectiveMode: _audioMixStatus.EffectiveMode,
+                OwnIdentity: _localIdentity ?? string.Empty,
+                MixerIdentity: _configuredMixerIdentity,
+                MixTrackName: _configuredMixTrackName,
+                SplitIdentities: new HashSet<string>(_audioMixStatus.SplitIdentities, StringComparer.Ordinal),
+                E2eeActive: _e2eeStatus.Enabled,
+                HasE2eeKey: _e2eeStatus.Enabled,
+                MixerPresent: _audioMixStatus.EffectiveMode == DownlinkAudioMode.Mixed || _mixTrackSubscribed);
+            return policy.Decide(publication);
+        }
+    }
+
+    private void ResetStaleRoomE2eeIfTargetNonE2eeLocked(JoinTokenResponse token)
+    {
+        bool targetIsE2ee = token.E2eeEnabled
+            || (!string.IsNullOrWhiteSpace(token.E2eeMode)
+                && !string.Equals(token.E2eeMode.Trim(), "none", StringComparison.OrdinalIgnoreCase))
+            || token.AudioMix?.ParsedReason == AudioMixReason.E2ee;
+        if (!targetIsE2ee)
+        {
+            _e2eeStatus = E2eeStatusSnapshot.Disabled;
+        }
+    }
+
+    private void ApplyTokenAudioMixMetadataLocked(JoinTokenResponse token)
+    {
+        _configuredMixerIdentity = token.AudioMix?.ResolvedMixerIdentity ?? AudioMixConstants.DefaultMixerIdentity;
+        _configuredMixTrackName = token.AudioMix?.ResolveMixTrackName(token.Identity)
+            ?? AudioMixConstants.MixTrackNameFor(token.Identity);
+        _mixTrackSubscribed = false;
+        _subscribedDirectIdentities.Clear();
+    }
+
+    private void ResetAudioMixTrackingLocked()
+    {
+        _audioMixStatus = AudioMixNativeStatus.Default;
+        _configuredMixerIdentity = AudioMixConstants.DefaultMixerIdentity;
+        _configuredMixTrackName = string.Empty;
+        _mixTrackSubscribed = false;
+        _isMixTrackPlayoutMuted = false;
+        _subscribedDirectIdentities.Clear();
+        _localParticipantGains.Clear();
+        _initialAudioMixSpeakers = null;
+    }
+
+    private bool TryRefreshAudioMixStatusLocked()
+    {
+        if (!_audioMixSupported || _handle == nint.Zero)
+        {
+            return false;
+        }
+
+        try
+        {
+            string? json = _audioMixStatusJsonNative(_handle);
+            if (!AudioMixNativeStatus.TryParseJson(json, out AudioMixNativeStatus? parsed) || parsed is null)
+            {
+                return false;
+            }
+
+            if (AudioMixStatusEquals(_audioMixStatus, parsed))
+            {
+                return false;
+            }
+
+            _audioMixStatus = parsed;
+            return true;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _audioMixSupported = false;
+            return false;
+        }
+        catch (DllNotFoundException)
+        {
+            _audioMixSupported = false;
+            return false;
+        }
+    }
+
+    private IReadOnlyList<AudioMixNativeAction> DrainNativeAudioMixActionsLocked()
+    {
+        if (!_audioMixSupported || _handle == nint.Zero)
+        {
+            return [];
+        }
+
+        try
+        {
+            string? json = _audioMixPollActionsNative(_handle);
+            IReadOnlyList<AudioMixNativeAction> actions = AudioMixNativeAction.ParseActionsJson(json);
+            foreach (AudioMixNativeAction action in actions)
+            {
+                switch (action.Kind)
+                {
+                    case AudioMixNativeActionKind.SubscribeMix:
+                        _mixTrackSubscribed = true;
+                        break;
+                    case AudioMixNativeActionKind.UnsubscribeMix:
+                        _mixTrackSubscribed = false;
+                        break;
+                    case AudioMixNativeActionKind.SubscribeDirect when !string.IsNullOrWhiteSpace(action.Identity):
+                        _subscribedDirectIdentities.Add(action.Identity);
+                        break;
+                    case AudioMixNativeActionKind.UnsubscribeDirect when !string.IsNullOrWhiteSpace(action.Identity):
+                        _subscribedDirectIdentities.Remove(action.Identity);
+                        break;
+                    case AudioMixNativeActionKind.ApplyLocalGain when !string.IsNullOrWhiteSpace(action.Identity):
+                        _localParticipantGains[action.Identity] = action.Gain;
+                        break;
+                    case AudioMixNativeActionKind.ReturnToMixed:
+                    case AudioMixNativeActionKind.FallbackToDirect:
+                        _isMixTrackPlayoutMuted = false;
+                        break;
+                }
+            }
+
+            return actions;
+        }
+        catch (EntryPointNotFoundException)
+        {
+            _audioMixSupported = false;
+            return [];
+        }
+        catch (DllNotFoundException)
+        {
+            _audioMixSupported = false;
+            return [];
+        }
+    }
+
+    private static bool AudioMixStatusEquals(AudioMixNativeStatus left, AudioMixNativeStatus right)
+    {
+        if (left.RequestedMode != right.RequestedMode
+            || left.EffectiveMode != right.EffectiveMode
+            || left.Reason != right.Reason
+            || !string.Equals(left.RawReason, right.RawReason, StringComparison.Ordinal)
+            || left.PendingRevision != right.PendingRevision
+            || left.AppliedRevision != right.AppliedRevision
+            || left.SplitIdentities.Count != right.SplitIdentities.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < left.SplitIdentities.Count; i++)
+        {
+            if (!string.Equals(left.SplitIdentities[i], right.SplitIdentities[i], StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private void RaiseAudioMixActionsAvailable(IReadOnlyList<AudioMixNativeAction> actions) =>
+        AudioMixActionsAvailable?.Invoke(this, actions);
 
     private void RaiseStateChanged() => StateChanged?.Invoke(this, EventArgs.Empty);
 

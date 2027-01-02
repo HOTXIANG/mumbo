@@ -102,6 +102,7 @@
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
 
                         <!-- RTT -->
@@ -185,6 +186,31 @@
                                    FontSize="13"
                                    HorizontalAlignment="Right"
                                    VerticalAlignment="Center" />
+
+                        <!-- Downlink Audio Mode & Track Count (ADR-0009) -->
+                        <TextBlock x:Name="DownlinkAudioLabelText"
+                                   Grid.Row="5" Grid.Column="0"
+                                   Text="Downlink Audio"
+                                   FontSize="13"
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   VerticalAlignment="Top" />
+                        <StackPanel Grid.Row="5" Grid.Column="1"
+                                    Spacing="2"
+                                    HorizontalAlignment="Right"
+                                    VerticalAlignment="Center">
+                            <TextBlock x:Name="DownlinkAudioValueText"
+                                       Text="Direct: 0 tracks"
+                                       FontFamily="Cascadia Mono, Consolas"
+                                       FontSize="13"
+                                       FontWeight="SemiBold"
+                                       HorizontalAlignment="Right" />
+                            <TextBlock x:Name="DownlinkAudioReasonText"
+                                       Text=""
+                                       FontSize="11"
+                                       Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                       HorizontalAlignment="Right"
+                                       Visibility="Collapsed" />
+                        </StackPanel>
                     </Grid>
                 </StackPanel>
             </Border>

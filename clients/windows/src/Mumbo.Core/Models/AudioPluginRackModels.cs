@@ -592,9 +592,182 @@ public sealed class AudioPluginRackState
     [JsonPropertyName("slots")]
     public List<AudioPluginSlot> Slots { get; set; } = [];
 
+    /// <summary>
+    /// Optional per-track DSP plugin chains keyed by canonical track key
+    /// (e.g. <c>remoteUser:&lt;identity&gt;</c> matching <c>AudioMixerView.FormatRemoteTrackKey</c>).
+    /// </summary>
+    [JsonPropertyName("track_slots")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, List<AudioPluginSlot>>? TrackSlots { get; set; }
+
+    public const string RemoteTrackKeyPrefix = "remoteUser:";
+
     /// <summary>Returns the count of non-bypassed slots (0 when Safe Mode is active).</summary>
     [JsonIgnore]
     public int ActiveSlotCount => SafeModeEnabled ? 0 : Slots.Count(s => !s.Bypassed);
+
+    public IReadOnlyList<AudioPluginSlot> GetTrackSlots(string trackKey)
+    {
+        if (string.IsNullOrWhiteSpace(trackKey) || TrackSlots is null)
+        {
+            return [];
+        }
+
+        return TrackSlots.TryGetValue(trackKey.Trim(), out List<AudioPluginSlot>? slots) && slots is not null
+            ? slots
+            : [];
+    }
+
+    public int GetEnabledTrackSlotCount(string trackKey)
+    {
+        if (SafeModeEnabled || string.IsNullOrWhiteSpace(trackKey) || TrackSlots is null)
+        {
+            return 0;
+        }
+
+        return TrackSlots.TryGetValue(trackKey.Trim(), out List<AudioPluginSlot>? slots) && slots is not null
+            ? slots.Count(s => !s.Bypassed)
+            : 0;
+    }
+
+    public bool HasEnabledTrackPlugins(string trackKey) => GetEnabledTrackSlotCount(trackKey) > 0;
+
+    public bool AddTrackSlot(string trackKey, AudioPluginKind kind) =>
+        AddTrackSlot(trackKey, AudioPluginCatalog.CreateSlot(kind));
+
+    public bool AddTrackSlot(string trackKey, AudioPluginSlot slot)
+    {
+        ArgumentNullException.ThrowIfNull(slot);
+        if (string.IsNullOrWhiteSpace(trackKey))
+        {
+            return false;
+        }
+
+        string key = trackKey.Trim();
+        TrackSlots ??= new Dictionary<string, List<AudioPluginSlot>>(StringComparer.Ordinal);
+        if (!TrackSlots.TryGetValue(key, out List<AudioPluginSlot>? list))
+        {
+            list = [];
+            TrackSlots[key] = list;
+        }
+
+        if (list.Count >= MaxSlots)
+        {
+            return false;
+        }
+
+        AudioPluginSlot normalized = slot.Normalized();
+        if (list.Any(s => string.Equals(s.Id, normalized.Id, StringComparison.Ordinal)))
+        {
+            normalized = normalized with { Id = Guid.NewGuid().ToString("N") };
+        }
+
+        list.Add(normalized);
+        return true;
+    }
+
+    public bool RemoveTrackSlot(string trackKey, string slotId)
+    {
+        if (string.IsNullOrWhiteSpace(trackKey) || string.IsNullOrWhiteSpace(slotId) || TrackSlots is null)
+        {
+            return false;
+        }
+
+        string key = trackKey.Trim();
+        if (!TrackSlots.TryGetValue(key, out List<AudioPluginSlot>? list))
+        {
+            return false;
+        }
+
+        int idx = list.FindIndex(s => string.Equals(s.Id, slotId, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        list.RemoveAt(idx);
+        if (list.Count == 0)
+        {
+            TrackSlots.Remove(key);
+        }
+
+        return true;
+    }
+
+    public bool SetTrackSlotBypass(string trackKey, string slotId, bool bypassed)
+    {
+        if (string.IsNullOrWhiteSpace(trackKey) || string.IsNullOrWhiteSpace(slotId) || TrackSlots is null)
+        {
+            return false;
+        }
+
+        string key = trackKey.Trim();
+        if (!TrackSlots.TryGetValue(key, out List<AudioPluginSlot>? list))
+        {
+            return false;
+        }
+
+        int idx = list.FindIndex(s => string.Equals(s.Id, slotId, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        list[idx] = list[idx].WithBypassed(bypassed);
+        return true;
+    }
+
+    public bool ToggleTrackSlotBypass(string trackKey, string slotId)
+    {
+        if (string.IsNullOrWhiteSpace(trackKey) || string.IsNullOrWhiteSpace(slotId) || TrackSlots is null)
+        {
+            return false;
+        }
+
+        string key = trackKey.Trim();
+        if (!TrackSlots.TryGetValue(key, out List<AudioPluginSlot>? list))
+        {
+            return false;
+        }
+
+        int idx = list.FindIndex(s => string.Equals(s.Id, slotId, StringComparison.Ordinal));
+        if (idx < 0)
+        {
+            return false;
+        }
+
+        list[idx] = list[idx].WithBypassed(!list[idx].Bypassed);
+        return true;
+    }
+
+    /// <summary>
+    /// Returns all remote participant identities that currently have at least one non-bypassed
+    /// plugin configured under <c>remoteUser:&lt;identity&gt;</c> (empty when Safe Mode is enabled).
+    /// </summary>
+    public HashSet<string> GetRemoteIdentitiesWithEnabledPlugins()
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        if (SafeModeEnabled || TrackSlots is null)
+        {
+            return result;
+        }
+
+        foreach ((string key, List<AudioPluginSlot>? slots) in TrackSlots)
+        {
+            if (slots is null || !key.StartsWith(RemoteTrackKeyPrefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string identity = key[RemoteTrackKeyPrefix.Length..];
+            if (!string.IsNullOrWhiteSpace(identity) && slots.Any(s => s is not null && !s.Bypassed))
+            {
+                result.Add(identity);
+            }
+        }
+
+        return result;
+    }
 
     public static AudioPluginRackState CreateDefault() => new();
 
@@ -785,11 +958,64 @@ public sealed class AudioPluginRackState
         }
 
         Slots = normalized;
+
+        if (TrackSlots is not null)
+        {
+            var normalizedTrackSlots = new Dictionary<string, List<AudioPluginSlot>>(StringComparer.Ordinal);
+            foreach ((string rawKey, List<AudioPluginSlot>? rawList) in TrackSlots)
+            {
+                if (string.IsNullOrWhiteSpace(rawKey) || rawList is null || rawList.Count == 0)
+                {
+                    continue;
+                }
+
+                string cleanKey = rawKey.Trim();
+                var cleanList = new List<AudioPluginSlot>();
+                var seenTrackIds = new HashSet<string>(StringComparer.Ordinal);
+                foreach (AudioPluginSlot slot in rawList)
+                {
+                    if (slot is null || cleanList.Count >= MaxSlots)
+                    {
+                        continue;
+                    }
+
+                    AudioPluginSlot clean = slot.Normalized();
+                    if (!seenTrackIds.Add(clean.Id))
+                    {
+                        clean = clean with { Id = Guid.NewGuid().ToString("N") };
+                        seenTrackIds.Add(clean.Id);
+                    }
+
+                    cleanList.Add(clean);
+                }
+
+                if (cleanList.Count > 0)
+                {
+                    normalizedTrackSlots[cleanKey] = cleanList;
+                }
+            }
+
+            TrackSlots = normalizedTrackSlots.Count > 0 ? normalizedTrackSlots : null;
+        }
+
         return this;
     }
 
     public AudioPluginRackState Clone()
     {
+        Dictionary<string, List<AudioPluginSlot>>? clonedTrackSlots = null;
+        if (TrackSlots is not null && TrackSlots.Count > 0)
+        {
+            clonedTrackSlots = new Dictionary<string, List<AudioPluginSlot>>(TrackSlots.Count, StringComparer.Ordinal);
+            foreach ((string key, List<AudioPluginSlot>? list) in TrackSlots)
+            {
+                if (!string.IsNullOrWhiteSpace(key) && list is not null && list.Count > 0)
+                {
+                    clonedTrackSlots[key] = list.Select(s => s.Normalized()).ToList();
+                }
+            }
+        }
+
         var copy = new AudioPluginRackState
         {
             Version = Version,
@@ -797,6 +1023,7 @@ public sealed class AudioPluginRackState
             BufferSizeFrames = BufferSizeFrames,
             SafeModeEnabled = SafeModeEnabled,
             Slots = Slots.Select(s => s.Normalized()).ToList(),
+            TrackSlots = clonedTrackSlots,
         };
         return copy;
     }

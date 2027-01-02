@@ -59,8 +59,12 @@ public sealed record ServerInfo(
     [property: JsonPropertyName("auth_mode")] string? AuthMode = null,
     [property: JsonPropertyName("allow_local_accounts")] bool? AllowLocalAccounts = null,
     [property: JsonPropertyName("guest_direct_messages")] bool? GuestDirectMessages = null,
-    [property: JsonPropertyName("admin_api_available")] bool? AdminApiAvailable = null)
+    [property: JsonPropertyName("admin_api_available")] bool? AdminApiAvailable = null,
+    [property: JsonPropertyName("capabilities")] ServerCapabilities? Capabilities = null)
 {
+    [JsonIgnore]
+    public bool SupportsServerAudioMix => Capabilities?.ServerAudioMix == true;
+
     [JsonIgnore]
     public string? NormalizedAuthMode
     {
@@ -268,7 +272,26 @@ public sealed record UpdateChannelRequest(
 public sealed record JoinTokenRequest(
     [property: JsonPropertyName("identity")] string Identity,
     [property: JsonPropertyName("display_name")] string DisplayName = "",
-    [property: JsonPropertyName("metadata")] string Metadata = "");
+    [property: JsonPropertyName("metadata")] string Metadata = "",
+    [property: JsonPropertyName("preferred_audio_mix_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreferredAudioMixMode = null,
+    [property: JsonPropertyName("password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Password = null)
+{
+    public override string ToString() =>
+        $"JoinTokenRequest(Identity={Identity}, DisplayName={DisplayName}, PreferredAudioMixMode={PreferredAudioMixMode ?? "(omitted)"}, Password={(Password is null ? "(none)" : "[REDACTED]")})";
+}
+
+/// <summary>Request payload for POST /api/v1/channels/{id}/token/refresh.</summary>
+public sealed record RefreshJoinTokenRequest(
+    [property: JsonPropertyName("identity")] string Identity,
+    [property: JsonPropertyName("display_name")] string DisplayName = "",
+    [property: JsonPropertyName("metadata")] string Metadata = "",
+    [property: JsonPropertyName("preferred_audio_mix_mode"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreferredAudioMixMode = null,
+    [property: JsonPropertyName("previous_token"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PreviousToken = null,
+    [property: JsonPropertyName("password"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Password = null)
+{
+    public override string ToString() =>
+        $"RefreshJoinTokenRequest(Identity={Identity}, DisplayName={DisplayName}, PreferredAudioMixMode={PreferredAudioMixMode ?? "(omitted)"}, PreviousToken={(PreviousToken is null ? "(none)" : "[REDACTED]")}, Password={(Password is null ? "(none)" : "[REDACTED]")})";
+}
 
 /// <summary>Room audio policy as received from the control plane and passed to mumbo-voice.</summary>
 public sealed record AudioProfilePreset(
@@ -304,11 +327,14 @@ public sealed record JoinTokenResponse(
     [property: JsonPropertyName("stream_node_id")] string? StreamNodeId = null,
     [property: JsonPropertyName("stream_node_region")] string? StreamNodeRegion = null,
     [property: JsonPropertyName("stream_split")] bool StreamSplit = false,
-    [property: JsonPropertyName("live_room_name")] string? LiveRoomName = null)
+    [property: JsonPropertyName("live_room_name")] string? LiveRoomName = null,
+    [property: JsonPropertyName("token_ttl_seconds")] int? TokenTtlSeconds = null,
+    [property: JsonPropertyName("server_time")] string? ServerTime = null,
+    [property: JsonPropertyName("audio_mix")] TokenAudioMixDescriptor? AudioMix = null)
 {
     /// <summary>Redacted summary that never exposes the minted JWT or URL query/userinfo.</summary>
     public override string ToString() =>
-        $"JoinTokenResponse(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, Identity={Identity}, VoiceNodeId={VoiceNodeId ?? "(default)"}, StreamNodeId={StreamNodeId ?? "(default)"}, StreamSplit={StreamSplit}, LiveRoomName={LiveRoomName ?? "(none)"}, Token=[REDACTED])";
+        $"JoinTokenResponse(ChannelId={ChannelId}, RoomName={RoomName}, Url={StreamRoomStatusSnapshot.RedactUrlForLog(Url)}, Identity={Identity}, VoiceNodeId={VoiceNodeId ?? "(default)"}, StreamNodeId={StreamNodeId ?? "(default)"}, StreamSplit={StreamSplit}, LiveRoomName={LiveRoomName ?? "(none)"}, AudioMix={(AudioMix is null ? "(none)" : $"{AudioMix.ParsedMode.ToWireName()}/{AudioMix.Reason}")}, Token=[REDACTED])";
 }
 
 /// <summary>Error detail inside <see cref="ApiErrorEnvelope"/>.</summary>
@@ -606,8 +632,9 @@ public sealed record ParticipantState(
 
 /// <summary>Per-user local playback preferences mirroring NeoMumble UserAudioSettings.</summary>
 public sealed record ParticipantAudioPreference(
-    double Volume = ParticipantAudioPreference.DefaultVolume,
-    bool IsLocalMuted = false)
+    [property: JsonPropertyName("volume")] double Volume = ParticipantAudioPreference.DefaultVolume,
+    [property: JsonPropertyName("is_local_muted")] bool IsLocalMuted = false,
+    [property: JsonPropertyName("is_manual_split")] bool IsManualSplit = false)
 {
     public const double MinVolume = 0.0;
     public const double MaxVolume = 3.0;
@@ -626,8 +653,9 @@ public sealed record ParticipantAudioPreference(
         return Math.Abs(clamped - DefaultVolume) <= SnapThreshold ? DefaultVolume : clamped;
     }
 
+    [JsonIgnore]
     public bool IsDefault =>
-        !IsLocalMuted && Math.Abs(Volume - DefaultVolume) <= 0.001;
+        !IsLocalMuted && !IsManualSplit && Math.Abs(Volume - DefaultVolume) <= 0.001;
 }
 
 /// <summary>Per-channel text chat message entry displayed in the NeoMumble workspace feed.</summary>
@@ -3661,7 +3689,7 @@ public static class AudioRoleDefaults
     }
 }
 
-/// <summary>Persisted user preferences for audio input/output devices, audio quality, and audio role settings.</summary>
+/// <summary>Persisted user preferences for audio input/output devices, audio quality, audio role, and downlink audio mix settings.</summary>
 public sealed record AudioDevicePreferences(
     [property: JsonPropertyName("input_device_id")] string? InputDeviceId = null,
     [property: JsonPropertyName("output_device_id")] string? OutputDeviceId = null,
@@ -3669,7 +3697,9 @@ public sealed record AudioDevicePreferences(
     [property: JsonPropertyName("audio_bitrate_bps")] uint? AudioBitrateBps = null,
     [property: JsonPropertyName("hi_res_audio")] bool? HiResAudioEnabled = null,
     [property: JsonPropertyName("auto_gain_control")] bool? AutoGainControlEnabled = null,
-    [property: JsonPropertyName("audio_role")] string? AudioRole = null);
+    [property: JsonPropertyName("audio_role")] string? AudioRole = null,
+    [property: JsonPropertyName("downlink_audio_mode")] string? DownlinkAudioMode = null,
+    [property: JsonPropertyName("per_server_participant_audio")] Dictionary<string, Dictionary<string, ParticipantAudioPreference>>? PerServerParticipantAudio = null);
 
 /// <summary>Mutually exclusive audio loopback monitoring mode aligned with Apple benchmark.</summary>
 public enum LoopbackMode
