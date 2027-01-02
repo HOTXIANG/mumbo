@@ -962,6 +962,7 @@ export class AudioMixCoordinator {
   handleTransportEvent(event: AudioMixTransportEvent): void {
     switch (event.type) {
       case "mix_track_subscribed": {
+        if (this.activeChannelId === null) return;
         if (this.mixTrackName.length === 0 || event.trackName !== this.mixTrackName) return;
         this.isMixTrackSubscribed = true;
         this.cancelMixTrackMissingGrace();
@@ -974,6 +975,7 @@ export class AudioMixCoordinator {
       }
 
       case "mix_track_unsubscribed": {
+        if (this.activeChannelId === null) return;
         if (this.mixTrackName.length === 0 || event.trackName !== this.mixTrackName) return;
         this.isMixTrackSubscribed = false;
         if (this.effectiveMode === "mixed" && this.roomTransition === "idle") {
@@ -983,6 +985,7 @@ export class AudioMixCoordinator {
       }
 
       case "mixer_participant_connected": {
+        if (this.activeChannelId === null) return;
         if (event.identity !== this.mixerIdentity) return;
         if (!this.isE2EEChannel && this.serverSupportsAudioMix) {
           this.isMixerHealthy = true;
@@ -996,6 +999,7 @@ export class AudioMixCoordinator {
       }
 
       case "mixer_participant_left": {
+        if (this.activeChannelId === null) return;
         if (event.identity !== this.mixerIdentity) return;
         this.isMixTrackSubscribed = false;
         if (this.effectiveMode === "mixed" || this.roomTransition === "switching_to_mixed") {

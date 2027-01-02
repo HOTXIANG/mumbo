@@ -1570,6 +1570,7 @@ export class MumboWebClientController {
     this.speculativeToken = null;
     this.clearChannelSwitchResetTimer();
     this.clearPostJoinRefreshTimer();
+    const hadInflightVoiceConnect = this.sessionConnectClaimGen !== 0;
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -1599,7 +1600,7 @@ export class MumboWebClientController {
     }
 
     this.audioMixCoordinator.handleRoomDisconnected();
-    if (hadVoiceChannel) {
+    if (hadVoiceChannel || hadInflightVoiceConnect) {
       await this.stopLoopback();
       await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
       await this.teardownSplitStreamRoom();
@@ -3818,6 +3819,10 @@ export class MumboWebClientController {
       this.configureAudioMixForJoin(join);
       if (isStale()) {
         pendingToken = null;
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+          this.audioMixCoordinator.handleRoomDisconnected();
+        }
         return false;
       }
 
@@ -3914,6 +3919,10 @@ export class MumboWebClientController {
     } catch (err) {
       if (isStale()) {
         pendingToken = null;
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+          this.audioMixCoordinator.handleRoomDisconnected();
+        }
         return false;
       }
       this.stopChannelSwitchProgressSteps();

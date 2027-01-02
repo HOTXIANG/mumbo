@@ -2403,6 +2403,7 @@ test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinCh
     const scheduler = new FakeScheduler();
     let resolveRoomAConnect: (() => void) | null = null;
     let resolveE2EEConnect: (() => void) | null = null;
+    let rejectE2EEConnect: ((err: Error) => void) | null = null;
     const rooms: FakeAudioMixRoom[] = [];
     const factory: LiveKitRoomFactory = {
       createRoom() {
@@ -2415,8 +2416,9 @@ test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinCh
               resolveRoomAConnect = resolve;
             });
           } else if (token === "tok-e2ee") {
-            await new Promise<void>((resolve) => {
+            await new Promise<void>((resolve, reject) => {
               resolveE2EEConnect = resolve;
+              rejectE2EEConnect = reject;
             });
           }
         };
@@ -2486,6 +2488,17 @@ test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinCh
                 room_name: "mumbo-ch-e2ee",
                 e2ee_enabled: true,
                 e2ee_mode: "sframe_shared_key",
+                created_at: "2027-01-01T00:00:00Z",
+              },
+              {
+                id: "ch-fail-token",
+                parent_id: null,
+                name: "Room Fail Token",
+                description: "",
+                position: 3,
+                max_users: 0,
+                room_name: "mumbo-ch-fail",
+                e2ee_enabled: false,
                 created_at: "2027-01-01T00:00:00Z",
               },
             ],
@@ -2590,6 +2603,12 @@ test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinCh
           { status: 200 },
         );
       }
+      if (url.endsWith("/api/v1/channels/ch-fail-token/token")) {
+        return new Response(
+          JSON.stringify({ error: { code: "internal_error", message: "token mint failed" } }),
+          { status: 500 },
+        );
+      }
       if (url.endsWith("/api/v1/auth/logout")) {
         return new Response(null, { status: 204 });
       }
@@ -2666,7 +2685,10 @@ test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinCh
       assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
 
       // 3b. logoutAuthSession() while room.connect() is paused in-flight (connecting)
-      //     MUST also reset audioMixCoordinator and keep state clean after stale connect settles.
+      //     MUST also disconnect transport, reset audioMixCoordinator, and prevent any zombie
+      //     connected state once the paused room.connect() resolves.
+      resolveE2EEConnect = null;
+      rejectE2EEConnect = null;
       const joinE2EEPromise = controller.joinChannel("ch-e2ee");
       await waitForCondition(() => resolveE2EEConnect !== null, "ch-e2ee connect entered");
       assert.equal(controller.getState().connectionState.status, "connecting");
@@ -2674,14 +2696,83 @@ test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinCh
 
       await controller.logoutAuthSession();
       assert.equal(controller.getState().joinedChannelId, null);
+      assert.equal(controller.getState().connectionState.status, "disconnected");
       assert.equal(controller.getState().audioMix.isE2EEChannel, false);
       assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
 
       resolveE2EEConnect!();
       const joinedE2EE = await joinE2EEPromise;
       assert.equal(joinedE2EE, false);
+      assert.equal(controller.getState().connectionState.status, "disconnected");
+      assert.equal(transport.getSnapshot().connection_state.status, "disconnected");
       assert.equal(controller.getState().audioMix.isE2EEChannel, false);
       assert.equal(scheduler.pendingCount, 0);
+
+      // 4. Synchronous joinChannel(B) triggered during configureAudioMixForJoin(ch-e2ee)
+      //    where B fails token minting (never claims sessionConnectClaimGen):
+      //    stale ch-e2ee MUST release claim and reset audioMixCoordinator so disconnected state
+      //    does NOT leak ch-e2ee's activeChannelId / isE2EEChannel / direct(e2ee).
+      let triggeredSyncSwitchToFail = false;
+      let syncFailJoinPromise: Promise<boolean> | null = null;
+      const unsubSyncSwitch = controller.subscribe((st) => {
+        if (!triggeredSyncSwitchToFail && st.audioMix.isE2EEChannel && st.joinedChannelId === null) {
+          triggeredSyncSwitchToFail = true;
+          syncFailJoinPromise = controller.joinChannel("ch-fail-token");
+        }
+      });
+      const joinedE2EESyncStale = await controller.joinChannel("ch-e2ee");
+      unsubSyncSwitch();
+      const joinedFailToken = syncFailJoinPromise ? await syncFailJoinPromise : true;
+      assert.equal(triggeredSyncSwitchToFail, true);
+      assert.equal(joinedE2EESyncStale, false);
+      assert.equal(joinedFailToken, false);
+      assert.equal(controller.getState().joinedChannelId, null);
+      assert.equal(controller.getState().connectionState.status, "disconnected");
+      assert.equal(controller.getState().audioMix.isE2EEChannel, false);
+      assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+      assert.equal(controller.getState().audioMix.reason, "default");
+
+      // 5. Symmetric catch(err) stale path: session.connect(ch-e2ee) throws while joinChannel(B)
+      //    is still failing token minting (B never claimed sessionConnectClaimGen) -> stale catch
+      //    MUST release claim and reset audioMixCoordinator cleanly.
+      resolveE2EEConnect = null;
+      rejectE2EEConnect = null;
+      const joinE2EEThrowPromise = controller.joinChannel("ch-e2ee");
+      await waitForCondition(() => rejectE2EEConnect !== null, "ch-e2ee connect entered for throw test");
+      const joinFailWhileConnecting = controller.joinChannel("ch-fail-token");
+      rejectE2EEConnect!(new Error("media handshake aborted"));
+      const [e2eeThrowRes, failRes] = await Promise.all([
+        joinE2EEThrowPromise,
+        joinFailWhileConnecting,
+      ]);
+      assert.equal(e2eeThrowRes, false);
+      assert.equal(failRes, false);
+      assert.equal(controller.getState().audioMix.isE2EEChannel, false);
+      assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+      assert.equal(controller.getState().audioMix.reason, "default");
+
+      // 6. Defensive handleTransportEvent guard: late mix_track_* / mixer_participant_* events
+      //    after disconnect (activeChannelId === null) must NOT mutate disconnected state or arm timers.
+      const guardScheduler = new FakeScheduler();
+      const guardCoordinator = new AudioMixCoordinator({ scheduler: guardScheduler });
+      guardCoordinator.updateServerCapabilities(true);
+      const beforeGuardState = guardCoordinator.getState();
+      guardCoordinator.handleTransportEvent({
+        type: "mix_track_unsubscribed",
+        trackName: "mumbo-mix:alice",
+        trackSid: "TR_MIX",
+        isUnpublish: true,
+      });
+      guardCoordinator.handleTransportEvent({
+        type: "mix_track_subscribed",
+        trackName: "mumbo-mix:alice",
+        trackSid: "TR_MIX",
+      });
+      guardCoordinator.handleTransportEvent({ type: "mixer_participant_left", identity: "mumbo-mixer" });
+      guardCoordinator.handleTransportEvent({ type: "mixer_participant_connected", identity: "mumbo-mixer" });
+      assert.deepEqual(guardCoordinator.getState(), beforeGuardState);
+      assert.equal(guardScheduler.pendingCount, 0);
+      guardCoordinator.dispose();
     } finally {
       controller.dispose();
     }
