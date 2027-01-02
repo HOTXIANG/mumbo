@@ -254,6 +254,25 @@ public enum MumboMacToolbarLayout {
     }
 }
 
+/// Canonical fallback layout metrics for iOS / iPadOS voice toolbar controls on iOS 17–25
+/// (meeting Apple HIG's `>= 44 pt` minimum touch target and standard iOS toolbar button sizing).
+/// On iOS 26+, the voice controls render as standard SwiftUI `Button`s inside a native
+/// `ToolbarItemGroup(placement: .primaryAction)` capsule styled directly by the system.
+public enum MumboIOSToolbarLayout {
+    public static let pillHeight: CGFloat = 44
+    public static let pillRadius: CGFloat = pillHeight / 2
+    public static let buttonSlotWidth: CGFloat = pillRadius * 2
+    public static let buttonCenterSpacing: CGFloat = pillRadius * 2
+
+    public static func pillWidth(itemCount: Int) -> CGFloat {
+        CGFloat(max(0, itemCount)) * buttonSlotWidth
+    }
+
+    public static func buttonCenterX(at index: Int) -> CGFloat {
+        pillRadius + (CGFloat(index) * buttonCenterSpacing)
+    }
+}
+
 /// Pure, offline-testable choice of the iOS / iPadOS workspace root.
 ///
 /// Regular width keeps one split view mounted across login and logout, as macOS does.
@@ -2054,7 +2073,7 @@ private struct MumboConnectedChannelTreeHost: View {
             selectedChannelID: selectedChannelID,
             channelSwitchStore: store.channelSwitchStore,
             rootChannelID: MumboWorkspaceActions.rootChannelID(in: store),
-            participantsByChannel: store.participantsByChannel,
+            participantsByChannel: store.structuralParticipantsByChannel,
             onSelectChannel: channelActions.onSelectChannel,
             onJoinChannel: channelActions.onJoinChannel,
             onCreateSubchannel: channelActions.onCreateSubchannel,
@@ -2415,7 +2434,78 @@ private enum ToolbarAudioControl {
     case mute
 }
 
-/// Concentric `[Deafen | Mute | Leave]` row shared by the macOS and iOS / iPadOS toolbars.
+private struct ToolbarAudioControlPresentation {
+    let symbolName: String
+    let semanticTint: Color?
+    let foregroundColor: Color
+    let title: String
+    let tooltip: String
+    let isLocked: Bool
+
+    @MainActor
+    static func resolve(
+        control: ToolbarAudioControl,
+        store: MumboSessionStore
+    ) -> ToolbarAudioControlPresentation {
+        switch control {
+        case .deafen:
+            let isLocked = store.isServerDeafened
+            let title: String = if store.isServerDeafened {
+                "Deafened by server moderator"
+            } else {
+                store.isDeafened ? "Undeafen" : "Deafen"
+            }
+            let tooltip = isLocked
+                ? "Deafened by server moderator — cannot undeafen locally"
+                : title
+            let semanticTint: Color? = store.isServerDeafened
+                ? Color.blue
+                : (store.isDeafened ? Color.red : nil)
+            let symbolName = (store.isDeafened || store.isServerDeafened)
+                ? "speaker.slash.fill"
+                : "speaker.wave.2.fill"
+            return ToolbarAudioControlPresentation(
+                symbolName: symbolName,
+                semanticTint: semanticTint,
+                foregroundColor: semanticTint ?? Color.primary,
+                title: title,
+                tooltip: tooltip,
+                isLocked: isLocked
+            )
+        case .mute:
+            let isLocked = store.isServerMuted || store.isServerDeafened
+            let title: String = if store.isServerDeafened {
+                "Muted and deafened by server moderator"
+            } else if store.isServerMuted {
+                "Muted by server moderator"
+            } else {
+                store.isMuted ? "Unmute" : "Mute"
+            }
+            let tooltip = isLocked
+                ? "Muted by server moderator — cannot unmute locally"
+                : title
+            let semanticTint: Color? = (store.isServerMuted || store.isServerDeafened)
+                ? Color.blue
+                : (store.isDeafened
+                    ? Color.red
+                    : (store.isMuted ? Color.orange : nil))
+            let symbolName = (store.isMuted || store.isServerMuted || store.isServerDeafened)
+                ? "mic.slash.fill"
+                : "mic.fill"
+            return ToolbarAudioControlPresentation(
+                symbolName: symbolName,
+                semanticTint: semanticTint,
+                foregroundColor: semanticTint ?? Color.primary,
+                title: title,
+                tooltip: tooltip,
+                isLocked: isLocked
+            )
+        }
+    }
+}
+
+#if os(macOS)
+/// Concentric `[Deafen | Mute | Leave]` row for the macOS titlebar toolbar (`36 pt`).
 private struct MumboAudioControlsRow: View {
     @ObservedObject var store: MumboSessionStore
 
@@ -2442,41 +2532,7 @@ private struct MumboAudioControlsRow: View {
     }
 
     private func audioButton(control: ToolbarAudioControl) -> some View {
-        let isLocked: Bool = {
-            switch control {
-            case .deafen: return store.isServerDeafened
-            case .mute: return store.isServerMuted || store.isServerDeafened
-            }
-        }()
-
-        let title: String = {
-            switch control {
-            case .deafen:
-                if store.isServerDeafened {
-                    return "Deafened by server moderator"
-                }
-                return store.isDeafened ? "Undeafen" : "Deafen"
-            case .mute:
-                if store.isServerDeafened {
-                    return "Muted and deafened by server moderator"
-                }
-                if store.isServerMuted {
-                    return "Muted by server moderator"
-                }
-                return store.isMuted ? "Unmute" : "Mute"
-            }
-        }()
-
-        let tooltip: String = {
-            if isLocked {
-                switch control {
-                case .deafen: return "Deafened by server moderator — cannot undeafen locally"
-                case .mute: return "Muted by server moderator — cannot unmute locally"
-                }
-            }
-            return title
-        }()
-
+        let presentation = ToolbarAudioControlPresentation.resolve(control: control, store: store)
         return Button {
             InteractionFeedback.action()
             Task {
@@ -2486,36 +2542,67 @@ private struct MumboAudioControlsRow: View {
                 }
             }
         } label: {
-            Group {
-                switch control {
-                case .deafen:
-                    Image(systemName: (store.isDeafened || store.isServerDeafened) ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(
-                            store.isServerDeafened
-                                ? Color.blue
-                                : (store.isDeafened ? Color.red : Color.primary)
-                        )
-                case .mute:
-                    Image(systemName: (store.isMuted || store.isServerMuted || store.isServerDeafened) ? "mic.slash.fill" : "mic.fill")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(
-                            (store.isServerMuted || store.isServerDeafened)
-                                ? Color.blue
-                                : (store.isDeafened
-                                    ? Color.red
-                                    : (store.isMuted ? Color.orange : Color.primary))
-                        )
-                }
-            }
-            .contentTransition(.symbolEffect(.replace))
+            Image(systemName: presentation.symbolName)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(presentation.foregroundColor)
+                .contentTransition(.symbolEffect(.replace))
         }
         .buttonStyle(MacToolbarCompactIconButtonStyle())
-        .disabled(isLocked)
-        .accessibilityLabel(title)
-        .help(tooltip)
+        .disabled(presentation.isLocked)
+        .accessibilityLabel(presentation.title)
+        .help(presentation.tooltip)
     }
 }
+#else
+/// iOS / iPadOS 17–25 fallback `[Deafen | Mute | Leave]` pill meeting Apple HIG's `44 pt` target.
+private struct MumboIOSFallbackAudioControlsRow: View {
+    @ObservedObject var store: MumboSessionStore
+
+    var body: some View {
+        HStack(spacing: 0) {
+            audioButton(control: .deafen)
+            audioButton(control: .mute)
+
+            if store.isVoiceActive {
+                Button(role: .destructive) {
+                    InteractionFeedback.action()
+                    Task { await store.leaveChannel() }
+                } label: {
+                    Image(systemName: "phone.down.fill")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.red)
+                }
+                .buttonStyle(IOSToolbarCompactIconButtonStyle())
+                .help("Leave Voice Channel")
+                .accessibilityLabel("Leave Voice Channel")
+            }
+        }
+        .frame(height: MumboIOSToolbarLayout.pillHeight)
+    }
+
+    private func audioButton(control: ToolbarAudioControl) -> some View {
+        let presentation = ToolbarAudioControlPresentation.resolve(control: control, store: store)
+        return Button {
+            InteractionFeedback.action()
+            Task {
+                switch control {
+                case .deafen: await store.toggleDeafen()
+                case .mute: await store.toggleMute()
+                }
+            }
+        } label: {
+            Image(systemName: presentation.symbolName)
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(presentation.foregroundColor)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .buttonStyle(IOSToolbarCompactIconButtonStyle())
+        .disabled(presentation.isLocked)
+        .accessibilityLabel(presentation.title)
+        .help(presentation.tooltip)
+    }
+}
+#endif
 
 private struct MumboWorkspaceToolbarContent: ToolbarContent {
     @ObservedObject var store: MumboSessionStore
@@ -2532,6 +2619,42 @@ private struct MumboWorkspaceToolbarContent: ToolbarContent {
         activePage = .audioMixer
         #endif
     }
+
+    #if !os(macOS)
+    private func iosNativeAudioButton(control: ToolbarAudioControl) -> some View {
+        let presentation = ToolbarAudioControlPresentation.resolve(control: control, store: store)
+        return Button {
+            InteractionFeedback.action()
+            Task {
+                switch control {
+                case .deafen: await store.toggleDeafen()
+                case .mute: await store.toggleMute()
+                }
+            }
+        } label: {
+            Image(systemName: presentation.symbolName)
+                .foregroundStyle(presentation.foregroundColor)
+                .contentTransition(.symbolEffect(.replace))
+        }
+        .tint(presentation.semanticTint)
+        .disabled(presentation.isLocked)
+        .accessibilityLabel(presentation.title)
+        .help(presentation.tooltip)
+    }
+
+    private var iosNativeLeaveButton: some View {
+        Button(role: .destructive) {
+            InteractionFeedback.action()
+            Task { await store.leaveChannel() }
+        } label: {
+            Image(systemName: "phone.down.fill")
+                .foregroundStyle(.red)
+        }
+        .tint(.red)
+        .help("Leave Voice Channel")
+        .accessibilityLabel("Leave Voice Channel")
+    }
+    #endif
 
     var body: some ToolbarContent {
         #if os(macOS)
@@ -2555,24 +2678,39 @@ private struct MumboWorkspaceToolbarContent: ToolbarContent {
         #else
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            ToolbarItem(placement: .primaryAction) {
-                MumboAudioControlsRow(store: store)
-                    .glassEffect(.regular.interactive(), in: Capsule())
+            ToolbarItemGroup(placement: .primaryAction) {
+                iosNativeAudioButton(control: .deafen)
+                iosNativeAudioButton(control: .mute)
+                if store.isVoiceActive {
+                    iosNativeLeaveButton
+                }
             }
-            .sharedBackgroundVisibility(.hidden)
+            ToolbarSpacer(.fixed, placement: .primaryAction)
+            ToolbarItem(placement: .primaryAction) {
+                MumboCompactToolbarMoreMenu(
+                    store: store,
+                    modals: modals,
+                    onOpenAudioMixer: openAudioMixer
+                )
+            }
         } else {
             ToolbarItem(placement: .primaryAction) {
-                MumboAudioControlsRow(store: store)
+                MumboIOSFallbackAudioControlsRow(store: store)
                     .modifier(ToolbarPillMaterialModifier())
+            }
+            ToolbarItem(placement: .primaryAction) {
+                MumboCompactToolbarMoreMenu(
+                    store: store,
+                    modals: modals,
+                    onOpenAudioMixer: openAudioMixer
+                )
             }
         }
         #else
         ToolbarItem(placement: .primaryAction) {
-            MumboAudioControlsRow(store: store)
+            MumboIOSFallbackAudioControlsRow(store: store)
                 .modifier(ToolbarPillMaterialModifier())
         }
-        #endif
-
         ToolbarItem(placement: .primaryAction) {
             MumboCompactToolbarMoreMenu(
                 store: store,
@@ -2580,6 +2718,7 @@ private struct MumboWorkspaceToolbarContent: ToolbarContent {
                 onOpenAudioMixer: openAudioMixer
             )
         }
+        #endif
         #endif
     }
 }
@@ -3762,6 +3901,38 @@ private struct MacToolbarCompactIconButtonStyle: ButtonStyle {
 }
 
 #if !os(macOS)
+/// iOS / iPadOS 17–25 compact toolbar button style honoring Apple HIG's `44 pt` target.
+private struct IOSToolbarCompactIconButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        IOSButtonBody(configuration: configuration)
+    }
+
+    private struct IOSButtonBody: View {
+        let configuration: Configuration
+        @State private var isHovered = false
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .frame(width: MumboIOSToolbarLayout.buttonSlotWidth, height: MumboIOSToolbarLayout.pillHeight)
+                .background(
+                    Circle()
+                        .fill(
+                            configuration.isPressed
+                                ? Color.primary.opacity(0.14)
+                                : (isHovered && isEnabled ? Color.primary.opacity(0.08) : Color.clear)
+                        )
+                        .padding(3)
+                )
+                .opacity(isEnabled ? 1.0 : 0.45)
+                .contentShape(Rectangle())
+                .onHover { hovering in
+                    isHovered = hovering
+                }
+        }
+    }
+}
+
 /// iOS 17–25 fallback for the toolbar pill; iOS 26+ uses native Liquid Glass.
 private struct ToolbarPillMaterialModifier: ViewModifier {
     func body(content: Content) -> some View {

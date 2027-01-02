@@ -865,6 +865,7 @@ final class MumboReferenceCaptureContext {
                 MumboParticipant(id: "maya", displayName: "Maya", channelID: "studio-a", talkingState: .talking, audioLevel: 0.65),
                 MumboParticipant(id: "bob", displayName: "Bob", channelID: "studio-a", talkingState: .passive, audioLevel: 0.0)
             ]
+            store.audioTelemetry.updateParticipants(mockTransport.participants)
             mockTransport.simulateDownlinkAudioMixEvent(.mixTrackSubscribed(trackName: "mumbo-mix:alex"))
             await settleAsyncMainActor(duration: 0.2)
             NotificationCenter.default.post(name: .mumboOpenAudioSettings, object: nil)
@@ -876,6 +877,7 @@ final class MumboReferenceCaptureContext {
                 MumboParticipant(id: "maya", displayName: "Maya", channelID: "studio-a", talkingState: .talking, audioLevel: 0.65),
                 MumboParticipant(id: "bob", displayName: "Bob", channelID: "studio-a", talkingState: .passive, audioLevel: 0.0)
             ]
+            store.audioTelemetry.updateParticipants(mockTransport.participants)
             mockTransport.simulateDownlinkAudioMixEvent(.mixTrackSubscribed(trackName: "mumbo-mix:alex"))
             seedSyntheticAudioRack()
             await settleAsyncMainActor(duration: 0.25)
@@ -893,6 +895,7 @@ final class MumboReferenceCaptureContext {
                 MumboParticipant(id: "maya", displayName: "Maya", channelID: "lobby", talkingState: .talking, audioLevel: 0.65),
                 MumboParticipant(id: "leo", displayName: "Leo", channelID: "lobby", isMuted: true, talkingState: .passive, audioLevel: 0.0)
             ]
+            store.audioTelemetry.updateParticipants(mockTransport.participants)
         }
     }
 
