@@ -2,6 +2,7 @@
 members = [
     "crates/mumbo-core",
     "crates/mumbo-voice",
+    "crates/mumbo-mixer",
 ]
 exclude = ["vendor"]
 resolver = "2"

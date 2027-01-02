@@ -1378,6 +1378,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "mumbo-mixer"
+version = "0.1.0"
+dependencies = [
+ "livekit",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-stream",
+]
+
+[[package]]
 name = "mumbo-voice"
 version = "0.1.0"
 dependencies = [

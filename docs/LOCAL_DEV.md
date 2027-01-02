@@ -162,6 +162,34 @@ make dev-apple-mcp      # Apple Swift client debug bridge over stdio
 
 See [`AI_NATIVE.md`](AI_NATIVE.md) and [`.mcp.json`](../.mcp.json) for full playbooks and loopback HTTP bridge options.
 
+### Server-Side Audio Mixer (mumbo-mixer)
+
+`mumbo-mixer` (`core/crates/mumbo-mixer`) is an optional standalone Rust media-plane worker (ADR-0009) that joins eligible non-E2EE voice rooms as the hidden service participant `mumbo-mixer`, subscribes to human microphone tracks, and publishes one 48 kHz stereo mix-minus track per `"mixed"` listener (`mumbo-mix:<listener_identity>`) with server-side per-speaker gains, mute, on-demand split-out, priority-speaker ducking, soft-clip limiting, and Opus DTX silence handling.
+
+- **E2EE boundary:** E2EE channels are never joined or mixed; they always stay in direct per-speaker mode.
+- **Graceful fallback:** When no healthy `mumbo-mixer` worker is registered (or heartbeats stop), `mumbo-server` automatically falls back to direct per-speaker audio (`mode: "direct"`, `reason: "mixer_unavailable"`).
+
+Generate a throwaway shared secret (never commit real secrets) and start the stack with Docker Compose:
+
+```bash
+export MUMBO_MIXER_SHARED_SECRET="$(openssl rand -hex 32)"
+docker compose -f deploy/docker-compose.dev.yml --profile server --profile mixer up --build
+```
+
+Or run `mumbo-mixer` natively against a local `mumbo-server` (requires a C++ toolchain and network access to fetch prebuilt WebRTC binaries for the opt-in `livekit` feature):
+
+```bash
+export MUMBO_MIXER_SERVER_URL="http://127.0.0.1:8080"
+export MUMBO_MIXER_SHARED_SECRET="$(openssl rand -hex 32)"
+cd core && cargo run --release -p mumbo-mixer --features livekit --bin mumbo-mixer
+```
+
+Run the pure-Rust offline DSP, room-graph, permission, and state-machine unit tests (no WebRTC, no network, no C++ toolchain):
+
+```bash
+cd core && cargo test -p mumbo-mixer
+```
+
 ---
 
 ## 3. Run Client Modules
