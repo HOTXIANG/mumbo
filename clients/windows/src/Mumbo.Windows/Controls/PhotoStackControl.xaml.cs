@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -19,6 +20,23 @@ public sealed record PhotoStackGalleryEventArgs(
     global::Windows.Foundation.Rect? OriginBounds,
     Control OriginElement,
     bool OriginFillsBounds = false);
+
+/// <summary>Message-level reaction and action callbacks wired into <see cref="PhotoStackControl"/> context menus.</summary>
+public sealed record PhotoMessageContextCallbacks(
+    ChatMessage Message,
+    bool IsSent,
+    bool CanReact,
+    bool CanReply,
+    bool CanEdit,
+    bool CanShowReadBy,
+    bool CanDelete,
+    Action<string>? OnToggleReaction = null,
+    Action<FrameworkElement>? OnMoreEmoji = null,
+    Action? OnReply = null,
+    Action? OnEdit = null,
+    Action? OnShowReadBy = null,
+    Action? OnDelete = null,
+    Action<string>? OnCopyText = null);
 
 /// <summary>
 /// Replicates Apple's <c>IMessagePhotoStackView</c> (<c>docs/ui-reference/imessage-chat/</c>):
@@ -67,6 +85,7 @@ public sealed partial class PhotoStackControl : UserControl
     private Func<string, CancellationToken, Task<string?>>? _loadLiveVideoFileAsync;
     private Func<bool, bool>? _shouldMuteLivePhotoByDefault;
     private Func<RetentionPolicyInfo?>? _retentionPolicyProvider;
+    private PhotoMessageContextCallbacks? _messageContextCallbacks;
     private AttachmentDimensionCache? _dimensionCache;
     private QuickLookFrameStore? _frameStore;
     private Func<QuickLookSourceRect?>? _viewportProvider;
@@ -227,6 +246,12 @@ public sealed partial class PhotoStackControl : UserControl
 
         RenderCurrentMode();
         UpdateAccessibilityName();
+    }
+
+    /// <summary>Configures message-level reaction and action callbacks surfaced in photo context menus.</summary>
+    public void SetMessageContextCallbacks(PhotoMessageContextCallbacks? callbacks)
+    {
+        _messageContextCallbacks = callbacks;
     }
 
     /// <summary>Configures whether a single-image card renders the curved iMessage tail with corner color sampling.</summary>
@@ -577,7 +602,9 @@ public sealed partial class PhotoStackControl : UserControl
         SingleImageStage.Height = height;
         SingleImageView.Width = width;
         SingleImageView.Height = height;
-        SingleImageButton.ContextFlyout = BuildPhotoContextFlyout(0, SingleImageButton, includeLayoutToggle: false);
+        SingleImageContainer.Background = BrushFromArgb(0, 0, 0, 0);
+        SingleImageButton.ContextFlyout = null;
+        SingleImageContainer.ContextFlyout = BuildPhotoContextFlyout(() => 0, SingleImageButton, includeLayoutToggle: false);
         UpdateSingleImageTail(attachmentId);
 
         OriginalDownloadState origState = GetOriginalState(attachmentId);
@@ -824,43 +851,209 @@ public sealed partial class PhotoStackControl : UserControl
         return geom;
     }
 
-    private MenuFlyout BuildPhotoContextFlyout(int index, Control originControl, bool includeLayoutToggle)
+    private MenuFlyout BuildPhotoContextFlyout(
+        Func<int> indexProvider,
+        Control originControl,
+        bool includeLayoutToggle)
     {
         var menu = new MenuFlyout();
-        var copyItem = new MenuFlyoutItem
-        {
-            Text = "Copy Image",
-            Icon = new FontIcon { Glyph = "\uE8C8" },
-        };
-        copyItem.Click += (_, _) => _ = CopyImageAtIndexAsync(index);
-        menu.Items.Add(copyItem);
+        PopulatePhotoContextFlyout(menu, indexProvider(), originControl, includeLayoutToggle);
+        menu.Opening += (_, _) => PopulatePhotoContextFlyout(menu, indexProvider(), originControl, includeLayoutToggle);
+        return menu;
+    }
 
-        var quickLookItem = new MenuFlyoutItem
-        {
-            Text = "Open in Quick Look",
-            Icon = new FontIcon { Glyph = "\uE8A7" },
-        };
-        quickLookItem.Click += (_, _) => RaiseGalleryRequest(index, originControl);
-        menu.Items.Add(quickLookItem);
+    private void PopulatePhotoContextFlyout(
+        MenuFlyout menu,
+        int index,
+        Control originControl,
+        bool includeLayoutToggle)
+    {
+        menu.Items.Clear();
+        bool isChinese = CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
 
-        if (includeLayoutToggle && _attachmentIds.Count >= 2)
+        string? attachmentId = _attachmentIds.Count > 0
+            ? _attachmentIds[PhotoStackMath.ClampIndex(index, _attachmentIds.Count)]
+            : null;
+        OriginalDownloadState origState = attachmentId is not null
+            ? GetOriginalState(attachmentId)
+            : OriginalDownloadState.Idle;
+        bool isExpired = attachmentId is not null && (origState.IsExpired || _expiredIds.Contains(attachmentId));
+        bool canOpenQuickLook = !isExpired && QuickLookOpenGate.Evaluate(origState) != QuickLookOpenGateDecision.BlockedDownloading;
+
+        PhotoLayoutToggleAction layoutToggle = includeLayoutToggle && _attachmentIds.Count >= 2
+            ? (_isGridMode ? PhotoLayoutToggleAction.ShowAsStack : PhotoLayoutToggleAction.ShowAsGrid)
+            : PhotoLayoutToggleAction.None;
+
+        PhotoMessageContextCallbacks? cb = _messageContextCallbacks;
+        PhotoContextMenuItems items = PhotoContextMenuPolicy.Resolve(
+            isExpired: isExpired,
+            canOpenQuickLook: canOpenQuickLook,
+            layoutToggle: layoutToggle,
+            message: cb?.Message,
+            isSent: cb?.IsSent == true,
+            isChinese: isChinese,
+            canReact: cb?.CanReact == true && cb.OnToggleReaction is not null,
+            hasMoreEmojiHandler: cb?.OnMoreEmoji is not null,
+            canReply: cb?.CanReply == true && cb.OnReply is not null,
+            canEdit: cb?.CanEdit == true && cb.OnEdit is not null,
+            canShowReadBy: cb?.CanShowReadBy == true && cb.OnShowReadBy is not null,
+            canDelete: cb?.CanDelete == true && cb.OnDelete is not null);
+
+        if (cb is not null && items.HasMessageActions)
         {
-            menu.Items.Add(new MenuFlyoutSeparator());
-            var toggleItem = new MenuFlyoutItem
+            if (items.QuickReactionEmojis.Count > 0 || items.ShowsMoreEmoji)
             {
-                Text = _isGridMode ? "Show as Stack" : "Show as Grid",
-                Icon = new FontIcon { Glyph = _isGridMode ? "\uE8F1" : "\uE80A" },
-            };
-            toggleItem.Click += (_, _) =>
+                var reactionSub = new MenuFlyoutSubItem
+                {
+                    Text = isChinese ? "添加表情回应" : "Add Reaction",
+                    Icon = new FontIcon { Glyph = "\uE76E" },
+                };
+                foreach (string emoji in items.QuickReactionEmojis)
+                {
+                    string capturedEmoji = emoji;
+                    var emojiItem = new MenuFlyoutItem { Text = capturedEmoji };
+                    emojiItem.Click += (_, _) => cb.OnToggleReaction?.Invoke(capturedEmoji);
+                    reactionSub.Items.Add(emojiItem);
+                }
+
+                if (items.ShowsMoreEmoji)
+                {
+                    if (reactionSub.Items.Count > 0)
+                    {
+                        reactionSub.Items.Add(new MenuFlyoutSeparator());
+                    }
+
+                    var moreItem = new MenuFlyoutItem
+                    {
+                        Text = isChinese ? "更多表情…" : "More Emoji…",
+                        Icon = new FontIcon { Glyph = "\uE710" },
+                    };
+                    moreItem.Click += (_, _) => cb.OnMoreEmoji?.Invoke(originControl);
+                    reactionSub.Items.Add(moreItem);
+                }
+
+                menu.Items.Add(reactionSub);
+            }
+
+            if (items.ShowsReply)
             {
-                StopLiveVideoPlayback();
-                _isGridMode = !_isGridMode;
-                RenderCurrentMode();
-            };
-            menu.Items.Add(toggleItem);
+                var replyItem = new MenuFlyoutItem
+                {
+                    Text = isChinese ? "回复" : "Reply",
+                    Icon = new FontIcon { Glyph = "\uE97A" },
+                };
+                replyItem.Click += (_, _) => cb.OnReply?.Invoke();
+                menu.Items.Add(replyItem);
+            }
+
+            if (items.ShowsEdit)
+            {
+                var editItem = new MenuFlyoutItem
+                {
+                    Text = isChinese ? "编辑" : "Edit",
+                    Icon = new FontIcon { Glyph = "\uE70F" },
+                };
+                editItem.Click += (_, _) => cb.OnEdit?.Invoke();
+                menu.Items.Add(editItem);
+            }
+
+            if (items.ShowsReadBy)
+            {
+                var readByItem = new MenuFlyoutItem
+                {
+                    Text = ReadReceiptPolicy.FormatReadByMenuLabel(),
+                    Icon = new FontIcon { Glyph = "\uE716" },
+                };
+                readByItem.Click += (_, _) => cb.OnShowReadBy?.Invoke();
+                menu.Items.Add(readByItem);
+            }
+
+            if (items.CopyTextAction.Kind != MessageCopyActionKind.None && cb.OnCopyText is not null)
+            {
+                string textPayload = items.CopyTextAction.Text;
+                var copyTextItem = new MenuFlyoutItem
+                {
+                    Text = isChinese ? "复制文本" : "Copy Text",
+                    Icon = new FontIcon { Glyph = "\uE8C8" },
+                };
+                copyTextItem.Click += (_, _) => cb.OnCopyText(textPayload);
+                menu.Items.Add(copyTextItem);
+            }
         }
 
-        return menu;
+        if (items.HasImageActions)
+        {
+            if (menu.Items.Count > 0)
+            {
+                menu.Items.Add(new MenuFlyoutSeparator());
+            }
+
+            if (items.ShowsCopyImage)
+            {
+                var copyItem = new MenuFlyoutItem
+                {
+                    Text = isChinese ? "复制图片" : "Copy Image",
+                    Icon = new FontIcon { Glyph = "\uE8C8" },
+                };
+                copyItem.Click += (_, _) => _ = CopyImageAtIndexAsync(index);
+                menu.Items.Add(copyItem);
+            }
+
+            if (items.ShowsOpenInQuickLook)
+            {
+                var quickLookItem = new MenuFlyoutItem
+                {
+                    Text = isChinese ? "在快速查看中打开" : "Open in Quick Look",
+                    Icon = new FontIcon { Glyph = "\uE8A7" },
+                };
+                quickLookItem.Click += (_, _) => RaiseGalleryRequest(index, originControl);
+                menu.Items.Add(quickLookItem);
+            }
+
+            if (items.LayoutToggle != PhotoLayoutToggleAction.None)
+            {
+                if (items.ShowsCopyImage || items.ShowsOpenInQuickLook)
+                {
+                    menu.Items.Add(new MenuFlyoutSeparator());
+                }
+
+                bool toStack = items.LayoutToggle == PhotoLayoutToggleAction.ShowAsStack;
+                var toggleItem = new MenuFlyoutItem
+                {
+                    Text = toStack
+                        ? (isChinese ? "以堆叠显示" : "Show as Stack")
+                        : (isChinese ? "以网格显示" : "Show as Grid"),
+                    Icon = new FontIcon { Glyph = toStack ? "\uE8F1" : "\uE80A" },
+                };
+                toggleItem.Click += (_, _) =>
+                {
+                    StopLiveVideoPlayback();
+                    _isGridMode = !_isGridMode;
+                    RenderCurrentMode();
+                };
+                menu.Items.Add(toggleItem);
+            }
+        }
+
+        if (cb is not null && items.ShowsDelete)
+        {
+            if (menu.Items.Count > 0)
+            {
+                menu.Items.Add(new MenuFlyoutSeparator());
+            }
+
+            SolidColorBrush destructiveBrush = _isLightTheme
+                ? BrushFromArgb(0xFF, 0xD7, 0x00, 0x15)
+                : BrushFromArgb(0xFF, 0xFF, 0x69, 0x61);
+            var deleteItem = new MenuFlyoutItem
+            {
+                Text = isChinese ? "删除" : "Delete",
+                Foreground = destructiveBrush,
+                Icon = new FontIcon { Glyph = "\uE74D", Foreground = destructiveBrush },
+            };
+            deleteItem.Click += (_, _) => cb.OnDelete?.Invoke();
+            menu.Items.Add(deleteItem);
+        }
     }
 
     private async Task CopyImageAtIndexAsync(int index)
@@ -907,7 +1100,7 @@ public sealed partial class PhotoStackControl : UserControl
 
         _currentIndex = PhotoStackMath.ClampIndex(_currentIndex, count);
         StackCounterText.Text = PhotoStackMath.FormatCounterBadge(_currentIndex, count);
-        StackModeRoot.ContextFlyout = BuildPhotoContextFlyout(_currentIndex, this, includeLayoutToggle: true);
+        StackModeRoot.ContextFlyout = BuildPhotoContextFlyout(() => CurrentIndex, this, includeLayoutToggle: true);
         UpdateHoverChevrons();
         if (CurrentAttachmentId is string activeTopId)
         {
@@ -1183,7 +1376,6 @@ public sealed partial class PhotoStackControl : UserControl
                 CornerRadius = new CornerRadius(PhotoStackMetrics.GridCornerRadius),
                 Content = tileBorder,
             };
-            tileButton.ContextFlyout = BuildPhotoContextFlyout(capturedIndex, tileButton, includeLayoutToggle: true);
             tileButton.Click += (_, _) => RaiseGalleryRequest(capturedIndex, tileButton);
 
             // Sibling overlay container so Retry pill Button is NEVER nested inside tileButton.
@@ -1381,6 +1573,8 @@ public sealed partial class PhotoStackControl : UserControl
             {
                 Width = PhotoStackMetrics.GridTileWidth,
                 Height = PhotoStackMetrics.GridTileHeight,
+                Background = BrushFromArgb(0, 0, 0, 0),
+                ContextFlyout = BuildPhotoContextFlyout(() => capturedIndex, tileButton, includeLayoutToggle: true),
             };
             tileOverlayHost.Children.Add(tileButton);
             tileOverlayHost.Children.Add(tileLiveBadge);

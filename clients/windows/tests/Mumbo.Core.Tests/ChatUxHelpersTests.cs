@@ -563,6 +563,7 @@ public sealed class ChatUxHelpersTests
     // -------------------------------------------------------------------------
 
     [Theory]
+    [InlineData(30.0, 3.0, 0.0)]
     [InlineData(20.0, 3.0, 1.0)]
     [InlineData(24.0, 3.0, 1.0)]
     [InlineData(28.0, 3.0, 1.0)]

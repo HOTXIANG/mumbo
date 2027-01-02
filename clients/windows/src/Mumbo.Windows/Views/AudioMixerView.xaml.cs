@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -105,6 +106,10 @@ public sealed partial class AudioMixerView : UserControl
     private readonly List<string> _remoteOrder = new();
     private readonly Dictionary<string, TrackStripVisual> _visuals = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SidebarRowVisual> _sidebarVisuals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, (AudioMixBadgeKind Kind, bool IsPending)> _lastRouteBadgeStates =
+        new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _lastPluginCounts = new(StringComparer.Ordinal);
+    private bool _animationsEnabled = ReadOsAnimationsEnabled();
     private TrackStripVisual? _splitDetailVisual;
     private string? _splitDetailTrackKey;
     private int _activeRackSlotCount;
@@ -149,6 +154,22 @@ public sealed partial class AudioMixerView : UserControl
             _isUpdating = false;
         }
     }
+
+    private static bool ReadOsAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>Updates OS animation preference (<c>UISettings.AnimationsEnabled</c>).</summary>
+    public void SetAnimationsEnabled(bool animationsEnabled) =>
+        _animationsEnabled = animationsEnabled;
 
     public event EventHandler<AudioMixerTrackChangedEventArgs>? TrackChanged;
 
@@ -1914,13 +1935,21 @@ public sealed partial class AudioMixerView : UserControl
                     state.RemoteIdentity ?? ExtractRemoteIdentity(state.TrackKey),
                     state.TrackKey,
                     state.EnabledPluginCount);
+            Border routeBadge = AudioMixBadgeFactory.CreateBadge(
+                controlState.BadgeKind,
+                ActualTheme,
+                isPending: controlState.IsBadgePending,
+                isOnAccentBackground: isSelected);
+            var routeState = (controlState.BadgeKind, controlState.IsBadgePending);
+            if (_lastRouteBadgeStates.TryGetValue(state.TrackKey, out var prevRoute) && prevRoute != routeState)
+            {
+                AudioMixBadgeFactory.AnimateRouteTransition(routeBadge, _animationsEnabled);
+            }
+
+            _lastRouteBadgeStates[state.TrackKey] = routeState;
             routeBadgeHost = new ContentPresenter
             {
-                Content = AudioMixBadgeFactory.CreateBadge(
-                    controlState.BadgeKind,
-                    ActualTheme,
-                    isPending: controlState.IsBadgePending,
-                    isOnAccentBackground: isSelected),
+                Content = routeBadge,
                 VerticalAlignment = VerticalAlignment.Center,
             };
 
@@ -1955,7 +1984,17 @@ public sealed partial class AudioMixerView : UserControl
                     VerticalAlignment = VerticalAlignment.Center,
                     Child = pluginCountText,
                 };
+                if (_lastPluginCounts.TryGetValue(state.TrackKey, out int prevPlugins) && prevPlugins != state.EnabledPluginCount)
+                {
+                    UiMotionHelper.PlayBadgePop(pluginCountPill, _animationsEnabled, fromScale: 0.82, animateOpacity: prevPlugins == 0);
+                }
+
+                _lastPluginCounts[state.TrackKey] = state.EnabledPluginCount;
                 badgeMetaRow.Children.Add(pluginCountPill);
+            }
+            else
+            {
+                _lastPluginCounts[state.TrackKey] = 0;
             }
 
             infoStack.Children.Add(badgeMetaRow);
@@ -2028,11 +2067,19 @@ public sealed partial class AudioMixerView : UserControl
                         state.RemoteIdentity ?? ExtractRemoteIdentity(state.TrackKey),
                         state.TrackKey,
                         state.EnabledPluginCount);
-                row.RouteBadgeHost.Content = AudioMixBadgeFactory.CreateBadge(
+                Border nextBadge = AudioMixBadgeFactory.CreateBadge(
                     controlState.BadgeKind,
                     ActualTheme,
                     isPending: controlState.IsBadgePending,
                     isOnAccentBackground: selected);
+                var routeState = (controlState.BadgeKind, controlState.IsBadgePending);
+                if (_lastRouteBadgeStates.TryGetValue(row.TrackKey, out var prevRoute) && prevRoute != routeState)
+                {
+                    AudioMixBadgeFactory.AnimateRouteTransition(nextBadge, _animationsEnabled);
+                }
+
+                _lastRouteBadgeStates[row.TrackKey] = routeState;
+                row.RouteBadgeHost.Content = nextBadge;
             }
         }
 
@@ -2202,6 +2249,7 @@ public sealed partial class AudioMixerView : UserControl
             ActualTheme,
             isPending: controlState.IsBadgePending,
             isOnAccentBackground: false);
+        AudioMixBadgeFactory.AnimateRouteTransition(routeBadge, _animationsEnabled);
 
         Grid.SetColumn(userIcon, 0);
         Grid.SetColumn(titleStack, 1);

@@ -127,6 +127,15 @@ public sealed partial class ChannelTreePane : UserControl
     private static extern uint GetDoubleClickTime();
 
     private readonly HashSet<string> _collapsedChannelIds = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _prevUnreadCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _prevMentionCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _prevLiveCounts = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _prevDmUnreadCounts = new(StringComparer.Ordinal);
+    private int _prevDirectTotalUnread;
+    private string? _justToggledChannelId;
+    private bool _justToggledChannelWasCollapsed;
+    private bool _justToggledDirectSection;
+    private bool _justToggledDirectWasExpanded;
     private readonly Dictionary<(string ChannelId, string Identity), ParticipantRowVisual> _participantVisuals = new();
     private readonly Dictionary<string, CachedTreeRow> _rowCacheByKey = new(StringComparer.Ordinal);
     private readonly SidebarSearchState _searchState = new();
@@ -1056,8 +1065,12 @@ public sealed partial class ChannelTreePane : UserControl
 
         if (!_isDirectSectionExpanded)
         {
+            _justToggledDirectSection = false;
             return;
         }
+
+        bool animateDmReveal = _justToggledDirectSection;
+        _justToggledDirectSection = false;
 
         List<DirectConversation> visible = string.IsNullOrWhiteSpace(query)
             ? _directConversations.ToList()
@@ -1095,7 +1108,20 @@ public sealed partial class ChannelTreePane : UserControl
             string timeText = DirectMessageFormatter.FormatRelativeTimestamp(conv.LastMessageAt, now);
             string dmSig = $"dm:{conv.PeerIdentity}:{conv.PeerDisplayName}:{conv.LastMessageSeq}:{timeText}:{conv.LastMessagePreview}:{conv.LastMessageSenderIdentity}:{conv.UnreadCount}:{(isSelected ? 1 : 0)}{(isOnline ? 1 : 0)}{(isIgnored ? 1 : 0)}:{(ActualTheme == ElementTheme.Light ? 'L' : 'D')}:{_localIdentity}";
             DirectConversation captured = conv;
-            addOrReuseRow($"DM:{conv.PeerIdentity}", dmSig, () => BuildDirectConversationRow(captured, now), null);
+            addOrReuseRow($"DM:{conv.PeerIdentity}", dmSig, () =>
+            {
+                Border dmRow = BuildDirectConversationRow(captured, now);
+                if (animateDmReveal)
+                {
+                    UiMotionHelper.PlayCrossfade(
+                        dmRow,
+                        _animationsEnabled,
+                        UiMotionTokenKind.StateCrossfade,
+                        fromOffsetY: -4.0);
+                }
+
+                return dmRow;
+            }, null);
         }
     }
 
@@ -1112,13 +1138,28 @@ public sealed partial class ChannelTreePane : UserControl
         headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         headerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var chevron = new FontIcon
+        var chevron = new MacIcon
         {
-            Glyph = _isDirectSectionExpanded ? "\uE70D" : "\uE76C",
-            FontSize = 9,
+            Data = MacIconData("MacIconChevronRight"),
+            Width = 10,
+            Height = 10,
             Foreground = BrushMuted,
             VerticalAlignment = VerticalAlignment.Center,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = new RotateTransform
+            {
+                Angle = UiMotionTokens.GetDisclosureChevronDegrees(_isDirectSectionExpanded),
+            },
         };
+        if (_justToggledDirectSection)
+        {
+            UiMotionHelper.AnimateChevronRotation(
+                chevron,
+                fromDegrees: UiMotionTokens.GetDisclosureChevronDegrees(_justToggledDirectWasExpanded),
+                toDegrees: UiMotionTokens.GetDisclosureChevronDegrees(_isDirectSectionExpanded),
+                _animationsEnabled);
+        }
+
         var title = new TextBlock
         {
             Text = "DIRECT MESSAGES",
@@ -1147,7 +1188,9 @@ public sealed partial class ChannelTreePane : UserControl
         ToolTipService.SetToolTip(toggleBtn, _isDirectSectionExpanded ? "Collapse direct messages" : "Open direct messages");
         toggleBtn.Click += (_, _) =>
         {
+            _justToggledDirectWasExpanded = _isDirectSectionExpanded;
             _isDirectSectionExpanded = !_isDirectSectionExpanded;
+            _justToggledDirectSection = true;
             RebuildOrUpdateInPlace(forceRebuild: true);
         };
         Grid.SetColumn(toggleBtn, 0);
@@ -1175,12 +1218,23 @@ public sealed partial class ChannelTreePane : UserControl
                     VerticalAlignment = VerticalAlignment.Center,
                 },
             };
+            if (totalUnread != _prevDirectTotalUnread)
+            {
+                UiMotionHelper.PlayBadgePop(
+                    collapsedBadge,
+                    _animationsEnabled,
+                    fromScale: 0.78,
+                    animateOpacity: _prevDirectTotalUnread == 0);
+            }
+
             string a11ySum = DirectMessageFormatter.FormatUnreadAccessibilityLabel(totalUnread);
             AutomationProperties.SetName(collapsedBadge, a11ySum);
             ToolTipService.SetToolTip(collapsedBadge, a11ySum);
             Grid.SetColumn(collapsedBadge, 2);
             headerRow.Children.Add(collapsedBadge);
         }
+
+        _prevDirectTotalUnread = totalUnread;
 
         var addBtn = new Button
         {
@@ -1294,9 +1348,12 @@ public sealed partial class ChannelTreePane : UserControl
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         });
-        if (!isIgnored && conv.UnreadCount > 0)
+        int prevDmUnread = _prevDmUnreadCounts.TryGetValue(conv.PeerIdentity, out int prevDm) ? prevDm : 0;
+        int effectiveDmUnread = !isIgnored ? conv.UnreadCount : 0;
+        _prevDmUnreadCounts[conv.PeerIdentity] = effectiveDmUnread;
+        if (effectiveDmUnread > 0)
         {
-            (double padX, double minSize) = MumboAccentPalette.GetUnreadBadgeMetrics(conv.UnreadCount);
+            (double padX, double minSize) = MumboAccentPalette.GetUnreadBadgeMetrics(effectiveDmUnread);
             var badge = new Border
             {
                 Padding = new Thickness(padX, 0, padX, 0),
@@ -1307,7 +1364,7 @@ public sealed partial class ChannelTreePane : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = new TextBlock
                 {
-                    Text = UnreadBadgeFormatter.FormatBadgeText(conv.UnreadCount),
+                    Text = UnreadBadgeFormatter.FormatBadgeText(effectiveDmUnread),
                     FontSize = 10,
                     FontWeight = FontWeights.Bold,
                     Foreground = BrushWhite,
@@ -1315,6 +1372,15 @@ public sealed partial class ChannelTreePane : UserControl
                     VerticalAlignment = VerticalAlignment.Center,
                 },
             };
+            if (effectiveDmUnread != prevDmUnread)
+            {
+                UiMotionHelper.PlayBadgePop(
+                    badge,
+                    _animationsEnabled,
+                    fromScale: 0.78,
+                    animateOpacity: prevDmUnread == 0);
+            }
+
             Grid.SetColumn(badge, 1);
             bottomLine.Children.Add(badge);
         }
@@ -1666,12 +1732,29 @@ public sealed partial class ChannelTreePane : UserControl
                 (channel.Id, participant.Identity));
         }
 
+        bool isJustExpandedParent = !isCollapsed
+            && string.Equals(_justToggledChannelId, channel.Id, StringComparison.Ordinal);
         if (!isCollapsed)
         {
             foreach (ChannelNode child in node.Children)
             {
                 CollectFilteredNodeRows(child, depth + 1, query, isFiltering, ref visibleChannelCount, addOrReuseRow);
+                if (isJustExpandedParent
+                    && _rowCacheByKey.TryGetValue($"C:{child.Channel.Id}", out CachedTreeRow? childRow)
+                    && childRow.Element is FrameworkElement childFe)
+                {
+                    UiMotionHelper.PlayCrossfade(
+                        childFe,
+                        _animationsEnabled,
+                        UiMotionTokenKind.StateCrossfade,
+                        fromOffsetY: -4.0);
+                }
             }
+        }
+
+        if (string.Equals(_justToggledChannelId, channel.Id, StringComparison.Ordinal))
+        {
+            _justToggledChannelId = null;
         }
 
         return true;
@@ -1806,6 +1889,7 @@ public sealed partial class ChannelTreePane : UserControl
             }
         };
 
+        bool isDragHighlighted = false;
         card.DragOver += (_, e) =>
         {
             DraggedParticipantPayload? payload = _activeDragPayload;
@@ -1831,17 +1915,38 @@ public sealed partial class ChannelTreePane : UserControl
                 surface.Fill = isLight ? BrushDropTargetBgLight : BrushDropTargetBgDark;
                 surface.Stroke = isLight ? BrushDropTargetBorderLight : BrushDropTargetBorderDark;
                 surface.StrokeWidth = 1.75;
+                if (!isDragHighlighted)
+                {
+                    isDragHighlighted = true;
+                    UiMotionHelper.PlayCrossfade(
+                        surface,
+                        _animationsEnabled,
+                        UiMotionTokenKind.SelectionHighlight,
+                        fromOpacity: 0.65,
+                        toOpacity: 1.0);
+                }
             }
             else
             {
                 e.AcceptedOperation = DataPackageOperation.None;
+                isDragHighlighted = false;
                 RestoreChannelCardStyle();
             }
 
             e.Handled = true;
         };
 
-        card.DragLeave += (_, _) => RestoreChannelCardStyle();
+        card.DragLeave += (_, _) =>
+        {
+            isDragHighlighted = false;
+            RestoreChannelCardStyle();
+            UiMotionHelper.PlayCrossfade(
+                surface,
+                _animationsEnabled,
+                UiMotionTokenKind.SelectionHighlight,
+                fromOpacity: 0.78,
+                toOpacity: 1.0);
+        };
 
         card.Drop += async (_, e) =>
         {
@@ -1901,6 +2006,27 @@ public sealed partial class ChannelTreePane : UserControl
         // Column 0: Expand/collapse chevron (14px width)
         if (node.Children.Count > 0)
         {
+            var chevronIcon = new MacIcon
+            {
+                Data = MacIconData("MacIconChevronRight"),
+                Width = 11,
+                Height = 11,
+                Foreground = isActive ? BrushActiveText : BrushMuted,
+                RenderTransformOrigin = new Point(0.5, 0.5),
+                RenderTransform = new RotateTransform
+                {
+                    Angle = UiMotionTokens.GetDisclosureChevronDegrees(!isCollapsed),
+                },
+            };
+            if (string.Equals(_justToggledChannelId, channel.Id, StringComparison.Ordinal))
+            {
+                UiMotionHelper.AnimateChevronRotation(
+                    chevronIcon,
+                    fromDegrees: UiMotionTokens.GetDisclosureChevronDegrees(!_justToggledChannelWasCollapsed),
+                    toDegrees: UiMotionTokens.GetDisclosureChevronDegrees(!isCollapsed),
+                    _animationsEnabled);
+            }
+
             var chevronBtn = new Button
             {
                 Width = 16,
@@ -1911,15 +2037,7 @@ public sealed partial class ChannelTreePane : UserControl
                 Background = BrushTransparent,
                 BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center,
-                Content = new MacIcon
-                {
-                    Data = MacIconData("MacIconChevronRight"),
-                    Width = 11,
-                    Height = 11,
-                    Foreground = isActive ? BrushActiveText : BrushMuted,
-                    RenderTransformOrigin = new Point(0.5, 0.5),
-                    RenderTransform = new RotateTransform { Angle = isCollapsed ? 0 : 90 },
-                },
+                Content = chevronIcon,
             };
             AutomationProperties.SetName(
                 chevronBtn,
@@ -1930,11 +2048,18 @@ public sealed partial class ChannelTreePane : UserControl
             chevronBtn.DoubleTapped += (_, e) => e.Handled = true;
             chevronBtn.Click += (_, _) =>
             {
-                if (!_collapsedChannelIds.Remove(channelId))
+                bool wasCollapsed = _collapsedChannelIds.Contains(channelId);
+                if (!wasCollapsed)
                 {
                     _collapsedChannelIds.Add(channelId);
                 }
+                else
+                {
+                    _collapsedChannelIds.Remove(channelId);
+                }
 
+                _justToggledChannelId = channelId;
+                _justToggledChannelWasCollapsed = wasCollapsed;
                 RebuildOrUpdateInPlace(forceRebuild: true);
             };
             Grid.SetColumn(chevronBtn, 0);
@@ -2044,6 +2169,8 @@ public sealed partial class ChannelTreePane : UserControl
         }
 
         int liveCount = GetLiveStreamCount(channel.Id);
+        int prevLive = _prevLiveCounts.TryGetValue(channel.Id, out int pl) ? pl : 0;
+        _prevLiveCounts[channel.Id] = liveCount;
         if (liveCount > 0)
         {
             var liveDot = new Ellipse
@@ -2078,6 +2205,11 @@ public sealed partial class ChannelTreePane : UserControl
                 VerticalAlignment = VerticalAlignment.Center,
                 Child = liveContent,
             };
+            if (liveCount != prevLive)
+            {
+                UiMotionHelper.PlayBadgePop(liveBadge, _animationsEnabled, fromScale: 0.78, animateOpacity: prevLive == 0);
+            }
+
             string a11yLive = LiveStageConstants.FormatLiveAccessibilityLabel(liveCount);
             AutomationProperties.SetName(liveBadge, a11yLive);
             ToolTipService.SetToolTip(liveBadge, a11yLive);
@@ -2138,6 +2270,8 @@ public sealed partial class ChannelTreePane : UserControl
         }
 
         int mentionCount = GetMentionUnreadCount(channel.Id);
+        int prevMention = _prevMentionCounts.TryGetValue(channel.Id, out int pm) ? pm : 0;
+        _prevMentionCounts[channel.Id] = mentionCount;
         if (mentionCount > 0)
         {
             var mentionBadge = new Border
@@ -2159,6 +2293,11 @@ public sealed partial class ChannelTreePane : UserControl
                     VerticalAlignment = VerticalAlignment.Center,
                 },
             };
+            if (mentionCount != prevMention)
+            {
+                UiMotionHelper.PlayBadgePop(mentionBadge, _animationsEnabled, fromScale: 0.78, animateOpacity: prevMention == 0);
+            }
+
             string a11yMention = MentionBadgeFormatter.FormatAccessibilityLabel(mentionCount);
             AutomationProperties.SetName(mentionBadge, a11yMention);
             ToolTipService.SetToolTip(mentionBadge, a11yMention);
@@ -2166,6 +2305,8 @@ public sealed partial class ChannelTreePane : UserControl
         }
 
         int unreadCount = GetUnreadCount(channel.Id);
+        int prevUnread = _prevUnreadCounts.TryGetValue(channel.Id, out int pu) ? pu : 0;
+        _prevUnreadCounts[channel.Id] = unreadCount;
         if (unreadCount > 0)
         {
             string badgeText = UnreadBadgeFormatter.FormatBadgeText(unreadCount);
@@ -2190,6 +2331,11 @@ public sealed partial class ChannelTreePane : UserControl
                     VerticalAlignment = VerticalAlignment.Center,
                 },
             };
+            if (unreadCount != prevUnread)
+            {
+                UiMotionHelper.PlayBadgePop(unreadBadge, _animationsEnabled, fromScale: 0.78, animateOpacity: prevUnread == 0);
+            }
+
             string a11yUnread = UnreadBadgeFormatter.FormatAccessibilityLabel(unreadCount);
             AutomationProperties.SetName(unreadBadge, a11yUnread);
             ToolTipService.SetToolTip(unreadBadge, a11yUnread);

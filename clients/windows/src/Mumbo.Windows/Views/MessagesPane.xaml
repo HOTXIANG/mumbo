@@ -307,6 +307,7 @@
                                 Margin="7,6,0,2"
                                 Padding="12,8,12,8"
                                 CornerRadius="16"
+                                RenderTransformOrigin="0,1"
                                 Background="{ThemeResource PaneTypingCapsuleBgBrush}"
                                 BorderBrush="{ThemeResource PaneTypingCapsuleBorderBrush}"
                                 BorderThickness="1"
@@ -395,6 +396,7 @@
                   HorizontalAlignment="Center"
                   VerticalAlignment="Bottom"
                   Margin="0,0,0,58"
+                  RenderTransformOrigin="0.5,1"
                   Visibility="Collapsed">
                 <Button x:Name="JumpToLatestButton"
                         Width="36"
@@ -425,6 +427,7 @@
                         HorizontalAlignment="Right"
                         VerticalAlignment="Top"
                         Margin="0,-5,-5,0"
+                        RenderTransformOrigin="0.5,0.5"
                         IsHitTestVisible="False"
                         Background="{ThemeResource PaneUnreadRedBrush}">
                     <TextBlock x:Name="UnreadCountText"
@@ -531,6 +534,114 @@
                                     BorderThickness="0"
                                     VerticalAlignment="Center"
                                     Click="GuestDmBannerSignInButton_Click" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Inline Composer Notice Pill (upload / quote / action feedback, animated via BannerSlide) -->
+                    <Border x:Name="ComposerNoticeBorder"
+                            CornerRadius="12"
+                            Padding="12,6,8,6"
+                            BorderThickness="0.75"
+                            Background="{ThemeResource PaneUnreadPillBgBrush}"
+                            BorderBrush="{ThemeResource PaneSubtleBorderBrush}"
+                            Visibility="Collapsed"
+                            AutomationProperties.LiveSetting="Polite">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <FontIcon x:Name="ComposerNoticeIcon"
+                                      Grid.Column="0"
+                                      Glyph="&#xE946;"
+                                      FontSize="13"
+                                      Foreground="{ThemeResource PaneAccentBlueBrush}"
+                                      VerticalAlignment="Center" />
+                            <TextBlock x:Name="ComposerNoticeText"
+                                       Grid.Column="1"
+                                       Text=""
+                                       FontSize="12"
+                                       FontWeight="Medium"
+                                       TextWrapping="Wrap"
+                                       MaxLines="2"
+                                       TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center"
+                                       Foreground="{ThemeResource PanePrimaryTextBrush}" />
+                            <Button x:Name="ComposerNoticeDismissButton"
+                                    Grid.Column="2"
+                                    Width="22"
+                                    Height="22"
+                                    Padding="0"
+                                    CornerRadius="11"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    VerticalAlignment="Center"
+                                    AutomationProperties.Name="Dismiss notice"
+                                    ToolTipService.ToolTip="Dismiss"
+                                    Click="ComposerNoticeDismissButton_Click">
+                                <FontIcon Glyph="&#xE711;"
+                                          FontSize="9.5"
+                                          Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                            </Button>
+                        </Grid>
+                    </Border>
+
+                    <!-- Static Tier 3 Reply Banner (matches docs/ui-reference/message-actions/README.md §2, zero live blur shaders) -->
+                    <Border x:Name="ReplyBannerBorder"
+                            CornerRadius="12"
+                            Padding="12,7,8,7"
+                            BorderThickness="0.75"
+                            Background="#1F0A84FF"
+                            BorderBrush="#470A84FF"
+                            Visibility="Collapsed">
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <Border x:Name="ReplyBannerAccentBar"
+                                    Grid.Column="0"
+                                    Width="2.5"
+                                    CornerRadius="1.25"
+                                    Background="#FF0A84FF"
+                                    VerticalAlignment="Stretch" />
+                            <StackPanel Grid.Column="1"
+                                        Spacing="1"
+                                        VerticalAlignment="Center">
+                                <TextBlock x:Name="ReplyBannerTitleText"
+                                           Text="Replying to"
+                                           FontSize="11"
+                                           FontWeight="SemiBold"
+                                           Foreground="#FF0A84FF" />
+                                <TextBlock x:Name="ReplyBannerPreviewText"
+                                           Text=""
+                                           FontSize="12"
+                                           MaxLines="1"
+                                           TextTrimming="CharacterEllipsis"
+                                           Foreground="{ThemeResource PaneSecondaryTextBrush}" />
+                            </StackPanel>
+                            <Button x:Name="ReplyBannerCancelButton"
+                                    Grid.Column="2"
+                                    Width="24"
+                                    Height="24"
+                                    Padding="0"
+                                    CornerRadius="12"
+                                    Background="Transparent"
+                                    BorderThickness="0"
+                                    VerticalAlignment="Center"
+                                    AutomationProperties.Name="Cancel reply"
+                                    ToolTipService.ToolTip="Cancel reply"
+                                    Click="ReplyBannerCancelButton_Click">
+                                <FontIcon Glyph="&#xE711;"
+                                          FontSize="10"
+                                          Foreground="{ThemeResource PaneSecondaryTextBrush}"
+                                          HorizontalAlignment="Center"
+                                          VerticalAlignment="Center" />
+                            </Button>
                         </Grid>
                     </Border>
 

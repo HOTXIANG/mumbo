@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Mumbo.Core.Models;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Services;
 
@@ -20,6 +21,13 @@ public static class AudioMixBadgeFactory
     public const string SplitTrackGlyph = "\uE9E9";       // Sliders / Equalizer
     public const string E2eeLockGlyph = "\uE72E";         // Lock
     public const string WarningGlyph = "\uE7BA";          // Warning
+
+    /// <summary>
+    /// Applies Apple-benchmark <see cref="UiMotionTokenKind.StateCrossfade"/> motion when a badge transitions
+    /// between <c>Server Mix</c> and <c>Split Track · Local FX</c> (or pending state).
+    /// </summary>
+    public static void AnimateRouteTransition(FrameworkElement badge, bool animationsEnabled) =>
+        UiMotionHelper.PlayCrossfade(badge, animationsEnabled, UiMotionTokenKind.StateCrossfade);
 
     public static Border CreateBadge(
         AudioMixBadgeKind kind,

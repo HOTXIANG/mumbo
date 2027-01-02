@@ -94,7 +94,21 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
     private bool _isLocalMuted;
     private bool _isUpdating;
     private PerUserAudioMixControlState? _audioMixControlState;
+    private (AudioMixBadgeKind Kind, bool IsPending)? _lastRouteBadgeState;
+    private bool _animationsEnabled = ReadOsAnimationsEnabled();
     private readonly LiquidGlassBrush _surfaceGlassBrush;
+
+    private static bool ReadOsAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
 
     public UserAudioSettingsFlyout()
     {
@@ -345,11 +359,19 @@ public sealed partial class UserAudioSettingsFlyout : UserControl
         DownlinkAudioSection.Visibility = Visibility.Visible;
         PerUserAudioMixControlState state = _audioMixControlState;
 
-        DownlinkRouteBadgeHost.Content = AudioMixBadgeFactory.CreateBadge(
+        Border routeBadge = AudioMixBadgeFactory.CreateBadge(
             state.BadgeKind,
             ActualTheme,
             isPending: state.IsBadgePending,
             isOnAccentBackground: false);
+        var nextRouteState = (state.BadgeKind, state.IsBadgePending);
+        if (_lastRouteBadgeState is { } prevRoute && prevRoute != nextRouteState)
+        {
+            AudioMixBadgeFactory.AnimateRouteTransition(routeBadge, _animationsEnabled);
+        }
+
+        _lastRouteBadgeState = nextRouteState;
+        DownlinkRouteBadgeHost.Content = routeBadge;
 
         if (state.InteractionMode == PerUserAudioMixInteractionMode.DirectClientOverride)
         {

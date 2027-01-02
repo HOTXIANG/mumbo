@@ -40,21 +40,50 @@ public sealed partial class GlassToastBanner : UserControl
     private DispatcherQueueTimer? _dismissTimer;
     private ToastAction _activeAction = ToastAction.None;
     private bool _isWindowActive = true;
+    private bool _animationsEnabled = true;
 
     public GlassToastBanner()
     {
         InitializeComponent();
+        _animationsEnabled = ReadOsAnimationsEnabled();
 
         _toastGlassBrush = LiquidGlassBrush.CreateForChrome(
             LiquidGlassSurfaceRole.OnDemandOverlay,
-            ActualTheme);
+            ActualTheme,
+            _animationsEnabled,
+            _isWindowActive);
         ToastContainer.Background = _toastGlassBrush;
+        ToastContainer.Visibility = Visibility.Collapsed;
         G2CornerClipHelper.ApplyContinuousCornerClip(ToastContainer, 24.0);
 
         Unloaded += OnUnloaded;
         ActualThemeChanged += OnActualThemeChanged;
 
         ApplyThemeSurface();
+    }
+
+    private static bool ReadOsAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>Updates OS animation preference (<c>UISettings.AnimationsEnabled</c>).</summary>
+    public void SetAnimationsEnabled(bool animationsEnabled)
+    {
+        if (_animationsEnabled == animationsEnabled)
+        {
+            return;
+        }
+
+        _animationsEnabled = animationsEnabled;
+        _toastGlassBrush.SetAnimationsEnabled(animationsEnabled);
     }
 
     /// <summary>
@@ -140,6 +169,12 @@ public sealed partial class GlassToastBanner : UserControl
         Opacity = 1.0;
         IsHitTestVisible = true;
         IsShowing = true;
+        UiMotionHelper.AnimateVisibility(
+            ToastContainer,
+            visible: true,
+            UiMotionTokenKind.BannerSlide,
+            _animationsEnabled,
+            edge: BannerSlideEdge.Top);
 
         TimeSpan effectiveDuration = duration is { } custom && custom > TimeSpan.Zero
             ? custom
@@ -181,9 +216,22 @@ public sealed partial class GlassToastBanner : UserControl
         IsShowing = false;
         _activeAction = ToastAction.None;
         ActionButton.Visibility = Visibility.Collapsed;
-        Opacity = 0.0;
         IsHitTestVisible = false;
-        Visibility = Visibility.Collapsed;
+
+        UiMotionHelper.AnimateVisibility(
+            ToastContainer,
+            visible: false,
+            UiMotionTokenKind.BannerSlide,
+            _animationsEnabled,
+            edge: BannerSlideEdge.Top,
+            onExitCompleted: () =>
+            {
+                if (!IsShowing)
+                {
+                    Opacity = 0.0;
+                    Visibility = Visibility.Collapsed;
+                }
+            });
 
         Dismissed?.Invoke(this, EventArgs.Empty);
     }

@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -63,6 +64,7 @@ public sealed partial class LiveStageView : UserControl
     private string? _renderedTrackSid;
     private string _lastCardsSignature = string.Empty;
     private string _lastThumbsSignature = string.Empty;
+    private bool _animationsEnabled = ReadOsAnimationsEnabled();
 
     public LiveStageView()
     {
@@ -70,6 +72,22 @@ public sealed partial class LiveStageView : UserControl
         ActualThemeChanged += LiveStageView_ActualThemeChanged;
         Unloaded += LiveStageView_Unloaded;
     }
+
+    private static bool ReadOsAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    /// <summary>Updates OS animation preference (<c>UISettings.AnimationsEnabled</c>).</summary>
+    public void SetAnimationsEnabled(bool animationsEnabled) =>
+        _animationsEnabled = animationsEnabled;
 
     private void LiveStageView_ActualThemeChanged(FrameworkElement sender, object args)
     {
@@ -123,7 +141,12 @@ public sealed partial class LiveStageView : UserControl
         UpdateSplitErrorBanner(splitError, splitBadgeLabel);
         UpdateSplitBadges(splitBadgeLabel);
 
-        LocalShareBanner.Visibility = isLocalSharing ? Visibility.Visible : Visibility.Collapsed;
+        UiMotionHelper.AnimateVisibility(
+            LocalShareBanner,
+            visible: isLocalSharing,
+            UiMotionTokenKind.BannerSlide,
+            _animationsEnabled,
+            edge: BannerSlideEdge.Top);
         if (isLocalSharing)
         {
             LocalShareStatusText.Text = $"Sharing your screen · {_session.ScreenSharePreset} (video only)";
@@ -131,26 +154,49 @@ public sealed partial class LiveStageView : UserControl
 
         if (subscribedIds.Count == 0)
         {
-            ActiveStageContainer.Visibility = Visibility.Collapsed;
+            UiMotionHelper.AnimateVisibility(
+                ActiveStageContainer,
+                visible: false,
+                UiMotionTokenKind.StateCrossfade,
+                _animationsEnabled);
             ThumbnailSwitcherScroll.Visibility = Visibility.Collapsed;
             StopFrameTimer();
             ClearVideoSurface();
 
             if (channelStreams.Count > 0)
             {
-                OnDemandShelf.Visibility = Visibility.Visible;
+                UiMotionHelper.AnimateVisibility(
+                    OnDemandShelf,
+                    visible: true,
+                    UiMotionTokenKind.BannerSlide,
+                    _animationsEnabled,
+                    edge: BannerSlideEdge.Top);
                 RebuildOnDemandShelf(channelStreams, targetChannelId);
             }
             else
             {
-                OnDemandShelf.Visibility = Visibility.Collapsed;
+                UiMotionHelper.AnimateVisibility(
+                    OnDemandShelf,
+                    visible: false,
+                    UiMotionTokenKind.BannerSlide,
+                    _animationsEnabled,
+                    edge: BannerSlideEdge.Top);
             }
 
             return;
         }
 
-        OnDemandShelf.Visibility = Visibility.Collapsed;
-        ActiveStageContainer.Visibility = Visibility.Visible;
+        UiMotionHelper.AnimateVisibility(
+            OnDemandShelf,
+            visible: false,
+            UiMotionTokenKind.BannerSlide,
+            _animationsEnabled,
+            edge: BannerSlideEdge.Top);
+        UiMotionHelper.AnimateVisibility(
+            ActiveStageContainer,
+            visible: true,
+            UiMotionTokenKind.StateCrossfade,
+            _animationsEnabled);
         ActiveStageContainer.Height = _isTheatreMode ? TheatrePlayerHeight : InlinePlayerHeight;
 
         string focusedId = _session.WatchedStreamId ?? subscribedIds[0];
@@ -659,7 +705,12 @@ public sealed partial class LiveStageView : UserControl
     private void UpdateSplitErrorBanner(string? splitError, string? splitBadgeLabel)
     {
         bool showError = !string.IsNullOrWhiteSpace(splitError);
-        SplitStreamErrorBanner.Visibility = showError ? Visibility.Visible : Visibility.Collapsed;
+        UiMotionHelper.AnimateVisibility(
+            SplitStreamErrorBanner,
+            visible: showError,
+            UiMotionTokenKind.BannerSlide,
+            _animationsEnabled,
+            edge: BannerSlideEdge.Top);
         if (!showError)
         {
             return;

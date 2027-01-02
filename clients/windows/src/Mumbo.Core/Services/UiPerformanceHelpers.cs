@@ -471,9 +471,12 @@ public static class TimelineDiffPlanner
             : string.Empty;
         string editedMs = m.EditedAt?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? string.Empty;
         string deletedMs = m.DeletedAt?.ToUnixTimeMilliseconds().ToString(CultureInfo.InvariantCulture) ?? string.Empty;
+        string reactions = m.Reactions is { Count: > 0 }
+            ? string.Join(",", m.Reactions.Select(r => string.Create(CultureInfo.InvariantCulture, $"{r.Emoji}:{r.Count}:{(r.ReactedByMe ? 1 : 0)}")))
+            : string.Empty;
         return string.Create(
             CultureInfo.InvariantCulture,
-            $"{m.Id}|{(m.IsSystem ? 1 : 0)}|{(m.IsDirectMessage ? 1 : 0)}|{m.ChannelId}|{(int)pos}|{(isLocal ? 1 : 0)}|{(ctx.IsConnected ? 1 : 0)}|{(ctx.IsRightToLeft ? 1 : 0)}|{(ctx.IsDirectConversation ? 1 : 0)}|{(showTimeSep ? 1 : 0)}|{(showSenderHeader ? 1 : 0)}|{m.SenderIdentity}|{m.SenderDisplayName}|{m.SentAt.ToUnixTimeMilliseconds()}|{m.Seq}|{m.MentionAll}|{mentions}|{attachments}|{editedMs}|{deletedMs}|{m.Body}");
+            $"{m.Id}|{(m.IsSystem ? 1 : 0)}|{(m.IsDirectMessage ? 1 : 0)}|{m.ChannelId}|{(int)pos}|{(isLocal ? 1 : 0)}|{(ctx.IsConnected ? 1 : 0)}|{(ctx.IsRightToLeft ? 1 : 0)}|{(ctx.IsDirectConversation ? 1 : 0)}|{(showTimeSep ? 1 : 0)}|{(showSenderHeader ? 1 : 0)}|{m.SenderIdentity}|{m.SenderDisplayName}|{m.SentAt.ToUnixTimeMilliseconds()}|{m.Seq}|{m.MentionAll}|{mentions}|{attachments}|{editedMs}|{deletedMs}|{m.ReplyToId ?? string.Empty}|{reactions}|{m.Body}");
     }
 
     private static string BuildDeliverySignature(

@@ -4840,7 +4840,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             .ConfigureAwait(false);
 
     /// <summary>
-    /// Sends a channel chat message with optional image attachments and structured mention metadata.
+    /// Sends a channel chat message with optional image attachments, structured mention metadata, and reply target.
     /// </summary>
     public async Task<bool> SendChatMessageAsync(
         string channelId,
@@ -4848,7 +4848,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         IReadOnlyList<string>? attachmentIds,
         IReadOnlyList<string>? mentionIdentities,
         bool mentionAll,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? replyToId = null)
     {
         if (string.IsNullOrWhiteSpace(channelId))
         {
@@ -4947,6 +4948,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         if (client is not null && !string.IsNullOrEmpty(token))
         {
             string clientMsgId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+            string? normalizedReplyToId = ReadReceiptPolicy.NonEmptyTrimmed(replyToId);
             var optimistic = new ChatMessage(
                 Id: clientMsgId,
                 ChannelId: trimmedChannelId,
@@ -4960,7 +4962,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                 Seq: null,
                 MentionIdentities: normalizedMentions,
                 MentionAll: mentionAll,
-                IsDirectMessage: false);
+                IsDirectMessage: false,
+                ReplyToId: normalizedReplyToId);
 
             bool optimisticAdded;
             lock (_stateSync)
@@ -4986,6 +4989,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                     Format: "plain",
                     SenderIdentity: identity,
                     SenderDisplayName: displayName,
+                    ReplyToId: normalizedReplyToId,
                     AttachmentIds: payloadAttachments,
                     MentionIdentities: normalizedMentions,
                     MentionAll: mentionAll);
@@ -10185,6 +10189,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             case "message_updated":
             case "message_edited":
+            case "message_deleted":
                 if (ev.Message is { } updatedMsgDto && IsPublicChannelMessage(updatedMsgDto))
                 {
                     string targetChannelId = !string.IsNullOrWhiteSpace(updatedMsgDto.ChannelId)
@@ -10221,6 +10226,7 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
 
             case "direct_message_updated":
             case "direct_message_edited":
+            case "direct_message_deleted":
                 if (ev.Message is { } updatedDmDto)
                 {
                     long expectedEpoch = ReadChatSessionEpoch();
@@ -10266,6 +10272,90 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
                         }
 
                         if (dmChanged)
+                        {
+                            OnPropertyChanged("ChatMessages");
+                        }
+                    });
+                }
+
+                break;
+
+            case "message_reactions_updated":
+                if (ev.Reaction is { } reactionPayload && !string.IsNullOrWhiteSpace(reactionPayload.MessageId))
+                {
+                    long expectedEpoch = ReadChatSessionEpoch();
+                    ulong expectedScopeGen = SessionScopeGeneration;
+                    string fallbackChannelId = ev.ChannelId?.Trim() ?? string.Empty;
+                    DispatchStateUpdate(uiContext, () =>
+                    {
+                        bool changed = false;
+                        lock (_stateSync)
+                        {
+                            if (!_disposed
+                                && _chatSessionEpoch == expectedEpoch
+                                && _sessionScopeGeneration == expectedScopeGen)
+                            {
+                                string? localId = GetEffectiveLocalIdentityUnderLock();
+                                string messageId = reactionPayload.MessageId.Trim();
+                                if (string.Equals(reactionPayload.Scope?.Trim(), "direct", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (!string.IsNullOrWhiteSpace(localId)
+                                        && !string.IsNullOrWhiteSpace(reactionPayload.Actor)
+                                        && !string.IsNullOrWhiteSpace(reactionPayload.PeerIdentity))
+                                    {
+                                        string local = localId.Trim();
+                                        string actor = reactionPayload.Actor.Trim();
+                                        string peerField = reactionPayload.PeerIdentity.Trim();
+                                        string? resolvedPeer = string.Equals(actor, local, StringComparison.Ordinal)
+                                            ? peerField
+                                            : (string.Equals(peerField, local, StringComparison.Ordinal) ? actor : null);
+
+                                        if (!string.IsNullOrWhiteSpace(resolvedPeer)
+                                            && _directMessagesByPeer.TryGetValue(resolvedPeer, out List<ChatMessage>? dmList))
+                                        {
+                                            int idx = dmList.FindIndex(m => string.Equals(m.Id, messageId, StringComparison.Ordinal));
+                                            if (idx >= 0)
+                                            {
+                                                IReadOnlyList<MessageReactionSummary> next =
+                                                    MessageReactionPolicy.ApplyServerReactionUpdate(dmList[idx].Reactions, reactionPayload, local);
+                                                if (!MessageReactionPolicy.AreEqual(dmList[idx].Reactions, next))
+                                                {
+                                                    dmList[idx] = dmList[idx] with { Reactions = next.Count > 0 ? next : null };
+                                                    _chatMessagesRevision++;
+                                                    _eventSequenceApplied++;
+                                                    changed = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    string targetChannelId = !string.IsNullOrWhiteSpace(reactionPayload.ChannelId)
+                                        ? reactionPayload.ChannelId.Trim()
+                                        : fallbackChannelId;
+                                    if (!string.IsNullOrWhiteSpace(targetChannelId)
+                                        && _chatMessagesByChannel.TryGetValue(targetChannelId, out List<ChatMessage>? chList))
+                                    {
+                                        int idx = chList.FindIndex(m => string.Equals(m.Id, messageId, StringComparison.Ordinal));
+                                        if (idx >= 0)
+                                        {
+                                            IReadOnlyList<MessageReactionSummary> next =
+                                                MessageReactionPolicy.ApplyServerReactionUpdate(chList[idx].Reactions, reactionPayload, localId);
+                                            if (!MessageReactionPolicy.AreEqual(chList[idx].Reactions, next))
+                                            {
+                                                chList[idx] = chList[idx] with { Reactions = next.Count > 0 ? next : null };
+                                                _chatMessagesRevision++;
+                                                _eventSequenceApplied++;
+                                                changed = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (changed)
                         {
                             OnPropertyChanged("ChatMessages");
                         }
@@ -11993,22 +12083,32 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             ? parsedDeleted
             : null;
 
+        IReadOnlyList<MessageReactionSummary>? reactions = dto.Reactions is { Count: > 0 } rawReactions
+            ? rawReactions.Where(r => !string.IsNullOrWhiteSpace(r.Emoji) && r.Count > 0).ToArray()
+            : null;
+        if (reactions is { Count: 0 })
+        {
+            reactions = null;
+        }
+
         return new ChatMessage(
             Id: id,
             ChannelId: channelId,
             SenderIdentity: senderIdentity,
             SenderDisplayName: senderDisplayName,
-            Body: dto.Body ?? fallbackBody ?? string.Empty,
+            Body: deletedAt is not null ? string.Empty : (dto.Body ?? fallbackBody ?? string.Empty),
             SentAt: sentAt,
             IsSystem: false,
-            AttachmentIds: attachmentIds,
+            AttachmentIds: deletedAt is not null ? null : attachmentIds,
             ClientMsgId: clientMsgId,
             Seq: seq,
-            MentionIdentities: mentionIdentities,
-            MentionAll: mentionAll,
+            MentionIdentities: deletedAt is not null ? null : mentionIdentities,
+            MentionAll: deletedAt is null && mentionAll,
             IsDirectMessage: isDirect,
-            EditedAt: editedAt,
-            DeletedAt: deletedAt);
+            EditedAt: deletedAt is not null ? null : editedAt,
+            DeletedAt: deletedAt,
+            ReplyToId: ReadReceiptPolicy.NonEmptyTrimmed(dto.ReplyToId),
+            Reactions: deletedAt is not null ? null : reactions);
     }
 
     private bool IsChatSessionCurrentUnderLock(
@@ -12144,11 +12244,29 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             };
         }
 
+        if (incoming.DeletedAt is not null)
+        {
+            return incoming with
+            {
+                ClientMsgId = !string.IsNullOrWhiteSpace(incoming.ClientMsgId) ? incoming.ClientMsgId : existing.ClientMsgId,
+                Seq = incomingHasSeq ? incoming.Seq : existing.Seq,
+                Body = string.Empty,
+                AttachmentIds = null,
+                MentionIdentities = null,
+                MentionAll = false,
+                EditedAt = null,
+                Reactions = null,
+                ReplyToId = incoming.ReplyToId ?? existing.ReplyToId,
+            };
+        }
+
         return incoming with
         {
             ClientMsgId = !string.IsNullOrWhiteSpace(incoming.ClientMsgId) ? incoming.ClientMsgId : existing.ClientMsgId,
             Seq = incomingHasSeq ? incoming.Seq : existing.Seq,
             AttachmentIds = incoming.AttachmentIds is { Count: > 0 } ? incoming.AttachmentIds : existing.AttachmentIds,
+            ReplyToId = incoming.ReplyToId ?? existing.ReplyToId,
+            Reactions = incoming.Reactions ?? existing.Reactions,
         };
     }
 
@@ -12166,7 +12284,9 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             || a.MentionAll != b.MentionAll
             || a.IsDirectMessage != b.IsDirectMessage
             || a.EditedAt != b.EditedAt
-            || a.DeletedAt != b.DeletedAt)
+            || a.DeletedAt != b.DeletedAt
+            || !string.Equals(a.ReplyToId, b.ReplyToId, StringComparison.Ordinal)
+            || !MessageReactionPolicy.AreEqual(a.Reactions, b.Reactions))
         {
             return false;
         }
@@ -13005,7 +13125,10 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             && string.Equals(ev.ReadCursor?.Scope, "direct", StringComparison.Ordinal);
         bool isDirectMessageEvent = string.Equals(ev.Type, "direct_message_created", StringComparison.Ordinal)
             || string.Equals(ev.Type, "direct_message_updated", StringComparison.Ordinal)
-            || string.Equals(ev.Type, "direct_message_edited", StringComparison.Ordinal);
+            || string.Equals(ev.Type, "direct_message_edited", StringComparison.Ordinal)
+            || string.Equals(ev.Type, "direct_message_deleted", StringComparison.Ordinal)
+            || (string.Equals(ev.Type, "message_reactions_updated", StringComparison.Ordinal)
+                && string.Equals(ev.Reaction?.Scope, "direct", StringComparison.OrdinalIgnoreCase));
         bool isTypingUpdated = string.Equals(ev.Type, "typing_updated", StringComparison.Ordinal);
         return !isDirectCursor && !isDirectMessageEvent && !isTypingUpdated;
     }
@@ -14800,7 +14923,8 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         string body,
         IReadOnlyList<string>? attachmentIds = null,
         IReadOnlyList<string>? mentionIdentities = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? replyToId = null)
     {
         if (string.IsNullOrWhiteSpace(peerIdentity))
         {
@@ -14879,12 +15003,14 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
         }
 
         string clientMsgId = Guid.NewGuid().ToString("D").ToLowerInvariant();
+        string? normalizedReplyToId = ReadReceiptPolicy.NonEmptyTrimmed(replyToId);
         var request = new CreateMessageRequest(
             ClientMsgId: clientMsgId,
             Body: trimmedBody,
             Format: "plain",
             SenderIdentity: identity,
             SenderDisplayName: displayName,
+            ReplyToId: normalizedReplyToId,
             AttachmentIds: payloadAttachments,
             MentionIdentities: normalizedMentions,
             MentionAll: false);
@@ -15695,6 +15821,532 @@ public sealed class MumboSessionStore : INotifyPropertyChanged, IDisposable
             if (isCurrent)
             {
                 PushToast("Direct message edit failed", FormatEditErrorMessage(ex, isDirect: true), ToastSeverity.Error);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Deletes a channel message as a tombstone (<c>DELETE /api/v1/channels/{id}/messages/{messageId}</c>)
+    /// with optimistic update and exact rollback on failure.
+    /// </summary>
+    public async Task<bool> DeleteChannelMessageAsync(
+        string channelId,
+        string messageId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        string trimmedChannelId = channelId.Trim();
+        string trimmedMessageId = messageId.Trim();
+        SessionScopeSnapshot scope;
+        long expectedEpoch;
+        long expectedChannelGeneration;
+        ChatMessage previousSnapshot;
+        ChatMessage optimisticSnapshot;
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Delete failed", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            if (!_chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
+            {
+                return false;
+            }
+
+            int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            previousSnapshot = list[idx];
+            if (previousSnapshot.IsSystem || previousSnapshot.DeletedAt is not null || !ComposerQuickEditResolver.IsServerConfirmed(previousSnapshot))
+            {
+                return false;
+            }
+
+            expectedEpoch = _chatSessionEpoch;
+            _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            optimisticSnapshot = previousSnapshot with
+            {
+                Body = string.Empty,
+                AttachmentIds = null,
+                MentionIdentities = null,
+                MentionAll = false,
+                EditedAt = null,
+                DeletedAt = DateTimeOffset.UtcNow,
+                Reactions = null,
+            };
+            list[idx] = optimisticSnapshot;
+            _chatMessagesRevision++;
+        }
+
+        DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+
+        try
+        {
+            MessageDeleteResponse response = await scope.Client!.DeleteChannelMessageAsync(
+                trimmedChannelId,
+                trimmedMessageId,
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+            ChatMessage persisted = MapMessageDtoToChatMessage(response.Message, trimmedChannelId);
+
+            bool accepted;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    changed = UpsertChatMessageUnderLock(persisted);
+                }
+            }
+
+            if (accepted && changed)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return accepted;
+        }
+        catch (Exception ex)
+        {
+            bool isCurrent;
+            bool rolledBack = false;
+            lock (_stateSync)
+            {
+                isCurrent = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (isCurrent)
+                {
+                    rolledBack = RestoreChatMessageSnapshotUnderLock(trimmedChannelId, optimisticSnapshot, previousSnapshot);
+                }
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (isCurrent && ex is not OperationCanceledException)
+            {
+                PushToast("Delete failed", ex.Message, ToastSeverity.Error);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Deletes an author's 1:1 direct message as a tombstone (<c>DELETE /api/v1/direct-messages/{identity}/messages/{messageId}</c>)
+    /// with optimistic update and exact rollback on failure.
+    /// </summary>
+    public async Task<bool> DeleteDirectMessageAsync(
+        string peerIdentity,
+        string messageId,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity) || string.IsNullOrWhiteSpace(messageId))
+        {
+            return false;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        string trimmedMessageId = messageId.Trim();
+        SessionScopeSnapshot scope;
+        long expectedEpoch;
+        ChatMessage previousSnapshot;
+        ChatMessage optimisticSnapshot;
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Delete failed", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            if (!_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+            {
+                return false;
+            }
+
+            int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            previousSnapshot = list[idx];
+            if (previousSnapshot.IsSystem || previousSnapshot.DeletedAt is not null || !ComposerQuickEditResolver.IsServerConfirmed(previousSnapshot))
+            {
+                return false;
+            }
+
+            expectedEpoch = _chatSessionEpoch;
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            optimisticSnapshot = previousSnapshot with
+            {
+                Body = string.Empty,
+                AttachmentIds = null,
+                MentionIdentities = null,
+                MentionAll = false,
+                EditedAt = null,
+                DeletedAt = DateTimeOffset.UtcNow,
+                Reactions = null,
+                IsDirectMessage = true,
+            };
+            list[idx] = optimisticSnapshot;
+            _chatMessagesRevision++;
+        }
+
+        DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+
+        try
+        {
+            MessageDeleteResponse response = await scope.Client!.DeleteDirectMessageAsync(
+                trimmedPeer,
+                trimmedMessageId,
+                scope.JoinToken!,
+                cancellationToken).ConfigureAwait(false);
+            ChatMessage persisted = MapMessageDtoToChatMessage(response.Message, trimmedPeer) with
+            {
+                MentionAll = false,
+                IsDirectMessage = true,
+            };
+
+            bool accepted;
+            bool changed = false;
+            bool summaryChanged = false;
+            lock (_stateSync)
+            {
+                accepted = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted)
+                {
+                    changed = UpsertDirectMessageUnderLock(trimmedPeer, persisted);
+                    summaryChanged = UpdateDirectConversationPreviewIfLatestUnderLock(trimmedPeer, persisted);
+                }
+            }
+
+            if (accepted && summaryChanged)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("DirectConversations"));
+            }
+
+            if (accepted && changed)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return accepted;
+        }
+        catch (Exception ex)
+        {
+            bool isCurrent;
+            bool rolledBack = false;
+            lock (_stateSync)
+            {
+                isCurrent = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (isCurrent)
+                {
+                    rolledBack = RestoreDirectMessageSnapshotUnderLock(trimmedPeer, optimisticSnapshot, previousSnapshot);
+                }
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (isCurrent && ex is not OperationCanceledException)
+            {
+                PushToast("Delete failed", ex.Message, ToastSeverity.Error);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Optimistically toggles an emoji reaction on a channel message (<c>PUT</c>/<c>DELETE .../reactions/{emoji}</c>),
+    /// reconciling with the authoritative response and rolling back cleanly on failure.
+    /// </summary>
+    public async Task<bool> ToggleChannelMessageReactionAsync(
+        string channelId,
+        string messageId,
+        string emoji,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId)
+            || string.IsNullOrWhiteSpace(messageId)
+            || !MessageReactionPolicy.IsValidEmojiInput(emoji, out string normalizedEmoji))
+        {
+            return false;
+        }
+
+        string trimmedChannelId = channelId.Trim();
+        string trimmedMessageId = messageId.Trim();
+        SessionScopeSnapshot scope;
+        long expectedEpoch;
+        long expectedChannelGeneration;
+        ChatMessage previousSnapshot;
+        ChatMessage optimisticSnapshot;
+        bool isAdd;
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Reaction failed", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            if (!_chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
+            {
+                return false;
+            }
+
+            int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            previousSnapshot = list[idx];
+            if (!MessagePermissionsPolicy.CanReactOrReply(previousSnapshot))
+            {
+                return false;
+            }
+
+            (IReadOnlyList<MessageReactionSummary> nextReactions, bool add, bool limitExceeded) =
+                MessageReactionPolicy.ApplyOptimisticToggle(previousSnapshot.Reactions, normalizedEmoji);
+            if (limitExceeded)
+            {
+                PushToast("Reaction limit reached", $"Messages can have at most {MessageReactionPolicy.MaxDistinctEmojis} distinct reactions.", ToastSeverity.Warning);
+                return false;
+            }
+
+            isAdd = add;
+            expectedEpoch = _chatSessionEpoch;
+            _chatHistoryGenerationByChannel.TryGetValue(trimmedChannelId, out expectedChannelGeneration);
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            optimisticSnapshot = previousSnapshot with { Reactions = nextReactions.Count > 0 ? nextReactions : null };
+            list[idx] = optimisticSnapshot;
+            _chatMessagesRevision++;
+        }
+
+        DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+
+        try
+        {
+            MessageReactionResponse response = isAdd
+                ? await scope.Client!.AddChannelMessageReactionAsync(trimmedChannelId, trimmedMessageId, normalizedEmoji, scope.JoinToken!, cancellationToken).ConfigureAwait(false)
+                : await scope.Client!.RemoveChannelMessageReactionAsync(trimmedChannelId, trimmedMessageId, normalizedEmoji, scope.JoinToken!, cancellationToken).ConfigureAwait(false);
+
+            bool accepted = false;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted && _chatMessagesByChannel.TryGetValue(trimmedChannelId, out List<ChatMessage>? list))
+                {
+                    int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+                    if (idx >= 0)
+                    {
+                        IReadOnlyList<MessageReactionSummary>? serverReactions = response.Reactions is { Count: > 0 } ? response.Reactions : null;
+                        if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, serverReactions))
+                        {
+                            list[idx] = list[idx] with { Reactions = serverReactions };
+                            _chatMessagesRevision++;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            if (accepted && changed)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return accepted;
+        }
+        catch (Exception ex)
+        {
+            bool isCurrent;
+            bool rolledBack = false;
+            lock (_stateSync)
+            {
+                isCurrent = IsChatSessionCurrentUnderLock(
+                        trimmedChannelId, expectedEpoch, expectedChannelGeneration, scope.Client!)
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (isCurrent)
+                {
+                    rolledBack = RestoreChatMessageSnapshotUnderLock(trimmedChannelId, optimisticSnapshot, previousSnapshot);
+                }
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (isCurrent && ex is not OperationCanceledException)
+            {
+                PushToast("Reaction failed", ex.Message, ToastSeverity.Error);
+            }
+
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Optimistically toggles an emoji reaction on a 1:1 direct message (<c>PUT</c>/<c>DELETE .../reactions/{emoji}</c>),
+    /// reconciling with the authoritative response and rolling back cleanly on failure.
+    /// </summary>
+    public async Task<bool> ToggleDirectMessageReactionAsync(
+        string peerIdentity,
+        string messageId,
+        string emoji,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity)
+            || string.IsNullOrWhiteSpace(messageId)
+            || !MessageReactionPolicy.IsValidEmojiInput(emoji, out string normalizedEmoji))
+        {
+            return false;
+        }
+
+        string trimmedPeer = peerIdentity.Trim();
+        string trimmedMessageId = messageId.Trim();
+        SessionScopeSnapshot scope;
+        long expectedEpoch;
+        ChatMessage previousSnapshot;
+        ChatMessage optimisticSnapshot;
+        bool isAdd;
+        SynchronizationContext? uiContext = SynchronizationContext.Current;
+
+        lock (_stateSync)
+        {
+            if (_disposed || _apiClient is null || string.IsNullOrEmpty(_activeJoinToken))
+            {
+                PushToast("Reaction failed", "Connect and join a channel first.", ToastSeverity.Warning);
+                return false;
+            }
+
+            if (!_directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+            {
+                return false;
+            }
+
+            int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+            if (idx < 0)
+            {
+                return false;
+            }
+
+            previousSnapshot = list[idx];
+            if (!MessagePermissionsPolicy.CanReactOrReply(previousSnapshot))
+            {
+                return false;
+            }
+
+            (IReadOnlyList<MessageReactionSummary> nextReactions, bool add, bool limitExceeded) =
+                MessageReactionPolicy.ApplyOptimisticToggle(previousSnapshot.Reactions, normalizedEmoji);
+            if (limitExceeded)
+            {
+                PushToast("Reaction limit reached", $"Messages can have at most {MessageReactionPolicy.MaxDistinctEmojis} distinct reactions.", ToastSeverity.Warning);
+                return false;
+            }
+
+            isAdd = add;
+            expectedEpoch = _chatSessionEpoch;
+            scope = CaptureSessionScopeUnderLock(_activeJoinToken);
+            optimisticSnapshot = previousSnapshot with { Reactions = nextReactions.Count > 0 ? nextReactions : null };
+            list[idx] = optimisticSnapshot;
+            _chatMessagesRevision++;
+        }
+
+        DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+
+        try
+        {
+            MessageReactionResponse response = isAdd
+                ? await scope.Client!.AddDirectMessageReactionAsync(trimmedPeer, trimmedMessageId, normalizedEmoji, scope.JoinToken!, cancellationToken).ConfigureAwait(false)
+                : await scope.Client!.RemoveDirectMessageReactionAsync(trimmedPeer, trimmedMessageId, normalizedEmoji, scope.JoinToken!, cancellationToken).ConfigureAwait(false);
+
+            bool accepted = false;
+            bool changed = false;
+            lock (_stateSync)
+            {
+                accepted = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (accepted && _directMessagesByPeer.TryGetValue(trimmedPeer, out List<ChatMessage>? list))
+                {
+                    int idx = list.FindIndex(m => string.Equals(m.Id, trimmedMessageId, StringComparison.Ordinal));
+                    if (idx >= 0)
+                    {
+                        IReadOnlyList<MessageReactionSummary>? serverReactions = response.Reactions is { Count: > 0 } ? response.Reactions : null;
+                        if (!MessageReactionPolicy.AreEqual(list[idx].Reactions, serverReactions))
+                        {
+                            list[idx] = list[idx] with { Reactions = serverReactions };
+                            _chatMessagesRevision++;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+
+            if (accepted && changed)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            return accepted;
+        }
+        catch (Exception ex)
+        {
+            bool isCurrent;
+            bool rolledBack = false;
+            lock (_stateSync)
+            {
+                isCurrent = _chatSessionEpoch == expectedEpoch
+                    && IsSessionScopeCurrentUnderLock(scope, requireTokenMatch: true);
+                if (isCurrent)
+                {
+                    rolledBack = RestoreDirectMessageSnapshotUnderLock(trimmedPeer, optimisticSnapshot, previousSnapshot);
+                }
+            }
+
+            if (rolledBack)
+            {
+                DispatchStateUpdate(uiContext, () => OnPropertyChanged("ChatMessages"));
+            }
+
+            if (isCurrent && ex is not OperationCanceledException)
+            {
+                PushToast("Reaction failed", ex.Message, ToastSeverity.Error);
             }
 
             return false;
