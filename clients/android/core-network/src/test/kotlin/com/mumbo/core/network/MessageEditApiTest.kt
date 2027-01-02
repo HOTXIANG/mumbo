@@ -306,4 +306,145 @@ class MessageEditApiTest {
         assertEquals(PublicEvent.TYPE_MESSAGE_UPDATED, received[0].type)
         assertEquals("2026-12-24T12:08:00Z", received[0].message?.editedAt)
     }
+
+    @Test
+    fun `channel and direct message delete and reaction endpoints encode paths and enforce no-store on DMs`() = runTest {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "message": {
+                        "id": "msg-42",
+                        "seq": 42,
+                        "scope": "channel",
+                        "channel_id": "general",
+                        "sender_identity": "alice",
+                        "body": "",
+                        "created_at": "2026-12-24T12:00:00Z",
+                        "deleted_at": "2026-12-24T12:05:00Z"
+                      },
+                      "deleted": true,
+                      "already_deleted": false
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        val delCh = client.deleteChannelMessage("general", "msg-42", "ch-tok")
+        val delChReq = server.takeRequest()
+        assertEquals("DELETE", delChReq.method)
+        assertEquals("/api/v1/channels/general/messages/msg-42", delChReq.path)
+        assertEquals("Bearer ch-tok", delChReq.getHeader("Authorization"))
+        assertTrue(delCh.deleted)
+        assertFalse(delCh.alreadyDeleted)
+        assertEquals("2026-12-24T12:05:00Z", delCh.message.deletedAt)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "message": {
+                        "id": "dm-7",
+                        "seq": 7,
+                        "scope": "direct",
+                        "sender_identity": "alice",
+                        "recipient_identity": "bob",
+                        "body": "",
+                        "created_at": "2026-12-24T12:00:00Z",
+                        "deleted_at": "2026-12-24T12:06:00Z"
+                      },
+                      "deleted": true,
+                      "already_deleted": false
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        val delDm = client.deleteDirectMessage("bob", "dm-7", "dm-tok")
+        val delDmReq = server.takeRequest()
+        assertEquals("DELETE", delDmReq.method)
+        assertEquals("/api/v1/direct-messages/bob/messages/dm-7", delDmReq.path)
+        assertEquals("no-store", delDmReq.getHeader("Cache-Control"))
+        assertEquals("2026-12-24T12:06:00Z", delDm.message.deletedAt)
+
+        val reactionBody = """
+            {
+              "message_id": "msg-42",
+              "scope": "channel",
+              "channel_id": "general",
+              "emoji": "👍",
+              "count": 2,
+              "action": "added",
+              "changed": true,
+              "reactions": [
+                {"emoji": "👍", "count": 2, "reacted_by_me": true}
+              ]
+            }
+        """.trimIndent()
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(reactionBody),
+        )
+        val addedCh = client.addChannelMessageReaction("general", "msg-42", "👍", "ch-tok")
+        val addedChReq = server.takeRequest()
+        assertEquals("PUT", addedChReq.method)
+        assertEquals("/api/v1/channels/general/messages/msg-42/reactions/%F0%9F%91%8D", addedChReq.path)
+        assertEquals(1, addedCh.reactions.size)
+        assertTrue(addedCh.reactions[0].reactedByMe)
+
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "application/json")
+                .setBody(
+                    """
+                    {
+                      "message_id": "dm-7",
+                      "scope": "direct",
+                      "emoji": "❤️",
+                      "count": 0,
+                      "action": "removed",
+                      "changed": true,
+                      "reactions": []
+                    }
+                    """.trimIndent(),
+                ),
+        )
+        val removedDm = client.removeDirectMessageReaction("bob", "dm-7", "❤️", "dm-tok")
+        val removedDmReq = server.takeRequest()
+        assertEquals("DELETE", removedDmReq.method)
+        assertEquals("/api/v1/direct-messages/bob/messages/dm-7/reactions/%E2%9D%A4%EF%B8%8F", removedDmReq.path)
+        assertEquals("no-store", removedDmReq.getHeader("Cache-Control"))
+        assertEquals(0, removedDm.count)
+        assertFalse(removedDm.toString().contains("dm-7"))
+
+        val dmReactionEvent = PublicEvent(
+            id = 0L,
+            type = PublicEvent.TYPE_MESSAGE_REACTIONS_UPDATED,
+            reaction = MessageReactionsUpdatedPayload(
+                messageId = "dm-7",
+                scope = "direct",
+                peerIdentity = "bob",
+                emoji = "👍",
+                count = 1,
+                actor = "alice",
+                action = "added",
+            ),
+        )
+        assertTrue(MumboApiClient.isEphemeralPrivateEvent(dmReactionEvent))
+        assertFalse(dmReactionEvent.reaction.toString().contains("bob"))
+        assertFalse(dmReactionEvent.reaction.toString().contains("alice"))
+
+        val chReactionEvent = dmReactionEvent.copy(
+            id = 42L,
+            reaction = dmReactionEvent.reaction?.copy(scope = "channel", channelId = "general", peerIdentity = null),
+        )
+        assertFalse(MumboApiClient.isEphemeralPrivateEvent(chReactionEvent))
+    }
 }

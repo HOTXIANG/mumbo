@@ -77,6 +77,10 @@ object ChatLinkPolicy {
 object ChatScrollPolicy {
     /** `32` newest-row allowance + `120` reveal threshold. */
     const val JUMP_BUTTON_REVEAL_DP: Float = 152f
+
+    /** Explicit hide hysteresis threshold so momentum settle & recycling hide cleanly without flicker. */
+    const val JUMP_BUTTON_HIDE_DP: Float = 56f
+
     const val BOTTOM_LOCK_DP: Float = 24f
 
     /** One visible timeline row, in the coordinates of `LazyListLayoutInfo`. */
@@ -94,6 +98,7 @@ object ChatScrollPolicy {
         contentEndPx: Int,
         trailingRowSizesPx: List<Int> = emptyList(),
     ): Int {
+        if (totalRows <= 0) return 0
         val last = visibleRows.lastOrNull() ?: return 0
         val belowLast = last.offset + last.size - contentEndPx
         val averageSize = visibleRows.map { it.size }.filter { it > 0 }.average()
@@ -107,11 +112,61 @@ object ChatScrollPolicy {
         return (belowLast + unmeasured).coerceIn(0.0, Int.MAX_VALUE.toDouble()).roundToInt()
     }
 
-    fun shouldShowJumpButton(distancePx: Int, density: Float, hasMessages: Boolean): Boolean =
-        hasMessages && distancePx >= JUMP_BUTTON_REVEAL_DP * density
+    fun shouldShowJumpButton(distancePx: Int, density: Float, hasMessages: Boolean): Boolean {
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        return hasMessages && distancePx >= JUMP_BUTTON_REVEAL_DP * safeDensity
+    }
 
-    fun isLockedToBottom(distancePx: Int, density: Float): Boolean =
-        distancePx <= BOTTOM_LOCK_DP * density
+    /**
+     * Hysteresis-hardened visibility resolver for the floating jump-to-bottom button:
+     * - Always hidden for empty timelines (`!hasMessages`), short/non-scrollable lists or
+     *   settled bottom (`!canScrollForward`), active bottom lock (`isLockedToBottom`), or
+     *   in-flight programmatic jumps (`isJumpingToBottom`).
+     * - Reveals once scrolled away by `>= JUMP_BUTTON_REVEAL_DP` (`152dp`).
+     * - Once visible, hides cleanly once scrolled back within `<= JUMP_BUTTON_HIDE_DP` (`56dp`)
+     *   so momentum settle, `LazyColumn` item recycling, and IME/composer height changes never
+     *   leave the button stuck visible.
+     */
+    fun resolveJumpButtonVisibility(
+        distancePx: Int,
+        density: Float,
+        hasMessages: Boolean,
+        canScrollForward: Boolean,
+        currentlyVisible: Boolean,
+        isLockedToBottom: Boolean = false,
+        isJumpingToBottom: Boolean = false,
+    ): Boolean {
+        if (!hasMessages || !canScrollForward || isLockedToBottom || isJumpingToBottom) {
+            return false
+        }
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        val safeDistance = distancePx.coerceAtLeast(0)
+        return if (currentlyVisible) {
+            safeDistance > JUMP_BUTTON_HIDE_DP * safeDensity
+        } else {
+            safeDistance >= JUMP_BUTTON_REVEAL_DP * safeDensity
+        }
+    }
+
+    /**
+     * Hardened bottom-lock predicate treating empty or non-scrollable short timelines
+     * (`!hasMessages || !canScrollForward`) as locked to bottom regardless of transient
+     * IME or composer height changes.
+     */
+    fun isAtBottom(
+        distancePx: Int,
+        density: Float,
+        canScrollForward: Boolean = true,
+        hasMessages: Boolean = true,
+    ): Boolean {
+        if (!hasMessages || !canScrollForward) return true
+        return isLockedToBottom(distancePx, density)
+    }
+
+    fun isLockedToBottom(distancePx: Int, density: Float): Boolean {
+        val safeDensity = if (density.isFinite() && density > 0f) density else 1f
+        return distancePx <= BOTTOM_LOCK_DP * safeDensity
+    }
 }
 
 /** Loaded-history window: newest [WINDOW_SIZE] messages, extended on demand, folded when settled. */

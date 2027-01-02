@@ -6,7 +6,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.View
 import java.io.File
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
@@ -112,6 +114,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -188,6 +191,7 @@ import com.mumbo.feature.channels.ChannelSwitchUiState
 import com.mumbo.feature.channels.ChannelTab
 import com.mumbo.feature.channels.ChatHistoryWindowState
 import com.mumbo.feature.channels.FeedbackAction
+import com.mumbo.feature.channels.FeedbackMessage
 import com.mumbo.feature.channels.GoLiveTab
 import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.ReadReceiptPolicy
@@ -568,11 +572,17 @@ fun ChannelTreeScreen(
     onDismissMovePasswordPrompt: () -> Unit = {},
     onReportLatestRead: () -> Unit = {},
     onSendChatMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
+    onSendChatMessageWithReply: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean, replyToId: String?) -> Unit)? = null,
     onOpenDirectConversation: ((peerIdentity: String, displayName: String?) -> Unit)? = null,
     onCloseDirectConversation: (() -> Unit)? = null,
     onSendDirectMessage: ((body: String, mentionIdentities: List<String>) -> Unit)? = null,
+    onSendDirectMessageWithReply: ((body: String, mentionIdentities: List<String>, replyToId: String?) -> Unit)? = null,
     onEditChatMessage: ((channelId: String, messageId: String, body: String, mentionIdentities: List<String>, mentionAll: Boolean, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
     onEditDirectMessage: ((peerIdentity: String, messageId: String, body: String, mentionIdentities: List<String>, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
+    onToggleChannelMessageReaction: ((channelId: String, messageId: String, emoji: String) -> Unit)? = null,
+    onToggleDirectMessageReaction: ((peerIdentity: String, messageId: String, emoji: String) -> Unit)? = null,
+    onDeleteChannelMessage: ((channelId: String, messageId: String) -> Unit)? = null,
+    onDeleteDirectMessage: ((peerIdentity: String, messageId: String) -> Unit)? = null,
     onToggleDmSectionExpanded: (() -> Unit)? = null,
     onSetNotifyChatMention: ((Boolean) -> Unit)? = null,
     onToggleIgnoreUser: ((String) -> Unit)? = null,
@@ -774,9 +784,15 @@ fun ChannelTreeScreen(
                 onSignOutAccount = onSignOutAccount,
             )
 
-            state.updateState.mandatoryNoticeVersion?.let { requiredVer ->
+            var lastMandatoryVersion by remember { mutableStateOf("") }
+            state.updateState.mandatoryNoticeVersion?.let { lastMandatoryVersion = it }
+            AnimatedVisibility(
+                visible = state.updateState.mandatoryNoticeVersion != null,
+                enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+                exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+            ) {
                 MandatoryUpdateBanner(
-                    version = requiredVer,
+                    version = state.updateState.mandatoryNoticeVersion ?: lastMandatoryVersion,
                     minSupportedVersion = state.updateState.mandatoryMinSupportedVersion,
                     isVoiceActive = state.connectionState is VoiceConnectionState.Connected,
                     onViewUpdate = onOpenUpdateSheet,
@@ -792,7 +808,11 @@ fun ChannelTreeScreen(
                 onDismiss = onDismissChannelSwitch,
             )
 
-            if (state.isRecording) {
+            AnimatedVisibility(
+                visible = state.isRecording,
+                enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+                exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+            ) {
                 Surface(
                     color = palette.redGlassCapsule,
                     border = palette.glassBorderStroke(palette.dangerRed.copy(alpha = 0.45f)),
@@ -821,18 +841,28 @@ fun ChannelTreeScreen(
                 }
             }
 
-            state.feedback?.let { feedback ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = metrics.paneHorizontalPadding, vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    GlassToastBanner(
-                        feedback = feedback,
-                        onDismiss = onDismissFeedback,
-                        onAction = onFeedbackAction,
-                    )
+            var lastFeedback by remember { mutableStateOf<FeedbackMessage?>(null) }
+            if (state.feedback != null) {
+                lastFeedback = state.feedback
+            }
+            AnimatedVisibility(
+                visible = state.feedback != null,
+                enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+                exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+            ) {
+                (state.feedback ?: lastFeedback)?.let { feedback ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = metrics.paneHorizontalPadding, vertical = 4.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        GlassToastBanner(
+                            feedback = feedback,
+                            onDismiss = onDismissFeedback,
+                            onAction = onFeedbackAction,
+                        )
+                    }
                 }
             }
 
@@ -952,6 +982,24 @@ fun ChannelTreeScreen(
                                     }
                                 }
                             },
+                            onSendMessageWithMentionsAndReply = { body, mentions, mentionAll, replyToId ->
+                                if (isViewingDm) {
+                                    val replyHandler = onSendDirectMessageWithReply
+                                    if (replyHandler != null) {
+                                        replyHandler(body, mentions, replyToId)
+                                    } else {
+                                        onSendDirectMessage?.invoke(body, mentions)
+                                    }
+                                } else {
+                                    val replyHandler = onSendChatMessageWithReply
+                                    val mentionHandler = onSendChatMessageWithMentions
+                                    when {
+                                        replyHandler != null -> replyHandler(body, mentions, mentionAll, replyToId)
+                                        mentionHandler != null -> mentionHandler(body, mentions, mentionAll)
+                                        else -> onSendChatMessage(body)
+                                    }
+                                }
+                            },
                             onEditMessage = if (onEditChatMessage != null && activeChatChannelId != null) {
                                 { messageId, body, mentions, mentionAll, onResult ->
                                     onEditChatMessage(activeChatChannelId, messageId, body, mentions, mentionAll, onResult)
@@ -966,6 +1014,37 @@ fun ChannelTreeScreen(
                             } else {
                                 null
                             },
+                            onToggleReaction = if (isViewingDm) {
+                                if (onToggleDirectMessageReaction != null && activeDirectPeerId != null) {
+                                    { messageId, emoji ->
+                                        onToggleDirectMessageReaction(activeDirectPeerId, messageId, emoji)
+                                    }
+                                } else {
+                                    null
+                                }
+                            } else {
+                                if (onToggleChannelMessageReaction != null && activeChatChannelId != null) {
+                                    { messageId, emoji ->
+                                        onToggleChannelMessageReaction(activeChatChannelId, messageId, emoji)
+                                    }
+                                } else {
+                                    null
+                                }
+                            },
+                            onDeleteMessage = if (isViewingDm) {
+                                if (onDeleteDirectMessage != null && activeDirectPeerId != null) {
+                                    { messageId -> onDeleteDirectMessage(activeDirectPeerId, messageId) }
+                                } else {
+                                    null
+                                }
+                            } else {
+                                if (onDeleteChannelMessage != null && activeChatChannelId != null) {
+                                    { messageId -> onDeleteChannelMessage(activeChatChannelId, messageId) }
+                                } else {
+                                    null
+                                }
+                            },
+                            canManageMessages = !isViewingDm && state.canManageCurrentChannelMessages,
                             bottomInsetForTabs = false,
                             pendingAttachments = state.pendingAttachments,
                             attachmentMetadataById = state.attachmentMetadataById,
@@ -1171,6 +1250,24 @@ fun ChannelTreeScreen(
                                             }
                                         }
                                     },
+                                    onSendMessageWithMentionsAndReply = { body, mentions, mentionAll, replyToId ->
+                                        if (isViewingDm) {
+                                            val replyHandler = onSendDirectMessageWithReply
+                                            if (replyHandler != null) {
+                                                replyHandler(body, mentions, replyToId)
+                                            } else {
+                                                onSendDirectMessage?.invoke(body, mentions)
+                                            }
+                                        } else {
+                                            val replyHandler = onSendChatMessageWithReply
+                                            val mentionHandler = onSendChatMessageWithMentions
+                                            when {
+                                                replyHandler != null -> replyHandler(body, mentions, mentionAll, replyToId)
+                                                mentionHandler != null -> mentionHandler(body, mentions, mentionAll)
+                                                else -> onSendChatMessage(body)
+                                            }
+                                        }
+                                    },
                                     onEditMessage = if (onEditChatMessage != null && activeChatChannelId != null) {
                                         { messageId, body, mentions, mentionAll, onResult ->
                                             onEditChatMessage(activeChatChannelId, messageId, body, mentions, mentionAll, onResult)
@@ -1185,6 +1282,37 @@ fun ChannelTreeScreen(
                                     } else {
                                         null
                                     },
+                                    onToggleReaction = if (isViewingDm) {
+                                        if (onToggleDirectMessageReaction != null && activeDirectPeerId != null) {
+                                            { messageId, emoji ->
+                                                onToggleDirectMessageReaction(activeDirectPeerId, messageId, emoji)
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        if (onToggleChannelMessageReaction != null && activeChatChannelId != null) {
+                                            { messageId, emoji ->
+                                                onToggleChannelMessageReaction(activeChatChannelId, messageId, emoji)
+                                            }
+                                        } else {
+                                            null
+                                        }
+                                    },
+                                    onDeleteMessage = if (isViewingDm) {
+                                        if (onDeleteDirectMessage != null && activeDirectPeerId != null) {
+                                            { messageId -> onDeleteDirectMessage(activeDirectPeerId, messageId) }
+                                        } else {
+                                            null
+                                        }
+                                    } else {
+                                        if (onDeleteChannelMessage != null && activeChatChannelId != null) {
+                                            { messageId -> onDeleteChannelMessage(activeChatChannelId, messageId) }
+                                        } else {
+                                            null
+                                        }
+                                    },
+                                    canManageMessages = !isViewingDm && state.canManageCurrentChannelMessages,
                                     bottomInsetForTabs = true,
                                     pendingAttachments = state.pendingAttachments,
                                     attachmentMetadataById = state.attachmentMetadataById,
@@ -1677,15 +1805,37 @@ private fun NeoChannelTopBar(
     }
 
     // Per `design-tokens.md` §3.2: Deafen active turns BOTH Deafen and Mute icons red.
-    val deafenTint = if (isDeafened) palette.dangerRed else palette.labelPrimary
-    val muteTint = when {
-        isDeafened -> palette.dangerRed
-        isMuted -> palette.warningOrange
-        else -> palette.labelPrimary
-    }
+    val reducedMotion = rememberMochiReducedMotion()
+    val tintSpec = MumboMotionTokens.colorSpec(
+        kind = MumboMotionTokenKind.STATE_CROSSFADE,
+        reducedMotion = reducedMotion,
+    )
+    val deafenTint by animateColorAsState(
+        targetValue = if (isDeafened) palette.dangerRed else palette.labelPrimary,
+        animationSpec = tintSpec,
+        label = "toolbarDeafenTint",
+    )
+    val muteTint by animateColorAsState(
+        targetValue = when {
+            isDeafened -> palette.dangerRed
+            isMuted -> palette.warningOrange
+            else -> palette.labelPrimary
+        },
+        animationSpec = tintSpec,
+        label = "toolbarMuteTint",
+    )
+    val subtitleColor by animateColorAsState(
+        targetValue = when (connectionState) {
+            is VoiceConnectionState.Connected -> palette.activeGreen
+            is VoiceConnectionState.Failed -> palette.dangerRed
+            else -> palette.labelSecondary
+        },
+        animationSpec = tintSpec,
+        label = "toolbarSubtitleColor",
+    )
 
     // Minimal 3-button titlebar + single overflow menu (`docs/ui-reference/titlebar-menubar-window-close/README.md`):
-    // [Server title] ... [Mute] [Deafen] [Leave (voice only)] [...]
+    // [Server title] ... [Deafen | Mute | Leave (voice only)] [...]
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1713,11 +1863,7 @@ private fun NeoChannelTopBar(
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.labelSmall,
-                    color = when (connectionState) {
-                        is VoiceConnectionState.Connected -> palette.activeGreen
-                        is VoiceConnectionState.Failed -> palette.dangerRed
-                        else -> palette.labelSecondary
-                    },
+                    color = subtitleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -1730,16 +1876,33 @@ private fun NeoChannelTopBar(
 
         // Apple `#610` concentric 3-button voice pill `[Deafen | Mute | Leave]` (`36dp` height,
         // `18dp` G2 continuous radius, `36dp` slot width) + overflow `More` glass button.
-        val toolbarSlots = resolveToolbarControlOrder(isInChannel = isInChannel)
-        val reducedMotion = rememberMochiReducedMotion()
+        val toolbarSlots = resolveToolbarControlOrder(isInChannel = true)
+        val deafenInteraction = remember { MutableInteractionSource() }
+        val isDeafenPressed by deafenInteraction.collectIsPressedAsState()
+        val deafenScale by animateFloatAsState(
+            targetValue = MumboMotionTokens.pressScale(isDeafenPressed, reducedMotion),
+            animationSpec = MumboMotionTokens.floatSpec(MumboMotionTokenKind.INTERACTIVE_PRESS, reducedMotion),
+            label = "toolbarDeafenScale",
+        )
+        val muteInteraction = remember { MutableInteractionSource() }
+        val isMutePressed by muteInteraction.collectIsPressedAsState()
+        val muteScale by animateFloatAsState(
+            targetValue = MumboMotionTokens.pressScale(isMutePressed, reducedMotion),
+            animationSpec = MumboMotionTokens.floatSpec(MumboMotionTokenKind.INTERACTIVE_PRESS, reducedMotion),
+            label = "toolbarMuteScale",
+        )
+        val leaveInteraction = remember { MutableInteractionSource() }
+        val isLeavePressed by leaveInteraction.collectIsPressedAsState()
+        val leaveScale by animateFloatAsState(
+            targetValue = MumboMotionTokens.pressScale(isLeavePressed, reducedMotion),
+            animationSpec = MumboMotionTokens.floatSpec(MumboMotionTokenKind.INTERACTIVE_PRESS, reducedMotion),
+            label = "toolbarLeaveScale",
+        )
         val moreInteraction = remember { MutableInteractionSource() }
         val isMorePressed by moreInteraction.collectIsPressedAsState()
         val morePressScale by animateFloatAsState(
-            targetValue = if (isMorePressed && !reducedMotion) 0.94f else 1f,
-            animationSpec = resolveLiquidGlassSpringSpec(
-                token = if (isMorePressed) LiquidGlassMotionToken.PRESS_DOWN else LiquidGlassMotionToken.PRESS_RELEASE,
-                reducedMotion = reducedMotion,
-            ),
+            targetValue = MumboMotionTokens.pressScale(isMorePressed, reducedMotion),
+            animationSpec = MumboMotionTokens.floatSpec(MumboMotionTokenKind.INTERACTIVE_PRESS, reducedMotion),
             label = "toolbarMoreScale",
         )
         Row(
@@ -1761,48 +1924,89 @@ private fun NeoChannelTopBar(
                             ToolbarControlSlot.DEAFEN -> {
                                 IconButton(
                                     onClick = onToggleDeafen,
-                                    modifier = Modifier.size(NeoMumbleTokens.ToolbarButtonSlotWidth),
+                                    interactionSource = deafenInteraction,
+                                    modifier = Modifier
+                                        .size(NeoMumbleTokens.ToolbarButtonSlotWidth)
+                                        .graphicsLayer {
+                                            scaleX = deafenScale
+                                            scaleY = deafenScale
+                                            alpha = MumboMotionTokens.pressAlpha(isDeafenPressed, reducedMotion)
+                                        },
                                 ) {
-                                    Icon(
-                                        imageVector = if (isDeafened) Icons.Default.HeadsetOff else Icons.Default.Headset,
-                                        contentDescription = if (isDeafened) "Undeafen" else "Deafen",
-                                        tint = deafenTint,
-                                        modifier = Modifier.size(18.dp),
-                                    )
+                                    AnimatedContent(
+                                        targetState = isDeafened,
+                                        transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+                                        label = "toolbarDeafenIcon",
+                                    ) { deafened ->
+                                        Icon(
+                                            imageVector = if (deafened) Icons.Default.HeadsetOff else Icons.Default.Headset,
+                                            contentDescription = if (deafened) "Undeafen" else "Deafen",
+                                            tint = deafenTint,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 }
                             }
 
                             ToolbarControlSlot.MUTE -> {
                                 IconButton(
                                     onClick = onToggleMute,
-                                    modifier = Modifier.size(NeoMumbleTokens.ToolbarButtonSlotWidth),
+                                    interactionSource = muteInteraction,
+                                    modifier = Modifier
+                                        .size(NeoMumbleTokens.ToolbarButtonSlotWidth)
+                                        .graphicsLayer {
+                                            scaleX = muteScale
+                                            scaleY = muteScale
+                                            alpha = MumboMotionTokens.pressAlpha(isMutePressed, reducedMotion)
+                                        },
                                 ) {
-                                    Icon(
-                                        imageVector = if (isMuted || isDeafened) Icons.Default.MicOff else Icons.Default.Mic,
-                                        contentDescription = if (isMuted) "Unmute" else "Mute",
-                                        tint = muteTint,
-                                        modifier = Modifier.size(18.dp),
-                                    )
+                                    AnimatedContent(
+                                        targetState = isMuted || isDeafened,
+                                        transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+                                        label = "toolbarMuteIcon",
+                                    ) { micOff ->
+                                        Icon(
+                                            imageVector = if (micOff) Icons.Default.MicOff else Icons.Default.Mic,
+                                            contentDescription = if (isMuted) "Unmute" else "Mute",
+                                            tint = muteTint,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
                                 }
                             }
 
                             ToolbarControlSlot.LEAVE -> {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier
-                                        .size(NeoMumbleTokens.ToolbarButtonSlotWidth)
-                                        .clip(g2CapsuleShape())
-                                        .clickable(onClick = onLeaveChannel)
-                                        .semantics {
-                                            contentDescription = "Leave Voice Channel"
-                                        },
+                                AnimatedVisibility(
+                                    visible = isInChannel,
+                                    enter = MumboMotionTokens.toolbarControlEnter(reducedMotion),
+                                    exit = MumboMotionTokens.toolbarControlExit(reducedMotion),
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.CallEnd,
-                                        contentDescription = null,
-                                        tint = palette.dangerRed,
-                                        modifier = Modifier.size(17.dp),
-                                    )
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .size(NeoMumbleTokens.ToolbarButtonSlotWidth)
+                                            .graphicsLayer {
+                                                scaleX = leaveScale
+                                                scaleY = leaveScale
+                                                alpha = MumboMotionTokens.pressAlpha(isLeavePressed, reducedMotion)
+                                            }
+                                            .clip(g2CapsuleShape())
+                                            .clickable(
+                                                interactionSource = leaveInteraction,
+                                                indication = null,
+                                                onClick = onLeaveChannel,
+                                            )
+                                            .semantics {
+                                                contentDescription = "Leave Voice Channel"
+                                            },
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CallEnd,
+                                            contentDescription = null,
+                                            tint = palette.dangerRed,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -2813,16 +3017,32 @@ private fun ChannelRowCard(
         ) { isSwitchingTarget ->
             val isHighlighted = isActive || isSwitchingTarget
             val showsCardSurface = presentation.usesCardSurfaceWhenUnselected || isHighlighted
-            val rowBg = when {
+            val targetRowBg = when {
                 isActive || isSwitchingTarget -> palette.activeChannelTint
                 showsCardSurface -> palette.normalRowTint
                 else -> Color.Transparent
             }
-            val borderColor = when {
+            val targetBorderColor = when {
                 isActive -> palette.activeChannelBorder
                 isSwitchingTarget -> palette.accentBlue.copy(alpha = 0.45f)
                 else -> palette.glassBorder
             }
+            val rowBg by animateColorAsState(
+                targetValue = targetRowBg,
+                animationSpec = MumboMotionTokens.colorSpec(
+                    kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+                    reducedMotion = reducedMotion,
+                ),
+                label = "channelRowBg",
+            )
+            val borderColor by animateColorAsState(
+                targetValue = targetBorderColor,
+                animationSpec = MumboMotionTokens.colorSpec(
+                    kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+                    reducedMotion = reducedMotion,
+                ),
+                label = "channelRowBorder",
+            )
             val rowBorder = if (showsCardSurface) palette.glassBorderStroke(borderColor) else null
             val channelTitleColor = when {
                 isActive -> palette.activeChannelTitle
@@ -2838,6 +3058,18 @@ private fun ChannelRowCard(
                 presentation.kind == ChannelPresentationKind.RESTRICTED_CHANNEL ->
                     palette.labelSecondary.copy(alpha = presentation.leadingIconAlpha)
                 else -> palette.labelPrimary
+            }
+            var lastLiveStreamCount by remember(channel.id) { mutableIntStateOf(liveStreamCount.coerceAtLeast(1)) }
+            if (liveStreamCount > 0) {
+                lastLiveStreamCount = liveStreamCount
+            }
+            var lastMentionCount by remember(channel.id) { mutableIntStateOf(mentionUnreadCount.coerceAtLeast(1)) }
+            if (mentionUnreadCount > 0) {
+                lastMentionCount = mentionUnreadCount
+            }
+            var lastUnreadCount by remember(channel.id) { mutableIntStateOf(unreadCount.coerceAtLeast(1)) }
+            if (unreadCount > 0) {
+                lastUnreadCount = unreadCount
             }
             Box {
             Surface(
@@ -2877,9 +3109,16 @@ private fun ChannelRowCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     if (hasChildren) {
-                        val chevronRotation = if (isCollapsed) -90f else 0f
+                        val chevronRotation by animateFloatAsState(
+                            targetValue = MumboMotionTokens.disclosureChevronDegrees(isExpanded = !isCollapsed),
+                            animationSpec = MumboMotionTokens.floatSpec(
+                                kind = MumboMotionTokenKind.INTERACTIVE_PRESS,
+                                reducedMotion = reducedMotion,
+                            ),
+                            label = "channelChevronRotation",
+                        )
                         Icon(
-                            imageVector = Icons.Default.ExpandMore,
+                            imageVector = Icons.Default.ChevronRight,
                             contentDescription = if (isCollapsed) {
                                 "Expand ${channel.name}"
                             } else {
@@ -3016,13 +3255,27 @@ private fun ChannelRowCard(
                             )
                         }
                     }
-                    if (liveStreamCount > 0) {
-                        LiveBadgePill(count = liveStreamCount)
+                    AnimatedVisibility(
+                        visible = liveStreamCount > 0,
+                        enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                        exit = MumboMotionTokens.badgePopExit(reducedMotion),
+                    ) {
+                        LiveBadgePill(count = if (liveStreamCount > 0) liveStreamCount else lastLiveStreamCount)
                     }
-                    if (mentionUnreadCount > 0) {
-                        MentionUnreadBadge(mentionCount = mentionUnreadCount)
+                    AnimatedVisibility(
+                        visible = mentionUnreadCount > 0,
+                        enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                        exit = MumboMotionTokens.badgePopExit(reducedMotion),
+                    ) {
+                        MentionUnreadBadge(mentionCount = if (mentionUnreadCount > 0) mentionUnreadCount else lastMentionCount)
                     }
-                    if (unreadBadgeText != null) {
+                    AnimatedVisibility(
+                        visible = unreadBadgeText != null,
+                        enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                        exit = MumboMotionTokens.badgePopExit(reducedMotion),
+                    ) {
+                        val displayedUnread = if (unreadCount > 0) unreadCount else lastUnreadCount
+                        val displayedText = ReadReceiptPolicy.formatUnreadBadge(displayedUnread) ?: ""
                         Surface(
                             shape = CircleShape,
                             color = palette.unreadBadgeBackground,
@@ -3038,22 +3291,33 @@ private fun ChannelRowCard(
                             Box(
                                 contentAlignment = Alignment.Center,
                                 modifier = Modifier.padding(
-                                    horizontal = if (unreadCount >= 10) {
+                                    horizontal = if (displayedUnread >= 10) {
                                         NeoMumbleTokens.UnreadBadgeWideHorizontalPadding
                                     } else {
                                         0.dp
                                     },
                                 ),
                             ) {
-                                Text(
-                                    text = unreadBadgeText,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = palette.unreadBadgeContent,
-                                    style = MaterialTheme.typography.labelSmall.copy(
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                )
+                                AnimatedContent(
+                                    targetState = displayedText,
+                                    transitionSpec = {
+                                        MumboMotionTokens.numericCountContentTransform(
+                                            reducedMotion = reducedMotion,
+                                            increasing = true,
+                                        )
+                                    },
+                                    label = "channelUnreadBadgeCount",
+                                ) { textValue ->
+                                    Text(
+                                        text = textValue,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = palette.unreadBadgeContent,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }

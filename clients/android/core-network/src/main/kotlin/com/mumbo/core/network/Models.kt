@@ -309,6 +309,8 @@ data class EffectivePermissions(
     val move: Boolean = false,
     @SerialName("create_invite")
     val createInvite: Boolean = false,
+    @SerialName("manage_messages")
+    val manageMessages: Boolean = false,
 )
 
 @Serializable
@@ -898,6 +900,7 @@ data class PublicEvent(
     @SerialName("read_cursor")
     val readCursor: ReadCursorUpdatedPayload? = null,
     val typing: TypingUpdatedPayload? = null,
+    val reaction: MessageReactionsUpdatedPayload? = null,
 ) {
     companion object {
         const val TYPE_CHANNEL_CREATED = "channel_created"
@@ -906,8 +909,13 @@ data class PublicEvent(
         const val TYPE_PRESENCE_UPDATED = "presence_updated"
         const val TYPE_MESSAGE_CREATED = "message_created"
         const val TYPE_MESSAGE_UPDATED = "message_updated"
+        const val TYPE_MESSAGE_EDITED = "message_edited"
+        const val TYPE_MESSAGE_DELETED = "message_deleted"
         const val TYPE_DIRECT_MESSAGE_CREATED = "direct_message_created"
         const val TYPE_DIRECT_MESSAGE_UPDATED = "direct_message_updated"
+        const val TYPE_DIRECT_MESSAGE_EDITED = "direct_message_edited"
+        const val TYPE_DIRECT_MESSAGE_DELETED = "direct_message_deleted"
+        const val TYPE_MESSAGE_REACTIONS_UPDATED = "message_reactions_updated"
         const val TYPE_READ_CURSOR_UPDATED = "read_cursor_updated"
         const val TYPE_TYPING_UPDATED = "typing_updated"
         const val TYPE_LIVE_STREAM_STARTED = "live_stream_started"
@@ -1557,6 +1565,7 @@ data class MessageDto(
     val editedAt: String? = null,
     @SerialName("deleted_at")
     val deletedAt: String? = null,
+    val reactions: List<ReactionSummary> = emptyList(),
 ) {
     /** Redacts direct-message bodies and participant identities from accidental log formatting. */
     override fun toString(): String =
@@ -1616,6 +1625,73 @@ data class MessageMutationResponse(
     val message: MessageDto,
     val deduplicated: Boolean = false,
 )
+
+@Serializable
+data class MessageDeleteResponse(
+    val message: MessageDto,
+    val deleted: Boolean = true,
+    @SerialName("already_deleted")
+    val alreadyDeleted: Boolean = false,
+)
+
+@Serializable
+data class ReactionSummary(
+    val emoji: String,
+    val count: Int,
+    @SerialName("reacted_by_me")
+    val reactedByMe: Boolean = false,
+)
+
+@Serializable
+data class MessageReactionResponse(
+    @SerialName("message_id")
+    val messageId: String,
+    val scope: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    val emoji: String,
+    val count: Int,
+    val action: String,
+    val changed: Boolean,
+    val reactions: List<ReactionSummary> = emptyList(),
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "MessageReactionResponse(scope=direct, action=$action, changed=$changed, count=$count, <redacted>)"
+        } else {
+            "MessageReactionResponse(messageId=$messageId, scope=$scope, channelId=$channelId, " +
+                "emoji=$emoji, count=$count, action=$action, changed=$changed, reactionTypes=${reactions.size})"
+        }
+}
+
+/**
+ * Reaction update payload carried on `message_reactions_updated` SSE events.
+ * Intentionally omits `reacted_by_me`, which differs per viewer.
+ */
+@Serializable
+data class MessageReactionsUpdatedPayload(
+    @SerialName("message_id")
+    val messageId: String,
+    val scope: String,
+    @SerialName("channel_id")
+    val channelId: String? = null,
+    @SerialName("peer_identity")
+    val peerIdentity: String? = null,
+    val emoji: String,
+    val count: Int,
+    val actor: String,
+    val action: String,
+    @SerialName("updated_at")
+    val updatedAt: String = "",
+) {
+    override fun toString(): String =
+        if (scope == "direct") {
+            "MessageReactionsUpdatedPayload(scope=direct, action=$action, count=$count, <redacted>)"
+        } else {
+            "MessageReactionsUpdatedPayload(messageId=$messageId, scope=$scope, channelId=$channelId, " +
+                "emoji=$emoji, count=$count, actor=$actor, action=$action, updatedAt=$updatedAt)"
+        }
+}
 
 /** Public profile returned by `GET /api/v1/users/{id}/profile`. */
 @Serializable

@@ -1,7 +1,12 @@
 package com.mumbo.feature.channels
 
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.TweenSpec
+import androidx.compose.ui.graphics.Color
 import com.mumbo.core.network.AttachmentResponse
+import com.mumbo.core.network.MessageReactionsUpdatedPayload
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.core.network.ReactionSummary
 import com.mumbo.feature.channels.ui.BubbleCornerRadii
 import com.mumbo.feature.channels.ui.ChatGroupingEntry
 import com.mumbo.feature.channels.ui.ChatTimelineSection
@@ -10,6 +15,8 @@ import com.mumbo.feature.channels.ui.GalleryThumbnailBoundsRegistry
 import com.mumbo.feature.channels.ui.IMessageBubblePosition
 import com.mumbo.feature.channels.ui.IMessageChatPresentation
 import com.mumbo.feature.channels.ui.LivePhotoAudioPolicy
+import com.mumbo.feature.channels.ui.MumboMotionTokenKind
+import com.mumbo.feature.channels.ui.MumboMotionTokens
 import com.mumbo.feature.channels.ui.NeoMumbleTokens
 import com.mumbo.feature.channels.ui.OriginalActionDecision
 import com.mumbo.feature.channels.ui.OriginalBadgeKind
@@ -1176,10 +1183,13 @@ class IMessageChatPresentationTest {
         val light = NeoMumbleTokens.LightPalette
         val dark = NeoMumbleTokens.DarkPalette
 
-        assertEquals(0.14f, light.stickySenderPillBorder.alpha, 0.005f)
-        assertEquals(0.14f, light.stickySenderPillBorderBottom.alpha, 0.005f)
-        assertEquals(0.28f, dark.stickySenderPillBorder.alpha, 0.005f)
-        assertEquals(0.16f, dark.stickySenderPillBorderBottom.alpha, 0.005f)
+        // Borderless, timestamp-free sender ID pill contract (`#1058` / `#1062`).
+        assertFalse(NeoMumbleTokens.SHOWS_SENDER_PILL_BORDER_STROKE)
+        assertFalse(NeoMumbleTokens.SHOWS_SENDER_PILL_TIMESTAMP)
+        assertEquals(Color.Transparent, light.stickySenderPillBorder)
+        assertEquals(Color.Transparent, light.stickySenderPillBorderBottom)
+        assertEquals(Color.Transparent, dark.stickySenderPillBorder)
+        assertEquals(Color.Transparent, dark.stickySenderPillBorderBottom)
         assertTrue(light.stickySenderPillBackground.alpha >= 0.90f)
         assertTrue(dark.stickySenderPillBackground.alpha >= 0.90f)
 
@@ -1223,6 +1233,210 @@ class IMessageChatPresentationTest {
             )
             assertTrue(contrastRatio(darkLabelLum, darkBgLum) >= 4.5)
         }
+    }
+
+    @Test
+    fun unifiedPhotoContextMenuResolvesImageOnlyCaptionedStackGridAndExpiredActions() {
+        // 1. Single image-only message: omits Copy Text while keeping Copy Image + Quick Reactions + More Emoji + Reply + Read by + Delete.
+        val singleImageOnly = MessageActionPolicy.resolvePhotoContextMenuState(
+            isExpired = false,
+            canOpenQuickLook = true,
+            layoutToggle = null,
+            showLivePhotoAction = false,
+            messageBody = "",
+            deletedAt = null,
+            canReact = true,
+            canOpenMoreEmoji = true,
+            canReply = true,
+            canEdit = false,
+            canInspectReaders = true,
+            canDelete = true,
+            isChinese = false,
+        )
+        assertEquals(MessageCopyActionKind.NONE, singleImageOnly.copyTextAction.kind)
+        assertTrue(singleImageOnly.showsCopyImage)
+        assertTrue(singleImageOnly.showsOpenInQuickLook)
+        assertNull(singleImageOnly.layoutToggle)
+        assertEquals(MessageActionPolicy.QUICK_REACTION_EMOJIS, singleImageOnly.quickReactionEmojis)
+        assertTrue(singleImageOnly.showsMoreEmoji)
+        assertTrue(singleImageOnly.showsReply)
+        assertFalse(singleImageOnly.showsEdit)
+        assertTrue(singleImageOnly.showsReadBy)
+        assertTrue(singleImageOnly.showsDelete)
+        assertTrue(singleImageOnly.hasImageActions)
+        assertTrue(singleImageOnly.hasMessageActions)
+
+        // 2. Multi-image stack with caption (editable author): includes BOTH Copy and Copy Image + Show as Grid + Edit.
+        val captionedStack = MessageActionPolicy.resolvePhotoContextMenuState(
+            isExpired = false,
+            canOpenQuickLook = true,
+            layoutToggle = PhotoLayoutToggleAction.SHOW_AS_GRID,
+            showLivePhotoAction = true,
+            messageBody = "Sunset view",
+            deletedAt = null,
+            canReact = true,
+            canOpenMoreEmoji = true,
+            canReply = true,
+            canEdit = true,
+            canInspectReaders = true,
+            canDelete = true,
+            isChinese = false,
+        )
+        assertEquals(MessageCopyActionKind.COPY_MESSAGE, captionedStack.copyTextAction.kind)
+        assertEquals("Copy", captionedStack.copyTextAction.label)
+        assertTrue(captionedStack.showsCopyImage)
+        assertTrue(captionedStack.showsEdit)
+        assertEquals(PhotoLayoutToggleAction.SHOW_AS_GRID, captionedStack.layoutToggle)
+        assertTrue(captionedStack.showsLivePhotoAction)
+
+        // 3. Grid tile with expired image: hides Copy Image, Quick Look, Live Photo while preserving reactions/reply/delete/Show as Stack.
+        val expiredGridTile = MessageActionPolicy.resolvePhotoContextMenuState(
+            isExpired = true,
+            canOpenQuickLook = true,
+            layoutToggle = PhotoLayoutToggleAction.SHOW_AS_STACK,
+            showLivePhotoAction = true,
+            messageBody = "",
+            deletedAt = null,
+            canReact = true,
+            canOpenMoreEmoji = true,
+            canReply = true,
+            canEdit = false,
+            canInspectReaders = true,
+            canDelete = true,
+            isChinese = false,
+        )
+        assertFalse(expiredGridTile.showsCopyImage)
+        assertFalse(expiredGridTile.showsOpenInQuickLook)
+        assertFalse(expiredGridTile.showsLivePhotoAction)
+        assertEquals(PhotoLayoutToggleAction.SHOW_AS_STACK, expiredGridTile.layoutToggle)
+        assertEquals(MessageActionPolicy.QUICK_REACTION_EMOJIS, expiredGridTile.quickReactionEmojis)
+        assertTrue(expiredGridTile.showsMoreEmoji)
+        assertTrue(expiredGridTile.showsReply)
+        assertTrue(expiredGridTile.showsReadBy)
+        assertTrue(expiredGridTile.showsDelete)
+
+        // 4. Deleted tombstone suppresses all message actions.
+        val deletedMenu = MessageActionPolicy.resolvePhotoContextMenuState(
+            isExpired = true,
+            canOpenQuickLook = false,
+            layoutToggle = null,
+            showLivePhotoAction = false,
+            messageBody = "stale",
+            deletedAt = "2026-12-27T12:00:00Z",
+            canReact = true,
+            canOpenMoreEmoji = true,
+            canReply = true,
+            canEdit = true,
+            canInspectReaders = true,
+            canDelete = true,
+            isChinese = false,
+        )
+        assertFalse(deletedMenu.hasMessageActions)
+        assertFalse(deletedMenu.hasImageActions)
+        assertFalse(deletedMenu.hasAnyAction)
+    }
+
+    @Test
+    fun reactionToggleAndSseReconciliationPreserveViewerStateAndFailClosedOnThirdPartyDm() {
+        val (added, wasAdded) = MessageActionPolicy.applyOptimisticReactionToggle(emptyList(), "👍")
+        assertTrue(wasAdded)
+        assertEquals(listOf(ReactionSummary("👍", count = 1, reactedByMe = true)), added)
+
+        // Another peer adds 👍 -> count becomes 2 and local `reactedByMe = true` stays intact.
+        val afterPeerAdd = MessageActionPolicy.applyReactionUpdatedEvent(
+            reactions = added,
+            payload = MessageReactionsUpdatedPayload(
+                messageId = "m1",
+                scope = "channel",
+                channelId = "general",
+                emoji = "👍",
+                count = 2,
+                actor = "bob",
+                action = "added",
+            ),
+            localIdentity = "alice",
+        )
+        assertEquals(listOf(ReactionSummary("👍", count = 2, reactedByMe = true)), afterPeerAdd)
+
+        // Local user removes 👍 -> count drops to 1 and `reactedByMe` flips to false.
+        val (removedLocal, wasAdded2) = MessageActionPolicy.applyOptimisticReactionToggle(afterPeerAdd, "👍")
+        assertFalse(wasAdded2)
+        assertEquals(listOf(ReactionSummary("👍", count = 1, reactedByMe = false)), removedLocal)
+
+        // Peer removes last 👍 (`count == 0`) -> emoji pill removed cleanly.
+        val afterZero = MessageActionPolicy.applyReactionUpdatedEvent(
+            reactions = removedLocal,
+            payload = MessageReactionsUpdatedPayload(
+                messageId = "m1",
+                scope = "channel",
+                channelId = "general",
+                emoji = "👍",
+                count = 0,
+                actor = "bob",
+                action = "removed",
+            ),
+            localIdentity = "alice",
+        )
+        assertTrue(afterZero.isEmpty())
+
+        // DM peer resolution resolves symmetrically and rejects unrelated third-party events.
+        val dmFromPeer = MessageReactionsUpdatedPayload(
+            messageId = "dm1",
+            scope = "direct",
+            peerIdentity = "alice",
+            emoji = "❤️",
+            count = 1,
+            actor = "bob",
+            action = "added",
+        )
+        assertEquals("bob", MessageActionPolicy.resolveDirectReactionPeerIdentity(dmFromPeer, "alice"))
+        assertEquals("alice", MessageActionPolicy.resolveDirectReactionPeerIdentity(dmFromPeer, "bob"))
+        assertNull(MessageActionPolicy.resolveDirectReactionPeerIdentity(dmFromPeer, "carol"))
+    }
+
+    @Test
+    fun motionTokensProvideCanonicalNormalCurvesAndDeterministicReducedMotionFallbacks() {
+        assertEquals(MumboMotionTokenKind.entries.size, MumboMotionTokens.allSpecs.size)
+        for (kind in MumboMotionTokenKind.entries) {
+            val spec = MumboMotionTokens.specFor(kind)
+            assertFalse(
+                "Reduced motion must not permit spatial displacement for $kind",
+                spec.allowsSpatialDisplacementUnderReducedMotion,
+            )
+            assertTrue(
+                "Reduced motion duration must stay within (0, 140] ms for $kind",
+                spec.reducedMotionDurationMillis in 1..140,
+            )
+
+            val normalSpec = MumboMotionTokens.floatSpec(kind, reducedMotion = false)
+            val reducedSpec = MumboMotionTokens.floatSpec(kind, reducedMotion = true)
+            assertTrue("Reduced spec must be TweenSpec for $kind", reducedSpec is TweenSpec<*>)
+            assertEquals(spec.reducedMotionDurationMillis, (reducedSpec as TweenSpec<*>).durationMillis)
+
+            if (spec.isSpringInNormalMotion) {
+                assertTrue("Normal spec must be SpringSpec for $kind", normalSpec is SpringSpec<*>)
+                val spring = normalSpec as SpringSpec<*>
+                assertEquals(spec.springDampingRatio!!, spring.dampingRatio, 0.001f)
+                assertEquals(spec.springStiffness!!, spring.stiffness, 0.001f)
+            } else {
+                assertTrue("Normal spec must be TweenSpec for $kind", normalSpec is TweenSpec<*>)
+                assertEquals(spec.normalDurationMillis, (normalSpec as TweenSpec<*>).durationMillis)
+            }
+        }
+
+        // Spatial value fallbacks under reducedMotion.
+        assertEquals(0.85f, MumboMotionTokens.floatingControlEntryScale(reducedMotion = false), 0.001f)
+        assertEquals(1f, MumboMotionTokens.floatingControlEntryScale(reducedMotion = true), 0.001f)
+        assertEquals(8f, MumboMotionTokens.floatingControlEntryOffsetYDp(reducedMotion = false), 0.001f)
+        assertEquals(0f, MumboMotionTokens.floatingControlEntryOffsetYDp(reducedMotion = true), 0.001f)
+        assertEquals(0.88f, MumboMotionTokens.attachmentTileEntryScale(reducedMotion = false), 0.001f)
+        assertEquals(1f, MumboMotionTokens.attachmentTileEntryScale(reducedMotion = true), 0.001f)
+        assertEquals(0.94f, MumboMotionTokens.pressScale(isPressed = true, reducedMotion = false), 0.001f)
+        assertEquals(1f, MumboMotionTokens.pressScale(isPressed = true, reducedMotion = true), 0.001f)
+        assertEquals(1f, MumboMotionTokens.pressAlpha(isPressed = true, reducedMotion = false), 0.001f)
+        assertEquals(0.86f, MumboMotionTokens.pressAlpha(isPressed = true, reducedMotion = true), 0.001f)
+        assertEquals(0f, MumboMotionTokens.disclosureChevronDegrees(isExpanded = false), 0.001f)
+        assertEquals(90f, MumboMotionTokens.disclosureChevronDegrees(isExpanded = true), 0.001f)
     }
 
     private fun srgbChannelToLinear(channel: Double): Double {

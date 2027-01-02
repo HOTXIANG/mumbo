@@ -5,6 +5,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
@@ -23,6 +24,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -31,6 +33,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.TransferableContent
@@ -43,6 +47,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -81,6 +87,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Message
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
@@ -92,6 +99,7 @@ import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Group
@@ -102,6 +110,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.MarkChatRead
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Mood
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
@@ -178,6 +187,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -244,6 +254,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -269,6 +280,7 @@ import com.mumbo.core.network.AttachmentVariant
 import com.mumbo.core.network.Channel
 import com.mumbo.core.network.DownlinkAudioMode
 import com.mumbo.core.network.OriginalDownloadState
+import com.mumbo.core.network.ReactionSummary
 import com.mumbo.core.network.buildChannelTree
 import com.mumbo.core.network.filterChannelTree
 import com.mumbo.core.network.flattenChannelTree
@@ -298,6 +310,7 @@ import com.mumbo.feature.channels.LocalInputMonitorState
 import com.mumbo.feature.channels.MentionCandidate
 import com.mumbo.feature.channels.MentionToken
 import com.mumbo.feature.channels.MentionsAndDmPolicy
+import com.mumbo.feature.channels.MessageActionPolicy
 import com.mumbo.feature.channels.MessageCopyActionKind
 import com.mumbo.feature.channels.MessageCopyActionPolicy
 import com.mumbo.feature.channels.MessageDeliveryState
@@ -569,20 +582,24 @@ private fun FloatingTabSegment(
     }
     val containerColor by animateColorAsState(
         targetValue = targetContainerColor,
-        animationSpec = resolveLiquidGlassMotionSpec(
-            token = LiquidGlassMotionToken.CONTROL,
+        animationSpec = MumboMotionTokens.colorSpec(
+            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
             reducedMotion = reducedMotion,
         ),
         label = "floatingTabBg",
     )
     val contentColor by animateColorAsState(
         targetValue = if (selected) palette.accentBlue else palette.labelPrimary,
-        animationSpec = resolveLiquidGlassMotionSpec(
-            token = LiquidGlassMotionToken.CONTROL,
+        animationSpec = MumboMotionTokens.colorSpec(
+            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
             reducedMotion = reducedMotion,
         ),
         label = "floatingTabFg",
     )
+    var lastPositiveUnread by remember { mutableIntStateOf(unreadCount.coerceAtLeast(1)) }
+    if (unreadCount > 0) {
+        lastPositiveUnread = unreadCount
+    }
 
     Column(
         modifier = Modifier
@@ -610,15 +627,21 @@ private fun FloatingTabSegment(
                 tint = contentColor,
                 modifier = Modifier.size(20.dp),
             )
-            if (badgeText != null) {
-                // Anchor to a 0dp corner box so wide badges ("99+") expand outward without
-                // shifting the 20dp icon off-center or getting clamped to 20dp.
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .size(0.dp)
-                        .wrapContentSize(align = Alignment.TopStart, unbounded = true),
+            // Anchor to a 0dp corner box so wide badges ("99+") expand outward without
+            // shifting the 20dp icon off-center or getting clamped to 20dp.
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .size(0.dp)
+                    .wrapContentSize(align = Alignment.TopStart, unbounded = true),
+            ) {
+                AnimatedVisibility(
+                    visible = badgeText != null,
+                    enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                    exit = MumboMotionTokens.badgePopExit(reducedMotion),
                 ) {
+                    val displayedCount = if (unreadCount > 0) unreadCount else lastPositiveUnread
+                    val displayedBadgeText = ReadReceiptPolicy.formatUnreadBadge(displayedCount) ?: ""
                     Surface(
                         shape = CircleShape,
                         color = palette.unreadBadgeBackground,
@@ -633,23 +656,34 @@ private fun FloatingTabSegment(
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier.padding(
-                                horizontal = if (unreadCount >= 10) {
+                                horizontal = if (displayedCount >= 10) {
                                     NeoMumbleTokens.UnreadBadgeWideHorizontalPadding
                                 } else {
                                     0.dp
                                 },
                             ),
                         ) {
-                            Text(
-                                text = badgeText,
-                                color = palette.unreadBadgeContent,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFeatureSettings = "tnum",
-                                ),
-                            )
+                            AnimatedContent(
+                                targetState = displayedBadgeText,
+                                transitionSpec = {
+                                    MumboMotionTokens.numericCountContentTransform(
+                                        reducedMotion = reducedMotion,
+                                        increasing = true,
+                                    )
+                                },
+                                label = "floatingTabUnreadCount",
+                            ) { textValue ->
+                                Text(
+                                    text = textValue,
+                                    color = palette.unreadBadgeContent,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFeatureSettings = "tnum",
+                                    ),
+                                )
+                            }
                         }
                     }
                 }
@@ -1048,8 +1082,13 @@ fun RoomChatPane(
     onPasteImage: ((Uri) -> Unit)? = null,
     onPasteError: ((String) -> Unit)? = null,
     onSendMessageWithMentions: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean) -> Unit)? = null,
+    onSendMessageWithMentionsAndReply: ((body: String, mentionIdentities: List<String>, mentionAll: Boolean, replyToId: String?) -> Unit)? = null,
     onEditMessage: ((messageId: String, body: String, mentionIdentities: List<String>, mentionAll: Boolean, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
     onEditDirectMessage: ((messageId: String, body: String, mentionIdentities: List<String>, onResult: (success: Boolean, isDeletedConflict: Boolean) -> Unit) -> Unit)? = null,
+    onToggleReaction: ((messageId: String, emoji: String) -> Unit)? = null,
+    onDeleteMessage: ((messageId: String) -> Unit)? = null,
+    canManageMessages: Boolean = false,
+    composerNotice: String? = null,
     mentionCandidates: List<MentionCandidate> = emptyList(),
     localIdentity: String? = null,
     ignoredIdentities: Set<String> = emptySet(),
@@ -1115,6 +1154,18 @@ fun RoomChatPane(
     var editingMessage by remember(effectiveConversationKey) {
         mutableStateOf<EditingMessageDraft?>(null)
     }
+    var replyingToMessage by remember(effectiveConversationKey) {
+        mutableStateOf<ChannelChatMessage?>(null)
+    }
+    var emojiPickerTargetMessageId by remember(effectiveConversationKey) {
+        mutableStateOf<String?>(null)
+    }
+    var deleteConfirmMessage by remember(effectiveConversationKey) {
+        mutableStateOf<ChannelChatMessage?>(null)
+    }
+    var localComposerNotice by remember(effectiveConversationKey) {
+        mutableStateOf<String?>(null)
+    }
     var highlightedMessageId by remember(effectiveConversationKey) {
         mutableStateOf<String?>(null)
     }
@@ -1123,12 +1174,23 @@ fun RoomChatPane(
     val currentOnEditDirectMessage by rememberUpdatedState(onEditDirectMessage)
     val hasActiveEditHandler = if (isDirectChat) onEditDirectMessage != null else onEditMessage != null
 
+    LaunchedEffect(localComposerNotice) {
+        val currentNotice = localComposerNotice ?: return@LaunchedEffect
+        delay(3_500L)
+        if (localComposerNotice == currentNotice) {
+            localComposerNotice = null
+        }
+    }
+
     LaunchedEffect(highlightedMessageId) {
         val targetId = highlightedMessageId ?: return@LaunchedEffect
-        delay(1_500L)
+        delay(MessageActionPolicy.REPLY_HIGHLIGHT_DURATION_MS)
         if (highlightedMessageId == targetId) {
             highlightedMessageId = null
         }
+    }
+    val messagesById = remember(messages) {
+        messages.associateBy { it.id }
     }
 
     val hasTypingIndicator = typingEntries.isNotEmpty() || typingUsers.isNotEmpty()
@@ -1341,8 +1403,8 @@ fun RoomChatPane(
     // Track pre-existing history IDs per conversation so only newly arriving messages animate in.
     val initialMessageIds = remember(effectiveConversationKey) { messages.mapTo(HashSet()) { it.id } }
 
-    // Two thresholds: the jump button appears at 152dp, while new messages, unread counting, and
-    // history folding follow the tighter 24dp bottom lock.
+    // Two thresholds with explicit hysteresis: jump button reveals at 152dp and hides cleanly
+    // within 56dp (or whenever the list cannot scroll forward, is empty, or is locked to bottom).
     val imeInsets = WindowInsets.ime
     val currentHasTypingIndicator by rememberUpdatedState(hasTypingIndicator)
     val timelineDistanceToBottomPx: () -> Int = remember(listState, density, imeInsets) {
@@ -1363,43 +1425,58 @@ fun RoomChatPane(
             )
         }
     }
-    val isPastJumpThreshold by remember(timelineDistanceToBottomPx) {
-        derivedStateOf {
-            ChatScrollPolicy.shouldShowJumpButton(
-                distancePx = timelineDistanceToBottomPx(),
-                density = density.density,
-                hasMessages = true,
-            )
-        }
-    }
     val currentMessagesSize by rememberUpdatedState(messages.size)
     var isJumpingToBottom by remember(effectiveConversationKey) { mutableStateOf(false) }
     val currentIsJumpingToBottom by rememberUpdatedState(isJumpingToBottom)
-    var isLockedToBottom by remember(effectiveConversationKey) {
-        mutableStateOf(listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0)
-    }
+    var isLockedToBottom by remember(effectiveConversationKey) { mutableStateOf(true) }
+    var isJumpButtonVisible by remember(effectiveConversationKey) { mutableStateOf(false) }
+    var composerHeightPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(effectiveConversationKey, timelineDistanceToBottomPx) {
         snapshotFlow {
-            ChatScrollPolicy.isLockedToBottom(timelineDistanceToBottomPx(), density.density) to
-                listState.isScrollInProgress
-        }.collect { (isNearBottom, isScrolling) ->
+            ChatScrollObservation(
+                distancePx = timelineDistanceToBottomPx(),
+                canScrollForward = listState.canScrollForward,
+                isScrolling = listState.isScrollInProgress,
+                hasMessages = currentMessagesSize > 0,
+                isJumping = currentIsJumpingToBottom,
+                imeBottomPx = imeInsets.getBottom(density),
+                composerHeightPx = composerHeightPx,
+            )
+        }.collect { obs ->
+            val atBottom = ChatScrollPolicy.isAtBottom(
+                distancePx = obs.distancePx,
+                density = density.density,
+                canScrollForward = obs.canScrollForward,
+                hasMessages = obs.hasMessages,
+            )
             // Content that grows under a resting timeline or a programmatic jump must not release the lock.
-            if (isNearBottom) {
+            if (atBottom) {
                 isLockedToBottom = true
-            } else if (isScrolling && !currentIsJumpingToBottom) {
+            } else if (obs.isScrolling && !obs.isJumping) {
                 if (isLockedToBottom) {
                     historyWindow.pin(currentMessagesSize)
                 }
                 isLockedToBottom = false
             }
+            isJumpButtonVisible = ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = obs.distancePx,
+                density = density.density,
+                hasMessages = obs.hasMessages,
+                canScrollForward = obs.canScrollForward,
+                currentlyVisible = isJumpButtonVisible,
+                isLockedToBottom = isLockedToBottom,
+                isJumpingToBottom = obs.isJumping,
+            )
         }
     }
-    var composerHeightPx by remember { mutableIntStateOf(0) }
     LaunchedEffect(effectiveConversationKey, timelineDistanceToBottomPx) {
         snapshotFlow { Triple(imeInsets.getBottom(density), composerHeightPx, currentHasTypingIndicator) }
             .drop(1)
             .collect {
-                if (isLockedToBottom) listState.scrollToItem(currentTimelineBottomIndex)
+                if (isLockedToBottom) {
+                    isJumpButtonVisible = false
+                    listState.scrollToItem(currentTimelineBottomIndex)
+                }
             }
     }
     var lastSeenMessageCount by remember(effectiveConversationKey) { mutableIntStateOf(messages.size) }
@@ -1512,6 +1589,69 @@ fun RoomChatPane(
         }
     }
 
+    val cancelReplying: (Boolean) -> Unit = { keepFocus ->
+        replyingToMessage = null
+        if (keepFocus) {
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
+
+    val startReplyingToMessage: (ChannelChatMessage) -> Unit = { target ->
+        if (MessageActionPolicy.canReplyToMessage(target)) {
+            editingMessage = null
+            replyingToMessage = target
+            runCatching { composerFocusRequester.requestFocus() }
+        }
+    }
+
+    val jumpToMessageById: (String) -> Unit = { targetId ->
+        val targetIndex = messages.indexOfFirst { it.id == targetId }
+        val targetMsg = messages.getOrNull(targetIndex)
+        when {
+            targetMsg == null -> {
+                localComposerNotice = MessageActionPolicy.originalMessageUnavailableLabel(isChinese)
+            }
+
+            !targetMsg.deletedAt.isNullOrBlank() -> {
+                localComposerNotice = MessageActionPolicy.originalMessageDeletedLabel(isChinese)
+            }
+
+            else -> {
+                historyWindow.reveal(targetIndex, messages.size)
+                val stillHidden = historyWindow.hiddenCount(messages.size)
+                val postRevealLayout = if (stillHidden == hiddenMessageCount) {
+                    timelineSlotLayout
+                } else {
+                    val postRevealSections = IMessageChatPresentation.buildTimelineSections(
+                        groupingEntries = groupingEntries,
+                        hiddenMessageCount = stillHidden,
+                        isDirectChat = isDirectChat,
+                        fallbackTimeLabel = { idx -> messages.getOrNull(idx)?.timestampLabel.orEmpty() },
+                    )
+                    IMessageChatPresentation.resolveTimelineSlotLayout(
+                        sections = postRevealSections,
+                        groupingEntries = groupingEntries,
+                        hasShowEarlierBanner = stillHidden > 0,
+                        hasDmEmptyState = hasDmEmptyState,
+                        hasTypingIndicator = hasTypingIndicator,
+                    )
+                }
+                val targetRow = postRevealLayout.slotIndexForMessageId(targetId)
+                highlightedMessageId = targetId
+                if (targetRow != null) {
+                    coroutineScope.launch {
+                        withFrameNanos { }
+                        if (reducedMotion) {
+                            listState.scrollToItem(targetRow)
+                        } else {
+                            listState.animateScrollToItem(targetRow)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     val startEditingMessage: (ChannelChatMessage) -> Unit = { target ->
         val editHandlerAvailable = if (isDirectChat) {
             currentOnEditDirectMessage != null
@@ -1519,6 +1659,7 @@ fun RoomChatPane(
             currentOnEditMessage != null
         }
         if (editHandlerAvailable && MentionsAndDmPolicy.canEditMessage(target, localIdentity)) {
+            replyingToMessage = null
             editingMessage = EditingMessageDraft(
                 id = target.id,
                 originalBody = target.body,
@@ -1630,12 +1771,23 @@ fun RoomChatPane(
                 selectedIdentities = selectedMentionIdentities,
                 isDirectMessage = isDirectChat,
             )
+            val replyId = replyingToMessage?.id
+            val mentionReplyHandler = onSendMessageWithMentionsAndReply
             val mentionHandler = onSendMessageWithMentions
-            if (mentionHandler != null) {
-                mentionHandler(trimmed, validMentions, if (isDirectChat) false else validAll)
-            } else {
-                onSendMessage(trimmed)
+            when {
+                mentionReplyHandler != null -> {
+                    mentionReplyHandler(trimmed, validMentions, if (isDirectChat) false else validAll, replyId)
+                }
+
+                mentionHandler != null -> {
+                    mentionHandler(trimmed, validMentions, if (isDirectChat) false else validAll)
+                }
+
+                else -> {
+                    onSendMessage(trimmed)
+                }
             }
+            replyingToMessage = null
             textFieldState.clearText()
             lastObservedTypingDraft = ""
             currentOnComposerTypingStopped?.invoke()
@@ -1880,24 +2032,33 @@ fun RoomChatPane(
                                         )
                                     }
                                     val headerSlotHeight = pillMetrics.heightDp.dp + 10.dp
+                                    val stickyHeaderAlpha by animateFloatAsState(
+                                        targetValue = if (isScrolledPastSection) 0f else 1f,
+                                        animationSpec = MumboMotionTokens.floatSpec(
+                                            kind = MumboMotionTokenKind.STATE_CROSSFADE,
+                                            reducedMotion = reducedMotion,
+                                        ),
+                                        label = "stickyHeaderHandoff",
+                                    )
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .height(headerSlotHeight),
                                     ) {
-                                        if (!isScrolledPastSection) {
+                                        if (!isScrolledPastSection || stickyHeaderAlpha > 0.01f) {
                                             SenderHeaderPill(
                                                 message = headerMsg,
                                                 isElevated = true,
                                                 isChinese = isChinese,
                                                 localIdentity = localIdentity,
                                                 isPeerIgnored = headerMsg.senderId.trim() in ignoredIdentities,
-                                                onInspectSender = onInspectSender,
-                                                onOpenDirectMessage = onOpenDirectMessage,
-                                                onToggleIgnoreUser = onToggleIgnoreUser,
+                                                onInspectSender = if (!isScrolledPastSection) onInspectSender else null,
+                                                onOpenDirectMessage = if (!isScrolledPastSection) onOpenDirectMessage else null,
+                                                onToggleIgnoreUser = if (!isScrolledPastSection) onToggleIgnoreUser else null,
                                                 modifier = Modifier
                                                     .align(headerPillAlignment)
                                                     .graphicsLayer {
+                                                        alpha = stickyHeaderAlpha
                                                         val layoutInfo = listState.layoutInfo
                                                         val visibleItems = layoutInfo.visibleItemsInfo
                                                         val headerItem = visibleItems.firstOrNull { it.index == headerIndex }
@@ -1968,9 +2129,45 @@ fun RoomChatPane(
                                     localIdentity = localIdentity,
                                     isPeerIgnored = msg.senderId.trim() in ignoredIdentities,
                                     isHighlighted = highlightedMessageId == msg.id,
+                                    replyTargetMessage = msg.replyToId?.let { messagesById[it] },
+                                    canReact = onToggleReaction != null && MessageActionPolicy.canReactToMessage(msg),
+                                    onToggleReaction = if (onToggleReaction != null && MessageActionPolicy.canReactToMessage(msg)) {
+                                        { emoji -> onToggleReaction(msg.id, emoji) }
+                                    } else {
+                                        null
+                                    },
+                                    onOpenMoreEmoji = if (onToggleReaction != null && MessageActionPolicy.canReactToMessage(msg)) {
+                                        { emojiPickerTargetMessageId = msg.id }
+                                    } else {
+                                        null
+                                    },
+                                    canReply = MessageActionPolicy.canReplyToMessage(msg),
+                                    onReply = if (MessageActionPolicy.canReplyToMessage(msg)) {
+                                        { startReplyingToMessage(msg) }
+                                    } else {
+                                        null
+                                    },
+                                    onJumpToReply = jumpToMessageById,
                                     canEdit = hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity),
                                     onEdit = if (hasActiveEditHandler && MentionsAndDmPolicy.canEditMessage(msg, localIdentity)) {
                                         { startEditingMessage(msg) }
+                                    } else {
+                                        null
+                                    },
+                                    canDelete = onDeleteMessage != null && MessageActionPolicy.canDeleteMessage(
+                                        message = msg,
+                                        localIdentity = localIdentity,
+                                        canManageChannelMessages = canManageMessages,
+                                        isDirectChat = isDirectChat,
+                                    ),
+                                    onDelete = if (onDeleteMessage != null && MessageActionPolicy.canDeleteMessage(
+                                            message = msg,
+                                            localIdentity = localIdentity,
+                                            canManageChannelMessages = canManageMessages,
+                                            isDirectChat = isDirectChat,
+                                        )
+                                    ) {
+                                        { deleteConfirmMessage = msg }
                                     } else {
                                         null
                                     },
@@ -2058,21 +2255,29 @@ fun RoomChatPane(
                         key = IMessageChatPresentation.TYPING_INDICATOR_SLOT_KEY,
                         contentType = ChatTimelineContentType.TYPING_INDICATOR,
                     ) {
-                        if (typingEntries.isNotEmpty()) {
-                            IMessageTypingIndicatorBubble(
-                                typingEntries = typingEntries,
-                                reducedMotion = reducedMotion,
-                                ringColor = palette.chatBubbleIncomingGlass,
-                                loadAvatar = loadAvatar,
-                                isChinese = isChinese,
-                                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
-                            )
-                        } else {
-                            IMessageTypingIndicatorBubble(
-                                typingUsers = typingUsers,
-                                reducedMotion = reducedMotion,
-                                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
-                            )
+                        var typingRowVisible by remember { mutableStateOf(false) }
+                        LaunchedEffect(Unit) { typingRowVisible = true }
+                        AnimatedVisibility(
+                            visible = typingRowVisible,
+                            enter = MumboMotionTokens.typingIndicatorEnter(reducedMotion),
+                            exit = MumboMotionTokens.typingIndicatorExit(reducedMotion),
+                        ) {
+                            if (typingEntries.isNotEmpty()) {
+                                IMessageTypingIndicatorBubble(
+                                    typingEntries = typingEntries,
+                                    reducedMotion = reducedMotion,
+                                    ringColor = palette.chatBubbleIncomingGlass,
+                                    loadAvatar = loadAvatar,
+                                    isChinese = isChinese,
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                                )
+                            } else {
+                                IMessageTypingIndicatorBubble(
+                                    typingUsers = typingUsers,
+                                    reducedMotion = reducedMotion,
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 4.dp),
+                                )
+                            }
                         }
                     }
                 }
@@ -2094,31 +2299,19 @@ fun RoomChatPane(
             )
         }
 
-        // Floating glass scroll-to-bottom pill (`36.dp`, unread badge when new messages arrive below).
+        // Floating glass scroll-to-bottom pill (`36.dp`, animated enter/exit & animated unread badge).
+        val floatingOffsetPx = with(density) { MumboMotionTokens.FloatingControlOffsetY.roundToPx() }
         CompositionLocalProvider(LocalMochiBackdrop provides timelineBackdrop) {
             AnimatedVisibility(
-                visible = isPastJumpThreshold && !isJumpingToBottom && messages.isNotEmpty(),
-                enter = if (reducedMotion) {
-                    fadeIn(tween(150))
-                } else {
-                    fadeIn(tween(150)) + scaleIn(
-                        initialScale = 0.85f,
-                        transformOrigin = TransformOrigin(0.5f, 1f),
-                        animationSpec = resolveLiquidGlassSpringSpec(
-                            token = LiquidGlassMotionToken.POP,
-                            reducedMotion = false,
-                        ),
-                    )
-                },
-                exit = if (reducedMotion) {
-                    fadeOut(tween(120))
-                } else {
-                    fadeOut(tween(120)) + scaleOut(
-                        targetScale = 0.85f,
-                        transformOrigin = TransformOrigin(0.5f, 1f),
-                        animationSpec = tween(120),
-                    )
-                },
+                visible = isJumpButtonVisible && !isJumpingToBottom && messages.isNotEmpty(),
+                enter = MumboMotionTokens.floatingControlEnter(
+                    offsetYPx = floatingOffsetPx,
+                    reducedMotion = reducedMotion,
+                ),
+                exit = MumboMotionTokens.floatingControlExit(
+                    offsetYPx = floatingOffsetPx,
+                    reducedMotion = reducedMotion,
+                ),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .imePadding()
@@ -2126,9 +2319,11 @@ fun RoomChatPane(
             ) {
                 FloatingScrollToBottomButton(
                     unreadCount = unseenBelowCount,
+                    reducedMotion = reducedMotion,
                     onClick = {
                         isJumpingToBottom = true
                         isLockedToBottom = true
+                        isJumpButtonVisible = false
                         unseenBelowCount = 0
                         lastSeenMessageCount = messages.size
                         currentOnReportLatestRead?.invoke()
@@ -2140,9 +2335,11 @@ fun RoomChatPane(
                                     listState.animateScrollToItem(currentTimelineBottomIndex)
                                 }
                             } catch (cancel: CancellationException) {
-                                val nearBottom = ChatScrollPolicy.isLockedToBottom(
-                                    timelineDistanceToBottomPx(),
-                                    density.density,
+                                val nearBottom = ChatScrollPolicy.isAtBottom(
+                                    distancePx = timelineDistanceToBottomPx(),
+                                    density = density.density,
+                                    canScrollForward = listState.canScrollForward,
+                                    hasMessages = currentMessagesSize > 0,
                                 )
                                 if (!nearBottom) {
                                     historyWindow.pin(currentMessagesSize)
@@ -2198,11 +2395,47 @@ fun RoomChatPane(
                     )
                     .padding(top = 10.dp),
             ) {
+            // Floating composer notice pill (e.g., deleted/unavailable quote jump or upload notice).
+            val activeComposerNotice = localComposerNotice ?: composerNotice?.trim()?.takeIf { it.isNotEmpty() }
+            var lastComposerNotice by remember { mutableStateOf("") }
+            if (activeComposerNotice != null) {
+                lastComposerNotice = activeComposerNotice
+            }
+            AnimatedVisibility(
+                visible = activeComposerNotice != null,
+                enter = MumboMotionTokens.bannerSlideEnter(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                ),
+                exit = MumboMotionTokens.bannerSlideExit(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                ),
+            ) {
+                ComposerNoticePill(
+                    text = activeComposerNotice ?: lastComposerNotice,
+                    onDismiss = { localComposerNotice = null },
+                    modifier = Modifier.padding(
+                        start = 14.dp,
+                        end = 14.dp,
+                        bottom = 6.dp,
+                    ),
+                )
+            }
+
             // Floating `@` mention autocomplete popover directly above the `#525` composer bar.
             AnimatedVisibility(
                 visible = isMentionPopoverOpen,
-                enter = fadeIn(tween(140)),
-                exit = fadeOut(tween(110)),
+                enter = MumboMotionTokens.bannerSlideEnter(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                    expandVerticallyToo = false,
+                ),
+                exit = MumboMotionTokens.bannerSlideExit(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                    shrinkVerticallyToo = false,
+                ),
             ) {
                 MentionAutocompleteOverlay(
                     candidates = filteredMentionCandidates,
@@ -2219,14 +2452,26 @@ fun RoomChatPane(
             }
 
             Column(modifier = Modifier.onSizeChanged { composerHeightPx = it.height }) {
-            if (isDirectChat) {
-                if (showGuestDirectMessageBanner && onOpenAccountAuth != null) {
+            AnimatedVisibility(
+                visible = isDirectChat && showGuestDirectMessageBanner && onOpenAccountAuth != null,
+                enter = MumboMotionTokens.bannerSlideEnter(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                ),
+                exit = MumboMotionTokens.bannerSlideExit(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                ),
+            ) {
+                onOpenAccountAuth?.let { signInHandler ->
                     GuestDirectMessageBanner(
-                        onSignIn = onOpenAccountAuth,
+                        onSignIn = signInHandler,
                         isChinese = isChinese,
                         modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 6.dp),
                     )
                 }
+            }
+            if (isDirectChat) {
                 val peerNameVal = directPeerDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: channelName
                 DirectMessagePrivacyFooter(
                     peerDisplayName = peerNameVal,
@@ -2235,31 +2480,52 @@ fun RoomChatPane(
                 )
             }
 
-            // Static Edit Banner inside composer dock chrome (flat alpha surface + hairline border, zero shaders).
+            // Static Edit / Reply Banner inside composer dock chrome (flat alpha surface + hairline border, zero shaders).
+            val composerBannerMode: Any? = editingMessage ?: replyingToMessage
+            var lastComposerBannerMode by remember { mutableStateOf<Any?>(null) }
+            if (composerBannerMode != null) {
+                lastComposerBannerMode = composerBannerMode
+            }
             AnimatedVisibility(
-                visible = editingMessage != null,
-                enter = if (reducedMotion) {
-                    fadeIn(tween(120))
-                } else {
-                    fadeIn(tween(160)) + slideInVertically(tween(160)) { it / 2 }
-                },
-                exit = if (reducedMotion) {
-                    fadeOut(tween(100))
-                } else {
-                    fadeOut(tween(120)) + slideOutVertically(tween(120)) { it / 2 }
-                },
+                visible = composerBannerMode != null,
+                enter = MumboMotionTokens.bannerSlideEnter(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                ),
+                exit = MumboMotionTokens.bannerSlideExit(
+                    fromTop = false,
+                    reducedMotion = reducedMotion,
+                ),
             ) {
-                editingMessage?.let { activeEdit ->
-                    ComposerEditBanner(
-                        previewBody = activeEdit.originalBody,
-                        isChinese = isChinese,
-                        onCancel = { cancelEditing(true) },
-                        modifier = Modifier.padding(
-                            start = 14.dp,
-                            end = 14.dp,
-                            bottom = 6.dp,
-                        ),
-                    )
+                AnimatedContent(
+                    targetState = composerBannerMode ?: lastComposerBannerMode,
+                    transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+                    label = "composerEditReplyBanner",
+                ) { activeBanner ->
+                    when (activeBanner) {
+                        is EditingMessageDraft -> ComposerEditBanner(
+                            previewBody = activeBanner.originalBody,
+                            isChinese = isChinese,
+                            onCancel = { cancelEditing(true) },
+                            modifier = Modifier.padding(
+                                start = 14.dp,
+                                end = 14.dp,
+                                bottom = 6.dp,
+                            ),
+                        )
+
+                        is ChannelChatMessage -> ComposerReplyBanner(
+                            senderName = activeBanner.senderName,
+                            previewBody = MessageActionPolicy.formatReplyPreview(activeBanner, isChinese),
+                            isChinese = isChinese,
+                            onCancel = { cancelReplying(true) },
+                            modifier = Modifier.padding(
+                                start = 14.dp,
+                                end = 14.dp,
+                                bottom = 6.dp,
+                            ),
+                        )
+                    }
                 }
             }
 
@@ -2559,7 +2825,7 @@ fun RoomChatPane(
                                             draftIsEmpty = textFieldState.text.isEmpty(),
                                             hasPendingAttachments = pendingAttachments.isNotEmpty(),
                                             isEditing = editingMessage != null,
-                                            isReplying = false,
+                                            isReplying = replyingToMessage != null,
                                             canEditLastMessage = canEditLastMessage,
                                         )
                                     ) {
@@ -2591,7 +2857,14 @@ fun RoomChatPane(
                                             cancelEditing(true)
                                             true
                                         }
-                                        ComposerQuickEditKeyAction.PASS_THROUGH -> false
+                                        ComposerQuickEditKeyAction.PASS_THROUGH -> {
+                                            if (normalizedKey == ComposerQuickEditKey.ESCAPE && replyingToMessage != null) {
+                                                cancelReplying(true)
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
                                     }
                                 }
                                 .contentReceiver(receiveContentListener)
@@ -2708,7 +2981,78 @@ fun RoomChatPane(
             onDismiss = { gallerySelection = null },
         )
     }
+
+    val emojiTargetId = emojiPickerTargetMessageId
+    if (emojiTargetId != null && onToggleReaction != null) {
+        QuickReactionEmojiPickerDialog(
+            isChinese = isChinese,
+            onSelectEmoji = { emoji ->
+                emojiPickerTargetMessageId = null
+                onToggleReaction(emojiTargetId, emoji)
+            },
+            onDismiss = { emojiPickerTargetMessageId = null },
+        )
+    }
+
+    val pendingDelete = deleteConfirmMessage
+    if (pendingDelete != null && onDeleteMessage != null) {
+        AlertDialog(
+            onDismissRequest = { deleteConfirmMessage = null },
+            containerColor = palette.secondaryBackground,
+            title = {
+                Text(
+                    text = if (isChinese) "删除消息？" else "Delete Message?",
+                    color = palette.labelPrimary,
+                )
+            },
+            text = {
+                Text(
+                    text = if (isChinese) "删除后将显示为已删除占位提示。" else "This message will be replaced with a deleted placeholder.",
+                    color = palette.labelSecondary,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val idToDelete = pendingDelete.id
+                        deleteConfirmMessage = null
+                        if (editingMessage?.id == idToDelete) {
+                            cancelEditing(false)
+                        }
+                        if (replyingToMessage?.id == idToDelete) {
+                            replyingToMessage = null
+                        }
+                        onDeleteMessage(idToDelete)
+                    },
+                ) {
+                    Text(
+                        text = if (isChinese) "删除" else "Delete",
+                        color = palette.dangerRed,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteConfirmMessage = null }) {
+                    Text(
+                        text = if (isChinese) "取消" else "Cancel",
+                        color = palette.labelSecondary,
+                    )
+                }
+            },
+        )
+    }
 }
+
+private data class ChatScrollObservation(
+    val distancePx: Int,
+    val canScrollForward: Boolean,
+    val isScrolling: Boolean,
+    val hasMessages: Boolean,
+    val isJumping: Boolean,
+    val imeBottomPx: Int,
+    val composerHeightPx: Int,
+)
 
 @Composable
 private fun TimeSeparatorHeader(
@@ -2959,18 +3303,52 @@ private fun TypingIndicatorDotsRow(
 @Composable
 private fun FloatingScrollToBottomButton(
     unreadCount: Int,
+    reducedMotion: Boolean = false,
     onClick: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val pressScale by animateFloatAsState(
+        targetValue = MumboMotionTokens.pressScale(isPressed = isPressed, reducedMotion = reducedMotion),
+        animationSpec = MumboMotionTokens.floatSpec(
+            kind = MumboMotionTokenKind.INTERACTIVE_PRESS,
+            reducedMotion = reducedMotion,
+        ),
+        label = "scrollToBottomPressScale",
+    )
+    val pressAlpha by animateFloatAsState(
+        targetValue = MumboMotionTokens.pressAlpha(isPressed = isPressed, reducedMotion = reducedMotion),
+        animationSpec = MumboMotionTokens.floatSpec(
+            kind = MumboMotionTokenKind.INTERACTIVE_PRESS,
+            reducedMotion = reducedMotion,
+        ),
+        label = "scrollToBottomPressAlpha",
+    )
+    var lastPositiveUnread by remember { mutableIntStateOf(unreadCount.coerceAtLeast(1)) }
+    if (unreadCount > 0) {
+        lastPositiveUnread = unreadCount
+    }
+
     Box(contentAlignment = Alignment.TopEnd) {
         MochiStaticGlassCapsule(
             fallbackColor = palette.glassElevated,
             border = palette.glassBorderStroke(palette.chatGlassPillBorder),
             shadowElevation = 5.dp,
+            interactionSource = interactionSource,
             modifier = Modifier
                 .size(NeoMumbleTokens.IMessageScrollToBottomSize)
+                .graphicsLayer {
+                    scaleX = pressScale
+                    scaleY = pressScale
+                    alpha = pressAlpha
+                }
                 .clip(g2CapsuleShape())
-                .clickable(onClick = onClick)
+                .clickable(
+                    interactionSource = interactionSource,
+                    indication = null,
+                    onClick = onClick,
+                )
                 .semantics {
                     contentDescription = if (unreadCount > 0) {
                         "Jump to $unreadCount new messages"
@@ -2989,7 +3367,13 @@ private fun FloatingScrollToBottomButton(
             }
         }
 
-        if (unreadCount > 0) {
+        AnimatedVisibility(
+            visible = unreadCount > 0,
+            enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+            exit = MumboMotionTokens.badgePopExit(reducedMotion),
+        ) {
+            val displayedUnread = if (unreadCount > 0) unreadCount else lastPositiveUnread
+            val badgeText = ReadReceiptPolicy.formatUnreadBadge(displayedUnread) ?: ""
             Surface(
                 shape = CircleShape,
                 color = palette.unreadBadgeBackground,
@@ -3003,22 +3387,33 @@ private fun FloatingScrollToBottomButton(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier.padding(
-                        horizontal = if (unreadCount >= 10) {
+                        horizontal = if (displayedUnread >= 10) {
                             NeoMumbleTokens.UnreadBadgeWideHorizontalPadding
                         } else {
                             0.dp
                         },
                     ),
                 ) {
-                    Text(
-                        text = ReadReceiptPolicy.formatUnreadBadge(unreadCount) ?: "",
-                        color = palette.unreadBadgeContent,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFeatureSettings = "tnum",
-                        ),
-                    )
+                    AnimatedContent(
+                        targetState = badgeText,
+                        transitionSpec = {
+                            MumboMotionTokens.numericCountContentTransform(
+                                reducedMotion = reducedMotion,
+                                increasing = true,
+                            )
+                        },
+                        label = "scrollToBottomUnreadCount",
+                    ) { textValue ->
+                        Text(
+                            text = textValue,
+                            color = palette.unreadBadgeContent,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontFeatureSettings = "tnum",
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -3041,20 +3436,14 @@ private fun ComposerPendingStrip(
     }
     AnimatedVisibility(
         visible = attachments.isNotEmpty(),
-        enter = if (reducedMotion) {
-            fadeIn(tween(150))
-        } else {
-            fadeIn(tween(150)) + expandVertically(
-                spring(dampingRatio = 0.84f, stiffness = COMPOSER_STRIP_SPRING_STIFFNESS),
-            )
-        },
-        exit = if (reducedMotion) {
-            fadeOut(tween(120))
-        } else {
-            fadeOut(tween(120)) + shrinkVertically(
-                spring(dampingRatio = 0.84f, stiffness = COMPOSER_STRIP_SPRING_STIFFNESS),
-            )
-        },
+        enter = MumboMotionTokens.bannerSlideEnter(
+            fromTop = true,
+            reducedMotion = reducedMotion,
+        ),
+        exit = MumboMotionTokens.bannerSlideExit(
+            fromTop = true,
+            reducedMotion = reducedMotion,
+        ),
     ) {
         Column {
             LazyRow(
@@ -3073,6 +3462,7 @@ private fun ComposerPendingStrip(
                 ) { pending ->
                     PendingAttachmentThumbnail(
                         item = pending,
+                        reducedMotion = reducedMotion,
                         onRemove = { onRemove(pending.localId) },
                         onRetry = { onRetry(pending.localId) },
                     )
@@ -3089,10 +3479,24 @@ private fun ComposerPendingStrip(
 @Composable
 private fun PendingAttachmentThumbnail(
     item: PendingAttachment,
+    reducedMotion: Boolean = false,
     onRemove: () -> Unit,
     onRetry: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val tileProgress = remember(item.localId) { Animatable(0f) }
+    LaunchedEffect(item.localId, reducedMotion) {
+        tileProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = MumboMotionTokens.floatSpec(
+                kind = MumboMotionTokenKind.BADGE_POP,
+                reducedMotion = reducedMotion,
+            ),
+        )
+    }
+    val entryStartScale = MumboMotionTokens.attachmentTileEntryScale(reducedMotion)
+    val tileScale = entryStartScale + (1f - entryStartScale) * tileProgress.value.coerceIn(0f, 1f)
+    val tileAlpha = tileProgress.value.coerceIn(0f, 1f)
     val shape = RoundedCornerShape(NeoMumbleTokens.ChatPendingTileCornerRadius)
     val borderColor = if (item.status == PendingAttachmentStatus.Failed) {
         palette.dangerRed
@@ -3129,6 +3533,11 @@ private fun PendingAttachmentThumbnail(
 
     Box(
         modifier = Modifier
+            .graphicsLayer {
+                scaleX = tileScale
+                scaleY = tileScale
+                alpha = tileAlpha
+            }
             .widthIn(min = NeoMumbleTokens.MinTouchTarget, max = NeoMumbleTokens.ChatPendingTileMaxWidth)
             .heightIn(min = NeoMumbleTokens.MinTouchTarget, max = NeoMumbleTokens.ChatPendingTileMaxHeight),
     ) {
@@ -3302,19 +3711,6 @@ private fun SenderHeaderPill(
     } else {
         palette.chatGlassPillBackground
     }
-    val pillBorder = if (isElevated) {
-        BorderStroke(
-            width = 1.dp,
-            brush = Brush.verticalGradient(
-                colors = listOf(
-                    palette.stickySenderPillBorder,
-                    palette.stickySenderPillBorderBottom,
-                ),
-            ),
-        )
-    } else {
-        palette.glassBorderStroke(palette.chatGlassPillBorder)
-    }
     val pillShadowElevation = if (isElevated) 3.dp else 2.dp
 
     Box(modifier = modifier) {
@@ -3322,7 +3718,7 @@ private fun SenderHeaderPill(
             Surface(
                 shape = CircleShape,
                 color = pillBackground,
-                border = pillBorder,
+                border = null,
                 modifier = Modifier
                     .height(pillMetrics.heightDp.dp)
                     .onGloballyPositioned { coords ->
@@ -3395,23 +3791,7 @@ private fun SenderHeaderPill(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            text = message.timestampLabel,
-                            fontSize = 10.sp,
-                            color = palette.labelTertiary,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
                     } else {
-                        Text(
-                            text = message.timestampLabel,
-                            fontSize = 10.sp,
-                            color = palette.labelTertiary,
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
                         Text(
                             text = message.senderName,
                             style = MaterialTheme.typography.labelSmall,
@@ -3516,8 +3896,17 @@ private fun ChatBubbleGroupItem(
     localIdentity: String? = null,
     isPeerIgnored: Boolean = false,
     isHighlighted: Boolean = false,
+    replyTargetMessage: ChannelChatMessage? = null,
+    canReact: Boolean = false,
+    onToggleReaction: ((emoji: String) -> Unit)? = null,
+    onOpenMoreEmoji: (() -> Unit)? = null,
+    canReply: Boolean = false,
+    onReply: (() -> Unit)? = null,
+    onJumpToReply: ((String) -> Unit)? = null,
     canEdit: Boolean = false,
     onEdit: (() -> Unit)? = null,
+    canDelete: Boolean = false,
+    onDelete: (() -> Unit)? = null,
     mentionDisplayNameLookup: (String) -> String? = { null },
     onTapMentionUser: ((identity: String, displayName: String) -> Unit)? = null,
     onInspectSender: ((identity: String, displayName: String, anchorInWindow: Rect?) -> Unit)? = null,
@@ -3578,7 +3967,15 @@ private fun ChatBubbleGroupItem(
     val currentCanEdit by rememberUpdatedState(canEdit)
     val currentOnEdit by rememberUpdatedState(onEdit)
     val currentOnInspectReaders by rememberUpdatedState(onInspectReaders)
+    val currentCanReact by rememberUpdatedState(canReact)
+    val currentOnToggleReaction by rememberUpdatedState(onToggleReaction)
+    val currentOnOpenMoreEmoji by rememberUpdatedState(onOpenMoreEmoji)
+    val currentCanReply by rememberUpdatedState(canReply)
+    val currentOnReply by rememberUpdatedState(onReply)
+    val currentCanDelete by rememberUpdatedState(canDelete)
+    val currentOnDelete by rememberUpdatedState(onDelete)
     val isEdited = !message.editedAt.isNullOrBlank()
+    val isDeletedMessage = !message.deletedAt.isNullOrBlank()
     var bodyTextLayout by remember(message.id) { mutableStateOf<TextLayoutResult?>(null) }
     val currentOnBubbleBoundsChanged by rememberUpdatedState(onBubbleBoundsChanged)
     DisposableEffect(message.id) {
@@ -3756,10 +4153,18 @@ private fun ChatBubbleGroupItem(
                 shape = bubbleShape,
             )
     }
-    val bubbleModifier = if (isHighlighted) {
+    val highlightAlpha by animateFloatAsState(
+        targetValue = if (isHighlighted) 0.72f else 0f,
+        animationSpec = MumboMotionTokens.floatSpec(
+            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+            reducedMotion = reducedMotion,
+        ),
+        label = "messageHighlightBorderAlpha",
+    )
+    val bubbleModifier = if (highlightAlpha > 0.01f) {
         baseBubbleModifier.border(
             width = 2.dp,
-            color = palette.warningOrange,
+            color = palette.accentBlue.copy(alpha = highlightAlpha),
             shape = bubbleShape,
         )
     } else {
@@ -3825,11 +4230,103 @@ private fun ChatBubbleGroupItem(
                 )
             }
 
-            if (message.attachmentIds.isNotEmpty()) {
+            if (isDeletedMessage) {
+                val tombstoneFill = if (palette.isDark) {
+                    Color.White.copy(alpha = 0.055f)
+                } else {
+                    Color.Black.copy(alpha = 0.04f)
+                }
+                val tombstoneBorder = if (palette.isDark) {
+                    Color.White.copy(alpha = 0.12f)
+                } else {
+                    Color.Black.copy(alpha = 0.09f)
+                }
+                Box(
+                    modifier = Modifier
+                        .padding(
+                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                        )
+                        .clip(RoundedCornerShape(NeoMumbleTokens.ChatBubbleCornerRadius))
+                        .background(tombstoneFill)
+                        .border(
+                            width = 0.75.dp,
+                            color = tombstoneBorder,
+                            shape = RoundedCornerShape(NeoMumbleTokens.ChatBubbleCornerRadius),
+                        )
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                        .semantics {
+                            contentDescription = MessageActionPolicy.deletedTombstoneLabel(isChinese)
+                        },
+                ) {
+                    Text(
+                        text = MessageActionPolicy.deletedTombstoneLabel(isChinese),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontStyle = FontStyle.Italic,
+                        color = palette.labelSecondary,
+                    )
+                }
+            }
+
+            val replyTargetId = message.replyToId?.trim()?.takeIf { it.isNotEmpty() }
+            if (!isDeletedMessage && replyTargetId != null) {
+                QuotedReplyHeaderCard(
+                    target = replyTargetMessage,
+                    isChinese = isChinese,
+                    onClick = { onJumpToReply?.invoke(replyTargetId) },
+                    modifier = Modifier.padding(
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                        bottom = 4.dp,
+                    ),
+                )
+            }
+
+            if (!isDeletedMessage && message.attachmentIds.isNotEmpty()) {
                 val singleImageShowsTail = IMessageChatPresentation.effectiveShowsSingleImageTail(
                     messageBodyIsBlank = message.body.isBlank(),
                     showsTail = showsTail,
                 )
+                val photoMessageActions = remember(
+                    message.id,
+                    message.body,
+                    message.deletedAt,
+                    isChinese,
+                    canReact,
+                    canReply,
+                    canEdit,
+                    canInspectReaders,
+                    canDelete,
+                    onToggleReaction,
+                    onOpenMoreEmoji,
+                    onReply,
+                    onEdit,
+                    onInspectReaders,
+                    onDelete,
+                ) {
+                    val copyAction = MessageCopyActionPolicy.resolve(
+                        body = message.body,
+                        deletedAt = message.deletedAt,
+                        selectedText = null,
+                        isChinese = isChinese,
+                    )
+                    PhotoMessageActions(
+                        messageBody = message.body,
+                        deletedAt = message.deletedAt,
+                        isChinese = isChinese,
+                        onCopyText = if (copyAction.kind != MessageCopyActionKind.NONE) {
+                            { copyMessageBodyToClipboard(context, copyAction.text) }
+                        } else {
+                            null
+                        },
+                        onToggleReaction = if (canReact) onToggleReaction else null,
+                        onOpenMoreEmoji = if (canReact) onOpenMoreEmoji else null,
+                        onReply = if (canReply) onReply else null,
+                        onEdit = if (canEdit) onEdit else null,
+                        onInspectReaders = if (canInspectReaders) onInspectReaders else null,
+                        onDelete = if (canDelete) onDelete else null,
+                    )
+                }
                 IMessagePhotoStack(
                     attachmentIds = message.attachmentIds,
                     metadataById = attachmentMetadataById,
@@ -3839,6 +4336,7 @@ private fun ChatBubbleGroupItem(
                     bubblePosition = position,
                     showsTail = singleImageShowsTail,
                     boundsRegistry = boundsRegistry,
+                    messageActions = photoMessageActions,
                     onOpenGallery = onOpenGallery,
                     onDragActiveChange = onPhotoStackDragActiveChange,
                     onInteractionLockChange = onPhotoStackInteractionLockChange,
@@ -3852,14 +4350,26 @@ private fun ChatBubbleGroupItem(
                     isDeafened = isDeafened,
                     attachmentRetentionSeconds = attachmentRetentionSeconds,
                     onAttachmentExpired = onAttachmentExpired,
-                    modifier = Modifier.padding(
-                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
-                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
-                    ),
+                    modifier = Modifier
+                        .padding(
+                            start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                            end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                        )
+                        .then(
+                            if (highlightAlpha > 0.01f && message.body.isBlank()) {
+                                Modifier.border(
+                                    width = 2.dp,
+                                    color = palette.accentBlue.copy(alpha = highlightAlpha),
+                                    shape = RoundedCornerShape(NeoMumbleTokens.ChatImageCornerRadius),
+                                )
+                            } else {
+                                Modifier
+                            },
+                        ),
                 )
             }
 
-            if (message.body.isNotBlank()) {
+            if (!isDeletedMessage && message.body.isNotBlank()) {
                 val isDeleted = !message.deletedAt.isNullOrBlank()
                 val baseCopyAction = remember(message.body, message.deletedAt, isChinese) {
                     MessageCopyActionPolicy.resolve(
@@ -3870,9 +4380,18 @@ private fun ChatBubbleGroupItem(
                     )
                 }
                 val hasCopyAction = baseCopyAction.kind != MessageCopyActionKind.NONE
+                val hasReactAction = canReact && onToggleReaction != null
+                val hasMoreEmojiAction = hasReactAction && onOpenMoreEmoji != null
+                val hasReplyAction = canReply && onReply != null
                 val hasEditAction = canEdit && onEdit != null
                 val hasInspectReadersAction = canInspectReaders && onInspectReaders != null
-                val hasUnifiedBubbleAction = hasCopyAction || hasEditAction || hasInspectReadersAction
+                val hasDeleteAction = canDelete && onDelete != null
+                val hasUnifiedBubbleAction = hasCopyAction ||
+                    hasReactAction ||
+                    hasReplyAction ||
+                    hasEditAction ||
+                    hasInspectReadersAction ||
+                    hasDeleteAction
                 val canOpenSecondaryMenu = MessageCopyActionPolicy.shouldOpenUnifiedMenuOnSecondaryPress(
                     isSecondaryPressed = true,
                     isDeleted = isDeleted,
@@ -3918,8 +4437,11 @@ private fun ChatBubbleGroupItem(
                         isChinese = isChinese,
                     )
                     val liveHasAction = liveBaseCopy.kind != MessageCopyActionKind.NONE ||
+                        (currentCanReact && currentOnToggleReaction != null) ||
+                        (currentCanReply && currentOnReply != null) ||
                         (currentCanEdit && currentOnEdit != null) ||
-                        (canInspectReaders && currentOnInspectReaders != null)
+                        (canInspectReaders && currentOnInspectReaders != null) ||
+                        (currentCanDelete && currentOnDelete != null)
                     if (MessageCopyActionPolicy.shouldOpenUnifiedMenuOnSecondaryPress(
                             isSecondaryPressed = true,
                             isDeleted = liveDeleted,
@@ -3959,8 +4481,10 @@ private fun ChatBubbleGroupItem(
                 val bubbleCustomActions = remember(
                     hasCopyAction,
                     copyItemLabel,
+                    hasReplyAction,
                     hasEditAction,
                     hasInspectReadersAction,
+                    hasDeleteAction,
                     isChinese,
                     selectionToolbarBridge,
                     onToggleTimestampReveal,
@@ -3987,6 +4511,14 @@ private fun ChatBubbleGroupItem(
                                 },
                             )
                         }
+                        if (hasReplyAction) {
+                            add(
+                                CustomAccessibilityAction(if (isChinese) "回复" else "Reply") {
+                                    currentOnReply?.invoke()
+                                    true
+                                },
+                            )
+                        }
                         if (hasEditAction) {
                             add(
                                 CustomAccessibilityAction(if (isChinese) "编辑" else "Edit") {
@@ -3999,6 +4531,14 @@ private fun ChatBubbleGroupItem(
                             add(
                                 CustomAccessibilityAction(if (isChinese) "查看已读人员" else "Read by…") {
                                     currentOnInspectReaders?.invoke()
+                                    true
+                                },
+                            )
+                        }
+                        if (hasDeleteAction) {
+                            add(
+                                CustomAccessibilityAction(if (isChinese) "删除" else "Delete") {
+                                    currentOnDelete?.invoke()
                                     true
                                 },
                             )
@@ -4041,6 +4581,66 @@ private fun ChatBubbleGroupItem(
                             offset = unifiedMenuOffset,
                             containerColor = palette.secondaryBackground,
                         ) {
+                            if (hasReactAction) {
+                                Row(
+                                    modifier = Modifier
+                                        .widthIn(min = 216.dp)
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    MessageActionPolicy.QUICK_REACTION_EMOJIS.forEach { emoji ->
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (palette.isDark) {
+                                                        Color.White.copy(alpha = 0.08f)
+                                                    } else {
+                                                        Color.Black.copy(alpha = 0.05f)
+                                                    },
+                                                )
+                                                .clickable {
+                                                    dismissUnifiedMessageMenu()
+                                                    currentOnToggleReaction?.invoke(emoji)
+                                                }
+                                                .semantics {
+                                                    contentDescription = if (isChinese) "回应 $emoji" else "React with $emoji"
+                                                },
+                                        ) {
+                                            Text(text = emoji, fontSize = 16.sp)
+                                        }
+                                    }
+                                }
+                            }
+                            if (hasMoreEmojiAction) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "更多表情…" else "More Emoji…",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Mood,
+                                            contentDescription = null,
+                                            tint = palette.labelSecondary,
+                                        )
+                                    },
+                                    onClick = {
+                                        dismissUnifiedMessageMenu()
+                                        currentOnOpenMoreEmoji?.invoke()
+                                    },
+                                )
+                            }
+                            if ((hasReactAction || hasMoreEmojiAction) &&
+                                (hasCopyAction || hasReplyAction || hasEditAction || hasInspectReadersAction || hasDeleteAction)
+                            ) {
+                                HorizontalDivider(color = palette.glassBorder)
+                            }
                             if (hasCopyAction) {
                                 DropdownMenuItem(
                                     text = {
@@ -4057,6 +4657,27 @@ private fun ChatBubbleGroupItem(
                                         )
                                     },
                                     onClick = copyFromLiveSelection,
+                                )
+                            }
+                            if (hasReplyAction) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "回复" else "Reply",
+                                            color = palette.labelPrimary,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.Reply,
+                                            contentDescription = null,
+                                            tint = palette.accentBlue,
+                                        )
+                                    },
+                                    onClick = {
+                                        dismissUnifiedMessageMenu()
+                                        currentOnReply?.invoke()
+                                    },
                                 )
                             }
                             if (hasEditAction) {
@@ -4080,8 +4701,29 @@ private fun ChatBubbleGroupItem(
                                     },
                                 )
                             }
+                            if (hasDeleteAction) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isChinese) "删除" else "Delete",
+                                            color = palette.dangerRed,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = null,
+                                            tint = palette.dangerRed,
+                                        )
+                                    },
+                                    onClick = {
+                                        dismissUnifiedMessageMenu()
+                                        currentOnDelete?.invoke()
+                                    },
+                                )
+                            }
                             if (hasInspectReadersAction) {
-                                if (hasCopyAction || hasEditAction) {
+                                if (hasCopyAction || hasReplyAction || hasEditAction || hasDeleteAction) {
                                     HorizontalDivider(color = palette.glassBorder)
                                 }
                                 DropdownMenuItem(
@@ -4276,6 +4918,28 @@ private fun ChatBubbleGroupItem(
                         renderUnifiedActionsControl()
                     }
                 }
+            }
+
+            // Reaction pills render cleanly beneath BOTH text and image-only messages
+            // (Tier 3 scroll-safe flat pills, zero per-row shaders).
+            AnimatedVisibility(
+                visible = !isDeletedMessage && message.reactions.isNotEmpty(),
+                enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                exit = MumboMotionTokens.badgePopExit(reducedMotion),
+            ) {
+                MessageReactionPillsRow(
+                    reactions = message.reactions,
+                    isOutgoing = message.isLocal,
+                    reducedMotion = reducedMotion,
+                    isChinese = isChinese,
+                    onToggleReaction = if (canReact) onToggleReaction else null,
+                    onAddReaction = if (canReact) onOpenMoreEmoji else null,
+                    modifier = Modifier.padding(
+                        top = 4.dp,
+                        start = if (message.isLocal) 0.dp else NeoMumbleTokens.IMessageTailWidth,
+                        end = if (message.isLocal) NeoMumbleTokens.IMessageTailWidth else 0.dp,
+                    ),
+                )
             }
 
             val inspectHint = if (isChinese) "查看已读此消息的人员" else "Shows who has read this message"
@@ -4756,6 +5420,516 @@ private fun ComposerEditBanner(
             )
         }
     }
+}
+
+/**
+ * Static composer Reply Banner replicating `docs/ui-reference/message-actions/README.md`:
+ * `2.5.dp` self-accent leading strip, `12.dp` corners, flat alpha surface (zero shaders).
+ */
+@Composable
+private fun ComposerReplyBanner(
+    senderName: String,
+    previewBody: String,
+    isChinese: Boolean,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val accent = palette.selfAccent
+    val surfaceColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.06f)
+    } else {
+        Color.Black.copy(alpha = 0.045f)
+    }
+    val borderColor = if (palette.isDark) {
+        Color.White.copy(alpha = 0.12f)
+    } else {
+        Color.Black.copy(alpha = 0.09f)
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(surfaceColor)
+            .border(width = 0.75.dp, color = borderColor, shape = RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 7.dp)
+            .height(IntrinsicSize.Min),
+    ) {
+        Box(
+            modifier = Modifier
+                .width(2.5.dp)
+                .fillMaxHeight()
+                .heightIn(min = 24.dp)
+                .clip(CircleShape)
+                .background(accent),
+        )
+        Spacer(modifier = Modifier.width(10.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = if (isChinese) "回复 $senderName" else "Replying to $senderName",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = previewBody,
+                fontSize = 12.sp,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onCancel)
+                .semantics {
+                    contentDescription = if (isChinese) "取消回复" else "Cancel reply"
+                },
+        ) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = null,
+                tint = palette.labelSecondary,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+/**
+ * Compact transient notice pill anchored above the composer (`bannerSlide` motion).
+ */
+@Composable
+private fun ComposerNoticePill(
+    text: String,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    Surface(
+        shape = CircleShape,
+        color = palette.glassElevated,
+        border = palette.glassBorderStroke(palette.chatGlassPillBorder),
+        modifier = modifier.neoGlassShadow(palette, CircleShape, elevation = 3.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Default.Info,
+                contentDescription = null,
+                tint = palette.accentBlue,
+                modifier = Modifier.size(14.dp),
+            )
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                color = palette.labelPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onDismiss)
+                    .semantics { contentDescription = "Dismiss notice" },
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = null,
+                    tint = palette.labelSecondary,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Tier 3 scroll-safe quoted reply card rendered above a replying bubble (`zero shaders`).
+ */
+@Composable
+private fun QuotedReplyHeaderCard(
+    target: ChannelChatMessage?,
+    isChinese: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val isMissingOrDeleted = target == null || !target.deletedAt.isNullOrBlank()
+    val fill = if (palette.isDark) Color.White.copy(alpha = 0.06f) else Color.Black.copy(alpha = 0.045f)
+    val borderColor = if (palette.isDark) Color.White.copy(alpha = 0.11f) else Color.Black.copy(alpha = 0.08f)
+    val preview = MessageActionPolicy.formatReplyPreview(target, isChinese)
+    val senderLabel = target?.senderName?.takeIf { it.isNotBlank() }
+    val shape = RoundedCornerShape(8.dp)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+            .widthIn(max = 260.dp)
+            .clip(shape)
+            .background(fill)
+            .border(width = 0.75.dp, color = borderColor, shape = shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .height(IntrinsicSize.Min)
+            .semantics(mergeDescendants = true) {
+                contentDescription = if (senderLabel != null) {
+                    "Reply to $senderLabel: $preview"
+                } else {
+                    preview
+                }
+            },
+    ) {
+        Box(
+            modifier = Modifier
+                .width(2.5.dp)
+                .fillMaxHeight()
+                .heightIn(min = 16.dp)
+                .clip(CircleShape)
+                .background(if (isMissingOrDeleted) palette.labelTertiary else palette.selfAccent),
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Column {
+            if (senderLabel != null && !isMissingOrDeleted) {
+                Text(
+                    text = senderLabel,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = palette.selfAccent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = preview,
+                fontSize = 11.sp,
+                fontStyle = if (isMissingOrDeleted) FontStyle.Italic else FontStyle.Normal,
+                color = palette.labelSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Wrapping row of Tier 3 scroll-safe emoji reaction pills (`badgePop` enter/exit,
+ * `selectionHighlight` active toggle tint, `interactivePress` scale, `AnimatedContent` count roll).
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun MessageReactionPillsRow(
+    reactions: List<ReactionSummary>,
+    isOutgoing: Boolean,
+    reducedMotion: Boolean,
+    isChinese: Boolean,
+    onToggleReaction: ((emoji: String) -> Unit)?,
+    onAddReaction: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+) {
+    val palette = rememberNeoMumblePalette()
+    val horizontalAlignment = if (isOutgoing) Alignment.End else Alignment.Start
+    FlowRow(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(4.dp, horizontalAlignment),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        reactions.forEach { reaction ->
+            key(reaction.emoji) {
+                ReactionPillChip(
+                    reaction = reaction,
+                    reducedMotion = reducedMotion,
+                    isChinese = isChinese,
+                    onClick = onToggleReaction?.let { toggle -> { toggle(reaction.emoji) } },
+                )
+            }
+        }
+        if (onAddReaction != null) {
+            val inactiveFill = if (palette.isDark) {
+                Color.White.copy(alpha = 0.09f)
+            } else {
+                Color.Black.copy(alpha = 0.055f)
+            }
+            val inactiveBorder = if (palette.isDark) {
+                Color.White.copy(alpha = 0.14f)
+            } else {
+                Color.Black.copy(alpha = 0.09f)
+            }
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .defaultMinSize(minWidth = 26.dp, minHeight = 24.dp)
+                    .clip(CircleShape)
+                    .background(inactiveFill)
+                    .border(width = 0.75.dp, color = inactiveBorder, shape = CircleShape)
+                    .clickable(onClick = onAddReaction)
+                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                    .semantics {
+                        contentDescription = if (isChinese) "添加表情回应" else "Add Reaction"
+                    },
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = null,
+                    tint = palette.labelSecondary,
+                    modifier = Modifier.size(13.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReactionPillChip(
+    reaction: ReactionSummary,
+    reducedMotion: Boolean,
+    isChinese: Boolean,
+    onClick: (() -> Unit)?,
+) {
+    val palette = rememberNeoMumblePalette()
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val entryProgress = remember(reaction.emoji) { Animatable(0f) }
+    LaunchedEffect(reaction.emoji, reducedMotion) {
+        entryProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = MumboMotionTokens.floatSpec(
+                kind = MumboMotionTokenKind.BADGE_POP,
+                reducedMotion = reducedMotion,
+            ),
+        )
+    }
+    val pressScale by animateFloatAsState(
+        targetValue = MumboMotionTokens.pressScale(isPressed = isPressed, reducedMotion = reducedMotion),
+        animationSpec = MumboMotionTokens.floatSpec(
+            kind = MumboMotionTokenKind.INTERACTIVE_PRESS,
+            reducedMotion = reducedMotion,
+        ),
+        label = "reactionPillPressScale",
+    )
+    val targetFill = if (reaction.reactedByMe) {
+        palette.selfAccent.copy(alpha = if (palette.isDark) 0.22f else 0.14f)
+    } else if (palette.isDark) {
+        Color.White.copy(alpha = 0.09f)
+    } else {
+        Color.Black.copy(alpha = 0.055f)
+    }
+    val targetBorder = if (reaction.reactedByMe) {
+        palette.selfAccent.copy(alpha = if (palette.isDark) 0.58f else 0.52f)
+    } else if (palette.isDark) {
+        Color.White.copy(alpha = 0.14f)
+    } else {
+        Color.Black.copy(alpha = 0.09f)
+    }
+    val targetTextColor = if (reaction.reactedByMe) palette.selfAccent else palette.labelPrimary
+    val fill by animateColorAsState(
+        targetValue = targetFill,
+        animationSpec = MumboMotionTokens.colorSpec(
+            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+            reducedMotion = reducedMotion,
+        ),
+        label = "reactionPillFill",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = targetBorder,
+        animationSpec = MumboMotionTokens.colorSpec(
+            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+            reducedMotion = reducedMotion,
+        ),
+        label = "reactionPillBorder",
+    )
+    val countColor by animateColorAsState(
+        targetValue = targetTextColor,
+        animationSpec = MumboMotionTokens.colorSpec(
+            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+            reducedMotion = reducedMotion,
+        ),
+        label = "reactionPillText",
+    )
+    val popScale = if (reducedMotion) 1f else (0.82f + 0.18f * entryProgress.value.coerceIn(0f, 1f))
+    val a11yText = if (isChinese) {
+        buildString {
+            append("${reaction.emoji}，${reaction.count} 次回应")
+            if (reaction.reactedByMe) append("，你已回应")
+        }
+    } else {
+        buildString {
+            append("${reaction.emoji}, ${reaction.count} ${if (reaction.count == 1) "reaction" else "reactions"}")
+            if (reaction.reactedByMe) append(", reacted by you")
+        }
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        modifier = Modifier
+            .defaultMinSize(minHeight = 24.dp)
+            .graphicsLayer {
+                scaleX = popScale * pressScale
+                scaleY = popScale * pressScale
+                alpha = entryProgress.value.coerceIn(0f, 1f) * MumboMotionTokens.pressAlpha(isPressed, reducedMotion)
+            }
+            .clip(CircleShape)
+            .background(fill)
+            .border(
+                width = if (reaction.reactedByMe) 1.dp else 0.75.dp,
+                color = borderColor,
+                shape = CircleShape,
+            )
+            .then(
+                if (onClick != null) {
+                    Modifier.clickable(
+                        interactionSource = interactionSource,
+                        indication = null,
+                        onClick = onClick,
+                    )
+                } else {
+                    Modifier
+                },
+            )
+            .padding(horizontal = 7.dp, vertical = 3.dp)
+            .clearAndSetSemantics {
+                contentDescription = a11yText
+            },
+    ) {
+        Text(text = reaction.emoji, fontSize = 13.sp)
+        AnimatedContent(
+            targetState = reaction.count,
+            transitionSpec = {
+                MumboMotionTokens.numericCountContentTransform(
+                    reducedMotion = reducedMotion,
+                    increasing = targetState >= initialState,
+                )
+            },
+            label = "reactionCount",
+        ) { count ->
+            Text(
+                text = count.toString(),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = countColor,
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+        }
+    }
+}
+
+/**
+ * Native Compose `More Emoji…` picker dialog with curated grid + custom single-emoji input.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QuickReactionEmojiPickerDialog(
+    isChinese: Boolean,
+    onSelectEmoji: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = rememberNeoMumblePalette()
+    var customEmoji by remember { mutableStateOf("") }
+    val canSubmitCustom = MessageActionPolicy.isValidEmojiCandidate(customEmoji)
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = palette.secondaryBackground,
+        title = {
+            Text(
+                text = if (isChinese) "选择表情回应" else "Add Reaction",
+                color = palette.labelPrimary,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    MessageActionPolicy.EXTENDED_PICKER_EMOJIS.forEach { emoji ->
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (palette.isDark) {
+                                        Color.White.copy(alpha = 0.08f)
+                                    } else {
+                                        Color.Black.copy(alpha = 0.05f)
+                                    },
+                                )
+                                .clickable { onSelectEmoji(emoji) }
+                                .semantics {
+                                    contentDescription = if (isChinese) "选择 $emoji" else "Select $emoji"
+                                },
+                        ) {
+                            Text(text = emoji, fontSize = 19.sp)
+                        }
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    OutlinedTextField(
+                        value = customEmoji,
+                        onValueChange = { customEmoji = it },
+                        singleLine = true,
+                        placeholder = {
+                            Text(
+                                text = if (isChinese) "输入自定义表情…" else "Custom emoji…",
+                                color = palette.labelTertiary,
+                            )
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = palette.accentBlue,
+                            unfocusedBorderColor = palette.glassBorder,
+                            focusedTextColor = palette.labelPrimary,
+                            unfocusedTextColor = palette.labelPrimary,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        onClick = {
+                            if (canSubmitCustom) {
+                                onSelectEmoji(customEmoji.trim())
+                            }
+                        },
+                        enabled = canSubmitCustom,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accentBlue,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Text(if (isChinese) "添加" else "Add")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = if (isChinese) "关闭" else "Close",
+                    color = palette.labelSecondary,
+                )
+            }
+        },
+    )
 }
 
 /**

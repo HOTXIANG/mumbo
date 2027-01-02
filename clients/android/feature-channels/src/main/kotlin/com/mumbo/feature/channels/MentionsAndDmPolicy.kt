@@ -130,8 +130,13 @@ object MentionsAndDmPolicy {
     ): Boolean {
         if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED) return false
         if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED) return false
+        if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_EDITED) return false
+        if (eventType == PublicEvent.TYPE_DIRECT_MESSAGE_DELETED) return false
         if (eventType == PublicEvent.TYPE_TYPING_UPDATED) return false
         if (eventType == PublicEvent.TYPE_READ_CURSOR_UPDATED && readCursorScope == "direct") {
+            return false
+        }
+        if (eventType == PublicEvent.TYPE_MESSAGE_REACTIONS_UPDATED && readCursorScope == "direct") {
             return false
         }
         val cleanFrame = frameId?.trim()

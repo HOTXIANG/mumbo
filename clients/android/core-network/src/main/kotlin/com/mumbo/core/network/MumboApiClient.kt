@@ -374,6 +374,43 @@ interface MumboControlPlaneClient {
     }
 
     /**
+     * Deletes a channel message as a tombstone via `DELETE /api/v1/channels/{id}/messages/{messageId}`.
+     */
+    suspend fun deleteChannelMessage(
+        channelId: String,
+        messageId: String,
+        joinToken: String,
+    ): MessageDeleteResponse {
+        throw UnsupportedOperationException("deleteChannelMessage is not implemented")
+    }
+
+    /**
+     * Adds an emoji reaction to a channel message via
+     * `PUT /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}`.
+     */
+    suspend fun addChannelMessageReaction(
+        channelId: String,
+        messageId: String,
+        emoji: String,
+        joinToken: String,
+    ): MessageReactionResponse {
+        throw UnsupportedOperationException("addChannelMessageReaction is not implemented")
+    }
+
+    /**
+     * Removes caller's emoji reaction from a channel message via
+     * `DELETE /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}`.
+     */
+    suspend fun removeChannelMessageReaction(
+        channelId: String,
+        messageId: String,
+        emoji: String,
+        joinToken: String,
+    ): MessageReactionResponse {
+        throw UnsupportedOperationException("removeChannelMessageReaction is not implemented")
+    }
+
+    /**
      * Lists paginated channel messages (newest-first) via `GET /api/v1/channels/{id}/messages`.
      */
     suspend fun listChannelMessages(
@@ -450,6 +487,47 @@ interface MumboControlPlaneClient {
         bearerToken: String,
     ): MessageMutationResponse {
         throw UnsupportedOperationException("updateDirectMessage is not implemented")
+    }
+
+    /**
+     * Deletes an authored direct message as a tombstone via
+     * `DELETE /api/v1/direct-messages/{identity}/messages/{messageId}`.
+     * Always sets `Cache-Control: no-store`.
+     */
+    suspend fun deleteDirectMessage(
+        peerIdentity: String,
+        messageId: String,
+        bearerToken: String,
+    ): MessageDeleteResponse {
+        throw UnsupportedOperationException("deleteDirectMessage is not implemented")
+    }
+
+    /**
+     * Adds an emoji reaction to a direct message via
+     * `PUT /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}`.
+     * Always sets `Cache-Control: no-store`.
+     */
+    suspend fun addDirectMessageReaction(
+        peerIdentity: String,
+        messageId: String,
+        emoji: String,
+        bearerToken: String,
+    ): MessageReactionResponse {
+        throw UnsupportedOperationException("addDirectMessageReaction is not implemented")
+    }
+
+    /**
+     * Removes caller's emoji reaction from a direct message via
+     * `DELETE /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}`.
+     * Always sets `Cache-Control: no-store`.
+     */
+    suspend fun removeDirectMessageReaction(
+        peerIdentity: String,
+        messageId: String,
+        emoji: String,
+        bearerToken: String,
+    ): MessageReactionResponse {
+        throw UnsupportedOperationException("removeDirectMessageReaction is not implemented")
     }
 
     /**
@@ -1185,6 +1263,80 @@ class MumboApiClient(
         return decode(MessageMutationResponse.serializer(), body)
     }
 
+    override suspend fun deleteChannelMessage(
+        channelId: String,
+        messageId: String,
+        joinToken: String,
+    ): MessageDeleteResponse {
+        val cleanChannel = channelId.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanToken = joinToken.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "messages", cleanMessageId))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .delete()
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanToken)
+        return decode(MessageDeleteResponse.serializer(), body)
+    }
+
+    override suspend fun addChannelMessageReaction(
+        channelId: String,
+        messageId: String,
+        emoji: String,
+        joinToken: String,
+    ): MessageReactionResponse {
+        val cleanChannel = channelId.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanEmoji = emoji.trim()
+        val cleanToken = joinToken.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanEmoji.isNotEmpty()) { "Emoji must not be blank" }
+        require(cleanEmoji.toByteArray(Charsets.UTF_8).size <= 64) { "Emoji exceeds 64 UTF-8 bytes" }
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "messages", cleanMessageId, "reactions", cleanEmoji))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .put(ByteArray(0).toRequestBody(null))
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanToken)
+        return decode(MessageReactionResponse.serializer(), body)
+    }
+
+    override suspend fun removeChannelMessageReaction(
+        channelId: String,
+        messageId: String,
+        emoji: String,
+        joinToken: String,
+    ): MessageReactionResponse {
+        val cleanChannel = channelId.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanEmoji = emoji.trim()
+        val cleanToken = joinToken.trim()
+        require(cleanChannel.isNotEmpty()) { "Channel id must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanEmoji.isNotEmpty()) { "Emoji must not be blank" }
+        require(cleanEmoji.toByteArray(Charsets.UTF_8).size <= 64) { "Emoji exceeds 64 UTF-8 bytes" }
+        require(cleanToken.isNotEmpty()) { "Join token must not be blank" }
+
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "channels", cleanChannel, "messages", cleanMessageId, "reactions", cleanEmoji))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Authorization", "Bearer $cleanToken")
+            .delete()
+            .build()
+        val body = execute(httpRequest, redactSecret = cleanToken)
+        return decode(MessageReactionResponse.serializer(), body)
+    }
+
     override suspend fun listChannelMessages(
         channelId: String,
         before: String?,
@@ -1344,6 +1496,95 @@ class MumboApiClient(
         )
         val body = execute(httpRequest, redactSecret = cleanToken, extraSecrets = extraRedactions)
         return decode(MessageMutationResponse.serializer(), body)
+    }
+
+    override suspend fun deleteDirectMessage(
+        peerIdentity: String,
+        messageId: String,
+        bearerToken: String,
+    ): MessageDeleteResponse {
+        val cleanPeer = peerIdentity.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanToken = bearerToken.trim()
+        require(cleanPeer.isNotEmpty()) { "Peer identity must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", cleanPeer, "messages", cleanMessageId))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .delete()
+            .build()
+        val body = execute(
+            httpRequest,
+            redactSecret = cleanToken,
+            extraSecrets = listOf(cleanPeer, cleanMessageId),
+        )
+        return decode(MessageDeleteResponse.serializer(), body)
+    }
+
+    override suspend fun addDirectMessageReaction(
+        peerIdentity: String,
+        messageId: String,
+        emoji: String,
+        bearerToken: String,
+    ): MessageReactionResponse {
+        val cleanPeer = peerIdentity.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanEmoji = emoji.trim()
+        val cleanToken = bearerToken.trim()
+        require(cleanPeer.isNotEmpty()) { "Peer identity must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanEmoji.isNotEmpty()) { "Emoji must not be blank" }
+        require(cleanEmoji.toByteArray(Charsets.UTF_8).size <= 64) { "Emoji exceeds 64 UTF-8 bytes" }
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", cleanPeer, "messages", cleanMessageId, "reactions", cleanEmoji))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .put(ByteArray(0).toRequestBody(null))
+            .build()
+        val body = execute(
+            httpRequest,
+            redactSecret = cleanToken,
+            extraSecrets = listOf(cleanPeer, cleanMessageId),
+        )
+        return decode(MessageReactionResponse.serializer(), body)
+    }
+
+    override suspend fun removeDirectMessageReaction(
+        peerIdentity: String,
+        messageId: String,
+        emoji: String,
+        bearerToken: String,
+    ): MessageReactionResponse {
+        val cleanPeer = peerIdentity.trim()
+        val cleanMessageId = messageId.trim()
+        val cleanEmoji = emoji.trim()
+        val cleanToken = bearerToken.trim()
+        require(cleanPeer.isNotEmpty()) { "Peer identity must not be blank" }
+        require(cleanMessageId.isNotEmpty()) { "Message id must not be blank" }
+        require(cleanEmoji.isNotEmpty()) { "Emoji must not be blank" }
+        require(cleanEmoji.toByteArray(Charsets.UTF_8).size <= 64) { "Emoji exceeds 64 UTF-8 bytes" }
+        require(cleanToken.isNotEmpty()) { "Bearer token must not be blank" }
+
+        val httpRequest = Request.Builder()
+            .url(buildUrl("api", "v1", "direct-messages", cleanPeer, "messages", cleanMessageId, "reactions", cleanEmoji))
+            .header("Accept", JSON_MEDIA_TYPE_VALUE)
+            .header("Cache-Control", "no-store")
+            .header("Authorization", "Bearer $cleanToken")
+            .delete()
+            .build()
+        val body = execute(
+            httpRequest,
+            redactSecret = cleanToken,
+            extraSecrets = listOf(cleanPeer, cleanMessageId),
+        )
+        return decode(MessageReactionResponse.serializer(), body)
     }
 
     override suspend fun listDirectMessages(
@@ -2234,8 +2475,11 @@ class MumboApiClient(
         internal fun isEphemeralPrivateEvent(event: PublicEvent): Boolean =
             event.type == PublicEvent.TYPE_DIRECT_MESSAGE_CREATED ||
                 event.type == PublicEvent.TYPE_DIRECT_MESSAGE_UPDATED ||
+                event.type == PublicEvent.TYPE_DIRECT_MESSAGE_EDITED ||
+                event.type == PublicEvent.TYPE_DIRECT_MESSAGE_DELETED ||
                 event.type == PublicEvent.TYPE_TYPING_UPDATED ||
-                (event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED && event.readCursor?.scope == "direct")
+                (event.type == PublicEvent.TYPE_READ_CURSOR_UPDATED && event.readCursor?.scope == "direct") ||
+                (event.type == PublicEvent.TYPE_MESSAGE_REACTIONS_UPDATED && event.reaction?.scope == "direct")
 
         /**
          * Best-effort extraction of the `sub` claim from a JWT payload without signature

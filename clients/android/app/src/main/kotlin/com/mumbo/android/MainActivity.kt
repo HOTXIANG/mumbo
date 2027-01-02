@@ -432,12 +432,18 @@ class MainActivity : ComponentActivity() {
                             onSendChatMessageWithMentions = { body, mentions, mentionAll ->
                                 viewModel.sendChatMessage(body, mentions, mentionAll)
                             },
+                            onSendChatMessageWithReply = { body, mentions, mentionAll, replyToId ->
+                                viewModel.sendChatMessage(body, mentions, mentionAll, replyToId)
+                            },
                             onOpenDirectConversation = { peerIdentity, displayName ->
                                 viewModel.openDirectConversation(peerIdentity, displayName)
                             },
                             onCloseDirectConversation = viewModel::closeDirectConversation,
                             onSendDirectMessage = { body, mentions ->
                                 viewModel.sendDirectMessage(body, mentions)
+                            },
+                            onSendDirectMessageWithReply = { body, mentions, replyToId ->
+                                viewModel.sendDirectMessage(body, mentions, replyToId)
                             },
                             onEditChatMessage = { channelId, messageId, body, mentions, mentionAll, onResult ->
                                 viewModel.editChannelMessage(
@@ -458,6 +464,10 @@ class MainActivity : ComponentActivity() {
                                     onResult = onResult,
                                 )
                             },
+                            onToggleChannelMessageReaction = viewModel::toggleChannelMessageReaction,
+                            onToggleDirectMessageReaction = viewModel::toggleDirectMessageReaction,
+                            onDeleteChannelMessage = viewModel::deleteChannelMessage,
+                            onDeleteDirectMessage = viewModel::deleteDirectMessage,
                             onToggleDmSectionExpanded = viewModel::toggleDmSectionExpanded,
                             onSetNotifyChatMention = viewModel::setNotifyChatMention,
                             onToggleIgnoreUser = viewModel::toggleIgnoreUser,

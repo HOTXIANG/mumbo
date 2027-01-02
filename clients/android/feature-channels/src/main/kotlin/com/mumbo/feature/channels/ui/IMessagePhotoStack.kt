@@ -36,13 +36,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.BrokenImage
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.MarkChatRead
+import androidx.compose.material.icons.filled.Mood
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
@@ -57,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -106,6 +113,9 @@ import com.mumbo.core.network.OriginalDownloadState
 import com.mumbo.feature.channels.BoundedBitmapCache
 import com.mumbo.feature.channels.ImagePixelSize
 import com.mumbo.feature.channels.ImageSizeMemory
+import com.mumbo.feature.channels.MessageActionPolicy
+import com.mumbo.feature.channels.MessageCopyActionKind
+import com.mumbo.feature.channels.PhotoLayoutToggleAction
 import com.mumbo.feature.channels.PhotoStackGestureAxis
 import com.mumbo.feature.channels.ReadReceiptPolicy
 import com.mumbo.feature.channels.SharedBitmapCacheRegistry
@@ -120,6 +130,27 @@ private enum class PhotoStackDisplayMode {
     STACK,
     GRID,
 }
+
+/**
+ * Message-level actions forwarded from `ChatBubbleGroupItem` into [IMessagePhotoStack] so
+ * long-pressing any single image, stacked photo deck, or grid tile exposes the full unified
+ * message action menu (Quick Reactions + `More Emoji…`, `Copy` when body is non-blank,
+ * `Reply`, `Edit`, `Read by…`, `Delete`) alongside image actions (`Copy Image`,
+ * `Open in Quick Look`, `Show as Grid` / `Show as Stack`).
+ */
+@Immutable
+data class PhotoMessageActions(
+    val messageBody: String = "",
+    val deletedAt: String? = null,
+    val isChinese: Boolean = false,
+    val onCopyText: (() -> Unit)? = null,
+    val onToggleReaction: ((emoji: String) -> Unit)? = null,
+    val onOpenMoreEmoji: (() -> Unit)? = null,
+    val onReply: (() -> Unit)? = null,
+    val onEdit: (() -> Unit)? = null,
+    val onInspectReaders: (() -> Unit)? = null,
+    val onDelete: (() -> Unit)? = null,
+)
 
 /**
  * Replicates Apple's `IMessagePhotoStackView` (`docs/ui-reference/imessage-chat/README.md` §§4, 6):
@@ -155,6 +186,7 @@ fun IMessagePhotoStack(
     bubblePosition: IMessageBubblePosition = IMessageBubblePosition.SINGLE,
     showsTail: Boolean = false,
     boundsRegistry: GalleryThumbnailBoundsRegistry? = null,
+    messageActions: PhotoMessageActions? = null,
     modifier: Modifier = Modifier,
 ) {
     if (attachmentIds.isEmpty()) return
@@ -214,6 +246,7 @@ fun IMessagePhotoStack(
             bubblePosition = bubblePosition,
             showsTail = showsTail,
             boundsRegistry = boundsRegistry,
+            messageActions = messageActions,
             onEnqueueOriginal = { onEnqueueOriginal?.invoke(singleId) },
             onRetryOriginal = { onRetryOriginal?.invoke(singleId) },
             onAttachmentExpired = { onAttachmentExpired?.invoke(singleId) },
@@ -693,6 +726,15 @@ fun IMessagePhotoStack(
                                                                 },
                                                             )
                                                         }
+                                                    } else if (messageActions != null || attachmentIds.size > 1) {
+                                                        Modifier.pointerInput(activeAttachmentId, messageActions != null) {
+                                                            detectTapGestures(
+                                                                onLongPress = {
+                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    showStackContextMenu = true
+                                                                },
+                                                            )
+                                                        }
                                                     } else {
                                                         Modifier
                                                     },
@@ -848,35 +890,38 @@ fun IMessagePhotoStack(
                         }
                     }
 
-                    if (!isActiveExpired) {
-                        PhotoContextMenu(
-                            expanded = showStackContextMenu,
-                            onDismiss = { showStackContextMenu = false },
-                            canOpenQuickLook = !enforceOriginalReadyGate ||
+                    PhotoContextMenu(
+                        expanded = showStackContextMenu,
+                        onDismiss = { showStackContextMenu = false },
+                        isExpired = isActiveExpired,
+                        canOpenQuickLook = !isActiveExpired && (
+                            !enforceOriginalReadyGate ||
                                 IMessageChatPresentation.resolveOriginalTapAction(activeOriginalState) ==
-                                OriginalActionDecision.OPEN_GALLERY,
-                            showGridToggle = true,
-                            isCurrentlyGrid = false,
-                            showLiveAction = activeIsLivePhoto && loadLiveVideoFile != null,
-                            isLivePlaying = stackLivePlaying,
-                            onCopyImage = {
-                                copyImageToClipboard(
-                                    context = context,
-                                    attachmentId = activeAttachmentId,
-                                    readyFile = activeOriginalState.readyFileOrNull,
-                                    metadata = activeMeta,
-                                )
-                            },
-                            onOpenQuickLook = {
-                                openOrGateAt(
-                                    safeIndex,
-                                    (frontCardBoundsRef.value ?: stackDeckBoundsRef.value)?.toComposeRect(),
-                                )
-                            },
-                            onToggleGridMode = toggleMode,
-                            onToggleLivePhoto = startStackLivePlayback,
-                        )
-                    }
+                                OriginalActionDecision.OPEN_GALLERY
+                            ),
+                        showGridToggle = true,
+                        isCurrentlyGrid = false,
+                        showLiveAction = !isActiveExpired && activeIsLivePhoto && loadLiveVideoFile != null,
+                        isLivePlaying = stackLivePlaying,
+                        isChinese = isChinese,
+                        messageActions = messageActions,
+                        onCopyImage = {
+                            copyImageToClipboard(
+                                context = context,
+                                attachmentId = activeAttachmentId,
+                                readyFile = activeOriginalState.readyFileOrNull,
+                                metadata = activeMeta,
+                            )
+                        },
+                        onOpenQuickLook = {
+                            openOrGateAt(
+                                safeIndex,
+                                (frontCardBoundsRef.value ?: stackDeckBoundsRef.value)?.toComposeRect(),
+                            )
+                        },
+                        onToggleGridMode = toggleMode,
+                        onToggleLivePhoto = startStackLivePlayback,
+                    )
                 }
             }
 
@@ -976,13 +1021,32 @@ fun IMessagePhotoStack(
                                             },
                                     ) {
                                         if (tileExpired) {
-                                            ExpiredMediaPlaceholderCard(
-                                                compact = true,
-                                                retentionSeconds = attachmentRetentionSeconds,
-                                                isChinese = isChinese,
-                                                cornerRadius = NeoMumbleTokens.IMessageGridCornerRadius,
-                                                modifier = Modifier.fillMaxSize(),
-                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .then(
+                                                        if (messageActions != null || attachmentIds.size > 1) {
+                                                            Modifier.combinedClickable(
+                                                                onClick = {},
+                                                                onLongClick = {
+                                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                                    activeIndex = globalIdx
+                                                                    showTileMenu = true
+                                                                },
+                                                            )
+                                                        } else {
+                                                            Modifier
+                                                        },
+                                                    ),
+                                            ) {
+                                                ExpiredMediaPlaceholderCard(
+                                                    compact = true,
+                                                    retentionSeconds = attachmentRetentionSeconds,
+                                                    isChinese = isChinese,
+                                                    cornerRadius = NeoMumbleTokens.IMessageGridCornerRadius,
+                                                    modifier = Modifier.fillMaxSize(),
+                                                )
+                                            }
                                         } else {
                                             Box(
                                                 modifier = Modifier
@@ -1023,32 +1087,6 @@ fun IMessagePhotoStack(
                                                 )
                                             }
 
-                                            PhotoContextMenu(
-                                                expanded = showTileMenu,
-                                                onDismiss = { showTileMenu = false },
-                                                canOpenQuickLook = !enforceOriginalReadyGate ||
-                                                    IMessageChatPresentation.resolveOriginalTapAction(tileState) ==
-                                                    OriginalActionDecision.OPEN_GALLERY,
-                                                showGridToggle = true,
-                                                isCurrentlyGrid = true,
-                                                showLiveAction = false,
-                                                isLivePlaying = false,
-                                                onCopyImage = {
-                                                    copyImageToClipboard(
-                                                        context = context,
-                                                        attachmentId = id,
-                                                        readyFile = tileReadyFile,
-                                                        metadata = tileMeta,
-                                                    )
-                                                },
-                                                onOpenQuickLook = {
-                                                    activeIndex = globalIdx
-                                                    openOrGateAt(globalIdx, tileBoundsRef.value?.toComposeRect())
-                                                },
-                                                onToggleGridMode = toggleMode,
-                                                onToggleLivePhoto = {},
-                                            )
-
                                             if (tileShowLive) {
                                                 LivePhotoBadgePill(
                                                     isPlaying = false,
@@ -1078,6 +1116,37 @@ fun IMessagePhotoStack(
                                                 )
                                             }
                                         }
+
+                                        PhotoContextMenu(
+                                            expanded = showTileMenu,
+                                            onDismiss = { showTileMenu = false },
+                                            isExpired = tileExpired,
+                                            canOpenQuickLook = !tileExpired && (
+                                                !enforceOriginalReadyGate ||
+                                                    IMessageChatPresentation.resolveOriginalTapAction(tileState) ==
+                                                    OriginalActionDecision.OPEN_GALLERY
+                                                ),
+                                            showGridToggle = true,
+                                            isCurrentlyGrid = true,
+                                            showLiveAction = false,
+                                            isLivePlaying = false,
+                                            isChinese = isChinese,
+                                            messageActions = messageActions,
+                                            onCopyImage = {
+                                                copyImageToClipboard(
+                                                    context = context,
+                                                    attachmentId = id,
+                                                    readyFile = tileReadyFile,
+                                                    metadata = tileMeta,
+                                                )
+                                            },
+                                            onOpenQuickLook = {
+                                                activeIndex = globalIdx
+                                                openOrGateAt(globalIdx, tileBoundsRef.value?.toComposeRect())
+                                            },
+                                            onToggleGridMode = toggleMode,
+                                            onToggleLivePhoto = {},
+                                        )
                                     }
                                 }
                             }
@@ -1106,6 +1175,7 @@ private fun SingleFramelessPhotoCard(
     bubblePosition: IMessageBubblePosition,
     showsTail: Boolean,
     boundsRegistry: GalleryThumbnailBoundsRegistry? = null,
+    messageActions: PhotoMessageActions? = null,
     onEnqueueOriginal: () -> Unit,
     onRetryOriginal: () -> Unit,
     onAttachmentExpired: () -> Unit,
@@ -1294,12 +1364,47 @@ private fun SingleFramelessPhotoCard(
             },
     ) {
         if (isExpired) {
-            ExpiredMediaPlaceholderCard(
-                compact = false,
-                retentionSeconds = attachmentRetentionSeconds,
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .then(
+                        if (messageActions != null) {
+                            Modifier.pointerInput(attachmentId) {
+                                detectTapGestures(
+                                    onLongPress = {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showContextMenu = true
+                                    },
+                                )
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+            ) {
+                ExpiredMediaPlaceholderCard(
+                    compact = false,
+                    retentionSeconds = attachmentRetentionSeconds,
+                    isChinese = isChinese,
+                    cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+            PhotoContextMenu(
+                expanded = showContextMenu,
+                onDismiss = { showContextMenu = false },
+                isExpired = true,
+                canOpenQuickLook = false,
+                showGridToggle = false,
+                isCurrentlyGrid = false,
+                showLiveAction = false,
+                isLivePlaying = false,
                 isChinese = isChinese,
-                cornerRadius = NeoMumbleTokens.ChatImageCornerRadius,
-                modifier = Modifier.fillMaxSize(),
+                messageActions = messageActions,
+                onCopyImage = {},
+                onOpenQuickLook = {},
+                onToggleGridMode = {},
+                onToggleLivePhoto = {},
             )
             return@Box
         }
@@ -1401,6 +1506,7 @@ private fun SingleFramelessPhotoCard(
         PhotoContextMenu(
             expanded = showContextMenu,
             onDismiss = { showContextMenu = false },
+            isExpired = false,
             canOpenQuickLook = !enforceOriginalReadyGate ||
                 IMessageChatPresentation.resolveOriginalTapAction(originalState) ==
                 OriginalActionDecision.OPEN_GALLERY,
@@ -1408,6 +1514,8 @@ private fun SingleFramelessPhotoCard(
             isCurrentlyGrid = false,
             showLiveAction = showLiveBadge && loadLiveVideoFile != null,
             isLivePlaying = isLivePlaying,
+            isChinese = isChinese,
+            messageActions = messageActions,
             onCopyImage = {
                 copyImageToClipboard(
                     context = context,
@@ -1578,67 +1686,263 @@ private fun OriginalDownloadBadgeOverlay(
 private fun PhotoContextMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
+    isExpired: Boolean,
     canOpenQuickLook: Boolean,
     showGridToggle: Boolean,
     isCurrentlyGrid: Boolean,
     showLiveAction: Boolean,
     isLivePlaying: Boolean,
+    isChinese: Boolean,
+    messageActions: PhotoMessageActions?,
     onCopyImage: () -> Unit,
     onOpenQuickLook: () -> Unit,
     onToggleGridMode: () -> Unit,
     onToggleLivePhoto: () -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val layoutToggle = if (showGridToggle) {
+        if (isCurrentlyGrid) PhotoLayoutToggleAction.SHOW_AS_STACK else PhotoLayoutToggleAction.SHOW_AS_GRID
+    } else {
+        null
+    }
+    val menuState = MessageActionPolicy.resolvePhotoContextMenuState(
+        isExpired = isExpired,
+        canOpenQuickLook = canOpenQuickLook,
+        layoutToggle = layoutToggle,
+        showLivePhotoAction = showLiveAction,
+        messageBody = messageActions?.messageBody.orEmpty(),
+        deletedAt = messageActions?.deletedAt,
+        canReact = messageActions?.onToggleReaction != null,
+        canOpenMoreEmoji = messageActions?.onOpenMoreEmoji != null,
+        canReply = messageActions?.onReply != null,
+        canEdit = messageActions?.onEdit != null,
+        canInspectReaders = messageActions?.onInspectReaders != null,
+        canDelete = messageActions?.onDelete != null,
+        isChinese = messageActions?.isChinese ?: isChinese,
+    )
+    if (!menuState.hasAnyAction) return
+    val useChinese = messageActions?.isChinese ?: isChinese
+
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismiss,
         containerColor = palette.secondaryBackground,
     ) {
-        DropdownMenuItem(
-            text = { Text("Copy Image", color = palette.labelPrimary) },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.ContentCopy,
-                    contentDescription = null,
-                    tint = palette.labelPrimary,
-                )
-            },
-            onClick = {
-                onDismiss()
-                onCopyImage()
-            },
-        )
-        DropdownMenuItem(
-            text = {
-                Text(
-                    text = "Open in Quick Look",
-                    color = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
-                )
-            },
-            leadingIcon = {
-                Icon(
-                    imageVector = Icons.Default.OpenInFull,
-                    contentDescription = null,
-                    tint = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
-                )
-            },
-            enabled = canOpenQuickLook,
-            onClick = {
-                onDismiss()
-                onOpenQuickLook()
-            },
-        )
-        if (showGridToggle) {
+        if (menuState.quickReactionEmojis.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .widthIn(min = 216.dp)
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                menuState.quickReactionEmojis.forEach { emoji ->
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (palette.isDark) Color.White.copy(alpha = 0.08f) else Color.Black.copy(alpha = 0.05f),
+                            )
+                            .clickable {
+                                onDismiss()
+                                messageActions?.onToggleReaction?.invoke(emoji)
+                            }
+                            .semantics {
+                                contentDescription = if (useChinese) "回应 $emoji" else "React with $emoji"
+                            },
+                    ) {
+                        Text(text = emoji, fontSize = 16.sp)
+                    }
+                }
+            }
+        }
+        if (menuState.showsMoreEmoji) {
             DropdownMenuItem(
                 text = {
                     Text(
-                        text = if (isCurrentlyGrid) "Show as Stack" else "Show as Grid",
+                        text = if (useChinese) "更多表情…" else "More Emoji…",
                         color = palette.labelPrimary,
                     )
                 },
                 leadingIcon = {
                     Icon(
-                        imageVector = if (isCurrentlyGrid) Icons.Default.Layers else Icons.Default.GridView,
+                        imageVector = Icons.Default.Mood,
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    messageActions?.onOpenMoreEmoji?.invoke()
+                },
+            )
+        }
+        val hasFollowingMessageItems = (menuState.copyTextAction.kind != MessageCopyActionKind.NONE &&
+            messageActions?.onCopyText != null) ||
+            menuState.showsReply ||
+            menuState.showsEdit ||
+            menuState.showsReadBy ||
+            menuState.showsDelete
+        if ((menuState.quickReactionEmojis.isNotEmpty() || menuState.showsMoreEmoji) &&
+            (hasFollowingMessageItems || menuState.hasImageActions)
+        ) {
+            HorizontalDivider(color = palette.glassBorder)
+        }
+        if (menuState.copyTextAction.kind != MessageCopyActionKind.NONE && messageActions?.onCopyText != null) {
+            DropdownMenuItem(
+                text = { Text(menuState.copyTextAction.label, color = palette.labelPrimary) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    messageActions.onCopyText.invoke()
+                },
+            )
+        }
+        if (menuState.showsReply) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (useChinese) "回复" else "Reply",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Reply,
+                        contentDescription = null,
+                        tint = palette.accentBlue,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    messageActions?.onReply?.invoke()
+                },
+            )
+        }
+        if (menuState.showsEdit) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (useChinese) "编辑" else "Edit",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        tint = palette.warningOrange,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    messageActions?.onEdit?.invoke()
+                },
+            )
+        }
+        if (menuState.showsReadBy) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (useChinese) "查看已读人员" else "Read by…",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.MarkChatRead,
+                        contentDescription = null,
+                        tint = palette.labelSecondary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    messageActions?.onInspectReaders?.invoke()
+                },
+            )
+        }
+        if (menuState.showsDelete) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (useChinese) "删除" else "Delete",
+                        color = palette.dangerRed,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = null,
+                        tint = palette.dangerRed,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    messageActions?.onDelete?.invoke()
+                },
+            )
+        }
+        if (hasFollowingMessageItems && menuState.hasImageActions) {
+            HorizontalDivider(color = palette.glassBorder)
+        }
+        if (menuState.showsCopyImage) {
+            DropdownMenuItem(
+                text = { Text("Copy Image", color = palette.labelPrimary) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.ContentCopy,
+                        contentDescription = null,
+                        tint = palette.labelPrimary,
+                    )
+                },
+                onClick = {
+                    onDismiss()
+                    onCopyImage()
+                },
+            )
+        }
+        if (!isExpired) {
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "Open in Quick Look",
+                        color = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.OpenInFull,
+                        contentDescription = null,
+                        tint = if (canOpenQuickLook) palette.labelPrimary else palette.labelTertiary,
+                    )
+                },
+                enabled = canOpenQuickLook,
+                onClick = {
+                    onDismiss()
+                    onOpenQuickLook()
+                },
+            )
+        }
+        if (menuState.layoutToggle != null) {
+            val showAsStack = menuState.layoutToggle == PhotoLayoutToggleAction.SHOW_AS_STACK
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = if (showAsStack) "Show as Stack" else "Show as Grid",
+                        color = palette.labelPrimary,
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (showAsStack) Icons.Default.Layers else Icons.Default.GridView,
                         contentDescription = null,
                         tint = palette.labelPrimary,
                     )
@@ -1649,7 +1953,7 @@ private fun PhotoContextMenu(
                 },
             )
         }
-        if (showLiveAction) {
+        if (menuState.showsLivePhotoAction) {
             HorizontalDivider(color = palette.glassBorder)
             DropdownMenuItem(
                 text = {
