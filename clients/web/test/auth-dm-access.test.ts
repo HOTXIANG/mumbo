@@ -1074,6 +1074,7 @@ test("joinChannel after out-of-channel sign-in preserves account display_name", 
     assert.deepEqual(capturedJoinBody, {
       identity: "usr_alice01",
       display_name: "Alice",
+      preferred_audio_mix_mode: "mixed",
     });
   } finally {
     controller.dispose();

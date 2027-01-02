@@ -26,8 +26,11 @@ import {
   isAllowedLiveVideoMimeType,
   isAttachmentExpiredError,
   isDirectMessageAccountRequiredError,
+  isAudioMixEndpointUnavailableError,
+  isMixerServiceIdentity,
   isStreamNotSplitError,
   isValidAttachmentId,
+  isValidAudioMixSpeakerKey,
   mapAccountAuthErrorMessage,
   redactMediaErrorMessage,
   redactSecretsFromError,
@@ -43,6 +46,7 @@ import type {
   AuthSessionRequest,
   AuthUser,
   Channel,
+  DownlinkAudioMode,
   JoinTokenResponse,
   LiveKitExtendedSnapshot,
   LiveKitRoomFactory,
@@ -81,7 +85,10 @@ import {
   DEFAULT_MIXER_TRACKS,
   CHANNEL_SWITCH_PROGRESS,
   INITIAL_CHANNEL_SWITCH_STATE,
+  INITIAL_DOWNLINK_AUDIO_MIX_STATE,
   INITIAL_WEB_APP_STATE,
+  REMOTE_USER_FX_CATALOG,
+  SERVER_MIX_VOLUME_MAX,
   TOAST_CHAT_DURATION_MS,
   TOAST_SYSTEM_DURATION_MS,
   applyPublicEvent,
@@ -116,6 +123,7 @@ import {
   isUnchangedMessageEdit,
   loadAudioPreferences,
   loadPersistedAuthSession,
+  loadPersistedParticipantAudioMap,
   mergeChannelReadCursors,
   mergeReadReceiptMetadata,
   nextTypingExpiryMs,
@@ -129,8 +137,10 @@ import {
   saveAudioPreferences,
   saveMentionPreferences,
   savePersistedAuthSession,
+  savePersistedParticipantAudioMap,
   shouldAdvanceReadCursor,
   shouldFallbackToAdminMove,
+  snapParticipantVolumeGain,
   snapVolumeGain,
   wipeEphemeralWhipSession,
   extractMentionsFromBody,
@@ -154,10 +164,13 @@ import type {
   LocalMicPreviewState,
   MixerTrackId,
   MixerTrackState,
+  ParticipantAudioPreference,
   PendingAttachmentState,
   PreconnectAuthMode,
   PreconnectServerStatus,
   PreferencesTab,
+  RemoteUserFxKind,
+  RemoteUserFxPlugin,
   SpeakingStateSnapshot,
   StorageLike,
   ThemePreference,
@@ -169,6 +182,8 @@ import type {
 } from "./state.ts";
 import { LocalMicPreviewController } from "./local-mic-preview.ts";
 import type { LocalMicPreviewDeps } from "./local-mic-preview.ts";
+import { AudioMixCoordinator } from "./audio-mix-coordinator.ts";
+import type { AudioMixTimerScheduler } from "./audio-mix-coordinator.ts";
 import {
   DEFAULT_AUTO_CHECK_INTERVAL_MS,
   checkForWebUpdate,
@@ -217,6 +232,14 @@ export interface MumboWebClientControllerOptions {
   reloadPage?: () => void;
   updateNow?: () => Date;
   updateCheckIntervalMs?: number;
+  audioMixTiming?: {
+    scheduler?: AudioMixTimerScheduler;
+    volumeDebounceMs?: number;
+    speakerAckTimeoutMs?: number;
+    modeSwitchTimeoutMs?: number;
+    mixTrackMissingGraceMs?: number;
+    ackPollIntervalMs?: number;
+  };
 }
 
 export interface MoveParticipantResult {
@@ -269,6 +292,7 @@ interface SpeculativeTokenEntry {
   identity: string;
   displayName: string;
   bearerToken: string | null;
+  preferredAudioMixMode: DownlinkAudioMode;
   createdAtMs: number;
   promise: Promise<JoinTokenResponse | null>;
 }
@@ -425,7 +449,10 @@ export class MumboWebClientController {
   private unsubMicPreview?: () => void;
   private unsubVideoTracks?: () => void;
   private unsubSplitStream?: () => void;
+  private unsubAudioMixEvents?: () => void;
   private unloadHandler?: () => void;
+  private readonly audioMixCoordinator: AudioMixCoordinator;
+  private nextRemoteFxSeq = 1;
   private liveRefreshGen = 0;
   private splitStreamGen = 0;
   private activeLiveTokenRole: LiveStreamTokenRole | null = null;
@@ -606,10 +633,72 @@ export class MumboWebClientController {
     this.state = {
       ...this.state,
       audioPrefs: initialAudioPrefs,
+      audioMix: {
+        ...INITIAL_DOWNLINK_AUDIO_MIX_STATE,
+        preferredMode: initialAudioPrefs.downlinkAudioMode,
+      },
       notifyChatMention: initialMentionPrefs.notifyChatMention,
       ignoredIdentities: initialMentionPrefs.ignoredIdentities,
       update: createInitialWebUpdateState(initialWebVersion, initialUpdatePrefs),
     };
+    this.audioMixCoordinator = new AudioMixCoordinator({
+      scheduler: options.audioMixTiming?.scheduler,
+      volumeDebounceMs: options.audioMixTiming?.volumeDebounceMs,
+      speakerAckTimeoutMs: options.audioMixTiming?.speakerAckTimeoutMs,
+      modeSwitchTimeoutMs: options.audioMixTiming?.modeSwitchTimeoutMs,
+      mixTrackMissingGraceMs: options.audioMixTiming?.mixTrackMissingGraceMs,
+      ackPollIntervalMs: options.audioMixTiming?.ackPollIntervalMs,
+      serverSync: {
+        getPreferences: async (channelId) => {
+          const api = this.api;
+          const token = this.activeJoinToken;
+          if (!api || !token) return null;
+          try {
+            return await api.getAudioMixPreferences(channelId, token);
+          } catch (err) {
+            if (isAudioMixEndpointUnavailableError(err)) return null;
+            throw err;
+          }
+        },
+        putPreferences: async (channelId, update) => {
+          const api = this.api;
+          const token = this.activeJoinToken;
+          if (!api || !token) return null;
+          try {
+            return await api.putAudioMixPreferences(channelId, update, token);
+          } catch (err) {
+            if (isAudioMixEndpointUnavailableError(err)) return null;
+            throw err;
+          }
+        },
+        deletePreferences: async (channelId) => {
+          const api = this.api;
+          const token = this.activeJoinToken;
+          if (!api || !token) return null;
+          try {
+            return await api.deleteAudioMixPreferences(channelId, token);
+          } catch (err) {
+            if (isAudioMixEndpointUnavailableError(err)) return null;
+            throw err;
+          }
+        },
+      },
+      transportDriver: {
+        applyDownlinkAudioRouting: (directive) =>
+          this.transport.applyDownlinkAudioRouting?.(directive),
+        prepareLocalFoldUnsubscribe: (identity) =>
+          this.transport.prepareLocalFoldUnsubscribe?.(identity) ?? Promise.resolve(),
+      },
+      onStateChange: (audioMix) => {
+        if (!this.disposed) {
+          this.patch({ audioMix });
+        }
+      },
+    });
+    this.audioMixCoordinator.setDisconnectedPreferenceState({
+      userPreferredMode: initialAudioPrefs.downlinkAudioMode,
+    });
+    this.transport.setGlobalOutputVolume?.(initialAudioPrefs.outputVolume);
     this.localMicPreview =
       options.localMicPreview ?? new LocalMicPreviewController(options.localMicPreviewDeps);
     this.localMicPreview.setInputGain(initialAudioPrefs.inputGain);
@@ -675,6 +764,13 @@ export class MumboWebClientController {
     this.unsubExtended = this.transport.subscribeExtended((ext) => {
       this.handleExtendedSnapshot(ext);
     });
+    if (typeof this.transport.subscribeAudioMixEvents === "function") {
+      this.unsubAudioMixEvents = this.transport.subscribeAudioMixEvents((ev) => {
+        if (!this.disposed) {
+          this.audioMixCoordinator.handleTransportEvent(ev);
+        }
+      });
+    }
     if (typeof this.transport.subscribeVideoTracks === "function") {
       this.unsubVideoTracks = this.transport.subscribeVideoTracks(() => {
         this.syncVideoQosAndAutoWatch();
@@ -1198,12 +1294,14 @@ export class MumboWebClientController {
           {
             identity: res.user.user_id,
             display_name: displayName,
+            preferred_audio_mix_mode: this.getCurrentPreferredAudioMixMode(),
           },
           res.access_token,
         );
       } catch (err) {
         if (!isStillCurrent()) return summary;
         // Never retain or reuse a stale Guest join token after a failed authenticated re-mint.
+        this.audioMixCoordinator.handleRoomDisconnected();
         this.stopEventStream();
         this.clearStreamHandlers();
         this.clearSplitStreamSessionState();
@@ -1243,10 +1341,12 @@ export class MumboWebClientController {
         this.clearStreamHandlers();
         await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
         if (!isStillCurrent()) return summary;
+        this.configureAudioMixForJoin(join);
         this.registerChatStreamHandlers(join.channel_id);
         try {
           await this.session.connect(join);
         } catch (err) {
+          this.audioMixCoordinator.handleRoomDisconnected();
           if (!isStillCurrent()) {
             await this.session.disconnect().catch(() => undefined);
             return summary;
@@ -1279,6 +1379,7 @@ export class MumboWebClientController {
           return summary;
         }
         if (!isStillCurrent()) {
+          this.audioMixCoordinator.handleRoomDisconnected();
           await this.session.disconnect().catch(() => undefined);
           return summary;
         }
@@ -1286,6 +1387,7 @@ export class MumboWebClientController {
 
       this.clearAttachmentSessionState(false);
       this.setActiveJoinToken(join.token, join.identity);
+      this.hydrateAudioMixAfterJoin(join);
       const isSplit = Boolean(join.stream_split);
       this.patch({
         joinedChannelId: join.channel_id,
@@ -1468,6 +1570,7 @@ export class MumboWebClientController {
     this.speculativeToken = null;
     this.clearChannelSwitchResetTimer();
     this.clearPostJoinRefreshTimer();
+    const hadInflightVoiceConnect = this.sessionConnectClaimGen !== 0;
     this.channelSwitchGen += 1;
     this.sessionConnectClaimGen = 0;
     this.channelSwitchAbort?.abort();
@@ -1496,7 +1599,8 @@ export class MumboWebClientController {
       this.startPreconnectStatusPolling({ immediate: false });
     }
 
-    if (hadVoiceChannel) {
+    this.audioMixCoordinator.handleRoomDisconnected();
+    if (hadVoiceChannel || hadInflightVoiceConnect) {
       await this.stopLoopback();
       await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
       await this.teardownSplitStreamRoom();
@@ -1902,7 +2006,100 @@ export class MumboWebClientController {
 
   setOutputVolume(rawVolume: number): void {
     const outputVolume = snapVolumeGain(rawVolume);
+    this.transport.setGlobalOutputVolume?.(outputVolume);
     this.updateAudioPrefs({ outputVolume });
+  }
+
+  /**
+   * Switches preferred downlink audio mode (`"mixed"` <-> `"direct"`), persists
+   * the preference, and triggers live in-room hot-switching via
+   * `PUT /api/v1/channels/{id}/audio-mix/preferences` (zero reconnect or token re-mint).
+   */
+  setDownlinkAudioMode(mode: DownlinkAudioMode): void {
+    const normalized: DownlinkAudioMode = mode === "direct" ? "direct" : "mixed";
+    this.updateAudioPrefs({ downlinkAudioMode: normalized });
+    this.audioMixCoordinator.requestModeSwitch(normalized);
+  }
+
+  getCurrentPreferredAudioMixMode(): DownlinkAudioMode {
+    return this.state.audioPrefs.downlinkAudioMode === "direct" ? "direct" : "mixed";
+  }
+
+  /**
+   * Refreshes the active channel join token (`POST /api/v1/channels/{id}/token/refresh`),
+   * dynamically reading the latest user `downlinkAudioMode` preference right before issuing
+   * the request (never freezing an earlier mode before a timer fires).
+   * Aligned with `RefreshTokenRequest`: passes required `identity`, `display_name`,
+   * `previous_token` (prior join JWT), and optional account session `access_token` in Bearer.
+   */
+  async refreshActiveJoinToken(): Promise<JoinTokenResponse | null> {
+    const api = this.api;
+    const channelId = this.state.joinedChannelId;
+    const currentToken = this.activeJoinToken;
+    if (!api || !channelId || !currentToken || this.disposed) {
+      return null;
+    }
+    const expectedScope = this.sessionScopeGeneration;
+    const preferredMode = this.getCurrentPreferredAudioMixMode();
+    const authSession = this.getActiveServerScopedAuthSession();
+    const isSignedInAccount = Boolean(authSession && !this.isGuestAuthSession(authSession));
+    const accountBearer = authSession?.accessToken ?? null;
+    const displayName = isSignedInAccount
+      ? preferredDisplayLabel({
+          displayName: !isInternalUserId(authSession!.user.display_name)
+            ? authSession!.user.display_name
+            : this.state.displayName,
+          username: authSession!.user.username,
+          userId: authSession!.user.user_id,
+          isGuest: false,
+        })
+      : this.effectiveLocalDisplayName();
+    const identity = isSignedInAccount
+      ? authSession!.user.user_id
+      : this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
+    let refreshed: JoinTokenResponse;
+    try {
+      refreshed = await api.refreshJoinToken(
+        channelId,
+        {
+          identity,
+          display_name: displayName,
+          previous_token: currentToken,
+          preferred_audio_mix_mode: preferredMode,
+        },
+        accountBearer,
+      );
+    } catch (err) {
+      if (err instanceof MumboAPIError && err.status === 404) {
+        refreshed = await api.requestJoinToken(
+          channelId,
+          {
+            identity,
+            display_name: displayName,
+            preferred_audio_mix_mode: preferredMode,
+          },
+          accountBearer,
+        );
+      } else {
+        throw err;
+      }
+    }
+    if (
+      this.disposed ||
+      expectedScope !== this.sessionScopeGeneration ||
+      this.state.joinedChannelId !== channelId
+    ) {
+      return null;
+    }
+    this.setActiveJoinToken(refreshed.token, refreshed.identity);
+    if (
+      refreshed.e2ee_enabled ||
+      (refreshed.e2ee_mode !== undefined && refreshed.e2ee_mode !== "none") ||
+      refreshed.audio_mix?.reason === "e2ee"
+    ) {
+      this.audioMixCoordinator.handleE2EEActivated();
+    }
+    return refreshed;
   }
 
   setAudioBitrateBps(rawBps: number): void {
@@ -3027,6 +3224,8 @@ export class MumboWebClientController {
     this.clearAttachmentSessionState(true);
     clearMessageTokenCache();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
+    this.audioMixCoordinator.handleRoomDisconnected();
+    this.audioMixCoordinator.updateServerCapabilities(false);
     if (this.state.joinedChannelId !== null) {
       try {
         await this.session.disconnect();
@@ -3053,6 +3252,8 @@ export class MumboWebClientController {
       canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
+      e2eeEnabled: false,
+      audioMix: this.audioMixCoordinator.getState(),
       restoredAccountSummary: savedSession
         ? buildAccountSummary(savedSession.user, savedSession.authMethod)
         : null,
@@ -3258,12 +3459,14 @@ export class MumboWebClientController {
         const specIdentity = isSignedIn
           ? activeSession!.user.user_id
           : this.state.identity.trim() || sanitizeIdentity(specDisplayName);
+        const specPreferredMode = this.getCurrentPreferredAudioMixMode();
         const specPromise = api
           .requestJoinToken(
             rawAutoJoinTarget,
             {
               identity: specIdentity,
               display_name: specDisplayName,
+              preferred_audio_mix_mode: specPreferredMode,
             },
             specBearer,
           )
@@ -3287,6 +3490,7 @@ export class MumboWebClientController {
           identity: specIdentity,
           displayName: specDisplayName,
           bearerToken: specBearer,
+          preferredAudioMixMode: specPreferredMode,
           createdAtMs: Date.now(),
           promise: specPromise,
         };
@@ -3312,6 +3516,44 @@ export class MumboWebClientController {
         serverConnectMs,
       };
 
+      const visibleParticipants = participants.filter(
+        (p) => !isMixerServiceIdentity(p.identity),
+      );
+      const persistedParticipantAudio = loadPersistedParticipantAudioMap(
+        serverUrl,
+        this.storage,
+      );
+      const hydratedParticipantAudio: Record<string, ParticipantAudioPreference> = {};
+      for (const [id, pref] of Object.entries(persistedParticipantAudio)) {
+        const hasFx = (this.state.remoteUserFxByIdentity[id] ?? []).some((p) => p.enabled);
+        hydratedParticipantAudio[id] = {
+          ...pref,
+          ...(hasFx ? { hasLocalFx: true } : {}),
+        };
+        this.transport.setParticipantAudioMix(id, {
+          gain: pref.gain,
+          muted: pref.muted,
+        });
+      }
+      for (const [id, plugins] of Object.entries(this.state.remoteUserFxByIdentity)) {
+        if (plugins.some((p) => p.enabled) && !hydratedParticipantAudio[id]) {
+          hydratedParticipantAudio[id] = { gain: 1, muted: false, hasLocalFx: true };
+        }
+      }
+      const persistedManualSplits = new Set<string>(
+        Object.entries(hydratedParticipantAudio)
+          .filter(([, pref]) => pref.split === true)
+          .map(([id]) => id),
+      );
+      this.audioMixCoordinator.setDisconnectedPreferenceState({
+        userPreferredMode: this.getCurrentPreferredAudioMixMode(),
+        manualSplitIdentities: persistedManualSplits,
+        enabledPluginIdentities: this.collectEnabledRemoteFxIdentities(),
+      });
+      this.audioMixCoordinator.updateServerCapabilities(
+        Boolean(serverInfo.capabilities?.server_audio_mix),
+      );
+
       const selectedChannelId = this.pickInitialChannel(channels);
       const nextUnread =
         this.eventSequenceApplied === startEventSeq
@@ -3323,7 +3565,9 @@ export class MumboWebClientController {
         serverInfo,
         serverRttMs,
         channels,
-        participants,
+        participants: visibleParticipants,
+        participantAudio: hydratedParticipantAudio,
+        audioMix: this.audioMixCoordinator.getState(),
         unreadCountByChannel: nextUnread,
         selectedChannelId,
         serverError: null,
@@ -3399,11 +3643,21 @@ export class MumboWebClientController {
         return;
       }
       const serverRttMs = Math.max(0, Math.round(performance.now() - startMs));
+      const visibleParticipants = participants.filter(
+        (p) => !isMixerServiceIdentity(p.identity),
+      );
+      const prevParticipants = this.state.participants;
       const unreadCountByChannel = this.extractChannelUnreadCounts(
         channels,
         this.state.unreadCountByChannel,
       );
-      this.patch({ channels, participants, unreadCountByChannel, serverRttMs });
+      this.patch({
+        channels,
+        participants: visibleParticipants,
+        unreadCountByChannel,
+        serverRttMs,
+      });
+      this.syncCoordinatorParticipantsDiff(prevParticipants, visibleParticipants);
       this.syncMcpChannels(channels);
     } catch (err) {
       if (
@@ -3560,6 +3814,18 @@ export class MumboWebClientController {
       replacedActiveSession = true;
       this.sessionConnectClaimGen = gen;
 
+      // Configure ADR-0009 downlink audio routing BEFORE session.connect() so
+      // autoSubscribe:false routes mumbo-mix:<self> / split tracks cleanly from frame 1.
+      this.configureAudioMixForJoin(join);
+      if (isStale()) {
+        pendingToken = null;
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+          this.audioMixCoordinator.handleRoomDisconnected();
+        }
+        return false;
+      }
+
       // Register chat stream handlers before session.connect() so LiveKitWebVoiceTransport
       // binds them onto the new room before room.connect() finishes.
       this.registerChatStreamHandlers(join.channel_id);
@@ -3568,6 +3834,7 @@ export class MumboWebClientController {
         pendingToken = null;
         if (this.sessionConnectClaimGen === gen) {
           this.sessionConnectClaimGen = 0;
+          this.audioMixCoordinator.handleRoomDisconnected();
           try {
             if (this.channelSwitchAbort !== null && this.channelSwitchGen > gen) {
               await this.transport.disconnect({ preserveE2EE: true });
@@ -3596,6 +3863,7 @@ export class MumboWebClientController {
       // read-receipt, and header-only Bearer SSE requests.
       const prevToken = this.activeJoinToken;
       this.setActiveJoinToken(join.token, join.identity);
+      this.hydrateAudioMixAfterJoin(join);
       this.activeLiveTokenRole = null;
       if (this.state.serverUrl && (prevToken !== join.token || !this.eventStream)) {
         this.startEventStream(this.state.serverUrl, join.token);
@@ -3651,6 +3919,10 @@ export class MumboWebClientController {
     } catch (err) {
       if (isStale()) {
         pendingToken = null;
+        if (this.sessionConnectClaimGen === gen) {
+          this.sessionConnectClaimGen = 0;
+          this.audioMixCoordinator.handleRoomDisconnected();
+        }
         return false;
       }
       this.stopChannelSwitchProgressSteps();
@@ -3663,6 +3935,7 @@ export class MumboWebClientController {
         this.setActiveJoinToken(null);
       }
       if (replacedActiveSession) {
+        this.audioMixCoordinator.handleRoomDisconnected();
         if (this.sessionConnectClaimGen === gen) {
           this.sessionConnectClaimGen = 0;
         }
@@ -3707,6 +3980,7 @@ export class MumboWebClientController {
     const prevChannelId = this.state.joinedChannelId;
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
     await this.teardownSplitStreamRoom();
+    this.audioMixCoordinator.handleRoomDisconnected();
     this.clearStreamHandlers();
     this.stopEventStream();
     this.clearReadReceiptAndSyncState(false);
@@ -3758,6 +4032,8 @@ export class MumboWebClientController {
     this.stopEventStream();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
     await this.teardownSplitStreamRoom();
+    this.audioMixCoordinator.handleRoomDisconnected();
+    this.audioMixCoordinator.updateServerCapabilities(false);
     this.clearStreamHandlers();
     this.clearAllTyping(true);
     this.clearReadReceiptAndSyncState(true);
@@ -4023,26 +4299,250 @@ export class MumboWebClientController {
     }
   }
 
-  setParticipantAudio(participantId: string, partial: { gain?: number; muted?: boolean }): void {
-    const prev = this.state.participantAudio[participantId] ?? { gain: 1, muted: false };
-    const next = {
-      gain: partial.gain !== undefined ? snapVolumeGain(partial.gain) : prev.gain,
-      muted: partial.muted !== undefined ? partial.muted : prev.muted,
+  setParticipantAudio(
+    participantId: string,
+    partial: { gain?: number; muted?: boolean; split?: boolean },
+  ): void {
+    const trimmedId = participantId.trim();
+    if (!isValidAudioMixSpeakerKey(trimmedId, this.state.audioMix.mixerIdentity)) {
+      return;
+    }
+    const prev = this.state.participantAudio[trimmedId] ?? { gain: 1, muted: false };
+    const next: ParticipantAudioPreference = {
+      gain:
+        partial.gain !== undefined
+          ? snapParticipantVolumeGain(partial.gain, SERVER_MIX_VOLUME_MAX)
+          : prev.gain,
+      muted: partial.muted !== undefined ? Boolean(partial.muted) : prev.muted,
+      ...(partial.split !== undefined
+        ? partial.split
+          ? { split: true }
+          : {}
+        : prev.split
+          ? { split: true }
+          : {}),
+      ...(prev.hasLocalFx ? { hasLocalFx: true } : {}),
     };
-    this.transport.setParticipantAudioMix(participantId, {
+
+    const nextParticipantAudio = {
+      ...this.state.participantAudio,
+      [trimmedId]: next,
+    };
+    savePersistedParticipantAudioMap(this.state.serverUrl, nextParticipantAudio, this.storage);
+
+    // Forward to transport (in Mixed mode for non-split speakers, transport stores the mix
+    // for later direct/split restoration without touching unsubscribed raw tracks).
+    this.transport.setParticipantAudioMix(trimmedId, {
       gain: next.gain,
       muted: next.muted,
     });
-    this.patch({
-      participantAudio: {
-        ...this.state.participantAudio,
-        [participantId]: next,
-      },
-    });
+    this.patch({ participantAudio: nextParticipantAudio });
+
+    if (partial.gain !== undefined) {
+      this.audioMixCoordinator.setSpeakerVolume(trimmedId, next.gain);
+    }
+    if (partial.muted !== undefined) {
+      this.audioMixCoordinator.setSpeakerMuted(trimmedId, next.muted);
+    }
+    if (partial.split !== undefined) {
+      this.audioMixCoordinator.setManualSplit(trimmedId, partial.split === true);
+    }
+  }
+
+  setParticipantManualSplit(participantId: string, split: boolean): void {
+    this.setParticipantAudio(participantId, { split });
   }
 
   resetParticipantAudio(participantId: string): void {
-    this.setParticipantAudio(participantId, { gain: 1, muted: false });
+    const trimmedId = participantId.trim();
+    if (!isValidAudioMixSpeakerKey(trimmedId, this.state.audioMix.mixerIdentity)) {
+      return;
+    }
+    const prev = this.state.participantAudio[trimmedId] ?? { gain: 1, muted: false };
+    const next: ParticipantAudioPreference = {
+      gain: 1,
+      muted: false,
+      ...(prev.split ? { split: true } : {}),
+      ...(prev.hasLocalFx ? { hasLocalFx: true } : {}),
+    };
+    const nextParticipantAudio = {
+      ...this.state.participantAudio,
+      [trimmedId]: next,
+    };
+    savePersistedParticipantAudioMap(this.state.serverUrl, nextParticipantAudio, this.storage);
+    this.transport.setParticipantAudioMix(trimmedId, { gain: 1, muted: false });
+    this.patch({ participantAudio: nextParticipantAudio });
+    this.audioMixCoordinator.resetSpeakerAudio(trimmedId);
+  }
+
+  resetAllAudioMixPreferences(): void {
+    this.audioMixCoordinator.resetServerPreferences();
+  }
+
+  addRemoteUserFx(participantId: string, kind: RemoteUserFxKind): RemoteUserFxPlugin | null {
+    const trimmedId = participantId.trim();
+    if (!isValidAudioMixSpeakerKey(trimmedId, this.state.audioMix.mixerIdentity)) {
+      return null;
+    }
+    const catalogEntry = REMOTE_USER_FX_CATALOG.find((item) => item.kind === kind);
+    if (!catalogEntry) return null;
+    const plugin: RemoteUserFxPlugin = {
+      id: `fx-${kind}-${this.nextRemoteFxSeq++}`,
+      kind,
+      name: catalogEntry.name,
+      enabled: true,
+    };
+    const existing = this.state.remoteUserFxByIdentity[trimmedId] ?? [];
+    this.applyRemoteUserFxList(trimmedId, [...existing, plugin]);
+    return plugin;
+  }
+
+  toggleRemoteUserFx(participantId: string, pluginId: string, enabled?: boolean): void {
+    const trimmedId = participantId.trim();
+    const existing = this.state.remoteUserFxByIdentity[trimmedId];
+    if (!existing || existing.length === 0) return;
+    const next = existing.map((plugin) =>
+      plugin.id === pluginId
+        ? { ...plugin, enabled: enabled !== undefined ? Boolean(enabled) : !plugin.enabled }
+        : plugin,
+    );
+    this.applyRemoteUserFxList(trimmedId, next);
+  }
+
+  removeRemoteUserFx(participantId: string, pluginId: string): void {
+    const trimmedId = participantId.trim();
+    const existing = this.state.remoteUserFxByIdentity[trimmedId];
+    if (!existing || existing.length === 0) return;
+    this.applyRemoteUserFxList(
+      trimmedId,
+      existing.filter((plugin) => plugin.id !== pluginId),
+    );
+  }
+
+  clearRemoteUserFx(participantId: string): void {
+    const trimmedId = participantId.trim();
+    if (!this.state.remoteUserFxByIdentity[trimmedId]) return;
+    this.applyRemoteUserFxList(trimmedId, []);
+  }
+
+  private applyRemoteUserFxList(participantId: string, plugins: RemoteUserFxPlugin[]): void {
+    const nextMap = { ...this.state.remoteUserFxByIdentity };
+    if (plugins.length === 0) {
+      delete nextMap[participantId];
+    } else {
+      nextMap[participantId] = plugins;
+    }
+    const hasLocalFx = plugins.some((p) => p.enabled);
+    const prevPref = this.state.participantAudio[participantId] ?? { gain: 1, muted: false };
+    const nextPref: ParticipantAudioPreference = {
+      gain: prevPref.gain,
+      muted: prevPref.muted,
+      ...(prevPref.split ? { split: true } : {}),
+      ...(hasLocalFx ? { hasLocalFx: true } : {}),
+    };
+    const nextParticipantAudio = {
+      ...this.state.participantAudio,
+      [participantId]: nextPref,
+    };
+    this.patch({
+      remoteUserFxByIdentity: nextMap,
+      participantAudio: nextParticipantAudio,
+    });
+    this.audioMixCoordinator.setEnabledPluginIdentities(
+      this.collectEnabledRemoteFxIdentities(nextMap),
+    );
+  }
+
+  private collectEnabledRemoteFxIdentities(
+    fxMap: Readonly<Record<string, RemoteUserFxPlugin[]>> = this.state.remoteUserFxByIdentity,
+  ): Set<string> {
+    const out = new Set<string>();
+    for (const [id, plugins] of Object.entries(fxMap)) {
+      if (plugins.some((p) => p.enabled)) {
+        out.add(id);
+      }
+    }
+    return out;
+  }
+
+  private collectChannelRemoteIdentities(
+    channelId: string,
+    selfIdentity: string,
+    participants: readonly PresenceParticipant[] = this.state.participants,
+  ): Set<string> {
+    const out = new Set<string>();
+    for (const p of participants) {
+      if (p.channel_id !== channelId) continue;
+      if (p.hidden || isMixerServiceIdentity(p.identity, this.state.audioMix.mixerIdentity)) {
+        continue;
+      }
+      if (selfIdentity && p.identity === selfIdentity) continue;
+      out.add(p.identity);
+    }
+    return out;
+  }
+
+  private configureAudioMixForJoin(join: JoinTokenResponse): void {
+    const isE2EE =
+      Boolean(join.e2ee_enabled) ||
+      (join.e2ee_mode !== undefined && join.e2ee_mode !== "none") ||
+      join.audio_mix?.reason === "e2ee";
+    const e2eeMode = this.transport.getE2EEMetadata?.().mode;
+    if (
+      !isE2EE &&
+      (this.state.e2eeEnabled || (e2eeMode !== undefined && e2eeMode !== "none"))
+    ) {
+      void this.transport.setE2EEKey({ mode: "none" }).catch(() => undefined);
+    }
+    const persistedManualSplits = new Set<string>();
+    for (const [id, pref] of Object.entries(this.state.participantAudio)) {
+      if (pref.split === true) persistedManualSplits.add(id);
+    }
+    const serverSupportsAudioMix =
+      Boolean(this.state.serverInfo?.capabilities?.server_audio_mix) ||
+      join.audio_mix?.mode === "mixed";
+    const initialRemoteIdentities = this.collectChannelRemoteIdentities(
+      join.channel_id,
+      join.identity,
+    );
+    this.audioMixCoordinator.configureForChannelJoin({
+      channelId: join.channel_id,
+      listenerIdentity: join.identity,
+      audioMix: join.audio_mix ?? null,
+      isE2EE,
+      serverSupportsAudioMix,
+      userPreferredMode: this.getCurrentPreferredAudioMixMode(),
+      persistedManualSplits,
+      persistedAudioPreferences: this.state.participantAudio,
+      enabledPluginIdentities: this.collectEnabledRemoteFxIdentities(),
+      initialRemoteIdentities,
+    });
+  }
+
+  private hydrateAudioMixAfterJoin(join: JoinTokenResponse): void {
+    const remoteIds = this.collectChannelRemoteIdentities(join.channel_id, join.identity);
+    this.audioMixCoordinator.hydrateAfterChannelJoin(remoteIds);
+  }
+
+  private syncCoordinatorParticipantsDiff(
+    prevParticipants: readonly PresenceParticipant[],
+    nextParticipants: readonly PresenceParticipant[],
+  ): void {
+    const joinedId = this.state.joinedChannelId;
+    if (!joinedId) return;
+    const selfId = this.effectiveLocalIdentity();
+    const prevSet = this.collectChannelRemoteIdentities(joinedId, selfId, prevParticipants);
+    const nextSet = this.collectChannelRemoteIdentities(joinedId, selfId, nextParticipants);
+    for (const id of nextSet) {
+      if (!prevSet.has(id)) {
+        this.audioMixCoordinator.handleRemoteParticipantJoined(id);
+      }
+    }
+    for (const id of prevSet) {
+      if (!nextSet.has(id)) {
+        this.audioMixCoordinator.handleRemoteParticipantLeft(id);
+      }
+    }
   }
 
   /**
@@ -7349,7 +7849,9 @@ export class MumboWebClientController {
     this.unsubExtended?.();
     this.unsubVideoTracks?.();
     this.unsubSplitStream?.();
+    this.unsubAudioMixEvents?.();
     this.unsubMicPreview?.();
+    this.audioMixCoordinator.dispose();
     this.localMicPreview.dispose();
     this.session.dispose();
     for (const timer of this.toastTimers.values()) clearTimeout(timer);
@@ -7433,9 +7935,10 @@ export class MumboWebClientController {
     // snapshots never clobber fresher server push state.
     this.eventSequenceApplied += 1;
 
+    const prevParticipants = this.state.participants;
     const next = applyPublicEvent(
       this.state.channels,
-      this.state.participants,
+      prevParticipants,
       event,
       this.state.liveStreamsByChannel,
       this.effectiveLocalIdentity(),
@@ -7811,6 +8314,25 @@ export class MumboWebClientController {
       event.type === "channel_deleted"
     ) {
       this.syncMcpChannels(next.channels);
+      if (
+        event.type === "channel_updated" &&
+        event.channel &&
+        event.channel.id === this.state.joinedChannelId
+      ) {
+        const chE2EE =
+          event.channel.e2ee_enabled === true ||
+          (event.channel.e2ee_mode !== undefined && event.channel.e2ee_mode !== "none");
+        if (chE2EE) {
+          this.audioMixCoordinator.handleE2EEActivated();
+          if (!this.state.e2eeEnabled) {
+            this.patch({ e2eeEnabled: true });
+          }
+        }
+      }
+    }
+
+    if (event.type === "presence_updated") {
+      this.syncCoordinatorParticipantsDiff(prevParticipants, next.participants);
     }
   }
 
@@ -7835,9 +8357,12 @@ export class MumboWebClientController {
     isLocalSpeaking: boolean,
   ): string[] {
     const localId = this.effectiveLocalIdentity();
+    const visible = speakerIds.filter(
+      (id) => !isMixerServiceIdentity(id, this.state.audioMix.mixerIdentity),
+    );
     const filtered = localId
-      ? speakerIds.filter((id) => id !== localId)
-      : [...speakerIds];
+      ? visible.filter((id) => id !== localId)
+      : [...visible];
     if (localId && isLocalSpeaking) {
       filtered.push(localId);
     }
@@ -7948,6 +8473,7 @@ export class MumboWebClientController {
       authSession && !this.isGuestAuthSession(authSession)
         ? authSession.user.user_id
         : identity;
+    const preferredMode = this.getCurrentPreferredAudioMixMode();
     const spec = this.speculativeToken;
     if (
       spec &&
@@ -7956,6 +8482,7 @@ export class MumboWebClientController {
       spec.identity === effectiveIdentity &&
       spec.displayName === displayName &&
       spec.bearerToken === bearerToken &&
+      spec.preferredAudioMixMode === preferredMode &&
       Date.now() - spec.createdAtMs <= SPECULATIVE_TOKEN_TTL_MS
     ) {
       this.speculativeToken = null;
@@ -7963,7 +8490,11 @@ export class MumboWebClientController {
       if (prefetched) {
         return prefetched;
       }
-    } else if (spec && Date.now() - spec.createdAtMs > SPECULATIVE_TOKEN_TTL_MS) {
+    } else if (
+      spec &&
+      (Date.now() - spec.createdAtMs > SPECULATIVE_TOKEN_TTL_MS ||
+        spec.preferredAudioMixMode !== preferredMode)
+    ) {
       this.speculativeToken = null;
     }
     return this.api!.requestJoinToken(
@@ -7971,6 +8502,7 @@ export class MumboWebClientController {
       {
         identity: effectiveIdentity,
         display_name: displayName,
+        preferred_audio_mix_mode: preferredMode,
       },
       bearerToken,
     );

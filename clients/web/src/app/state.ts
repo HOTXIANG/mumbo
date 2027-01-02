@@ -9,6 +9,7 @@
 import type {
   AccountAuthMode,
   Attachment,
+  AudioMixFallbackReason,
   AuthSessionRequest,
   AuthUser,
   Channel,
@@ -16,6 +17,7 @@ import type {
   ChannelNode,
   DirectConversation,
   DirectReadCursor,
+  DownlinkAudioMode,
   LiveStream,
   LiveStreamPreset,
   MediaConnectionQuality,
@@ -36,16 +38,24 @@ import type {
   WebConnectionState,
 } from "../index.ts";
 import {
+  AUDIO_MIX_MAX_VOLUME,
   DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
   DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
+  isMixerServiceIdentity,
+  isValidAudioMixSpeakerKey,
   normalizeAuthMode,
   normalizeAuthUsername,
+  normalizeDownlinkAudioMode,
   redactSecretsFromError,
   sanitizeLiveStream,
   validateAttachmentIds,
   validateAuthRegistrationPassword,
   validateAuthUsername,
 } from "../index.ts";
+import { INITIAL_DOWNLINK_AUDIO_MIX_STATE } from "./audio-mix-coordinator.ts";
+import type { DownlinkAudioMixState } from "./audio-mix-coordinator.ts";
+export { INITIAL_DOWNLINK_AUDIO_MIX_STATE };
+export type { DownlinkAudioMixState };
 import { sanitizeMentionIdentities } from "../attachments.ts";
 import type { WebTransmitMode } from "../session.ts";
 import { buildChannelTree, filterChannelTree } from "../index.ts";
@@ -753,7 +763,38 @@ export function shouldShowGuestDirectMessageBanner(
         entry.errorMessage === DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE),
   );
 }
-export type MixerTrackId = "in" | "mon" | "m1" | "m2";
+export type FixedMixerTrackId = "in" | "mon" | "m1" | "m2";
+export type RemoteUserMixerTrackId = `remoteUser:${string}`;
+export type MixerTrackId = FixedMixerTrackId | RemoteUserMixerTrackId;
+
+export function remoteUserMixerTrackId(identity: string): RemoteUserMixerTrackId {
+  return `remoteUser:${identity}`;
+}
+
+export function parseRemoteUserMixerTrackId(trackId: MixerTrackId | string): string | null {
+  if (!trackId.startsWith("remoteUser:")) return null;
+  const id = trackId.slice("remoteUser:".length).trim();
+  return id.length > 0 ? id : null;
+}
+
+export type RemoteUserFxKind = "vocal_eq" | "compressor" | "de_esser" | "noise_gate";
+
+export interface RemoteUserFxPlugin {
+  id: string;
+  kind: RemoteUserFxKind;
+  name: string;
+  enabled: boolean;
+}
+
+export const REMOTE_USER_FX_CATALOG: readonly Readonly<{
+  kind: RemoteUserFxKind;
+  name: string;
+}>[] = Object.freeze([
+  { kind: "vocal_eq", name: "Vocal EQ" },
+  { kind: "compressor", name: "Vocal Compressor" },
+  { kind: "de_esser", name: "Vocal De-Esser" },
+  { kind: "noise_gate", name: "Noise Gate" },
+]);
 export type ChatDeliveryStatus = "sent" | "pending" | "failed";
 export type PendingAttachmentStatus = "compressing" | "uploading" | "uploaded" | "failed";
 export type ChannelSwitchPhase =
@@ -1000,6 +1041,7 @@ export interface AudioPreferencesState {
   audioBitrateBps: number;
   hiResAudioEnabled: boolean;
   autoGainControlEnabled: boolean;
+  downlinkAudioMode: DownlinkAudioMode;
   vadThresholdScaleVersion: number;
 }
 
@@ -1030,6 +1072,10 @@ export interface MixerTrackState {
   gain: number;
   muted: boolean;
   bypassed: boolean;
+  participantIdentity?: string;
+  audioMixRoute?: "server_mix" | "split_track";
+  splitPending?: boolean;
+  hasLocalFx?: boolean;
 }
 
 export interface ToastNotice {
@@ -1087,6 +1133,10 @@ export interface ChatMessageGroup {
 export interface ParticipantAudioPreference {
   gain: number;
   muted: boolean;
+  /** Persisted per-(server, remote_user) manual split preference (`Independent Track` vs `Server Mix`). */
+  split?: boolean;
+  /** `true` when at least one enabled local FX plugin is attached to `remoteUser:<id>`. */
+  hasLocalFx?: boolean;
 }
 
 export interface PreconnectServerStatus {
@@ -1165,6 +1215,8 @@ export interface WebAppViewState {
   attachmentCacheEpoch: number;
   pendingAttachmentsByChannel: Record<string, PendingAttachmentState[]>;
   participantAudio: Record<string, ParticipantAudioPreference>;
+  audioMix: DownlinkAudioMixState;
+  remoteUserFxByIdentity: Record<string, RemoteUserFxPlugin[]>;
   workspacePage: WorkspacePage;
   preferencesOpen: boolean;
   preferencesTab: PreferencesTab;
@@ -1281,6 +1333,7 @@ export const VOLUME_SNAP_TARGET = 1.0;
 export const VOLUME_SNAP_TOLERANCE = 0.025;
 export const VOLUME_MIN = 0.0;
 export const VOLUME_MAX = 2.0;
+export const SERVER_MIX_VOLUME_MAX = AUDIO_MIX_MAX_VOLUME;
 export const VAD_MIN_GAP = 0.02;
 export const VAD_HOLD_MIN_MS = 0;
 export const VAD_HOLD_MAX_MS = 300;
@@ -1301,6 +1354,7 @@ export const DEFAULT_VAD_LOWER_THRESHOLD = 0.25;
 /** Default upper ("Speech Above") threshold: `-30 dBFS`. */
 export const DEFAULT_VAD_UPPER_THRESHOLD = 0.50;
 export const AUDIO_PREFS_STORAGE_KEY = "mumbo.web.audioPrefs.v1";
+export const PARTICIPANT_AUDIO_PREFS_STORAGE_KEY = "mumbo.web.participantAudioPrefs.v1";
 
 /**
  * Converts a normalized `[0.0, 1.0]` meter/VAD level to dBFS in `[-60.0, 0.0]`.
@@ -1371,6 +1425,7 @@ export const DEFAULT_AUDIO_PREFERENCES: Readonly<AudioPreferencesState> = Object
   audioBitrateBps: DEFAULT_VOICE_BITRATE_BPS,
   hiResAudioEnabled: false,
   autoGainControlEnabled: true,
+  downlinkAudioMode: "mixed",
   vadThresholdScaleVersion: VAD_THRESHOLD_SCALE_VERSION,
 });
 
@@ -1468,6 +1523,8 @@ export function loadAudioPreferences(
         typeof parsed.hiResAudioEnabled === "boolean" ? parsed.hiResAudioEnabled : false,
       autoGainControlEnabled:
         typeof parsed.autoGainControlEnabled === "boolean" ? parsed.autoGainControlEnabled : true,
+      downlinkAudioMode:
+        parsed.downlinkAudioMode === "direct" ? "direct" : "mixed",
       vadThresholdScaleVersion: VAD_THRESHOLD_SCALE_VERSION,
     };
 
@@ -1489,9 +1546,112 @@ export function saveAudioPreferences(
     const normalized: AudioPreferencesState = {
       ...prefs,
       audioBitrateBps: clampBitrateBps(prefs.audioBitrateBps),
+      downlinkAudioMode: prefs.downlinkAudioMode === "direct" ? "direct" : "mixed",
       vadThresholdScaleVersion: VAD_THRESHOLD_SCALE_VERSION,
     };
     storage.setItem(AUDIO_PREFS_STORAGE_KEY, JSON.stringify(normalized));
+  } catch {
+    // Ignore quota / restricted storage errors.
+  }
+}
+
+interface PersistedParticipantAudioEntry {
+  gain: number;
+  muted: boolean;
+  split?: boolean;
+}
+
+export function normalizeServerPreferenceScopeKey(serverUrl: string | null | undefined): string {
+  const normalized = normalizePreconnectServerUrl(serverUrl);
+  if (normalized) return normalized;
+  return typeof serverUrl === "string" ? serverUrl.trim().toLowerCase().replace(/\/+$/, "") : "";
+}
+
+/**
+ * Loads persisted per-`(server, remote_user)` volume (`0.0..3.0`), local mute,
+ * and manual split choices across channels and reconnects.
+ */
+export function loadPersistedParticipantAudioMap(
+  serverUrl: string,
+  storage: StorageLike | null = resolveDefaultStorage(),
+): Record<string, ParticipantAudioPreference> {
+  const scopeKey = normalizeServerPreferenceScopeKey(serverUrl);
+  if (!storage || !scopeKey) return {};
+  let raw: string | null = null;
+  try {
+    raw = storage.getItem(PARTICIPANT_AUDIO_PREFS_STORAGE_KEY);
+  } catch {
+    return {};
+  }
+  if (!raw) return {};
+
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const scoped = parsed[scopeKey];
+    if (!scoped || typeof scoped !== "object" || Array.isArray(scoped)) return {};
+    const out: Record<string, ParticipantAudioPreference> = {};
+    for (const [identity, entryRaw] of Object.entries(scoped as Record<string, unknown>)) {
+      if (!isValidAudioMixSpeakerKey(identity)) continue;
+      if (!entryRaw || typeof entryRaw !== "object" || Array.isArray(entryRaw)) continue;
+      const entry = entryRaw as Record<string, unknown>;
+      const gain = snapParticipantVolumeGain(
+        typeof entry.gain === "number" ? entry.gain : 1.0,
+      );
+      const muted = entry.muted === true;
+      const split = entry.split === true;
+      if (!muted && !split && Math.abs(gain - 1.0) < 1e-6) continue;
+      out[identity] = {
+        gain,
+        muted,
+        ...(split ? { split: true } : {}),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Persists per-`(server, remote_user)` volume, mute, and manual split preferences
+ * (never persisting volatile tokens or `mumbo-mixer`).
+ */
+export function savePersistedParticipantAudioMap(
+  serverUrl: string,
+  map: Readonly<Record<string, ParticipantAudioPreference>>,
+  storage: StorageLike | null = resolveDefaultStorage(),
+): void {
+  const scopeKey = normalizeServerPreferenceScopeKey(serverUrl);
+  if (!storage || !scopeKey) return;
+  try {
+    let root: Record<string, Record<string, PersistedParticipantAudioEntry>> = {};
+    const existingRaw = storage.getItem(PARTICIPANT_AUDIO_PREFS_STORAGE_KEY);
+    if (existingRaw) {
+      const parsed = JSON.parse(existingRaw) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        root = parsed as Record<string, Record<string, PersistedParticipantAudioEntry>>;
+      }
+    }
+    const nextScoped: Record<string, PersistedParticipantAudioEntry> = {};
+    for (const [identity, pref] of Object.entries(map)) {
+      if (!isValidAudioMixSpeakerKey(identity)) continue;
+      const gain = snapParticipantVolumeGain(pref.gain);
+      const muted = Boolean(pref.muted);
+      const split = pref.split === true;
+      if (!muted && !split && Math.abs(gain - 1.0) < 1e-6) continue;
+      nextScoped[identity] = {
+        gain,
+        muted,
+        ...(split ? { split: true } : {}),
+      };
+    }
+    if (Object.keys(nextScoped).length === 0) {
+      delete root[scopeKey];
+    } else {
+      root[scopeKey] = nextScoped;
+    }
+    storage.setItem(PARTICIPANT_AUDIO_PREFS_STORAGE_KEY, JSON.stringify(root));
   } catch {
     // Ignore quota / restricted storage errors.
   }
@@ -1643,6 +1803,8 @@ export const INITIAL_WEB_APP_STATE: WebAppViewState = {
   attachmentCacheEpoch: 0,
   pendingAttachmentsByChannel: {},
   participantAudio: {},
+  audioMix: { ...INITIAL_DOWNLINK_AUDIO_MIX_STATE },
+  remoteUserFxByIdentity: {},
   workspacePage: "channels",
   preferencesOpen: false,
   preferencesTab: "general",
@@ -1794,15 +1956,371 @@ export function isServerCapacityFull(
 
 /**
  * Applies the NeoMumble magnetic snap at 100% gain (|v - 1.0| <= 0.025 -> 1.0)
- * while clamping to livekit-transport.ts RemoteTrackAudioMixer bounds [0.0, 2.0].
+ * while clamping to livekit-transport.ts RemoteTrackAudioMixer bounds [0.0, 2.0] by default.
+ * Pass `maxGain = SERVER_MIX_VOLUME_MAX` (3.0) for server-mixed per-participant gain.
  */
-export function snapVolumeGain(raw: number): number {
+export function snapVolumeGain(raw: number, maxGain = VOLUME_MAX): number {
   if (!Number.isFinite(raw)) return VOLUME_SNAP_TARGET;
-  const clamped = Math.max(VOLUME_MIN, Math.min(VOLUME_MAX, raw));
+  const effectiveMax = Number.isFinite(maxGain) && maxGain >= VOLUME_MIN ? maxGain : VOLUME_MAX;
+  const clamped = Math.max(VOLUME_MIN, Math.min(effectiveMax, raw));
   if (Math.abs(clamped - VOLUME_SNAP_TARGET) <= VOLUME_SNAP_TOLERANCE) {
     return VOLUME_SNAP_TARGET;
   }
   return Math.round(clamped * 100) / 100;
+}
+
+/**
+ * Snaps per-participant volume with magnetic 100% detent and server-mixed `0.0..3.0` bounds.
+ */
+export function snapParticipantVolumeGain(
+  raw: number,
+  maxGain = SERVER_MIX_VOLUME_MAX,
+): number {
+  return snapVolumeGain(raw, maxGain);
+}
+
+export type DownlinkAudioPickerDisabledReason =
+  | "e2ee"
+  | "server_unsupported"
+  | "mixer_unavailable";
+
+export interface DownlinkAudioPickerViewState {
+  isEnabled: boolean;
+  displayMode: DownlinkAudioMode;
+  disabledReason: DownlinkAudioPickerDisabledReason | null;
+  footnote: string;
+  isModeSwitchInFlight: boolean;
+}
+
+export const AUDIO_MIX_UI_COPY = Object.freeze({
+  downlinkAudioTitle: "Downlink Audio",
+  downlinkAudioModeLabel: "Downlink Audio Mode",
+  serverMixedOption: "Server Mixed (Default)",
+  directPerUserOption: "Direct Per-User",
+  serverMixBadge: "Server Mix",
+  splitTrackBadge: "Split Track · Local FX",
+  independentTrackOption: "Independent Track",
+  splitTrackAction: "Split Track",
+  returnToServerMixAction: "Return to Server Mix",
+  switchToServerMixedAction: "Switch to Server Mixed",
+  perUserRoutingLabel: "Per-User Audio Routing",
+  autoSplitFxCaption: "Split from server mix to apply local effects",
+  directClientOverrideHint:
+    "Your default mode is Direct Per-User (all tracks independent). Switch default to Server Mixed to mix non-split users.",
+  e2eeFootnote: "End-to-end encrypted channels always use Direct Per-User audio.",
+  serverUnsupportedFootnote: "This server does not advertise server-side audio mixing.",
+  mixerUnavailableFootnote:
+    "Server mixer is currently unavailable. Falling back to Direct Per-User audio.",
+  mixedEnabledFootnote:
+    "Receives a single 48 kHz stereo server mix to reduce bandwidth and CPU. Per-user FX automatically splits that speaker out.",
+  directEnabledFootnote:
+    "Subscribes to each remote speaker independently. Switches live in-room without reconnecting.",
+  disableLocalFxToReturnFootnote:
+    "Disable or remove local effects to return to Server Mix.",
+  trackInServerMixFxNote:
+    "Track is in Server Mix — local effects apply once split out.",
+  switchingDownlinkModeLabel: "Switching downlink mode…",
+  remoteUsersSectionLabel: "Remote Users",
+});
+
+/**
+ * Resolves the Preferences -> Audio `Downlink Audio Mode` picker state strictly in the
+ * 5-row precedence order documented in `docs/ui-reference/server-mixed-audio-splitout/README.md` §3.1.
+ */
+export function resolveDownlinkAudioPickerState(input: {
+  preferredMode: DownlinkAudioMode;
+  audioMix: DownlinkAudioMixState;
+  isE2EEChannel: boolean;
+  isConnectedToServer: boolean;
+  serverSupportsAudioMix: boolean;
+  isInVoiceChannel: boolean;
+}): DownlinkAudioPickerViewState {
+  const {
+    preferredMode,
+    audioMix,
+    isE2EEChannel,
+    isConnectedToServer,
+    serverSupportsAudioMix,
+    isInVoiceChannel,
+  } = input;
+
+  if (isE2EEChannel || audioMix.isE2EEChannel || audioMix.reason === "e2ee") {
+    return {
+      isEnabled: false,
+      displayMode: "direct",
+      disabledReason: "e2ee",
+      footnote: AUDIO_MIX_UI_COPY.e2eeFootnote,
+      isModeSwitchInFlight: false,
+    };
+  }
+
+  if (isConnectedToServer && !serverSupportsAudioMix && !audioMix.serverSupportsAudioMix) {
+    return {
+      isEnabled: false,
+      displayMode: "direct",
+      disabledReason: "server_unsupported",
+      footnote: AUDIO_MIX_UI_COPY.serverUnsupportedFootnote,
+      isModeSwitchInFlight: false,
+    };
+  }
+
+  if (isInVoiceChannel && (!audioMix.isMixerHealthy || audioMix.reason === "mixer_unavailable")) {
+    return {
+      isEnabled: false,
+      displayMode: "direct",
+      disabledReason: "mixer_unavailable",
+      footnote: AUDIO_MIX_UI_COPY.mixerUnavailableFootnote,
+      isModeSwitchInFlight: false,
+    };
+  }
+
+  const normalizedMode = normalizeDownlinkAudioMode(preferredMode);
+  return {
+    isEnabled: true,
+    displayMode: normalizedMode,
+    disabledReason: null,
+    footnote:
+      normalizedMode === "mixed"
+        ? AUDIO_MIX_UI_COPY.mixedEnabledFootnote
+        : AUDIO_MIX_UI_COPY.directEnabledFootnote,
+    isModeSwitchInFlight: audioMix.isModeSwitchInFlight,
+  };
+}
+
+export type PerUserAudioMixInteractionMode =
+  | "active_mixed"
+  | "direct_client_override"
+  | "disabled";
+
+export interface PerUserAudioMixControlState {
+  interactionMode: PerUserAudioMixInteractionMode;
+  badgeKind: "server_mix" | "split_track";
+  badgeLabel: string;
+  isPending: boolean;
+  isSplitActive: boolean;
+  isManualSplit: boolean;
+  hasLocalFx: boolean;
+  canToggleSplit: boolean;
+  toggleLabel: string;
+  disabledReason: DownlinkAudioPickerDisabledReason | null;
+  footnote: string | null;
+  scopedError: string | null;
+  showAutoSplitFxCaption: boolean;
+  showSwitchToServerMixedAction: boolean;
+}
+
+/**
+ * Resolves per-user audio-mix controls for `ParticipantAudioModal` and `AudioMixerPage`,
+ * matching Apple's `MumboPerUserAudioMixControlState` (§3.2 of the UI reference).
+ *
+ * Crucially: on non-E2EE, mixer-capable channels where the user's own default is
+ * `Direct Per-User` (`client_override`), the persisted per-user choice remains editable
+ * alongside the explanatory hint and one-click `Switch to Server Mixed` button.
+ */
+export function resolvePerUserAudioMixControlState(input: {
+  participantIdentity: string;
+  preference: ParticipantAudioPreference | undefined;
+  audioMix: DownlinkAudioMixState;
+  preferredMode: DownlinkAudioMode;
+  isE2EEChannel: boolean;
+  isConnectedToServer: boolean;
+  serverSupportsAudioMix: boolean;
+  isInVoiceChannel: boolean;
+}): PerUserAudioMixControlState {
+  const {
+    participantIdentity,
+    preference,
+    audioMix,
+    preferredMode,
+    isE2EEChannel,
+    isConnectedToServer,
+    serverSupportsAudioMix,
+    isInVoiceChannel,
+  } = input;
+
+  const isManualSplit = preference?.split === true;
+  const hasLocalFx = preference?.hasLocalFx === true;
+  const isSplitFromCoordinator = audioMix.splitIdentities.includes(participantIdentity);
+  const isPendingSpeaker = audioMix.pendingSplitIdentities.includes(participantIdentity);
+  const scopedError = audioMix.failedSplitIdentities[participantIdentity] ?? null;
+
+  // Hard-disabled conditions (ONLY E2EE / legacy server / unhealthy mixer).
+  if (isE2EEChannel || audioMix.isE2EEChannel || audioMix.reason === "e2ee") {
+    return {
+      interactionMode: "disabled",
+      badgeKind: "split_track",
+      badgeLabel: AUDIO_MIX_UI_COPY.splitTrackBadge,
+      isPending: false,
+      isSplitActive: true,
+      isManualSplit,
+      hasLocalFx,
+      canToggleSplit: false,
+      toggleLabel: AUDIO_MIX_UI_COPY.splitTrackAction,
+      disabledReason: "e2ee",
+      footnote: AUDIO_MIX_UI_COPY.e2eeFootnote,
+      scopedError: null,
+      showAutoSplitFxCaption: false,
+      showSwitchToServerMixedAction: false,
+    };
+  }
+
+  if (isConnectedToServer && !serverSupportsAudioMix && !audioMix.serverSupportsAudioMix) {
+    return {
+      interactionMode: "disabled",
+      badgeKind: "split_track",
+      badgeLabel: AUDIO_MIX_UI_COPY.splitTrackBadge,
+      isPending: false,
+      isSplitActive: true,
+      isManualSplit,
+      hasLocalFx,
+      canToggleSplit: false,
+      toggleLabel: AUDIO_MIX_UI_COPY.splitTrackAction,
+      disabledReason: "server_unsupported",
+      footnote: AUDIO_MIX_UI_COPY.serverUnsupportedFootnote,
+      scopedError: null,
+      showAutoSplitFxCaption: false,
+      showSwitchToServerMixedAction: false,
+    };
+  }
+
+  if (isInVoiceChannel && (!audioMix.isMixerHealthy || audioMix.reason === "mixer_unavailable")) {
+    return {
+      interactionMode: "disabled",
+      badgeKind: "split_track",
+      badgeLabel: AUDIO_MIX_UI_COPY.splitTrackBadge,
+      isPending: false,
+      isSplitActive: true,
+      isManualSplit,
+      hasLocalFx,
+      canToggleSplit: false,
+      toggleLabel: AUDIO_MIX_UI_COPY.splitTrackAction,
+      disabledReason: "mixer_unavailable",
+      footnote: AUDIO_MIX_UI_COPY.mixerUnavailableFootnote,
+      scopedError: null,
+      showAutoSplitFxCaption: false,
+      showSwitchToServerMixedAction: false,
+    };
+  }
+
+  // Active Server Mixed mode.
+  if (audioMix.effectiveMode === "mixed") {
+    const isSplit = !isInVoiceChannel
+      ? isManualSplit || hasLocalFx
+      : isSplitFromCoordinator;
+    const lockedByLocalFx = isSplit && hasLocalFx && !isManualSplit;
+    const wantsReturnBlockedByFx = isSplit && hasLocalFx;
+    return {
+      interactionMode: "active_mixed",
+      badgeKind: isSplit ? "split_track" : "server_mix",
+      badgeLabel: isSplit ? AUDIO_MIX_UI_COPY.splitTrackBadge : AUDIO_MIX_UI_COPY.serverMixBadge,
+      isPending: isPendingSpeaker,
+      isSplitActive: isSplit,
+      isManualSplit,
+      hasLocalFx,
+      canToggleSplit: !isPendingSpeaker && !(isSplit && wantsReturnBlockedByFx),
+      toggleLabel: isSplit
+        ? AUDIO_MIX_UI_COPY.returnToServerMixAction
+        : AUDIO_MIX_UI_COPY.splitTrackAction,
+      disabledReason: null,
+      footnote: wantsReturnBlockedByFx
+        ? AUDIO_MIX_UI_COPY.disableLocalFxToReturnFootnote
+        : null,
+      scopedError,
+      showAutoSplitFxCaption: lockedByLocalFx || (isSplit && hasLocalFx),
+      showSwitchToServerMixedAction: false,
+    };
+  }
+
+  // Non-E2EE, mixer-capable channel currently in Direct Per-User (client_override):
+  // keep persisted per-user choice editable + explanatory hint + one-click hot-switch.
+  const isClientDirect =
+    audioMix.reason === "client_override" ||
+    normalizeDownlinkAudioMode(preferredMode) === "direct";
+  if (isClientDirect) {
+    return {
+      interactionMode: "direct_client_override",
+      badgeKind: "split_track",
+      badgeLabel: AUDIO_MIX_UI_COPY.splitTrackBadge,
+      isPending: audioMix.isModeSwitchInFlight,
+      isSplitActive: true,
+      isManualSplit,
+      hasLocalFx,
+      canToggleSplit: true,
+      toggleLabel: isManualSplit
+        ? AUDIO_MIX_UI_COPY.independentTrackOption
+        : AUDIO_MIX_UI_COPY.serverMixBadge,
+      disabledReason: null,
+      footnote: AUDIO_MIX_UI_COPY.directClientOverrideHint,
+      scopedError,
+      showAutoSplitFxCaption: false,
+      showSwitchToServerMixedAction: true,
+    };
+  }
+
+  return {
+    interactionMode: "disabled",
+    badgeKind: "split_track",
+    badgeLabel: AUDIO_MIX_UI_COPY.splitTrackBadge,
+    isPending: false,
+    isSplitActive: true,
+    isManualSplit,
+    hasLocalFx,
+    canToggleSplit: false,
+    toggleLabel: AUDIO_MIX_UI_COPY.splitTrackAction,
+    disabledReason: "mixer_unavailable",
+    footnote: AUDIO_MIX_UI_COPY.mixerUnavailableFootnote,
+    scopedError: null,
+    showAutoSplitFxCaption: false,
+    showSwitchToServerMixedAction: false,
+  };
+}
+
+export interface FormattedDownlinkAudioStats {
+  primary: string;
+  reasonLabel: string | null;
+  reasonTone: "orange" | "secondary" | null;
+}
+
+/**
+ * Formats live Connection Stats downlink audio readout matching Apple's
+ * `MumboAudioMixStatsFormatter` (`docs/ui-reference/server-mixed-audio-splitout/README.md` §3.4).
+ */
+export function formatDownlinkAudioStats(
+  audioMix: Pick<
+    DownlinkAudioMixState,
+    "effectiveMode" | "splitCount" | "directTrackCount" | "reason"
+  >,
+): FormattedDownlinkAudioStats {
+  if (audioMix.effectiveMode === "mixed") {
+    const safeSplit = Math.max(0, Math.floor(audioMix.splitCount));
+    return {
+      primary: `Mixed: 1 track (+${safeSplit} split)`,
+      reasonLabel: null,
+      reasonTone: null,
+    };
+  }
+
+  const safeDirect = Math.max(0, Math.floor(audioMix.directTrackCount));
+  const primary =
+    safeDirect === 1 ? "Direct: 1 track" : `Direct: ${safeDirect} tracks`;
+
+  const reason: AudioMixFallbackReason = audioMix.reason;
+  switch (reason) {
+    case "e2ee":
+      return { primary, reasonLabel: "E2EE", reasonTone: "secondary" };
+    case "mixer_unavailable":
+      return { primary, reasonLabel: "Mixer Unavailable", reasonTone: "orange" };
+    case "client_override":
+      return { primary, reasonLabel: "Client Override", reasonTone: "secondary" };
+    case "default":
+      return { primary, reasonLabel: null, reasonTone: null };
+    default: {
+      const trimmed = typeof reason === "string" ? reason.trim() : "";
+      return trimmed.length > 0
+        ? { primary, reasonLabel: trimmed, reasonTone: "secondary" }
+        : { primary, reasonLabel: null, reasonTone: null };
+    }
+  }
 }
 
 /**
@@ -1833,7 +2351,7 @@ export function buildParticipantMapByChannel(
 ): Record<string, PresenceParticipant[]> {
   const map: Record<string, PresenceParticipant[]> = {};
   for (const participant of participants) {
-    if (participant.hidden) continue;
+    if (participant.hidden || isMixerServiceIdentity(participant.identity)) continue;
     const list = map[participant.channel_id] ?? [];
     list.push(participant);
     map[participant.channel_id] = list;
@@ -1858,7 +2376,7 @@ export function buildFilteredChannelTree(
   if (query.trim().length === 0) return tree;
   const termsByChannel: Record<string, string[]> = {};
   for (const participant of participants) {
-    if (participant.hidden) continue;
+    if (participant.hidden || isMixerServiceIdentity(participant.identity)) continue;
     const terms = termsByChannel[participant.channel_id] ?? [];
     terms.push(participant.display_name, participant.identity);
     termsByChannel[participant.channel_id] = terms;
@@ -3557,7 +4075,9 @@ export function applyPublicEvent(
       if (Array.isArray(event.participants)) {
         return {
           channels: [...channels],
-          participants: [...event.participants],
+          participants: event.participants.filter(
+            (p) => !isMixerServiceIdentity(p.identity),
+          ),
           ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
         };
       }

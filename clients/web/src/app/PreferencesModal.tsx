@@ -4,6 +4,7 @@ import {
   clampBitrateBps,
   formatBitrateTierLabel,
 } from "../livekit-transport.ts";
+import type { DownlinkAudioMode } from "../index.ts";
 import type { LoopbackMode } from "../loopback.ts";
 import type { WebTransmitMode } from "../session.ts";
 import type { UpdateChannel } from "../update-checker.ts";
@@ -18,6 +19,7 @@ import type {
   WebAppViewState,
 } from "./state.ts";
 import {
+  AUDIO_MIX_UI_COPY,
   SYSTEM_DEFAULT_DEVICE_ID,
   VAD_HOLD_MAX_MS,
   VAD_HOLD_MIN_MS,
@@ -31,8 +33,10 @@ import {
   isSignedInToAccount,
   preferredDisplayLabel,
   preferredHandle,
+  resolveDownlinkAudioPickerState,
   systemDefaultDeviceLabel,
 } from "./state.ts";
+import { AudioMixDisabledLeadingIcon } from "./AudioMixUI.tsx";
 import { AudioMeterBar } from "./AudioMeterBar.tsx";
 import { LoopbackPanel } from "./LoopbackPanel.tsx";
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
@@ -76,6 +80,7 @@ interface PreferencesModalProps {
   onAudioBitrateChange: (bitrateBps: number) => void;
   onHiResAudioChange: (enabled: boolean) => void;
   onAutoGainControlChange: (enabled: boolean) => void;
+  onDownlinkAudioModeChange?: (mode: DownlinkAudioMode) => void;
   onNotifyChatMentionChange?: (enabled: boolean) => void;
   onLoopbackModeChange: (mode: LoopbackMode) => void;
   onLoopbackGainChange: (gain: number) => void;
@@ -162,6 +167,7 @@ export function PreferencesModal({
   onAudioBitrateChange,
   onHiResAudioChange,
   onAutoGainControlChange,
+  onDownlinkAudioModeChange,
   onNotifyChatMentionChange,
   onLoopbackModeChange,
   onLoopbackGainChange,
@@ -236,6 +242,14 @@ export function PreferencesModal({
   const diagLabels = getDiagnosticUiLabels(locale);
   const update = state.update;
   const inVoice = state.connectionState.status === "connected";
+  const downlinkPicker = resolveDownlinkAudioPickerState({
+    preferredMode: audio.downlinkAudioMode,
+    audioMix: state.audioMix,
+    isE2EEChannel: state.e2eeEnabled,
+    isConnectedToServer: state.serverConnected,
+    serverSupportsAudioMix: Boolean(state.serverInfo?.capabilities?.server_audio_mix),
+    isInVoiceChannel: inVoice,
+  });
   const [customUrlDraft, setCustomUrlDraft] = useState(update.customManifestUrl);
   const [customUrlError, setCustomUrlError] = useState<string | null>(null);
   const [confirmingVoiceReload, setConfirmingVoiceReload] = useState(false);
@@ -926,6 +940,56 @@ export function PreferencesModal({
                       onOutputVolumeChange(Number((e.currentTarget as HTMLInputElement).value))
                     }
                   />
+                </div>
+              </section>
+
+              <section class="prefs-card">
+                <h3 class="prefs-card-title">{AUDIO_MIX_UI_COPY.downlinkAudioTitle}</h3>
+                <div class="prefs-form-block">
+                  <span class="prefs-field-label">
+                    {AUDIO_MIX_UI_COPY.downlinkAudioModeLabel}
+                  </span>
+                  <div
+                    class="prefs-segmented"
+                    role="group"
+                    aria-label={AUDIO_MIX_UI_COPY.downlinkAudioModeLabel}
+                  >
+                    <button
+                      type="button"
+                      class={`prefs-seg-btn${downlinkPicker.displayMode === "mixed" ? " active" : ""}`}
+                      aria-pressed={downlinkPicker.displayMode === "mixed"}
+                      disabled={!downlinkPicker.isEnabled}
+                      onClick={() => onDownlinkAudioModeChange?.("mixed")}
+                    >
+                      {AUDIO_MIX_UI_COPY.serverMixedOption}
+                    </button>
+                    <button
+                      type="button"
+                      class={`prefs-seg-btn${downlinkPicker.displayMode === "direct" ? " active" : ""}`}
+                      aria-pressed={downlinkPicker.displayMode === "direct"}
+                      disabled={!downlinkPicker.isEnabled}
+                      onClick={() => onDownlinkAudioModeChange?.("direct")}
+                    >
+                      {AUDIO_MIX_UI_COPY.directPerUserOption}
+                    </button>
+                  </div>
+                </div>
+
+                {downlinkPicker.isModeSwitchInFlight && (
+                  <div class="audio-mix-switching-row" role="status" aria-live="polite">
+                    <span class="audio-mix-mini-spinner" aria-hidden="true" />
+                    <span>{AUDIO_MIX_UI_COPY.switchingDownlinkModeLabel}</span>
+                  </div>
+                )}
+
+                <div class="audio-mix-footnote-row">
+                  {downlinkPicker.disabledReason && (
+                    <AudioMixDisabledLeadingIcon
+                      reason={downlinkPicker.disabledReason}
+                      size={13}
+                    />
+                  )}
+                  <p class="prefs-caption">{downlinkPicker.footnote}</p>
                 </div>
               </section>
 

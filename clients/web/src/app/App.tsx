@@ -1071,6 +1071,22 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onSelectTrack={(trackId) => controller.selectMixerTrack(trackId)}
           onUpdateTrack={(trackId, partial) => controller.updateMixerTrack(trackId, partial)}
           onResetTracks={() => controller.resetMixerTracks()}
+          onUpdateParticipantAudio={(participantId, partial) =>
+            controller.setParticipantAudio(participantId, partial)
+          }
+          onResetParticipantAudio={(participantId) =>
+            controller.resetParticipantAudio(participantId)
+          }
+          onSwitchToServerMixed={() => controller.setDownlinkAudioMode("mixed")}
+          onAddRemoteUserFx={(participantId, kind) =>
+            controller.addRemoteUserFx(participantId, kind)
+          }
+          onToggleRemoteUserFx={(participantId, pluginId, enabled) =>
+            controller.toggleRemoteUserFx(participantId, pluginId, enabled)
+          }
+          onRemoveRemoteUserFx={(participantId, pluginId) =>
+            controller.removeRemoteUserFx(participantId, pluginId)
+          }
         />
       ) : (
         <>
@@ -1246,6 +1262,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           onAudioBitrateChange={(bps) => controller.setAudioBitrateBps(bps)}
           onHiResAudioChange={(enabled) => controller.setHiResAudioEnabled(enabled)}
           onAutoGainControlChange={(enabled) => controller.setAutoGainControlEnabled(enabled)}
+          onDownlinkAudioModeChange={(mode) => controller.setDownlinkAudioMode(mode)}
           onNotifyChatMentionChange={(enabled) => controller.setNotifyChatMention(enabled)}
           onLoopbackModeChange={(mode) => void controller.setLoopbackMode(mode)}
           onLoopbackGainChange={(gain) => controller.setLoopbackGain(gain)}
@@ -1283,6 +1300,12 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         <ParticipantAudioModal
           participant={audioModalUser}
           preference={state.participantAudio[audioModalUser.identity] ?? { gain: 1, muted: false }}
+          audioMix={state.audioMix}
+          preferredDownlinkMode={state.audioPrefs.downlinkAudioMode}
+          isE2EEChannel={state.e2eeEnabled}
+          isConnectedToServer={state.serverConnected}
+          serverSupportsAudioMix={Boolean(state.serverInfo?.capabilities?.server_audio_mix)}
+          isInVoiceChannel={inVoice}
           canMove={canMoveParticipant({
             participantIdentity: audioModalUser.identity,
             selfIdentity: effectiveLocalIdentityFromState(state),
@@ -1292,6 +1315,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
           })}
           onMoveToChannel={() => setMovePickerUser(audioModalUser)}
           onChange={(partial) => controller.setParticipantAudio(audioModalUser.identity, partial)}
+          onSwitchToServerMixed={() => controller.setDownlinkAudioMode("mixed")}
           onReset={() => controller.resetParticipantAudio(audioModalUser.identity)}
           onClose={() => setAudioModalUser(null)}
         />

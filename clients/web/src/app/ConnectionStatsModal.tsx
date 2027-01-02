@@ -1,4 +1,8 @@
-import { formatQoSRows } from "./state.ts";
+import {
+  AUDIO_MIX_UI_COPY,
+  formatDownlinkAudioStats,
+  formatQoSRows,
+} from "./state.ts";
 import type { WebAppViewState } from "./state.ts";
 import { IconClose, IconCopy, IconLock } from "./Icons.tsx";
 
@@ -18,6 +22,7 @@ export function ConnectionStatsModal({
   onClose,
 }: ConnectionStatsModalProps) {
   const rows = formatQoSRows(state.qos);
+  const downlinkStats = formatDownlinkAudioStats(state.audioMix);
 
   return (
     <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Connection Statistics" onClick={onClose}>
@@ -30,6 +35,28 @@ export function ConnectionStatsModal({
         </div>
 
         <div class="qos-grid">
+          <div
+            class="qos-cell qos-cell-wide"
+            aria-label={
+              downlinkStats.reasonLabel
+                ? `${AUDIO_MIX_UI_COPY.downlinkAudioTitle}: ${downlinkStats.primary}, ${downlinkStats.reasonLabel}`
+                : `${AUDIO_MIX_UI_COPY.downlinkAudioTitle}: ${downlinkStats.primary}`
+            }
+          >
+            <span class="qos-label">{AUDIO_MIX_UI_COPY.downlinkAudioTitle}</span>
+            <div class="qos-downlink-values">
+              <span class="qos-value mono-val">{downlinkStats.primary}</span>
+              {downlinkStats.reasonLabel && (
+                <span
+                  class={`qos-downlink-reason${
+                    downlinkStats.reasonTone === "orange" ? " tone-warn" : ""
+                  }`}
+                >
+                  {downlinkStats.reasonLabel}
+                </span>
+              )}
+            </div>
+          </div>
           {rows.map((row) => (
             <div key={row.label} class="qos-cell">
               <span class="qos-label">{row.label}</span>

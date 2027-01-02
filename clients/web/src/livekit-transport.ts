@@ -15,13 +15,18 @@
  */
 
 import {
+  DEFAULT_AUDIO_MIXER_IDENTITY,
   MUMBO_REALTIME_TOPICS,
   MUMBO_STREAM_LIMITS,
+  buildDefaultMixTrackName,
   extractMediaOrigin,
+  isMixerServiceIdentity,
   isValidMumboTopic,
   redactMediaErrorMessage,
 } from "./index.ts";
 import type {
+  AudioMixFallbackReason,
+  DownlinkAudioMode,
   E2EEMode,
   LiveStreamTokenRole,
   MumboTextMessagePayload,
@@ -487,6 +492,7 @@ export interface RTCStatsReportLike {
 
 export interface LiveKitTrackLike {
   sid?: string;
+  name?: string;
   kind?: string;
   source?: string;
   isMuted?: boolean;
@@ -518,6 +524,8 @@ export interface LiveKitLocalAudioTrackLike extends LiveKitTrackLike {
 export interface LiveKitTrackPublicationLike {
   track?: LiveKitTrackLike | undefined;
   trackSid?: string;
+  trackName?: string;
+  name?: string;
   kind?: string;
   source?: string;
   isSubscribed?: boolean;
@@ -576,6 +584,19 @@ export interface LiveKitRoomLike {
   setE2EEEnabled?(enabled: boolean): Promise<void>;
   on(event: string, handler: LiveKitEventHandler): unknown;
   off?(event: string, handler: LiveKitEventHandler): unknown;
+  /**
+   * Optional browser-host audio attachment guard invoked before attaching an `<audio>` element
+   * on `TrackSubscribed`, preventing race-window playback of rejected/unwanted audio tracks.
+   */
+  setAudioTrackAttachGuard?(
+    guard:
+      | ((
+          track: LiveKitTrackLike,
+          publication: LiveKitTrackPublicationLike,
+          participant: LiveKitParticipantLike,
+        ) => boolean)
+      | null,
+  ): void;
   registerTextStreamHandler?(
     topic: string,
     handler: (reader: LiveKitTextStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>,
@@ -723,6 +744,339 @@ export interface SplitStreamRoomState {
   error_message: string | null;
 }
 
+export interface DownlinkAudioRoutingDirective {
+  mode: DownlinkAudioMode;
+  reason: AudioMixFallbackReason;
+  mixerIdentity: string;
+  mixTrackName: string;
+  /** Raw remote human mic identities that must be subscribed while in `"mixed"` mode. */
+  subscribedRawIdentities: ReadonlySet<string>;
+  /** Remote human identities routed through local WebAudio mixer gain/mute. */
+  locallyRoutedIdentities: ReadonlySet<string>;
+  /** Remote human identities muted locally immediately prior to fold unsubscribe. */
+  locallyMutedForFoldIdentities: ReadonlySet<string>;
+  /** Whether `mumbo-mix:<self>` should be subscribed right now. */
+  subscribeMixTrack: boolean;
+  /** Whether `mumbo-mix:<self>` playout must remain muted during transition/reconciliation. */
+  muteMixTrackPlayout: boolean;
+}
+
+export interface AudioMixPublicationDescriptor {
+  participantIdentity: string;
+  trackSid?: string;
+  trackName?: string;
+  kind?: string;
+  source?: unknown;
+  isStreamAudio?: boolean;
+  isWatchedStream?: boolean;
+  roomScope?: "primary" | "stream";
+}
+
+export type AudioMixVolumeRoute =
+  | { kind: "server_mix_track"; mutedForTransition: boolean }
+  | { kind: "stream_audio" }
+  | { kind: "local_track"; mutedForFold: boolean }
+  | { kind: "server_managed_do_not_touch" };
+
+export interface AudioMixTelemetrySnapshot {
+  mode: DownlinkAudioMode;
+  reason: AudioMixFallbackReason;
+  mixerIdentity: string;
+  mixTrackName: string;
+  mixerPresent: boolean;
+  mixTrackSubscribed: boolean;
+  subscribedMixTrackCount: number;
+  subscribedSplitTrackCount: number;
+  subscribedDirectTrackCount: number;
+  subscribedAudioTrackCount: number;
+  splitIdentities: string[];
+}
+
+export type AudioMixTransportEvent =
+  | { type: "mix_track_subscribed"; trackName: string; trackSid: string }
+  | { type: "mix_track_unsubscribed"; trackName: string; trackSid: string; isUnpublish: boolean }
+  | { type: "mixer_participant_connected"; identity: string }
+  | { type: "mixer_participant_left"; identity: string }
+  | { type: "remote_participant_joined"; identity: string }
+  | { type: "remote_participant_left"; identity: string }
+  | { type: "raw_track_subscribed"; identity: string; trackSid: string }
+  | { type: "raw_track_unsubscribed"; identity: string; trackSid: string; isUnpublish: boolean }
+  | { type: "room_disconnected" };
+
+export const DEFAULT_DIRECT_ROUTING_DIRECTIVE: Readonly<DownlinkAudioRoutingDirective> =
+  Object.freeze({
+    mode: "direct",
+    reason: "mixer_unavailable",
+    mixerIdentity: "mumbo-mixer",
+    mixTrackName: "",
+    subscribedRawIdentities: new Set<string>(),
+    locallyRoutedIdentities: new Set<string>(),
+    locallyMutedForFoldIdentities: new Set<string>(),
+    subscribeMixTrack: false,
+    muteMixTrackPlayout: false,
+  });
+
+/**
+ * Generation-guarded reconciliation mute hold for `mumbo-mix:<self>`.
+ * Explicitly reset across connect(), connect error rollback, disconnect(), and
+ * room disconnects so a superseded reconciliation task never leaks a permanent mute.
+ */
+export class AudioSubscriptionReconcileState {
+  private _generation = 0;
+  private _holdMixTrackMuted = false;
+
+  get generation(): number {
+    return this._generation;
+  }
+
+  get holdMixTrackMuted(): boolean {
+    return this._holdMixTrackMuted;
+  }
+
+  beginReconciliation(shouldHoldMixTrackMuted: boolean): number {
+    this._generation += 1;
+    if (shouldHoldMixTrackMuted) {
+      this._holdMixTrackMuted = true;
+    }
+    return this._generation;
+  }
+
+  finishReconciliation(token: number): void {
+    if (this._generation !== token) return;
+    this._holdMixTrackMuted = false;
+  }
+
+  reset(): void {
+    this._generation += 1;
+    this._holdMixTrackMuted = false;
+  }
+}
+
+function areStringSetsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) {
+    if (!b.has(item)) return false;
+  }
+  return true;
+}
+
+/**
+ * Pure, unit-testable ADR-0009 downlink audio subscription & playback router.
+ *
+ * Ruling #1861 invariant: `mumbo-mixer` publishes `mumbo-mix:<listener>` with
+ * `TrackSource::Microphone`. Every routing decision ALWAYS checks
+ * `participantIdentity === mixerIdentity` BEFORE inspecting `Track.Source` or
+ * stream/human microphone classification, on both publication discovery and
+ * `TrackSubscribed` / playback attachment.
+ */
+export class AudioMixSubscriptionRouter {
+  private routing: DownlinkAudioRoutingDirective;
+  readonly reconcileState = new AudioSubscriptionReconcileState();
+
+  constructor(initial: Partial<DownlinkAudioRoutingDirective> = {}) {
+    this.routing = this.normalizeDirective(initial);
+  }
+
+  private normalizeDirective(
+    partial: Partial<DownlinkAudioRoutingDirective>,
+  ): DownlinkAudioRoutingDirective {
+    const rawMixer = partial.mixerIdentity?.trim() ?? "";
+    return {
+      mode: partial.mode === "mixed" ? "mixed" : "direct",
+      reason: partial.reason ?? (partial.mode === "mixed" ? "default" : "mixer_unavailable"),
+      mixerIdentity: rawMixer.length > 0 ? rawMixer : DEFAULT_AUDIO_MIXER_IDENTITY,
+      mixTrackName: partial.mixTrackName?.trim() ?? "",
+      subscribedRawIdentities: new Set(partial.subscribedRawIdentities ?? []),
+      locallyRoutedIdentities: new Set(partial.locallyRoutedIdentities ?? []),
+      locallyMutedForFoldIdentities: new Set(partial.locallyMutedForFoldIdentities ?? []),
+      subscribeMixTrack: Boolean(partial.subscribeMixTrack),
+      muteMixTrackPlayout: Boolean(partial.muteMixTrackPlayout),
+    };
+  }
+
+  getRouting(): DownlinkAudioRoutingDirective {
+    return this.routing;
+  }
+
+  setRouting(next: Partial<DownlinkAudioRoutingDirective>): DownlinkAudioRoutingDirective {
+    this.routing = this.normalizeDirective(next);
+    return this.routing;
+  }
+
+  resetToDirect(reason: AudioMixFallbackReason = "mixer_unavailable"): DownlinkAudioRoutingDirective {
+    this.reconcileState.reset();
+    this.routing = this.normalizeDirective({
+      mode: "direct",
+      reason,
+      mixerIdentity: this.routing.mixerIdentity,
+      mixTrackName: "",
+      subscribeMixTrack: false,
+      muteMixTrackPlayout: false,
+    });
+    return this.routing;
+  }
+
+  isMixerParticipant(identity: string | null | undefined): boolean {
+    return isMixerServiceIdentity(identity, this.routing.mixerIdentity);
+  }
+
+  filterVisibleParticipants<T extends { identity: string; hidden?: boolean }>(
+    participants: readonly T[],
+  ): T[] {
+    return participants.filter(
+      (p) => !p.hidden && !this.isMixerParticipant(p.identity),
+    );
+  }
+
+  filterVisibleSpeakerIdentities(identities: readonly string[]): string[] {
+    return identities.filter(
+      (id) => typeof id === "string" && id.length > 0 && !this.isMixerParticipant(id),
+    );
+  }
+
+  /**
+   * Determines whether an audio track publication should be subscribed.
+   * Ruling #1861: ALWAYS checks `isMixerParticipant(participantIdentity)` FIRST.
+   */
+  shouldSubscribeAudio(pub: AudioMixPublicationDescriptor): boolean {
+    if (pub.kind !== undefined && pub.kind !== "audio") {
+      return false;
+    }
+
+    // 1. Identity-first mixer routing (MUST run before source / stream / human checks).
+    if (this.isMixerParticipant(pub.participantIdentity)) {
+      if (pub.roomScope === "stream") {
+        return false;
+      }
+      if (!this.routing.subscribeMixTrack || this.routing.mixTrackName.length === 0) {
+        return false;
+      }
+      return (pub.trackName ?? "") === this.routing.mixTrackName;
+    }
+
+    // 2. Watched screen_share_audio / WHIP stream audio (secondary stream room stays isolated).
+    if (pub.isStreamAudio) {
+      return Boolean(pub.isWatchedStream);
+    }
+
+    // 3. Never subscribe voice mic tracks on the isolated secondary stream room.
+    if (pub.roomScope === "stream") {
+      return false;
+    }
+
+    // 4. Primary voice room human microphone tracks.
+    if (this.routing.mode === "direct") {
+      return true;
+    }
+    return (
+      pub.participantIdentity.length > 0 &&
+      this.routing.subscribedRawIdentities.has(pub.participantIdentity)
+    );
+  }
+
+  /**
+   * Identical identity-first playback gate enforced on `TrackSubscribed` and browser
+   * `<audio>` element attachment to eliminate race-window double audio.
+   */
+  shouldAllowAudioPlayback(pub: AudioMixPublicationDescriptor): boolean {
+    return this.shouldSubscribeAudio(pub);
+  }
+
+  /**
+   * Resolves local WebAudio volume routing for an audio publication.
+   * Identity-first: mixer track is scaled only by global output/deafen/transition mute;
+   * non-split human speakers in Mixed mode are strictly server-managed.
+   */
+  resolveVolumeRoute(
+    participantIdentity: string | null | undefined,
+    isStreamAudio: boolean,
+  ): AudioMixVolumeRoute {
+    if (this.isMixerParticipant(participantIdentity)) {
+      return {
+        kind: "server_mix_track",
+        mutedForTransition:
+          !this.routing.subscribeMixTrack ||
+          this.routing.muteMixTrackPlayout ||
+          this.reconcileState.holdMixTrackMuted,
+      };
+    }
+
+    if (isStreamAudio) {
+      return { kind: "stream_audio" };
+    }
+
+    if (this.routing.mode === "direct") {
+      return { kind: "local_track", mutedForFold: false };
+    }
+
+    if (!participantIdentity) {
+      return { kind: "server_managed_do_not_touch" };
+    }
+    if (this.routing.locallyMutedForFoldIdentities.has(participantIdentity)) {
+      return { kind: "local_track", mutedForFold: true };
+    }
+    if (
+      this.routing.locallyRoutedIdentities.has(participantIdentity) ||
+      this.routing.subscribedRawIdentities.has(participantIdentity)
+    ) {
+      return { kind: "local_track", mutedForFold: false };
+    }
+    return { kind: "server_managed_do_not_touch" };
+  }
+
+  shouldApplyLocalPlayoutUpdate(participantIdentity: string): boolean {
+    return this.resolveVolumeRoute(participantIdentity, false).kind === "local_track";
+  }
+
+  needsSubscriptionReconciliation(
+    prev: DownlinkAudioRoutingDirective,
+    next: DownlinkAudioRoutingDirective,
+  ): boolean {
+    return (
+      prev.mode !== next.mode ||
+      prev.subscribeMixTrack !== next.subscribeMixTrack ||
+      prev.mixTrackName !== next.mixTrackName ||
+      prev.mixerIdentity !== next.mixerIdentity ||
+      !areStringSetsEqual(prev.subscribedRawIdentities, next.subscribedRawIdentities)
+    );
+  }
+
+  shouldPreMuteBeforeUnsubscribe(
+    pub: AudioMixPublicationDescriptor & { isCurrentlySubscribed: boolean },
+  ): boolean {
+    if (!pub.isCurrentlySubscribed) return false;
+    return !this.shouldSubscribeAudio(pub);
+  }
+
+  shouldHoldMixTrackMutedDuringReconciliation(
+    prev: DownlinkAudioRoutingDirective,
+    next: DownlinkAudioRoutingDirective,
+  ): boolean {
+    return (
+      (prev.mode === "direct" && next.mode === "mixed") ||
+      !next.subscribeMixTrack ||
+      next.muteMixTrackPlayout
+    );
+  }
+
+  /**
+   * Distinguishes `TrackUnpublished` (`isUnpublish === true`) from `TrackUnsubscribed`
+   * (`isUnpublish === false`, checking `!isCurrentlySubscribed`) and guards against
+   * clearing a healthy mix track when a same-name replacement track (different SID) is
+   * already subscribed or when a delayed unsubscribe arrives during rapid hot-switching.
+   */
+  shouldEmitTrackUnsubscribedEvent(options: {
+    isUnpublish: boolean;
+    isCurrentlySubscribed: boolean;
+    hasSubscribedReplacementTrack?: boolean;
+  }): boolean {
+    if (options.hasSubscribedReplacementTrack) {
+      return false;
+    }
+    return options.isUnpublish || !options.isCurrentlySubscribed;
+  }
+}
+
 export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   is_recording: boolean;
   is_local_speaking: boolean;
@@ -736,6 +1090,7 @@ export interface LiveKitExtendedSnapshot extends WebVoiceSessionSnapshot {
   split_stream_status?: SplitStreamRoomStatus;
   switch_phase?: TransportSwitchPhase;
   switch_target_channel_id?: string | null;
+  audio_mix_telemetry?: AudioMixTelemetrySnapshot;
 }
 
 export interface LiveKitTransportTiming {
@@ -1316,6 +1671,8 @@ interface RemoteTrackAudioChain {
   track: LiveKitRemoteAudioTrackLike;
   gainNode: WebAudioGainNodeLike;
   pannerNode: WebAudioPannerNodeLike | null;
+  isMixTrack: boolean;
+  transitionMuted: boolean;
 }
 
 /**
@@ -1330,6 +1687,7 @@ export class RemoteTrackAudioMixer {
   private readonly chains = new Map<string, RemoteTrackAudioChain>();
   private readonly mixByParticipant = new Map<string, WebAudioMixSettings>();
   private globalDeafened = false;
+  private globalOutputVolume = 1.0;
 
   constructor(options: {
     audioContextFactory?: () => WebAudioContextLike;
@@ -1357,6 +1715,11 @@ export class RemoteTrackAudioMixer {
     return this.audioContext;
   }
 
+  getParticipantMix(participantIdentity: string): WebAudioMixSettings {
+    const existing = this.mixByParticipant.get(participantIdentity);
+    return existing ? { ...existing } : { gain: 1, muted: false };
+  }
+
   setGlobalDeafened(deafened: boolean): void {
     this.globalDeafened = deafened;
     for (const chain of this.chains.values()) {
@@ -1364,7 +1727,43 @@ export class RemoteTrackAudioMixer {
     }
   }
 
-  setParticipantMix(participantIdentity: string, mix: Partial<WebAudioMixSettings>): void {
+  setGlobalOutputVolume(volume: number): void {
+    this.globalOutputVolume = clamp(volume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+    for (const chain of this.chains.values()) {
+      this.applyGainToChain(chain);
+    }
+  }
+
+  setTrackTransitionMuted(trackId: string, muted: boolean): void {
+    const chain = this.chains.get(trackId);
+    if (!chain) return;
+    chain.transitionMuted = Boolean(muted);
+    this.applyGainToChain(chain);
+  }
+
+  setParticipantTransitionMuted(participantIdentity: string, muted: boolean): void {
+    for (const chain of this.chains.values()) {
+      if (!chain.isMixTrack && chain.participantIdentity === participantIdentity) {
+        chain.transitionMuted = Boolean(muted);
+        this.applyGainToChain(chain);
+      }
+    }
+  }
+
+  setMixTrackTransitionMuted(muted: boolean): void {
+    for (const chain of this.chains.values()) {
+      if (chain.isMixTrack) {
+        chain.transitionMuted = Boolean(muted);
+        this.applyGainToChain(chain);
+      }
+    }
+  }
+
+  setParticipantMix(
+    participantIdentity: string,
+    mix: Partial<WebAudioMixSettings>,
+    options: { applyToActiveTracks?: boolean } = {},
+  ): void {
     const current = this.mixByParticipant.get(participantIdentity) ?? { gain: 1, muted: false };
     const updated: WebAudioMixSettings = {
       gain: mix.gain !== undefined ? clamp(mix.gain, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN) : current.gain,
@@ -1373,8 +1772,12 @@ export class RemoteTrackAudioMixer {
     };
     this.mixByParticipant.set(participantIdentity, updated);
 
+    if (options.applyToActiveTracks === false) {
+      return;
+    }
+
     for (const chain of this.chains.values()) {
-      if (chain.participantIdentity === participantIdentity) {
+      if (!chain.isMixTrack && chain.participantIdentity === participantIdentity) {
         this.applyGainToChain(chain);
         this.applyPanToChain(chain);
       }
@@ -1385,6 +1788,7 @@ export class RemoteTrackAudioMixer {
     trackId: string,
     participantIdentity: string,
     track: LiveKitRemoteAudioTrackLike,
+    options: { isMixTrack?: boolean; transitionMuted?: boolean } = {},
   ): void {
     if (this.chains.has(trackId)) {
       this.detach(trackId);
@@ -1394,10 +1798,12 @@ export class RemoteTrackAudioMixer {
       this.audioContext = this.audioContextFactory();
     }
 
+    const isMixTrack = options.isMixTrack === true;
     const gainNode = this.audioContext.createGain();
     const shouldCreatePanner =
-      this.enableSpatialAudio ||
-      this.mixByParticipant.get(participantIdentity)?.pan !== undefined;
+      !isMixTrack &&
+      (this.enableSpatialAudio ||
+        this.mixByParticipant.get(participantIdentity)?.pan !== undefined);
     const pannerNode =
       shouldCreatePanner && typeof this.audioContext.createStereoPanner === "function"
         ? this.audioContext.createStereoPanner()
@@ -1414,11 +1820,25 @@ export class RemoteTrackAudioMixer {
       track,
       gainNode,
       pannerNode,
+      isMixTrack,
+      transitionMuted: options.transitionMuted === true,
     };
     this.applyGainToChain(chain);
     this.applyPanToChain(chain);
     track.setWebAudioPlugins?.(plugins);
     this.chains.set(trackId, chain);
+  }
+
+  attachMixTrack(
+    trackId: string,
+    participantIdentity: string,
+    track: LiveKitRemoteAudioTrackLike,
+    mutedForTransition = false,
+  ): void {
+    this.attach(trackId, participantIdentity, track, {
+      isMixTrack: true,
+      transitionMuted: mutedForTransition,
+    });
   }
 
   detach(trackId: string): boolean {
@@ -1443,12 +1863,22 @@ export class RemoteTrackAudioMixer {
   }
 
   private applyGainToChain(chain: RemoteTrackAudioChain): void {
+    if (chain.isMixTrack) {
+      const effectiveGain =
+        this.globalDeafened || chain.transitionMuted
+          ? 0
+          : clamp(this.globalOutputVolume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+      chain.gainNode.gain.value = effectiveGain;
+      chain.track.setVolume?.(effectiveGain);
+      return;
+    }
     const mix = this.mixByParticipant.get(chain.participantIdentity);
     const effectiveGain =
-      this.globalDeafened || mix?.muted === true
+      this.globalDeafened || chain.transitionMuted || mix?.muted === true
         ? 0
-        : clamp(mix?.gain ?? 1, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+        : clamp((mix?.gain ?? 1) * this.globalOutputVolume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
     chain.gainNode.gain.value = effectiveGain;
+    chain.track.setVolume?.(effectiveGain);
   }
 
   private applyPanToChain(chain: RemoteTrackAudioChain): void {
@@ -1460,6 +1890,24 @@ export class RemoteTrackAudioMixer {
       chain.pannerNode.positionX.value = pan;
     }
   }
+}
+
+interface RemoteAudioPublicationRecord {
+  trackSid: string;
+  trackName: string;
+  participantIdentity: string;
+  publication: LiveKitTrackPublicationLike;
+  isMixerTrack: boolean;
+  roomScope: MediaRoomScope;
+}
+
+interface SubscribedAudioTrackRecord {
+  trackSid: string;
+  trackName: string;
+  participantIdentity: string;
+  track: LiveKitRemoteAudioTrackLike;
+  publication: LiveKitTrackPublicationLike | null;
+  isMixTrack: boolean;
 }
 
 /**
@@ -1479,7 +1927,11 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   private readonly extendedListeners = new Set<(snapshot: LiveKitExtendedSnapshot) => void>();
   private readonly videoTrackListeners = new Set<() => void>();
   private readonly splitStreamListeners = new Set<(state: SplitStreamRoomState) => void>();
+  private readonly audioMixEventListeners = new Set<(event: AudioMixTransportEvent) => void>();
+  private readonly audioMixRouter = new AudioMixSubscriptionRouter();
   private readonly subscribedTracks = new Map<string, LiveKitTrackLike>();
+  private readonly subscribedAudioRecords = new Map<string, SubscribedAudioTrackRecord>();
+  private readonly remoteAudioPublications = new Map<string, RemoteAudioPublicationRecord>();
   private readonly localTracks = new Set<LiveKitLocalAudioTrackLike>();
   private readonly remoteVideoPublications = new Map<string, RemoteVideoPublicationRecord>();
   private readonly remoteStreamAudioRecords = new Map<string, RemoteStreamAudioRecord>();
@@ -1492,6 +1944,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     string,
     (reader: LiveKitTextStreamReaderLike, participantInfo: { identity: string }) => void | Promise<void>
   >();
+
+  private mixerParticipantPresent = false;
+  private explicitAudioMixRoutingConfigured = false;
+  private globalOutputVolume = 1.0;
 
   private streamAudioContext: WebAudioContextLike | null = null;
   private isScreenSharing = false;
@@ -1684,7 +2140,243 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       split_stream_status: this.splitStreamState.status,
       switch_phase: this.switchPhase,
       switch_target_channel_id: this.switchTargetChannelId,
+      audio_mix_telemetry: this.getAudioMixTelemetry(),
     };
+  }
+
+  get audioMixSubscriptionRouter(): AudioMixSubscriptionRouter {
+    return this.audioMixRouter;
+  }
+
+  getE2EEMetadata(): ValidatedE2EEMetadata {
+    return { ...this.e2eeMeta };
+  }
+
+  subscribeAudioMixEvents(listener: (event: AudioMixTransportEvent) => void): () => void {
+    this.audioMixEventListeners.add(listener);
+    return () => {
+      this.audioMixEventListeners.delete(listener);
+    };
+  }
+
+  getAudioMixTelemetry(): AudioMixTelemetrySnapshot {
+    const routing = this.audioMixRouter.getRouting();
+    let mixTrackSubscribed = false;
+    let subscribedMixTrackCount = 0;
+    let subscribedSplitTrackCount = 0;
+    let subscribedDirectTrackCount = 0;
+    const splitSet = new Set<string>();
+
+    for (const rec of this.subscribedAudioRecords.values()) {
+      if (rec.isMixTrack) {
+        if (routing.mixTrackName.length === 0 || rec.trackName === routing.mixTrackName) {
+          mixTrackSubscribed = true;
+          subscribedMixTrackCount += 1;
+        }
+      } else if (routing.mode === "mixed") {
+        subscribedSplitTrackCount += 1;
+        splitSet.add(rec.participantIdentity);
+      } else {
+        subscribedDirectTrackCount += 1;
+      }
+    }
+
+    return {
+      mode: routing.mode,
+      reason: routing.reason,
+      mixerIdentity: routing.mixerIdentity,
+      mixTrackName: routing.mixTrackName,
+      mixerPresent: this.mixerParticipantPresent,
+      mixTrackSubscribed,
+      subscribedMixTrackCount,
+      subscribedSplitTrackCount,
+      subscribedDirectTrackCount,
+      subscribedAudioTrackCount: this.subscribedAudioRecords.size,
+      splitIdentities: Array.from(splitSet).sort(),
+    };
+  }
+
+  setGlobalOutputVolume(volume: number): void {
+    this.globalOutputVolume = clamp(volume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+    this.mixer.setGlobalOutputVolume(this.globalOutputVolume);
+    this.refreshAudioMixPlayoutVolumes();
+  }
+
+  /**
+   * Applies a declarative ADR-0009 downlink audio routing directive with deterministic
+   * anti-double-audio ordering:
+   * 1. Synchronously mutes every subscribed audio track that is leaving the active set,
+   *    and holds `mumbo-mix:<self>` muted during `direct -> mixed` reconciliation.
+   * 2. Unsubscribes undesired tracks and subscribes newly desired tracks.
+   * 3. Clears generation-guarded reconciliation mute hold in `finally` and refreshes
+   *    active playout gains so newly active target tracks unmute only after old tracks
+   *    are silenced and unsubscribed.
+   */
+  async applyDownlinkAudioRouting(
+    directive: Partial<DownlinkAudioRoutingDirective>,
+  ): Promise<void> {
+    this.explicitAudioMixRoutingConfigured = true;
+    const prev = this.audioMixRouter.getRouting();
+    const next = this.audioMixRouter.setRouting(directive);
+    const needsReconcile = this.audioMixRouter.needsSubscriptionReconciliation(prev, next);
+    const holdMixMuted = this.audioMixRouter.shouldHoldMixTrackMutedDuringReconciliation(prev, next);
+    const room = this.room;
+    const generation = this.connectGeneration;
+
+    let reconcileToken: number | null = null;
+    if (needsReconcile) {
+      reconcileToken = this.audioMixRouter.reconcileState.beginReconciliation(holdMixMuted);
+    }
+
+    // Step 1: Synchronous pre-mute of every track scheduled for unsubscribe or fold/transition hold.
+    for (const rec of this.subscribedAudioRecords.values()) {
+      const shouldKeep = this.audioMixRouter.shouldSubscribeAudio({
+        participantIdentity: rec.participantIdentity,
+        trackSid: rec.trackSid,
+        trackName: rec.trackName,
+        kind: "audio",
+        isStreamAudio: false,
+        roomScope: "primary",
+      });
+      if (!shouldKeep) {
+        this.mixer.setTrackTransitionMuted(rec.trackSid, true);
+        rec.track.setVolume?.(0);
+      }
+    }
+    this.refreshAudioMixPlayoutVolumes();
+
+    try {
+      if (room && this.room === room && this.connectGeneration === generation) {
+        const unsubPromises: Array<Promise<unknown>> = [];
+        const pubsToSubscribe: LiveKitTrackPublicationLike[] = [];
+
+        for (const pubRec of this.remoteAudioPublications.values()) {
+          if (pubRec.roomScope !== "primary") continue;
+          const desired = this.audioMixRouter.shouldSubscribeAudio({
+            participantIdentity: pubRec.participantIdentity,
+            trackSid: pubRec.trackSid,
+            trackName: pubRec.trackName,
+            kind: "audio",
+            isStreamAudio: false,
+            roomScope: "primary",
+          });
+          const subscribedRec = this.subscribedAudioRecords.get(pubRec.trackSid);
+          const isCurrentlySubscribed = Boolean(
+            pubRec.publication.isSubscribed || subscribedRec !== undefined,
+          );
+
+          if (!desired && isCurrentlySubscribed) {
+            if (subscribedRec) {
+              this.mixer.setTrackTransitionMuted(subscribedRec.trackSid, true);
+              subscribedRec.track.setVolume?.(0);
+            }
+            if (typeof pubRec.publication.setSubscribed === "function") {
+              unsubPromises.push(
+                Promise.resolve(pubRec.publication.setSubscribed(false)).catch(() => undefined),
+              );
+            }
+          } else if (desired && !pubRec.publication.isSubscribed) {
+            pubsToSubscribe.push(pubRec.publication);
+          }
+        }
+
+        // Wait for unsubscribes to settle BEFORE subscribing replacement tracks or lifting mute hold.
+        if (unsubPromises.length > 0) {
+          await Promise.allSettled(unsubPromises);
+        }
+        if (this.room === room && this.connectGeneration === generation && pubsToSubscribe.length > 0) {
+          const subPromises: Array<Promise<unknown>> = [];
+          for (const pub of pubsToSubscribe) {
+            if (typeof pub.setSubscribed === "function") {
+              subPromises.push(Promise.resolve(pub.setSubscribed(true)).catch(() => undefined));
+            }
+          }
+          if (subPromises.length > 0) {
+            await Promise.allSettled(subPromises);
+          }
+        }
+        // Rapid mixed -> direct -> mixed guard: if mumbo-mix:<self> is still actively subscribed
+        // when re-entering subscribeMixTrack, re-notify coordinator so switching_to_mixed never stalls.
+        if (
+          this.room === room &&
+          this.connectGeneration === generation &&
+          next.subscribeMixTrack &&
+          !prev.subscribeMixTrack &&
+          next.mixTrackName.length > 0
+        ) {
+          for (const rec of this.subscribedAudioRecords.values()) {
+            if (
+              rec.isMixTrack &&
+              rec.trackName === next.mixTrackName &&
+              rec.publication?.isSubscribed !== false
+            ) {
+              this.emitAudioMixEvent({
+                type: "mix_track_subscribed",
+                trackName: rec.trackName,
+                trackSid: rec.trackSid,
+              });
+              break;
+            }
+          }
+        }
+      }
+    } finally {
+      if (reconcileToken !== null) {
+        this.audioMixRouter.reconcileState.finishReconciliation(reconcileToken);
+      }
+      if (this.room === room && this.connectGeneration === generation) {
+        this.refreshAudioMixPlayoutVolumes();
+        this.syncActiveSpeakers();
+        this.emit();
+      }
+    }
+  }
+
+  /**
+   * Anti-double-audio re-fold step 1: synchronously mutes local playout and awaits
+   * raw SFU microphone track unsubscribe for `identity` BEFORE the coordinator sends
+   * `PUT { split: false }` to re-add the speaker to the server mix.
+   */
+  async prepareLocalFoldUnsubscribe(identity: string): Promise<void> {
+    const trimmed = identity.trim();
+    if (!trimmed || this.audioMixRouter.isMixerParticipant(trimmed)) return;
+
+    this.mixer.setParticipantTransitionMuted(trimmed, true);
+    const unsubPromises: Array<Promise<unknown>> = [];
+    const detachedSids: string[] = [];
+
+    for (const [sid, rec] of this.subscribedAudioRecords.entries()) {
+      if (!rec.isMixTrack && rec.participantIdentity === trimmed) {
+        this.mixer.setTrackTransitionMuted(sid, true);
+        rec.track.setVolume?.(0);
+        detachedSids.push(sid);
+      }
+    }
+
+    for (const pubRec of this.remoteAudioPublications.values()) {
+      if (
+        pubRec.roomScope === "primary" &&
+        !pubRec.isMixerTrack &&
+        pubRec.participantIdentity === trimmed
+      ) {
+        if (typeof pubRec.publication.setSubscribed === "function") {
+          unsubPromises.push(
+            Promise.resolve(pubRec.publication.setSubscribed(false)).catch(() => undefined),
+          );
+        }
+      }
+    }
+
+    if (unsubPromises.length > 0) {
+      await Promise.allSettled(unsubPromises);
+    }
+
+    for (const sid of detachedSids) {
+      this.subscribedTracks.delete(sid);
+      this.subscribedAudioRecords.delete(sid);
+      this.mixer.detach(sid);
+    }
+    this.emit();
   }
 
   isStreamRoomSplit(): boolean {
@@ -2150,6 +2842,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   async connect(params: WebVoiceJoinParams): Promise<void> {
     const generation = ++this.connectGeneration;
+    // Reset reconciliation mute hold immediately before any async cross-node teardown or early return.
+    this.audioMixRouter.reconcileState.reset();
     const nextOrigin = extractMediaOrigin(params.url);
     const prevOrigin = this.activeVoiceOrigin;
     const isCrossNodeSwitch = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
@@ -2203,6 +2897,44 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
 
     this.activeVoiceOrigin = nextOrigin;
+    this.audioMixRouter.reconcileState.reset();
+    this.mixerParticipantPresent = false;
+    if (!this.explicitAudioMixRoutingConfigured) {
+      const tokenMix = params.audio_mix;
+      const isE2EEJoin =
+        Boolean(params.e2ee_enabled) ||
+        Boolean(this.e2eeConfig && this.e2eeConfig.mode !== "none") ||
+        tokenMix?.reason === "e2ee";
+      if (!isE2EEJoin && tokenMix && tokenMix.mode === "mixed") {
+        const mixTrackName =
+          tokenMix.mix_track_name || buildDefaultMixTrackName(params.identity);
+        this.audioMixRouter.setRouting({
+          mode: "mixed",
+          reason: tokenMix.reason,
+          mixerIdentity: tokenMix.mixer_identity || DEFAULT_AUDIO_MIXER_IDENTITY,
+          mixTrackName,
+          subscribedRawIdentities: new Set<string>(),
+          locallyRoutedIdentities: new Set<string>(),
+          locallyMutedForFoldIdentities: new Set<string>(),
+          subscribeMixTrack: true,
+          muteMixTrackPlayout: false,
+        });
+      } else {
+        this.audioMixRouter.setRouting({
+          mode: "direct",
+          reason: isE2EEJoin
+            ? "e2ee"
+            : (tokenMix?.reason ?? "mixer_unavailable"),
+          mixerIdentity: tokenMix?.mixer_identity || DEFAULT_AUDIO_MIXER_IDENTITY,
+          mixTrackName: tokenMix?.mix_track_name || buildDefaultMixTrackName(params.identity),
+          subscribedRawIdentities: new Set<string>(),
+          locallyRoutedIdentities: new Set<string>(),
+          locallyMutedForFoldIdentities: new Set<string>(),
+          subscribeMixTrack: false,
+          muteMixTrackPlayout: false,
+        });
+      }
+    }
 
     this.duplicateIdentityKicked = false;
     this.connectionQuality = "unknown";
@@ -2244,6 +2976,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         this.e2eeConfig.workerFactory?.() ?? this.roomFactory.createE2EEWorker?.();
       if (!localKeyProvider || !worker) {
         this.e2eeMeta = { ...this.e2eeMeta, enabled: false, keyDerivation: null };
+        this.audioMixRouter.reconcileState.reset();
+        this.explicitAudioMixRoutingConfigured = false;
         this.switchPhase = "failed";
         this.emit();
         throw new Error(
@@ -2259,6 +2993,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
     const room = this.roomFactory.createRoom(roomOptions);
     this.room = room;
+    room.setAudioTrackAttachGuard?.((track, publication, participant) =>
+      this.shouldAllowBrowserAudioAttach(track, publication, participant),
+    );
     this.bindRoomEvents(room, generation);
     if (typeof room.registerTextStreamHandler === "function") {
       for (const [topic, handler] of this.pendingTextStreamHandlers.entries()) {
@@ -2308,6 +3045,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       };
       this.onTimingUpdate?.(this.getLastTimingSnapshot());
       this.isRecording = Boolean(room.isRecording);
+      this.scanExistingRemotePublications(room, "primary");
       this.switchPhase = "finalizing";
       this.snapshot = {
         ...this.snapshot,
@@ -2324,6 +3062,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       }
       this.detachActiveRoom();
       this.activeVoiceOrigin = null;
+      this.audioMixRouter.reconcileState.reset();
+      this.explicitAudioMixRoutingConfigured = false;
       this.e2eeMeta = { ...this.e2eeMeta, enabled: false };
       this.switchPhase = "failed";
       this.switchTargetChannelId = params.channel_id;
@@ -2339,11 +3079,14 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async disconnect(options?: { preserveE2EE?: boolean }): Promise<void> {
-    this.connectGeneration += 1;
+    const generation = ++this.connectGeneration;
     this.streamConnectGeneration += 1;
     this.prewarmRoom = null;
     this.lastPrewarmOrigin = null;
     this.activeVoiceOrigin = null;
+    this.audioMixRouter.reconcileState.reset();
+    this.explicitAudioMixRoutingConfigured = false;
+    this.mixerParticipantPresent = false;
     const streamRoom = this.detachStreamRoom();
     const room = this.detachActiveRoom();
     this.splitStreamState = {
@@ -2360,26 +3103,32 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     } else {
       this.e2eeMeta = { ...this.e2eeMeta, enabled: false };
     }
-    if (streamRoom) {
-      await streamRoom.disconnect(true).catch(() => undefined);
+    try {
+      if (streamRoom) {
+        await streamRoom.disconnect(true).catch(() => undefined);
+      }
+      if (room) {
+        await room.disconnect(true);
+      }
+    } finally {
+      if (generation === this.connectGeneration) {
+        this.isRecording = false;
+        this.rawActiveSpeakerIdentities = [];
+        this.activeSpeakerIdentities = [];
+        this.isGateOpen = false;
+        this.switchPhase = "idle";
+        this.switchTargetChannelId = null;
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: { status: "disconnected" },
+          channel_id: null,
+          room_name: null,
+        };
+        this.emitSplitStreamState();
+        this.emitAudioMixEvent({ type: "room_disconnected" });
+        this.emit();
+      }
     }
-    if (room) {
-      await room.disconnect(true);
-    }
-    this.isRecording = false;
-    this.rawActiveSpeakerIdentities = [];
-    this.activeSpeakerIdentities = [];
-    this.isGateOpen = false;
-    this.switchPhase = "idle";
-    this.switchTargetChannelId = null;
-    this.snapshot = {
-      ...this.snapshot,
-      connection_state: { status: "disconnected" },
-      channel_id: null,
-      room_name: null,
-    };
-    this.emitSplitStreamState();
-    this.emit();
   }
 
   async setMuted(muted: boolean): Promise<void> {
@@ -2420,6 +3169,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
     this.syncActiveSpeakers();
     this.mixer.setGlobalDeafened(deafened);
+    this.refreshAudioMixPlayoutVolumes();
     this.applyStreamAudioMixForAll();
     if (deafened) {
       await this.room?.localParticipant?.setMicrophoneEnabled?.(false);
@@ -2445,7 +3195,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   setParticipantAudioMix(participantIdentity: string, mix: Partial<WebAudioMixSettings>): void {
-    this.mixer.setParticipantMix(participantIdentity, mix);
+    const applyToActiveTracks =
+      this.audioMixRouter.shouldApplyLocalPlayoutUpdate(participantIdentity);
+    this.mixer.setParticipantMix(participantIdentity, mix, { applyToActiveTracks });
   }
 
   async setLocalAudioProcessor(processor: unknown): Promise<void> {
@@ -2713,7 +3465,11 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         error_message: null,
       };
       this.activeVoiceOrigin = null;
+      this.audioMixRouter.reconcileState.reset();
+      this.explicitAudioMixRoutingConfigured = false;
+      this.mixerParticipantPresent = false;
       this.cleanupRoomResources();
+      this.emitAudioMixEvent({ type: "room_disconnected" });
       this.isRecording = false;
       this.isScreenSharing = false;
       this.screenShareRoomScope = null;
@@ -2774,6 +3530,55 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       }
     });
 
+    on("participantConnected", (participant) => {
+      const identity =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : "";
+      if (!identity) return;
+      if (this.audioMixRouter.isMixerParticipant(identity)) {
+        this.mixerParticipantPresent = true;
+        const p = participant as LiveKitParticipantLike;
+        if (p.audioTrackPublications) {
+          for (const pub of p.audioTrackPublications.values()) {
+            this.handleRemotePublicationDiscovered(pub, identity, "primary");
+          }
+        }
+        this.emitAudioMixEvent({ type: "mixer_participant_connected", identity });
+        this.emit();
+        return;
+      }
+      this.emitAudioMixEvent({ type: "remote_participant_joined", identity });
+    });
+
+    on("participantDisconnected", (participant) => {
+      const identity =
+        participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : "";
+      if (!identity) return;
+      for (const [sid, rec] of this.remoteAudioPublications.entries()) {
+        if (rec.roomScope === "primary" && rec.participantIdentity === identity) {
+          this.remoteAudioPublications.delete(sid);
+        }
+      }
+      for (const [sid, rec] of this.subscribedAudioRecords.entries()) {
+        if (rec.participantIdentity === identity) {
+          this.subscribedTracks.delete(sid);
+          this.subscribedAudioRecords.delete(sid);
+          this.mixer.detach(sid);
+        }
+      }
+      if (this.audioMixRouter.isMixerParticipant(identity)) {
+        this.mixerParticipantPresent = false;
+        this.emitAudioMixEvent({ type: "mixer_participant_left", identity });
+        this.emit();
+        return;
+      }
+      this.emitAudioMixEvent({ type: "remote_participant_left", identity });
+      this.emit();
+    });
+
     on("trackPublished", (publication, participant) => {
       if (!publication || typeof publication !== "object") return;
       const pub = publication as LiveKitTrackPublicationLike;
@@ -2784,7 +3589,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       this.handleRemotePublicationDiscovered(pub, participantId, "primary");
     });
 
-    on("trackUnpublished", (publication) => {
+    on("trackUnpublished", (publication, participant) => {
       if (!publication || typeof publication !== "object") return;
       const pub = publication as LiveKitTrackPublicationLike;
       const trackSid = pub.trackSid ?? pub.track?.sid;
@@ -2794,10 +3599,64 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         this.desiredSubscribedVideoSids.delete(trackSid);
         this.emitVideoTracks();
       }
-      const audioRec = this.remoteStreamAudioRecords.get(trackSid);
-      if (audioRec && audioRec.roomScope === "primary") {
-        this.detachStreamAudioNode(audioRec);
+      const streamRec = this.remoteStreamAudioRecords.get(trackSid);
+      if (streamRec && streamRec.roomScope === "primary") {
+        this.detachStreamAudioNode(streamRec);
         this.remoteStreamAudioRecords.delete(trackSid);
+      }
+
+      const trackedPub = this.remoteAudioPublications.get(trackSid);
+      const subscribedRec = this.subscribedAudioRecords.get(trackSid);
+      const participantId =
+        (participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : undefined) ??
+        trackedPub?.participantIdentity ??
+        subscribedRec?.participantIdentity ??
+        "";
+      const trackName =
+        this.extractTrackName(pub, pub.track) ||
+        trackedPub?.trackName ||
+        subscribedRec?.trackName ||
+        "";
+
+      this.remoteAudioPublications.delete(trackSid);
+      if (subscribedRec) {
+        this.subscribedTracks.delete(trackSid);
+        this.subscribedAudioRecords.delete(trackSid);
+        this.mixer.detach(trackSid);
+      }
+
+      if (participantId) {
+        const isMixer = this.audioMixRouter.isMixerParticipant(participantId);
+        const hasReplacement = this.hasSubscribedReplacementAudioTrack(
+          participantId,
+          trackName,
+          trackSid,
+        );
+        const shouldEmit = this.audioMixRouter.shouldEmitTrackUnsubscribedEvent({
+          isUnpublish: true,
+          isCurrentlySubscribed: Boolean(pub.isSubscribed),
+          hasSubscribedReplacementTrack: hasReplacement,
+        });
+        if (shouldEmit) {
+          if (isMixer) {
+            this.emitAudioMixEvent({
+              type: "mix_track_unsubscribed",
+              trackName,
+              trackSid,
+              isUnpublish: true,
+            });
+          } else if (subscribedRec || trackedPub) {
+            this.emitAudioMixEvent({
+              type: "raw_track_unsubscribed",
+              identity: participantId,
+              trackSid,
+              isUnpublish: true,
+            });
+          }
+          this.emit();
+        }
       }
     });
 
@@ -2846,7 +3705,30 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       if (lkTrack.kind !== "audio") return;
 
       const audioTrack = lkTrack as LiveKitRemoteAudioTrackLike;
-      if (this.isStreamAudioTrack(participantId, source)) {
+      const trackName = this.extractTrackName(pub, lkTrack);
+      // Ruling #1861: ALWAYS check mixer identity BEFORE source / stream audio classification.
+      const isMixer = this.audioMixRouter.isMixerParticipant(participantId);
+      const isStreamAudio = !isMixer && this.isStreamAudioTrack(participantId, source);
+      const isWatchedStream = isStreamAudio
+        ? this.isWatchingStreamParticipant(participantId, "primary")
+        : false;
+
+      if (isMixer) {
+        this.mixerParticipantPresent = true;
+      }
+
+      if (pub && !isStreamAudio) {
+        this.remoteAudioPublications.set(trackId, {
+          trackSid: trackId,
+          trackName,
+          participantIdentity: participantId,
+          publication: pub,
+          isMixerTrack: isMixer,
+          roomScope: "primary",
+        });
+      }
+
+      if (isStreamAudio) {
         const existing = this.remoteStreamAudioRecords.get(trackId);
         const rec: RemoteStreamAudioRecord = existing ?? {
           trackSid: trackId,
@@ -2865,29 +3747,137 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         return;
       }
 
+      // Gate TrackSubscribed playback to eliminate race-window double audio
+      // (e.g., another listener's mumbo-mix:<other> or non-split raw mic arriving in Mixed mode).
+      const allowed = this.audioMixRouter.shouldAllowAudioPlayback({
+        participantIdentity: participantId,
+        trackSid: trackId,
+        trackName,
+        kind: "audio",
+        source,
+        isStreamAudio: false,
+        isWatchedStream,
+        roomScope: "primary",
+      });
+      if (!allowed) {
+        audioTrack.setVolume?.(0);
+        audioTrack.detach?.();
+        void Promise.resolve(pub?.setSubscribed?.(false)).catch(() => undefined);
+        return;
+      }
+
       this.subscribedTracks.set(trackId, audioTrack);
-      this.mixer.attach(trackId, participantId, audioTrack);
+      this.subscribedAudioRecords.set(trackId, {
+        trackSid: trackId,
+        trackName,
+        participantIdentity: participantId,
+        track: audioTrack,
+        publication: pub ?? null,
+        isMixTrack: isMixer,
+      });
+
+      const route = this.audioMixRouter.resolveVolumeRoute(participantId, false);
+      if (route.kind === "server_mix_track") {
+        this.safeAttachToMixer(trackId, participantId, audioTrack, {
+          isMixTrack: true,
+          transitionMuted: route.mutedForTransition,
+        });
+        this.emitAudioMixEvent({
+          type: "mix_track_subscribed",
+          trackName,
+          trackSid: trackId,
+        });
+        this.emit();
+        return;
+      }
+
+      this.safeAttachToMixer(trackId, participantId, audioTrack, {
+        isMixTrack: false,
+        transitionMuted: route.kind === "local_track" && route.mutedForFold,
+      });
+      this.emitAudioMixEvent({
+        type: "raw_track_subscribed",
+        identity: participantId,
+        trackSid: trackId,
+      });
+      this.emit();
     });
 
-    on("trackUnsubscribed", (track, publication) => {
+    on("trackUnsubscribed", (track, publication, participant) => {
       const lkTrack = track && typeof track === "object" ? (track as LiveKitTrackLike) : undefined;
-      const trackId =
-        lkTrack?.sid ??
-        (publication && typeof publication === "object" && "trackSid" in publication
-          ? String((publication as { trackSid: unknown }).trackSid)
-          : undefined);
-      if (trackId) {
-        this.subscribedTracks.delete(trackId);
-        this.mixer.detach(trackId);
-        const videoRec = this.remoteVideoPublications.get(trackId);
-        if (videoRec) {
-          videoRec.track = null;
-          this.emitVideoTracks();
-        }
-        const streamAudioRec = this.remoteStreamAudioRecords.get(trackId);
-        if (streamAudioRec) {
-          this.detachStreamAudioNode(streamAudioRec);
-          streamAudioRec.track = null;
+      const pub =
+        publication && typeof publication === "object"
+          ? (publication as LiveKitTrackPublicationLike)
+          : undefined;
+      const trackId = lkTrack?.sid ?? pub?.trackSid;
+      if (!trackId) return;
+
+      const videoRec = this.remoteVideoPublications.get(trackId);
+      if (videoRec) {
+        videoRec.track = null;
+        this.emitVideoTracks();
+      }
+      const streamAudioRec = this.remoteStreamAudioRecords.get(trackId);
+      if (streamAudioRec) {
+        this.detachStreamAudioNode(streamAudioRec);
+        streamAudioRec.track = null;
+      }
+
+      // Guard against stale delayed TrackUnsubscribed callbacks during rapid
+      // mixed -> direct -> mixed hot-switching when publication is already re-subscribed.
+      const isCurrentlySubscribed = Boolean(pub?.isSubscribed);
+      if (isCurrentlySubscribed) {
+        return;
+      }
+
+      const existingAudio = this.subscribedAudioRecords.get(trackId);
+      const trackedPub = this.remoteAudioPublications.get(trackId);
+      this.subscribedTracks.delete(trackId);
+      this.subscribedAudioRecords.delete(trackId);
+      this.mixer.detach(trackId);
+
+      const participantId =
+        (participant && typeof participant === "object" && "identity" in participant
+          ? String((participant as { identity: unknown }).identity)
+          : undefined) ??
+        existingAudio?.participantIdentity ??
+        trackedPub?.participantIdentity ??
+        "";
+      const trackName =
+        this.extractTrackName(pub, lkTrack) ||
+        existingAudio?.trackName ||
+        trackedPub?.trackName ||
+        "";
+
+      if (participantId) {
+        const isMixer = this.audioMixRouter.isMixerParticipant(participantId);
+        const hasReplacement = this.hasSubscribedReplacementAudioTrack(
+          participantId,
+          trackName,
+          trackId,
+        );
+        const shouldEmit = this.audioMixRouter.shouldEmitTrackUnsubscribedEvent({
+          isUnpublish: false,
+          isCurrentlySubscribed,
+          hasSubscribedReplacementTrack: hasReplacement,
+        });
+        if (shouldEmit) {
+          if (isMixer) {
+            this.emitAudioMixEvent({
+              type: "mix_track_unsubscribed",
+              trackName,
+              trackSid: trackId,
+              isUnpublish: false,
+            });
+          } else if (existingAudio) {
+            this.emitAudioMixEvent({
+              type: "raw_track_unsubscribed",
+              identity: participantId,
+              trackSid: trackId,
+              isUnpublish: false,
+            });
+          }
+          this.emit();
         }
       }
     });
@@ -3209,13 +4199,159 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   private syncActiveSpeakers(): void {
     const localId = this.snapshot.identity ?? this.room?.localParticipant?.identity ?? null;
+    const visibleRemotes = this.audioMixRouter.filterVisibleSpeakerIdentities(
+      this.rawActiveSpeakerIdentities,
+    );
     const filtered = localId
-      ? this.rawActiveSpeakerIdentities.filter((id) => id !== localId)
-      : [...this.rawActiveSpeakerIdentities];
+      ? visibleRemotes.filter((id) => id !== localId)
+      : [...visibleRemotes];
     if (localId && this.isLocalSpeaking()) {
       filtered.push(localId);
     }
     this.activeSpeakerIdentities = filtered;
+  }
+
+  private emitAudioMixEvent(event: AudioMixTransportEvent): void {
+    for (const listener of this.audioMixEventListeners) {
+      listener(event);
+    }
+  }
+
+  private extractTrackName(
+    pub?: LiveKitTrackPublicationLike | null,
+    track?: LiveKitTrackLike | null,
+  ): string {
+    const raw = pub?.trackName ?? pub?.name ?? track?.name ?? "";
+    return typeof raw === "string" ? raw.trim() : "";
+  }
+
+  private isWatchingStreamParticipant(
+    participantIdentity: string,
+    roomScope: MediaRoomScope,
+  ): boolean {
+    return Array.from(this.remoteVideoPublications.values()).some(
+      (v) =>
+        v.roomScope === roomScope &&
+        v.participantIdentity === participantIdentity &&
+        this.desiredSubscribedVideoSids.has(v.trackSid),
+    );
+  }
+
+  private shouldAllowBrowserAudioAttach(
+    track: LiveKitTrackLike,
+    publication: LiveKitTrackPublicationLike,
+    participant: LiveKitParticipantLike,
+  ): boolean {
+    if (track.kind !== "audio") return true;
+    const participantId = participant?.identity ?? "";
+    const trackName = this.extractTrackName(publication, track);
+    const source = publication?.source ?? track.source;
+    // Ruling #1861: identity-first mixer check BEFORE source/stream classification.
+    const isMixer = this.audioMixRouter.isMixerParticipant(participantId);
+    const isStreamAudio = !isMixer && this.isStreamAudioTrack(participantId, source);
+    if (isStreamAudio) {
+      return true;
+    }
+    return this.audioMixRouter.shouldAllowAudioPlayback({
+      participantIdentity: participantId,
+      trackSid: track.sid ?? publication?.trackSid,
+      trackName,
+      kind: "audio",
+      source,
+      isStreamAudio: false,
+      roomScope: "primary",
+    });
+  }
+
+  private hasSubscribedReplacementAudioTrack(
+    participantIdentity: string,
+    trackName: string,
+    excludingTrackSid: string,
+  ): boolean {
+    if (!participantIdentity || !trackName) return false;
+    for (const [sid, rec] of this.subscribedAudioRecords.entries()) {
+      if (
+        sid !== excludingTrackSid &&
+        rec.participantIdentity === participantIdentity &&
+        rec.trackName === trackName
+      ) {
+        return true;
+      }
+    }
+    const remotes = this.room?.remoteParticipants;
+    if (remotes) {
+      for (const participant of remotes.values()) {
+        if (participant.identity !== participantIdentity || !participant.audioTrackPublications) {
+          continue;
+        }
+        for (const pub of participant.audioTrackPublications.values()) {
+          const sid = pub.trackSid ?? pub.track?.sid ?? "";
+          const name = this.extractTrackName(pub, pub.track);
+          if (sid && sid !== excludingTrackSid && name === trackName && pub.isSubscribed) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  private safeAttachToMixer(
+    trackId: string,
+    participantIdentity: string,
+    track: LiveKitRemoteAudioTrackLike,
+    options: { isMixTrack: boolean; transitionMuted: boolean },
+  ): void {
+    try {
+      if (options.isMixTrack) {
+        this.mixer.attachMixTrack(trackId, participantIdentity, track, options.transitionMuted);
+      } else {
+        this.mixer.attach(trackId, participantIdentity, track, {
+          isMixTrack: false,
+          transitionMuted: options.transitionMuted,
+        });
+      }
+    } catch {
+      // Headless environments without AudioContext still enforce playout volume via track.setVolume.
+      const effective =
+        this.snapshot.is_deafened || options.transitionMuted
+          ? 0
+          : options.isMixTrack
+            ? clamp(this.globalOutputVolume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN)
+            : (() => {
+                const mix = this.mixer.getParticipantMix(participantIdentity);
+                return mix.muted
+                  ? 0
+                  : clamp(mix.gain * this.globalOutputVolume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+              })();
+      track.setVolume?.(effective);
+    }
+  }
+
+  private refreshAudioMixPlayoutVolumes(): void {
+    for (const rec of this.subscribedAudioRecords.values()) {
+      const route = this.audioMixRouter.resolveVolumeRoute(rec.participantIdentity, false);
+      if (route.kind === "server_mix_track") {
+        this.mixer.setTrackTransitionMuted(rec.trackSid, route.mutedForTransition);
+        if (this.snapshot.is_deafened || route.mutedForTransition) {
+          rec.track.setVolume?.(0);
+        } else {
+          rec.track.setVolume?.(clamp(this.globalOutputVolume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN));
+        }
+      } else if (route.kind === "local_track") {
+        this.mixer.setTrackTransitionMuted(rec.trackSid, route.mutedForFold);
+        const mix = this.mixer.getParticipantMix(rec.participantIdentity);
+        const effective =
+          this.snapshot.is_deafened || route.mutedForFold || mix.muted
+            ? 0
+            : clamp(mix.gain * this.globalOutputVolume, MIN_AUDIO_GAIN, MAX_AUDIO_GAIN);
+        rec.track.setVolume?.(effective);
+      } else if (route.kind === "server_managed_do_not_touch") {
+        // Non-split speaker in Mixed mode is being unsubscribed: mute locally until unsubscribed.
+        this.mixer.setTrackTransitionMuted(rec.trackSid, true);
+        rec.track.setVolume?.(0);
+      }
+    }
   }
 
   private fireAndForgetRoomDisconnect(room: LiveKitRoomLike): void {
@@ -3263,10 +4399,14 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         room.off(event, handler);
       }
     }
+    room?.setAudioTrackAttachGuard?.(null);
     this.boundHandlers.length = 0;
     this.room = null;
     this.keyProvider = null;
     this.subscribedTracks.clear();
+    this.subscribedAudioRecords.clear();
+    this.remoteAudioPublications.clear();
+    this.mixerParticipantPresent = false;
     this.localTracks.clear();
     let removedVideo = false;
     for (const [sid, rec] of this.remoteVideoPublications.entries()) {
@@ -3318,6 +4458,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     const remotes = room.remoteParticipants;
     if (!remotes) return;
     for (const participant of remotes.values()) {
+      if (roomScope === "primary" && this.audioMixRouter.isMixerParticipant(participant.identity)) {
+        this.mixerParticipantPresent = true;
+      }
       if (participant.audioTrackPublications) {
         for (const pub of participant.audioTrackPublications.values()) {
           this.handleRemotePublicationDiscovered(pub, participant.identity, roomScope);
@@ -3342,6 +4485,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     if (!trackSid) return;
 
     if (kind === "video") {
+      if (this.audioMixRouter.isMixerParticipant(participantIdentity)) {
+        return;
+      }
       this.remoteVideoPublications.set(trackSid, {
         trackSid,
         participantIdentity,
@@ -3360,6 +4506,40 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     }
 
     if (kind === "audio") {
+      const trackName = this.extractTrackName(pub, pub.track);
+      // Ruling #1861: ALWAYS check mixer identity BEFORE source / stream / human classification.
+      const isMixer = this.audioMixRouter.isMixerParticipant(participantIdentity);
+      if (isMixer) {
+        if (roomScope === "primary") {
+          this.mixerParticipantPresent = true;
+          this.remoteAudioPublications.set(trackSid, {
+            trackSid,
+            trackName,
+            participantIdentity,
+            publication: pub,
+            isMixerTrack: true,
+            roomScope,
+          });
+        }
+        const desired = this.audioMixRouter.shouldSubscribeAudio({
+          participantIdentity,
+          trackSid,
+          trackName,
+          kind: "audio",
+          source,
+          isStreamAudio: false,
+          roomScope,
+        });
+        if (desired && !pub.isSubscribed) {
+          void Promise.resolve(pub.setSubscribed?.(true)).catch(() => undefined);
+        } else if (!desired && pub.isSubscribed) {
+          (pub.track as LiveKitRemoteAudioTrackLike | undefined)?.setVolume?.(0);
+          this.mixer.setTrackTransitionMuted(trackSid, true);
+          void Promise.resolve(pub.setSubscribed?.(false)).catch(() => undefined);
+        }
+        return;
+      }
+
       if (this.isStreamAudioTrack(participantIdentity, source)) {
         const existing = this.remoteStreamAudioRecords.get(trackSid);
         if (!existing) {
@@ -3376,11 +4556,9 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
           existing.roomScope = roomScope;
         }
         // Subscribe stream audio only when viewer is actively watching this participant.
-        const watchingParticipant = Array.from(this.remoteVideoPublications.values()).some(
-          (v) =>
-            v.roomScope === roomScope &&
-            v.participantIdentity === participantIdentity &&
-            this.desiredSubscribedVideoSids.has(v.trackSid),
+        const watchingParticipant = this.isWatchingStreamParticipant(
+          participantIdentity,
+          roomScope,
         );
         if (watchingParticipant) {
           void Promise.resolve(pub.setSubscribed?.(true)).catch(() => undefined);
@@ -3391,9 +4569,31 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       if (roomScope === "stream") {
         return;
       }
-      // Normal voice microphone tracks always auto-subscribe selectively on the primary room.
-      if (!pub.isSubscribed) {
+
+      this.remoteAudioPublications.set(trackSid, {
+        trackSid,
+        trackName,
+        participantIdentity,
+        publication: pub,
+        isMixerTrack: false,
+        roomScope,
+      });
+
+      const desired = this.audioMixRouter.shouldSubscribeAudio({
+        participantIdentity,
+        trackSid,
+        trackName,
+        kind: "audio",
+        source,
+        isStreamAudio: false,
+        roomScope,
+      });
+      if (desired && !pub.isSubscribed) {
         void Promise.resolve(pub.setSubscribed?.(true)).catch(() => undefined);
+      } else if (!desired && pub.isSubscribed) {
+        (pub.track as LiveKitRemoteAudioTrackLike | undefined)?.setVolume?.(0);
+        this.mixer.setTrackTransitionMuted(trackSid, true);
+        void Promise.resolve(pub.setSubscribed?.(false)).catch(() => undefined);
       }
     }
   }
