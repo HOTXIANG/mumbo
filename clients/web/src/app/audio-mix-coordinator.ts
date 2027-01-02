@@ -16,6 +16,7 @@
  */
 
 import {
+  AUDIO_MIX_MAX_SPEAKERS,
   DEFAULT_AUDIO_MIX_CHANNELS,
   DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
   DEFAULT_AUDIO_MIXER_IDENTITY,
@@ -1676,16 +1677,31 @@ export class AudioMixCoordinator {
     desiredSplitIdentities: ReadonlySet<string>,
   ): Record<string, SpeakerMixPreferenceUpdate> {
     const keys = new Set<string>([...this.speakerPreferences.keys(), ...desiredSplitIdentities]);
-    const sortedKeys = Array.from(keys).sort();
-    const out: Record<string, SpeakerMixPreferenceUpdate> = {};
-    for (const key of sortedKeys) {
+    const candidates: Array<{
+      key: string;
+      priority: number;
+      entry: SpeakerMixPreferenceUpdate;
+    }> = [];
+    for (const key of keys) {
       if (!this.isValidHumanSpeaker(key)) continue;
       const pref = this.speakerPreferences.get(key) ?? { gain: 1.0, muted: false };
       const split = desiredSplitIdentities.has(key);
       const volume = clampAudioMixVolume(pref.gain);
       const muted = Boolean(pref.muted);
       if (!muted && !split && Math.abs(volume - 1.0) < 1e-6) continue;
-      out[key] = { volume, muted, split };
+      const inRoom = this.knownRemoteIdentities.has(key);
+      // Prioritize active-room split speakers, then other split speakers, then active-room
+      // customized speakers, then remaining persisted speakers, capping strictly at 128.
+      const priority = split && inRoom ? 0 : split ? 1 : inRoom ? 2 : 3;
+      candidates.push({ key, priority, entry: { volume, muted, split } });
+    }
+    candidates.sort((a, b) =>
+      a.priority !== b.priority ? a.priority - b.priority : a.key.localeCompare(b.key),
+    );
+    const out: Record<string, SpeakerMixPreferenceUpdate> = {};
+    const limit = Math.min(candidates.length, AUDIO_MIX_MAX_SPEAKERS);
+    for (let i = 0; i < limit; i += 1) {
+      out[candidates[i].key] = candidates[i].entry;
     }
     return out;
   }

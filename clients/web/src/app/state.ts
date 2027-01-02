@@ -2204,7 +2204,9 @@ export function resolvePerUserAudioMixControlState(input: {
 
   // Active Server Mixed mode.
   if (audioMix.effectiveMode === "mixed") {
-    const isSplit = isSplitFromCoordinator;
+    const isSplit = !isInVoiceChannel
+      ? isManualSplit || hasLocalFx
+      : isSplitFromCoordinator;
     const lockedByLocalFx = isSplit && hasLocalFx && !isManualSplit;
     const wantsReturnBlockedByFx = isSplit && hasLocalFx;
     return {

@@ -949,6 +949,13 @@ export interface JoinTokenRequest {
 }
 
 export interface RefreshJoinTokenRequest {
+  identity: string;
+  display_name?: string;
+  metadata?: string;
+  password?: string;
+  attributes?: Record<string, string>;
+  /** Previously issued join JWT bound to the same identity and channel room (never logged). */
+  previous_token?: string;
   /** Explicit ADR-0009 downlink audio preference (`"mixed"` or `"direct"`). */
   preferred_audio_mix_mode?: DownlinkAudioMode;
 }
@@ -2046,24 +2053,45 @@ export class MumboAPIClient {
 
   /**
    * Refreshes an active channel join token (`POST /api/v1/channels/{id}/token/refresh`)
-   * using header-only `Authorization: Bearer <joinToken>` and explicit `preferred_audio_mix_mode`.
-   * Zero token leakage in errors or logs.
+   * aligned 1:1 with `RefreshTokenRequest` in `protocol/openapi.yaml`:
+   * - `body.identity` is required and `body.previous_token` carries the prior join JWT.
+   * - Optional `bearerToken` carries ONLY an account session `access_token` (never a LiveKit join JWT).
+   * - Redacts `bearerToken`, `previous_token`, and `password` from all error messages.
    */
   async refreshJoinToken(
     channelId: string,
-    joinToken: string,
-    body: RefreshJoinTokenRequest = {},
+    body: RefreshJoinTokenRequest,
+    bearerToken?: string | null,
     options?: { signal?: AbortSignal },
   ): Promise<JoinTokenResponse> {
     const trimmedChannelId = channelId.trim();
     if (!trimmedChannelId) {
       throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
     }
-    const trimmedToken = joinToken.trim();
-    if (!trimmedToken) {
-      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    const trimmedIdentity = typeof body.identity === "string" ? body.identity.trim() : "";
+    if (!trimmedIdentity) {
+      throw new MumboAPIError(400, "invalid_identity", "Participant identity is required.");
     }
-    const payload: RefreshJoinTokenRequest = {};
+    const payload: RefreshJoinTokenRequest = {
+      identity: trimmedIdentity,
+    };
+    if (typeof body.display_name === "string" && body.display_name.trim().length > 0) {
+      payload.display_name = body.display_name.trim();
+    }
+    if (typeof body.metadata === "string" && body.metadata.length > 0) {
+      payload.metadata = body.metadata;
+    }
+    if (typeof body.password === "string" && body.password.length > 0) {
+      payload.password = body.password;
+    }
+    if (body.attributes !== undefined) {
+      payload.attributes = body.attributes;
+    }
+    const trimmedPrevToken =
+      typeof body.previous_token === "string" ? body.previous_token.trim() : "";
+    if (trimmedPrevToken.length > 0) {
+      payload.previous_token = trimmedPrevToken;
+    }
     if (body.preferred_audio_mix_mode !== undefined) {
       if (body.preferred_audio_mix_mode !== "mixed" && body.preferred_audio_mix_mode !== "direct") {
         throw new MumboAPIError(
@@ -2074,18 +2102,25 @@ export class MumboAPIClient {
       }
       payload.preferred_audio_mix_mode = body.preferred_audio_mix_mode;
     }
+    const trimmedBearer = bearerToken?.trim() ?? "";
+    const headers: Record<string, string> = {
+      "Cache-Control": "no-store",
+    };
+    if (trimmedBearer.length > 0) {
+      headers.Authorization = `Bearer ${trimmedBearer}`;
+    }
+    const secrets = [trimmedBearer, trimmedPrevToken, payload.password].filter(
+      (s): s is string => typeof s === "string" && s.length > 0,
+    );
     const { data, response } = await this.requestWithResponse<JoinTokenResponse>(
       "POST",
       `/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/token/refresh`,
       payload,
       {
-        headers: {
-          "Cache-Control": "no-store",
-          Authorization: `Bearer ${trimmedToken}`,
-        },
+        headers,
         cache: "no-store",
         signal: options?.signal,
-        secrets: [trimmedToken],
+        secrets: secrets.length > 0 ? secrets : undefined,
       },
     );
     const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));

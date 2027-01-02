@@ -58,6 +58,19 @@ async function flushMicrotasks(rounds = 8): Promise<void> {
   }
 }
 
+async function waitForCondition(
+  predicate: () => boolean,
+  description: string,
+  maxTurns = 100,
+): Promise<void> {
+  for (let turn = 0; turn < maxTurns; turn += 1) {
+    if (predicate()) return;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await flushMicrotasks(4);
+  }
+  assert.equal(predicate(), true, `Timed out waiting for condition: ${description}`);
+}
+
 class FakeScheduler implements AudioMixTimerScheduler {
   private nextId = 1;
   private nowMs = 0;
@@ -455,18 +468,48 @@ test("MumboAPIClient decodes ServerInfo capabilities, JoinTokenResponse audio_mi
   assert.equal(tokDirect.audio_mix?.mode, "direct");
   assert.equal(tokDirect.audio_mix?.reason, "client_override");
 
-  const tokRefreshed = await api.refreshJoinToken("ch-1", secretJwt, {
+  const accountAccessToken = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfYWxpY2UifQ.accountAccessSecret456";
+  // Guest token refresh: identity + previous_token in body, NO Authorization Bearer header!
+  const tokRefreshedGuest = await api.refreshJoinToken("ch-1", {
+    identity: "alice",
+    display_name: "Alice",
+    previous_token: secretJwt,
     preferred_audio_mix_mode: "direct",
   });
-  assert.equal(tokRefreshed.audio_mix?.mode, "direct");
-  assert.equal(capturedRequests[3].auth, `Bearer ${secretJwt}`);
-  assert.deepEqual(capturedRequests[3].body, { preferred_audio_mix_mode: "direct" });
+  assert.equal(tokRefreshedGuest.audio_mix?.mode, "direct");
+  assert.equal(capturedRequests[3].auth, null);
+  assert.deepEqual(capturedRequests[3].body, {
+    identity: "alice",
+    display_name: "Alice",
+    previous_token: secretJwt,
+    preferred_audio_mix_mode: "direct",
+  });
+
+  // Signed-in account token refresh: account access_token in Bearer, prior join JWT strictly in previous_token!
+  const tokRefreshedAccount = await api.refreshJoinToken(
+    "ch-1",
+    {
+      identity: "usr_alice",
+      display_name: "Alice",
+      previous_token: secretJwt,
+      preferred_audio_mix_mode: "mixed",
+    },
+    accountAccessToken,
+  );
+  assert.equal(tokRefreshedAccount.audio_mix?.mode, "direct");
+  assert.equal(capturedRequests[4].auth, `Bearer ${accountAccessToken}`);
+  assert.deepEqual(capturedRequests[4].body, {
+    identity: "usr_alice",
+    display_name: "Alice",
+    previous_token: secretJwt,
+    preferred_audio_mix_mode: "mixed",
+  });
 
   // GET / PUT / DELETE /audio-mix/preferences
   const got = await api.getAudioMixPreferences("ch-1", secretJwt);
   assert.equal(got.revision, 3);
-  assert.equal(capturedRequests[4].auth, `Bearer ${secretJwt}`);
-  assert.equal(capturedRequests[4].cacheControl, "no-store");
+  assert.equal(capturedRequests[5].auth, `Bearer ${secretJwt}`);
+  assert.equal(capturedRequests[5].cacheControl, "no-store");
 
   const put = await api.putAudioMixPreferences(
     "ch-1",
@@ -1089,7 +1132,7 @@ test("MumboWebClientController wires explicit preferred_audio_mix_mode (dynamic 
   );
 
   const tokenBodies: Array<Record<string, unknown>> = [];
-  const refreshBodies: Array<Record<string, unknown>> = [];
+  const refreshRequests: Array<{ auth: string | null; body: Record<string, unknown> }> = [];
   const prefPuts: Array<{ channelId: string; body: UpdateAudioMixPreferencesRequest }> = [];
   let rev = 0;
 
@@ -1172,7 +1215,8 @@ test("MumboWebClientController wires explicit preferred_audio_mix_mode (dynamic 
       );
     }
     if (url.includes("/token/refresh")) {
-      refreshBodies.push(body ?? {});
+      const headers = new Headers(init?.headers);
+      refreshRequests.push({ auth: headers.get("Authorization"), body: body ?? {} });
       const mode = body?.preferred_audio_mix_mode === "direct" ? "direct" : "mixed";
       return new Response(
         JSON.stringify({
@@ -1302,65 +1346,95 @@ test("MumboWebClientController wires explicit preferred_audio_mix_mode (dynamic 
 
     // Join channel -> explicit preferred_audio_mix_mode: "mixed" sent, persisted Bob hydrated & split!
     await controller.joinChannel("ch-1");
-    await flushMicrotasks();
+    await waitForCondition(
+      () => controller.getState().audioMix.splitIdentities.includes("bob"),
+      "persisted Bob split ACK after join",
+    );
     assert.equal(tokenBodies[0].preferred_audio_mix_mode, "mixed");
     assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
     assert.equal(prefPuts.some((p) => p.body.speakers?.bob?.split === true && p.body.speakers?.bob?.volume === 2.5), true);
-    assert.equal(controller.getState().audioMix.splitIdentities.includes("bob"), true);
 
     // Late-join hydration: Carol (persisted split) joins room later -> automatically hydrated & split!
     const room = latest()!;
     room.emit("participantConnected", { identity: "carol" });
-    await flushMicrotasks();
+    await waitForCondition(
+      () => controller.getState().audioMix.splitIdentities.includes("carol"),
+      "late-joining Carol persisted split ACK",
+    );
     assert.equal(prefPuts.some((p) => p.body.speakers?.carol?.split === true), true);
-    assert.equal(controller.getState().audioMix.splitIdentities.includes("carol"), true);
 
     // Auto-split on enabled remoteUser:<id> FX & auto re-fold when cleared
     const plugin = controller.addRemoteUserFx("dave", "de_esser");
     assert.ok(plugin);
-    await flushMicrotasks();
+    await waitForCondition(
+      () => controller.getState().audioMix.splitIdentities.includes("dave"),
+      "Dave auto-split on enabled local FX",
+    );
     assert.equal(controller.getState().participantAudio.dave?.hasLocalFx, true);
-    assert.equal(controller.getState().audioMix.splitIdentities.includes("dave"), true);
 
     // Removing last enabled plugin auto re-folds Dave (manual split is off)
     controller.removeRemoteUserFx("dave", plugin.id);
-    await flushMicrotasks();
+    await waitForCondition(
+      () => !controller.getState().audioMix.splitIdentities.includes("dave"),
+      "Dave auto re-fold after removing local FX",
+    );
     assert.equal(controller.getState().participantAudio.dave?.hasLocalFx, undefined);
-    assert.equal(controller.getState().audioMix.splitIdentities.includes("dave"), false);
 
     // Live in-room switch to Direct -> zero reconnect (same room count!), dynamic token refresh uses latest "direct" mode!
     const roomCountBeforeSwitch = rooms.length;
     controller.setDownlinkAudioMode("direct");
-    await flushMicrotasks();
+    await waitForCondition(
+      () => controller.getState().audioMix.effectiveMode === "direct",
+      "live in-room switch to direct",
+    );
     assert.equal(rooms.length, roomCountBeforeSwitch);
-    assert.equal(controller.getState().audioMix.effectiveMode, "direct");
     assert.equal(controller.getState().audioMix.reason, "client_override");
 
+    // Guest token refresh must send identity + previous_token + preferred_audio_mix_mode,
+    // and MUST NOT place the LiveKit join JWT in Authorization: Bearer.
     await controller.refreshActiveJoinToken();
-    assert.equal(refreshBodies[0]?.preferred_audio_mix_mode, "direct");
+    assert.equal(refreshRequests.length, 1);
+    assert.equal(refreshRequests[0].auth, null);
+    assert.deepEqual(refreshRequests[0].body, {
+      identity: "alice",
+      display_name: "Alice",
+      previous_token: "join-jwt-ch1",
+      preferred_audio_mix_mode: "direct",
+    });
 
     // Switch back to Mixed in-room, then simulate mumbo-mixer disconnect -> room falls back to Direct (mixer_unavailable)!
     controller.setDownlinkAudioMode("mixed");
-    await flushMicrotasks();
+    await waitForCondition(
+      () => prefPuts.some((p) => p.body.mode === "mixed"),
+      "live switch PUT mode=mixed",
+    );
     room.emit(
       "trackSubscribed",
       new FakeRemoteAudioTrack("TR_MIX", "mumbo-mix:alice"),
       new FakePublication({ trackSid: "TR_MIX", trackName: "mumbo-mix:alice", isSubscribed: true }),
       { identity: "mumbo-mixer" },
     );
-    await flushMicrotasks();
-    assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+    await waitForCondition(
+      () => controller.getState().audioMix.effectiveMode === "mixed",
+      "live switch back to mixed completion",
+    );
 
     room.emit("participantDisconnected", { identity: "mumbo-mixer" });
-    await flushMicrotasks();
-    assert.equal(controller.getState().audioMix.effectiveMode, "direct");
-    assert.equal(controller.getState().audioMix.reason, "mixer_unavailable");
+    await waitForCondition(
+      () =>
+        controller.getState().audioMix.effectiveMode === "direct" &&
+        controller.getState().audioMix.reason === "mixer_unavailable",
+      "fallback to direct when mumbo-mixer disconnects",
+    );
 
     // Joining an E2EE channel fails closed to Direct (reason: "e2ee"), and leaving cancels pending timers
     await controller.joinChannel("ch-e2ee");
-    await flushMicrotasks();
-    assert.equal(controller.getState().audioMix.effectiveMode, "direct");
-    assert.equal(controller.getState().audioMix.reason, "e2ee");
+    await waitForCondition(
+      () =>
+        controller.getState().audioMix.effectiveMode === "direct" &&
+        controller.getState().audioMix.reason === "e2ee",
+      "E2EE channel fail-closed to direct",
+    );
     assert.equal(controller.getState().audioMix.isE2EEChannel, true);
 
     // Verify persisted split choices survive reload from storage
@@ -1867,4 +1941,277 @@ test("Edge cases: legacy 404 server silent fallback, 409 e2ee_mix_forbidden, mix
     specController.dispose();
     await transport.disconnect();
   }
+});
+
+test("Regression: direct server switch from active E2EE voice call, logout during voice, pre-join persisted split UI, and >128 speaker cap", async () => {
+  // 1. Direct server switch while inside an E2EE voice call on Server A -> Server B (non-E2EE mixed-capable)
+  //    MUST reset coordinator timers, clear isE2EEChannel, and apply Server B capabilities cleanly.
+  const scheduler = new FakeScheduler();
+  const { factory } = makeRoomFactory();
+  const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
+  const serverAPuts: string[] = [];
+
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const isServerB = url.startsWith("http://127.0.0.1:8081");
+    if (url.endsWith("/healthz")) {
+      return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/server")) {
+      return new Response(
+        JSON.stringify({
+          name: isServerB ? "Server B" : "Server A",
+          version: "1.0.0",
+          protocol_version: "1",
+          root_channel_id: isServerB ? "ch-b" : "ch-e2ee-a",
+          channel_count: 1,
+          capabilities: {
+            server_audio_mix: true,
+            default_downlink_audio_mode: "mixed",
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/channels")) {
+      return new Response(
+        JSON.stringify({
+          channels: [
+            {
+              id: isServerB ? "ch-b" : "ch-e2ee-a",
+              parent_id: null,
+              name: isServerB ? "Lobby B" : "Secret A",
+              description: "",
+              position: 0,
+              max_users: 0,
+              room_name: isServerB ? "mumbo-ch-b" : "mumbo-ch-e2ee-a",
+              e2ee_enabled: !isServerB,
+              e2ee_mode: isServerB ? "none" : "sframe_shared_key",
+              created_at: "2027-01-01T00:00:00Z",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/presence")) {
+      return new Response(JSON.stringify({ participants: [] }), { status: 200 });
+    }
+    if (url.endsWith("/api/v1/channels/ch-e2ee-a/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "wss://rtc-a.example.test",
+          token: "tok-e2ee-a",
+          channel_id: "ch-e2ee-a",
+          room_name: "mumbo-ch-e2ee-a",
+          identity: "alice",
+          display_name: "Alice",
+          e2ee_enabled: true,
+          e2ee_mode: "sframe_shared_key",
+          expires_at: "2027-01-01T01:00:00Z",
+          audio_mix: {
+            mode: "direct",
+            reason: "e2ee",
+            mixer_identity: "mumbo-mixer",
+            mix_track_name: "mumbo-mix:alice",
+            sample_rate_hz: 48_000,
+            channels: 2,
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/audio-mix/preferences") && init?.method === "PUT") {
+      if (!isServerB) serverAPuts.push(url);
+      return new Response(JSON.stringify(makePrefsResponse({ revision: 1, applied_revision: 1 })), {
+        status: 200,
+      });
+    }
+    if (url.endsWith("/api/v1/auth/session")) {
+      return new Response(
+        JSON.stringify({
+          user: {
+            user_id: "usr_alice",
+            display_name: "Alice",
+            username: "alice",
+            provider: "local",
+            created_at: "2027-01-01T00:00:00Z",
+            updated_at: "2027-01-01T00:00:00Z",
+            last_seen_at: "2027-01-01T00:00:00Z",
+          },
+          access_token: "acct-access-tok",
+          access_expires_at: "2027-01-01T01:00:00Z",
+          refresh_token: "acct-refresh-tok",
+          refresh_expires_at: "2027-01-02T00:00:00Z",
+          family_id: "fam-1",
+          auth_method: "local_login",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith("/api/v1/auth/logout")) {
+      return new Response(null, { status: 204 });
+    }
+    if (url.endsWith("/api/v1/channels/ch-b/token")) {
+      return new Response(
+        JSON.stringify({
+          url: "wss://rtc-b.example.test",
+          token: "tok-b",
+          channel_id: "ch-b",
+          room_name: "mumbo-ch-b",
+          identity: "usr_alice",
+          display_name: "Alice",
+          expires_at: "2027-01-01T01:00:00Z",
+          audio_mix: {
+            mode: "mixed",
+            reason: "default",
+            mixer_identity: "mumbo-mixer",
+            mix_track_name: "mumbo-mix:usr_alice",
+            sample_rate_hz: 48_000,
+            channels: 2,
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response(
+      JSON.stringify({ messages: [], has_more: false, streams: [], read_cursors: [], conversations: [] }),
+      { status: 200 },
+    );
+  };
+
+  const controller = new MumboWebClientController({
+    transport,
+    roomFactory: factory,
+    fetchImpl,
+    audioMixTiming: { scheduler },
+  });
+
+  try {
+    controller.setDisplayName("Alice");
+    controller.setIdentity("alice");
+    await controller.connectToServer("http://127.0.0.1:8080");
+    await controller.joinChannel("ch-e2ee-a");
+    assert.equal(controller.getState().e2eeEnabled, true);
+    assert.equal(controller.getState().audioMix.isE2EEChannel, true);
+    assert.equal(controller.getState().audioMix.reason, "e2ee");
+
+    // Directly connect to Server B while still in Server A's E2EE voice call (no leaveChannel first!)
+    await controller.connectToServer("http://127.0.0.1:8081");
+    assert.equal(controller.getState().e2eeEnabled, false);
+    assert.equal(controller.getState().audioMix.isE2EEChannel, false);
+    assert.equal(controller.getState().audioMix.serverSupportsAudioMix, true);
+    assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+    assert.equal(scheduler.pendingCount, 0);
+
+    // Preferences picker on Server B MUST be enabled (not poisoned by Server A's E2EE state)
+    const pickerOnB = resolveDownlinkAudioPickerState({
+      preferredMode: controller.getState().audioPrefs.downlinkAudioMode,
+      audioMix: controller.getState().audioMix,
+      isE2EEChannel: controller.getState().e2eeEnabled,
+      isConnectedToServer: controller.getState().serverConnected,
+      serverSupportsAudioMix: Boolean(controller.getState().serverInfo?.capabilities?.server_audio_mix),
+      isInVoiceChannel: controller.getState().connectionState.status === "connected",
+    });
+    assert.equal(pickerOnB.isEnabled, true);
+    assert.equal(pickerOnB.disabledReason, null);
+
+    // Sign in, join Server B voice channel, arm a volume debounce timer, then logoutAuthSession():
+    // coordinator timers MUST cancel immediately so no stale PUT fires after logout.
+    await controller.authenticateSession({
+      mode: "local_login",
+      username: "alice",
+      password: "password123",
+    });
+    await controller.joinChannel("ch-b");
+    controller.setParticipantAudio("bob", { gain: 2.2 });
+    assert.ok(scheduler.pendingCount > 0);
+    await controller.logoutAuthSession();
+    assert.equal(scheduler.pendingCount, 0);
+    assert.equal(serverAPuts.length, 0);
+  } finally {
+    controller.dispose();
+  }
+
+  // 2. Pre-join (!isInVoiceChannel) ParticipantAudioModal reflects persisted preference.split === true
+  const preJoinControl = resolvePerUserAudioMixControlState({
+    participantIdentity: "bob",
+    preference: { gain: 1.0, muted: false, split: true },
+    audioMix: {
+      preferredMode: "mixed",
+      effectiveMode: "mixed",
+      reason: "default",
+      mixerIdentity: "mumbo-mixer",
+      mixTrackName: "",
+      sampleRateHz: 48_000,
+      channels: 2,
+      mixedTrackCount: 1,
+      splitCount: 0,
+      directTrackCount: 0,
+      splitIdentities: [],
+      pendingSplitIdentities: [],
+      failedSplitIdentities: {},
+      isModeSwitchInFlight: false,
+      syncState: "applied",
+      revision: 0,
+      appliedRevision: 0,
+      isMixerHealthy: true,
+      serverSupportsAudioMix: true,
+      isE2EEChannel: false,
+    },
+    preferredMode: "mixed",
+    isE2EEChannel: false,
+    isConnectedToServer: true,
+    serverSupportsAudioMix: true,
+    isInVoiceChannel: false,
+  });
+  assert.equal(preJoinControl.badgeKind, "split_track");
+  assert.equal(preJoinControl.isSplitActive, true);
+
+  // 3. >128 persisted speakers truncation prioritizes active-room split speakers and caps strictly at 128
+  const manyPrefs: Record<string, { gain: number; muted: boolean }> = {};
+  for (let i = 0; i < 150; i += 1) {
+    manyPrefs[`user-${String(i).padStart(3, "0")}`] = { gain: 1.5, muted: false };
+  }
+  let lastSpeakersPayload: Record<string, unknown> = {};
+  const capScheduler = new FakeScheduler();
+  const capCoordinator = new AudioMixCoordinator({
+    scheduler: capScheduler,
+    serverSync: {
+      async getPreferences() {
+        return makePrefsResponse({ revision: 1, applied_revision: 1 });
+      },
+      async putPreferences(_ch, update) {
+        lastSpeakersPayload = update.speakers ?? {};
+        return makePrefsResponse({ revision: 1, applied_revision: 1 });
+      },
+      async deletePreferences() {
+        return makePrefsResponse({ revision: 2, applied_revision: 2 });
+      },
+    },
+  });
+  capCoordinator.configureForChannelJoin({
+    channelId: "ch-1",
+    listenerIdentity: "alice",
+    audioMix: {
+      mode: "mixed",
+      reason: "default",
+      mixer_identity: "mumbo-mixer",
+      mix_track_name: "mumbo-mix:alice",
+      sample_rate_hz: 48_000,
+      channels: 2,
+    },
+    isE2EE: false,
+    serverSupportsAudioMix: true,
+    userPreferredMode: "mixed",
+    persistedManualSplits: ["zzz-active-split"],
+    persistedAudioPreferences: { ...manyPrefs, "zzz-active-split": { gain: 2.0, muted: false } },
+    enabledPluginIdentities: [],
+    initialRemoteIdentities: ["zzz-active-split"],
+  });
+  capCoordinator.hydrateAfterChannelJoin(["zzz-active-split"]);
+  await flushMicrotasks();
+  assert.equal(Object.keys(lastSpeakersPayload).length, 128);
+  assert.ok("zzz-active-split" in lastSpeakersPayload);
+  capCoordinator.dispose();
 });

@@ -2148,6 +2148,10 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     return this.audioMixRouter;
   }
 
+  getE2EEMetadata(): ValidatedE2EEMetadata {
+    return { ...this.e2eeMeta };
+  }
+
   subscribeAudioMixEvents(listener: (event: AudioMixTransportEvent) => void): () => void {
     this.audioMixEventListeners.add(listener);
     return () => {
@@ -2838,6 +2842,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
 
   async connect(params: WebVoiceJoinParams): Promise<void> {
     const generation = ++this.connectGeneration;
+    // Reset reconciliation mute hold immediately before any async cross-node teardown or early return.
+    this.audioMixRouter.reconcileState.reset();
     const nextOrigin = extractMediaOrigin(params.url);
     const prevOrigin = this.activeVoiceOrigin;
     const isCrossNodeSwitch = Boolean(prevOrigin && nextOrigin && prevOrigin !== nextOrigin);
@@ -2970,6 +2976,8 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
         this.e2eeConfig.workerFactory?.() ?? this.roomFactory.createE2EEWorker?.();
       if (!localKeyProvider || !worker) {
         this.e2eeMeta = { ...this.e2eeMeta, enabled: false, keyDerivation: null };
+        this.audioMixRouter.reconcileState.reset();
+        this.explicitAudioMixRoutingConfigured = false;
         this.switchPhase = "failed";
         this.emit();
         throw new Error(
@@ -3114,6 +3122,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
       room_name: null,
     };
     this.emitSplitStreamState();
+    this.emitAudioMixEvent({ type: "room_disconnected" });
     this.emit();
   }
 

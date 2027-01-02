@@ -1379,6 +1379,7 @@ export class MumboWebClientController {
           return summary;
         }
         if (!isStillCurrent()) {
+          this.audioMixCoordinator.handleRoomDisconnected();
           await this.session.disconnect().catch(() => undefined);
           return summary;
         }
@@ -1601,6 +1602,7 @@ export class MumboWebClientController {
       await this.stopLoopback();
       await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
       await this.teardownSplitStreamRoom();
+      this.audioMixCoordinator.handleRoomDisconnected();
       this.clearStreamHandlers();
       try {
         await this.session.disconnect();
@@ -2023,9 +2025,11 @@ export class MumboWebClientController {
   }
 
   /**
-   * Refreshes the active channel join token, dynamically reading the latest user
-   * `downlinkAudioMode` preference right before issuing the request (never freezing
-   * an earlier mode before a timer fires).
+   * Refreshes the active channel join token (`POST /api/v1/channels/{id}/token/refresh`),
+   * dynamically reading the latest user `downlinkAudioMode` preference right before issuing
+   * the request (never freezing an earlier mode before a timer fires).
+   * Aligned with `RefreshTokenRequest`: passes required `identity`, `display_name`,
+   * `previous_token` (prior join JWT), and optional account session `access_token` in Bearer.
    */
   async refreshActiveJoinToken(): Promise<JoinTokenResponse | null> {
     const api = this.api;
@@ -2036,16 +2040,36 @@ export class MumboWebClientController {
     }
     const expectedScope = this.sessionScopeGeneration;
     const preferredMode = this.getCurrentPreferredAudioMixMode();
+    const authSession = this.getActiveServerScopedAuthSession();
+    const isSignedInAccount = Boolean(authSession && !this.isGuestAuthSession(authSession));
+    const accountBearer = authSession?.accessToken ?? null;
+    const displayName = isSignedInAccount
+      ? preferredDisplayLabel({
+          displayName: !isInternalUserId(authSession!.user.display_name)
+            ? authSession!.user.display_name
+            : this.state.displayName,
+          username: authSession!.user.username,
+          userId: authSession!.user.user_id,
+          isGuest: false,
+        })
+      : this.effectiveLocalDisplayName();
+    const identity = isSignedInAccount
+      ? authSession!.user.user_id
+      : this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
     let refreshed: JoinTokenResponse;
     try {
-      refreshed = await api.refreshJoinToken(channelId, currentToken, {
-        preferred_audio_mix_mode: preferredMode,
-      });
+      refreshed = await api.refreshJoinToken(
+        channelId,
+        {
+          identity,
+          display_name: displayName,
+          previous_token: currentToken,
+          preferred_audio_mix_mode: preferredMode,
+        },
+        accountBearer,
+      );
     } catch (err) {
       if (err instanceof MumboAPIError && err.status === 404) {
-        const displayName = this.effectiveLocalDisplayName();
-        const identity = this.effectiveLocalIdentity() || sanitizeIdentity(displayName);
-        const authSession = this.getActiveServerScopedAuthSession();
         refreshed = await api.requestJoinToken(
           channelId,
           {
@@ -2053,7 +2077,7 @@ export class MumboWebClientController {
             display_name: displayName,
             preferred_audio_mix_mode: preferredMode,
           },
-          authSession?.accessToken ?? null,
+          accountBearer,
         );
       } else {
         throw err;
@@ -3199,6 +3223,8 @@ export class MumboWebClientController {
     this.clearAttachmentSessionState(true);
     clearMessageTokenCache();
     await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true, clearStreams: true });
+    this.audioMixCoordinator.handleRoomDisconnected();
+    this.audioMixCoordinator.updateServerCapabilities(false);
     if (this.state.joinedChannelId !== null) {
       try {
         await this.session.disconnect();
@@ -3225,6 +3251,8 @@ export class MumboWebClientController {
       canModerateParticipants: false,
       joinedChannelId: null,
       joinedRoomName: null,
+      e2eeEnabled: false,
+      audioMix: this.audioMixCoordinator.getState(),
       restoredAccountSummary: savedSession
         ? buildAccountSummary(savedSession.user, savedSession.authMethod)
         : null,
@@ -4446,7 +4474,10 @@ export class MumboWebClientController {
       Boolean(join.e2ee_enabled) ||
       (join.e2ee_mode !== undefined && join.e2ee_mode !== "none") ||
       join.audio_mix?.reason === "e2ee";
-    if (!isE2EE && this.state.e2eeEnabled) {
+    if (
+      !isE2EE &&
+      (this.state.e2eeEnabled || this.transport.getE2EEMetadata?.().mode !== "none")
+    ) {
       void this.transport.setE2EEKey({ mode: "none" }).catch(() => undefined);
     }
     const persistedManualSplits = new Set<string>();
