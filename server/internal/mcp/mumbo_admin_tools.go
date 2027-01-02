@@ -505,6 +505,9 @@ func registerMumboAdminTools(
 		if roomName == "" || identity == "" {
 			return ToolErrorResult("room_name and identity are required"), nil
 		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: the server audio mixer cannot be moderated"), nil
+		}
 		deps := srv.dependencies()
 		if deps.Rooms == nil {
 			return ToolErrorResult("livekit_unavailable: room manager is not configured"), nil
@@ -554,6 +557,9 @@ func registerMumboAdminTools(
 		roomName, identity := strings.TrimSpace(in.RoomName), strings.TrimSpace(in.Identity)
 		if roomName == "" || identity == "" {
 			return ToolErrorResult("room_name and identity are required"), nil
+		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: the server audio mixer cannot be moderated"), nil
 		}
 		deps := srv.dependencies()
 		if deps.Rooms == nil {
@@ -644,6 +650,9 @@ func registerMumboAdminTools(
 		roomName, identity := strings.TrimSpace(in.RoomName), strings.TrimSpace(in.Identity)
 		if roomName == "" || identity == "" {
 			return ToolErrorResult("room_name and identity are required"), nil
+		}
+		if livekit.IsMixerIdentity(identity) {
+			return ToolErrorResult("reserved_identity: the server audio mixer cannot be moderated"), nil
 		}
 		deps := srv.dependencies()
 		if deps.Rooms == nil {
@@ -909,6 +918,9 @@ func registerMumboAdminTools(
 		}
 		if in.Subscribe == nil || len(in.TrackSIDs) == 0 {
 			return ToolErrorResult("track_sids and subscribe are required"), nil
+		}
+		if livekit.IsMixerIdentity(in.Identity) {
+			return ToolErrorResult("reserved_identity: the server audio mixer cannot be moderated"), nil
 		}
 		deps := srv.dependencies()
 		if deps.Rooms == nil {

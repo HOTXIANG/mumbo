@@ -187,8 +187,13 @@ type Manager struct {
 	maxWorkers int
 	evictAfter time.Duration
 	now        func() time.Time
+	isLive     func(room, identity string) bool
 	workers    map[string]Worker
 	prefs      map[prefKey]*Preference
+	// revSeq allocates revisions from a single manager-wide monotonic counter so
+	// a listener's revision stays strictly increasing even if its record is
+	// evicted and later recreated.
+	revSeq     uint64
 	generation uint64
 	changed    chan struct{}
 }
@@ -235,6 +240,18 @@ func (m *Manager) SetClock(now func() time.Time) {
 	}
 	m.mu.Lock()
 	m.now = now
+	m.mu.Unlock()
+}
+
+// SetLivenessCheck wires a presence probe; listeners reported live are never
+// evicted from a full store. The probe is called with the manager lock held and
+// must not call back into the Manager.
+func (m *Manager) SetLivenessCheck(isLive func(room, identity string) bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.isLive = isLive
 	m.mu.Unlock()
 }
 
@@ -475,9 +492,16 @@ func (m *Manager) recordLocked(key prefKey) (*Preference, error) {
 	return p, nil
 }
 
-// evictIdleLocked drops the least-recently-updated record that has been idle
-// for at least evictAfter, so a flood of new listeners cannot permanently lock
-// everyone else out of the store. It reports whether a record was evicted.
+// evictIdleLocked drops the least-recently-updated record whose listener is not
+// currently live in the room (per the liveness probe) and that has been idle for
+// at least evictAfter, so a flood of new listeners cannot permanently lock
+// everyone else out of the store. Live listeners are never evicted, revisions
+// stay monotonic via revSeq, and the generation is bumped so the owning mixer
+// refetches assignments. It reports whether a record was evicted.
+//
+// Known limitation: the scan is O(n) under the manager lock and only runs when
+// the store is at capacity (DefaultMaxPreferences); an indexed LRU can replace
+// it if that path ever becomes hot.
 func (m *Manager) evictIdleLocked() bool {
 	cutoff := m.now().UTC().Add(-m.evictAfter)
 	var (
@@ -489,14 +513,24 @@ func (m *Manager) evictIdleLocked() bool {
 		if p.UpdatedAt.After(cutoff) {
 			continue
 		}
-		if !found || p.UpdatedAt.Before(oldest) {
-			victim, oldest, found = key, p.UpdatedAt, true
+		if found && !p.UpdatedAt.Before(oldest) {
+			continue
 		}
+		if m.isLive != nil && m.isLive(key.room, key.identity) {
+			continue
+		}
+		victim, oldest, found = key, p.UpdatedAt, true
 	}
 	if found {
 		delete(m.prefs, victim)
+		m.bumpLocked()
 	}
 	return found
+}
+
+func (m *Manager) nextRevisionLocked() uint64 {
+	m.revSeq++
+	return m.revSeq
 }
 
 // Update applies a preference mutation and atomically increments revision.
@@ -534,7 +568,7 @@ func (m *Manager) Update(room, identity string, mode *string, speakers map[strin
 		}
 		p.Speakers = next
 	}
-	p.Revision++
+	p.Revision = m.nextRevisionLocked()
 	p.UpdatedAt = m.now().UTC()
 	m.bumpLocked()
 	return clonePreference(p), nil
@@ -564,7 +598,7 @@ func (m *Manager) SetPreferredMode(room, identity, mode string) (Preference, boo
 		return Preference{}, false, err
 	}
 	p.Mode = mode
-	p.Revision++
+	p.Revision = m.nextRevisionLocked()
 	p.UpdatedAt = m.now().UTC()
 	m.bumpLocked()
 	return clonePreference(p), true, nil
@@ -590,7 +624,7 @@ func (m *Manager) Reset(room, identity string) (Preference, error) {
 	}
 	p.Mode = ""
 	p.Speakers = map[string]SpeakerPreference{}
-	p.Revision++
+	p.Revision = m.nextRevisionLocked()
 	p.UpdatedAt = m.now().UTC()
 	m.bumpLocked()
 	return clonePreference(p), nil

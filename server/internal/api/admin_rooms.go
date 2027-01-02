@@ -420,6 +420,9 @@ func (s *Server) handleAdminKickParticipant(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
+	if rejectReservedMixerIdentity(w, identity) {
+		return
+	}
 
 	var req adminKickRequest
 	if r.Body != nil && r.ContentLength != 0 {
@@ -467,6 +470,9 @@ func (s *Server) handleAdminKickParticipant(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAdminMuteParticipant(w http.ResponseWriter, r *http.Request) {
 	roomName, identity, ok := parseRoomParticipantPath(w, r)
 	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, identity) {
 		return
 	}
 
@@ -574,6 +580,9 @@ func (s *Server) handleAdminMuteParticipant(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAdminDeafenParticipant(w http.ResponseWriter, r *http.Request) {
 	roomName, identity, ok := parseRoomParticipantPath(w, r)
 	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, identity) {
 		return
 	}
 

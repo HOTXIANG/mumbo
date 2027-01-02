@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/mumbo-org/mumbo/server/internal/audiomix"
@@ -167,8 +168,14 @@ func (s *Server) finalizeTokenAudioMix(resp *joinTokenResponse, ch channel.Chann
 		return
 	}
 	if requested != "" && s.audioMix != nil {
-		if _, _, err := s.audioMix.SetPreferredMode(ch.RoomName(), resp.Identity, requested); err != nil && !errors.Is(err, audiomix.ErrStoreFull) {
-			s.logger.Warn("record preferred audio mix mode failed", "channel_id", ch.ID, "error", err)
+		if _, _, err := s.audioMix.SetPreferredMode(ch.RoomName(), resp.Identity, requested); err != nil {
+			if !errors.Is(err, audiomix.ErrStoreFull) {
+				s.logger.Warn("record preferred audio mix mode failed", "channel_id", ch.ID, "error", err)
+			}
+			// The mixer never learned the request; report the mode it will
+			// actually apply (the stored one) so token, preferences, and
+			// assignments stay consistent.
+			requested = ""
 		}
 	}
 	resp.AudioMix = s.buildAudioMixDescriptor(ch, voiceNodeID, resp.Identity, requested)
@@ -181,17 +188,45 @@ func (s *Server) wireAudioMixListeners() {
 	}
 	mgr := s.audioMix
 	if s.channels != nil {
-		s.channels.AddChangeListener(func(ev channel.ChangeEvent) {
-			if ev.Type == channel.EventDeleted && ev.Channel != nil {
-				mgr.DeleteRoom(ev.Channel.RoomName())
+		// Track E2EE state so the mixer is evicted only on a non-E2EE -> E2EE
+		// transition, not on every later update of an already-E2EE channel.
+		var e2eeMu sync.Mutex
+		e2ee := make(map[string]bool)
+		for _, ch := range s.channels.List() {
+			if channelIsE2EE(ch) {
+				e2ee[ch.ID] = true
 			}
-			if ev.Type == channel.EventUpdated && ev.Channel != nil && channelIsE2EE(*ev.Channel) {
-				s.evictMixerFromRoom(*ev.Channel)
+		}
+		s.channels.AddChangeListener(func(ev channel.ChangeEvent) {
+			switch ev.Type {
+			case channel.EventDeleted:
+				e2eeMu.Lock()
+				delete(e2ee, ev.ChannelID)
+				e2eeMu.Unlock()
+				if ev.Channel != nil {
+					mgr.DeleteRoom(ev.Channel.RoomName())
+				}
+			case channel.EventCreated, channel.EventUpdated:
+				if ev.Channel != nil {
+					now := channelIsE2EE(*ev.Channel)
+					e2eeMu.Lock()
+					was := e2ee[ev.Channel.ID]
+					if now {
+						e2ee[ev.Channel.ID] = true
+					} else {
+						delete(e2ee, ev.Channel.ID)
+					}
+					e2eeMu.Unlock()
+					if now && !was && ev.Type == channel.EventUpdated {
+						s.evictMixerFromRoom(*ev.Channel)
+					}
+				}
 			}
 			mgr.Bump()
 		})
 	}
 	if s.presence != nil {
+		mgr.SetLivenessCheck(s.presence.HasParticipant)
 		s.presence.AddChangeListener(func(presence.ChangeEvent) {
 			mgr.Bump()
 		})

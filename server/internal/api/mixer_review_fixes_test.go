@@ -154,10 +154,17 @@ func TestTokenRefreshFallsBackToStoredPreferredMode(t *testing.T) {
 	if got.Mode != "direct" {
 		t.Fatalf("GET prefs = %+v", got)
 	}
+	foundBob := false
 	for _, l := range env.assignments(t, "worker_id=mixer-a").Assignments[0].Listeners {
-		if l.Identity == "bob" && l.Mode != "direct" {
-			t.Fatalf("assignment mode = %+v", l)
+		if l.Identity == "bob" {
+			foundBob = true
+			if l.Mode != "direct" {
+				t.Fatalf("assignment mode = %+v", l)
+			}
 		}
+	}
+	if !foundBob {
+		t.Fatal("bob must be listed in the owning mixer's assignment")
 	}
 }
 
@@ -253,11 +260,53 @@ func TestChannelSwitchToE2EEEvictsMixer(t *testing.T) {
 		t.Fatalf("enable e2ee: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if slices.Contains(rooms.snapshot(), ch.RoomName()+":"+livekit.MixerIdentity) {
-			return
-		}
+	for time.Now().Before(deadline) && !slices.Contains(rooms.snapshot(), ch.RoomName()+":"+livekit.MixerIdentity) {
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("mixer not evicted after E2EE switch: %v", rooms.snapshot())
+	if got := rooms.snapshot(); len(got) != 1 || got[0] != ch.RoomName()+":"+livekit.MixerIdentity {
+		t.Fatalf("mixer not evicted exactly once after E2EE switch: %v", got)
+	}
+	// Later updates of an already-E2EE channel must not evict again.
+	renamed := "Still Private"
+	if _, err := store.Update(ch.ID, channel.UpdateRequest{Name: &renamed}); err != nil {
+		t.Fatalf("rename e2ee: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := rooms.snapshot(); len(got) != 1 {
+		t.Fatalf("already-E2EE update must not re-evict: %v", got)
+	}
+}
+
+func TestAdminModerationRejectsMixerTarget(t *testing.T) {
+	env := newMixerTestEnv(t, nil)
+	admin := bearer(testMixerAdminBootstrp)
+	room := env.plain.RoomName()
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, "/api/v1/admin/rooms/" + room + "/participants/mumbo-mixer/kick", map[string]any{"reason": "test"}},
+		{http.MethodPost, "/api/v1/admin/rooms/" + room + "/participants/mumbo-mixer/mute", map[string]any{"muted": true}},
+		{http.MethodPost, "/api/v1/admin/rooms/" + room + "/participants/mumbo-mixer/deafen", map[string]any{"deafened": true}},
+		{http.MethodPost, "/api/v1/admin/rooms/" + room + "/participants/mumbo-mixer/subscriptions", map[string]any{"track_sids": []string{"TR_X"}, "subscribe": false}},
+		{http.MethodPost, "/api/v1/admin/rooms/" + room + "/participants/mumbo-mixer/move", map[string]any{"target_channel_id": env.idle.ID}},
+	} {
+		expectErrorCode(t, env.request(t, tc.method, tc.path, tc.body, admin), http.StatusForbidden, "reserved_identity")
+	}
+}
+
+func TestTokenDescriptorFallsBackWhenPreferenceStoreFull(t *testing.T) {
+	env := newMixerTestEnvWithManager(t, nil, audiomix.Options{MaxPreferences: 1})
+	env.heartbeat(t, "mixer-a")
+	base := "/api/v1/channels/" + env.plain.ID + "/token"
+	// Fill the only slot with a live listener so nothing can be evicted.
+	mintChannelToken(t, env, base, map[string]any{"identity": "alice", "preferred_audio_mix_mode": "direct"})
+	env.webhook("alice", env.plain.RoomName(), "participant_joined")
+	tok := mintChannelToken(t, env, base, map[string]any{"identity": "bob", "preferred_audio_mix_mode": "direct"})
+	if tok.AudioMix.Mode != "mixed" || tok.AudioMix.Reason != "default" {
+		t.Fatalf("unstored direct request must report the mode the mixer will apply: %+v", tok.AudioMix)
+	}
+	if p := env.mgr.Get(env.plain.RoomName(), "alice"); p.Mode != "direct" {
+		t.Fatalf("live listener must not be evicted: %+v", p)
+	}
 }

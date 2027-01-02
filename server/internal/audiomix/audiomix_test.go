@@ -352,17 +352,71 @@ func TestNilManagerIsSafe(t *testing.T) {
 
 func TestStoreFullEvictsLeastRecentlyUpdatedIdleRecord(t *testing.T) {
 	m, clk := newTestManager(Options{MaxPreferences: 2, EvictAfter: time.Minute})
-	_, _ = m.Update("room", "old", nil, nil)
+	oldPref, _ := m.Update("room", "old", nil, nil)
 	clk.advance(30 * time.Second)
 	_, _ = m.Update("room", "newer", nil, nil)
 	if _, err := m.Update("room", "third", nil, nil); !errors.Is(err, ErrStoreFull) {
 		t.Fatalf("records younger than EvictAfter must not be evicted: %v", err)
 	}
 	clk.advance(45 * time.Second) // old idle 75s, newer idle 45s
+	gen := m.Generation()
 	if _, err := m.Update("room", "third", nil, nil); err != nil {
 		t.Fatalf("idle record should be evicted: %v", err)
 	}
-	if m.Get("room", "old").Revision != 0 || m.Get("room", "newer").Revision != 1 || m.Get("room", "third").Revision != 1 {
+	if m.Get("room", "old").Revision != 0 || m.Get("room", "newer").Revision == 0 || m.Get("room", "third").Revision == 0 {
 		t.Fatal("least-recently-updated idle record must be the one evicted")
+	}
+	if m.Generation() < gen+2 { // eviction bump + update bump
+		t.Fatalf("eviction must bump generation: %d -> %d", gen, m.Generation())
+	}
+	// A recreated record's revision is strictly greater than before eviction.
+	clk.advance(2 * time.Minute)
+	recreated, err := m.Update("room", "old", nil, nil)
+	if err != nil {
+		t.Fatalf("recreate: %v", err)
+	}
+	if recreated.Revision <= oldPref.Revision {
+		t.Fatalf("recreated revision %d must exceed evicted revision %d", recreated.Revision, oldPref.Revision)
+	}
+}
+
+func TestStoreFullNeverEvictsLiveListeners(t *testing.T) {
+	m, clk := newTestManager(Options{MaxPreferences: 2, EvictAfter: time.Minute})
+	live := map[string]bool{"alice": true}
+	m.SetLivenessCheck(func(room, identity string) bool { return room == "room" && live[identity] })
+	_, _ = m.Update("room", "alice", nil, map[string]SpeakerPreference{"bob": {Volume: 2}})
+	clk.advance(time.Second)
+	_, _ = m.Update("room", "carol", nil, nil)
+	clk.advance(time.Hour)
+	if _, err := m.Update("room", "dave", nil, nil); err != nil {
+		t.Fatalf("offline carol should be evicted: %v", err)
+	}
+	if p := m.Get("room", "alice"); p.Revision == 0 || p.Speakers["bob"].Volume != 2 {
+		t.Fatalf("live alice was evicted: %+v", p)
+	}
+	live["dave"] = true
+	if _, err := m.Update("room", "erin", nil, nil); !errors.Is(err, ErrStoreFull) {
+		t.Fatalf("all-live store must report ErrStoreFull, got %v", err)
+	}
+}
+
+func TestEvictionWakesLongPoll(t *testing.T) {
+	m, clk := newTestManager(Options{MaxPreferences: 1, EvictAfter: time.Minute})
+	_, _ = m.Update("room", "old", nil, nil)
+	clk.advance(2 * time.Minute)
+	gen := m.Generation()
+	done := make(chan uint64, 1)
+	go func() { done <- m.Wait(context.Background(), gen, 10*time.Second) }()
+	time.Sleep(20 * time.Millisecond)
+	if _, err := m.Update("room", "new", nil, nil); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	select {
+	case got := <-done:
+		if got <= gen {
+			t.Fatalf("generation not advanced: %d", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("long-poll not woken")
 	}
 }

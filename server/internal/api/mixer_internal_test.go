@@ -151,7 +151,7 @@ func TestMixerAssignmentsExcludeE2EEIdleAndMixer(t *testing.T) {
 	if len(a.Listeners) != 2 || a.Listeners[0].Identity != "alice" || a.Listeners[1].Identity != "bob" {
 		t.Fatalf("listeners = %+v", a.Listeners)
 	}
-	if a.Listeners[0].Mode != "mixed" || a.Listeners[0].Revision != 1 || a.Listeners[0].Speakers["bob"] != (audiomix.SpeakerPreference{Volume: 2.5, Split: true}) {
+	if a.Listeners[0].Mode != "mixed" || a.Listeners[0].Revision != env.mgr.Get(env.plain.RoomName(), "alice").Revision || a.Listeners[0].Revision <= a.Listeners[1].Revision || a.Listeners[0].Speakers["bob"] != (audiomix.SpeakerPreference{Volume: 2.5, Split: true}) {
 		t.Fatalf("alice listener = %+v", a.Listeners[0])
 	}
 	if a.Listeners[1].Mode != "direct" || a.Listeners[1].Revision != 1 {
@@ -212,7 +212,7 @@ func TestMixerAssignmentsLongPollWakeup(t *testing.T) {
 	}
 	select {
 	case got := <-done:
-		if got.Generation <= gen || len(got.Assignments) != 1 || got.Assignments[0].Listeners[0].Revision != 1 {
+		if got.Generation <= gen || len(got.Assignments) != 1 || got.Assignments[0].Listeners[0].Revision == 0 {
 			t.Fatalf("woken assignments = %+v", got)
 		}
 	case <-time.After(10 * time.Second):
@@ -230,7 +230,7 @@ func TestMixerAssignmentsLongPollWakeup(t *testing.T) {
 	}
 	select {
 	case got := <-done:
-		if got.Generation <= gen || got.Assignments[0].Listeners[0].Revision != 2 {
+		if got.Generation <= gen || got.Assignments[0].Listeners[0].Revision != env.mgr.Get(env.plain.RoomName(), "alice").Revision || len(got.Assignments[0].Listeners[0].Speakers) != 0 {
 			t.Fatalf("woken after delete = %+v", got)
 		}
 	case <-time.After(10 * time.Second):

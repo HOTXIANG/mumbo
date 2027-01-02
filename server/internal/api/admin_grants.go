@@ -142,6 +142,9 @@ func (s *Server) handleAdminUpdateSubscriptions(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
+	if rejectReservedMixerIdentity(w, identity) {
+		return
+	}
 
 	var req adminUpdateSubscriptionsRequest
 	if err := decodeJSON(w, r, &req); err != nil {

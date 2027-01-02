@@ -429,6 +429,22 @@ func TestAdminToolsFullCoverageAndSecurityRules(t *testing.T) {
 	if res := callToolJSON(t, srv, "update_participant_subscriptions", map[string]any{"room_name": "mumbo-root", "identity": "alice", "track_sids": []string{"TR_1"}, "subscribe": false}); res.IsError {
 		t.Fatalf("update_participant_subscriptions failed: %+v", res)
 	}
+	// The hidden ADR-0009 server mixer is never a moderation or token target.
+	for _, tc := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"kick_participant", map[string]any{"room_name": "mumbo-root", "identity": "mumbo-mixer"}},
+		{"mute_participant", map[string]any{"room_name": "mumbo-root", "identity": "MUMBO-MIXER", "muted": true}},
+		{"deafen_participant", map[string]any{"room_name": "mumbo-root", "identity": "mumbo-mixer", "deafened": true}},
+		{"move_participant", map[string]any{"room_name": "mumbo-root", "identity": "mumbo-mixer", "target_channel_id": e2eeCh.ID}},
+		{"mint_privileged_token", map[string]any{"channel_id": "root", "identity": "mumbo-mixer"}},
+		{"update_participant_subscriptions", map[string]any{"room_name": "mumbo-root", "identity": "mumbo-mixer", "track_sids": []string{"TR_1"}, "subscribe": false}},
+	} {
+		if res := callToolJSON(t, srv, tc.tool, tc.args); !res.IsError || !strings.Contains(res.Content[0].Text, "reserved_identity") {
+			t.Fatalf("%s must reject mumbo-mixer, got %+v", tc.tool, res)
+		}
+	}
 	if res := callToolJSON(t, srv, "kick_participant", map[string]any{"room_name": "mumbo-root", "identity": "alice"}); res.IsError {
 		t.Fatalf("kick_participant failed: %+v", res)
 	}

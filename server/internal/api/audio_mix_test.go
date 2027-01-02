@@ -63,6 +63,11 @@ type mixerTestEnv struct {
 
 func newMixerTestEnv(t *testing.T, mutate func(*config.Config)) *mixerTestEnv {
 	t.Helper()
+	return newMixerTestEnvWithManager(t, mutate, audiomix.Options{})
+}
+
+func newMixerTestEnvWithManager(t *testing.T, mutate func(*config.Config), mgrOpts audiomix.Options) *mixerTestEnv {
+	t.Helper()
 	cfg := config.Config{
 		ListenAddr:          ":0",
 		LiveKitURL:          "ws://localhost:7880",
@@ -101,7 +106,9 @@ func newMixerTestEnv(t *testing.T, mutate func(*config.Config)) *mixerTestEnv {
 		t.Fatalf("NewMinter: %v", err)
 	}
 	clock := &mixerClock{t: time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)}
-	mgr := audiomix.NewManager(audiomix.Options{HeartbeatTTL: cfg.EffectiveMixerHeartbeatTTL(), Now: clock.Now})
+	mgrOpts.HeartbeatTTL = cfg.EffectiveMixerHeartbeatTTL()
+	mgrOpts.Now = clock.Now
+	mgr := audiomix.NewManager(mgrOpts)
 	tracker := presence.NewTracker()
 	evLog := events.NewLog(512)
 	hub := NewPublicEventHub(128)

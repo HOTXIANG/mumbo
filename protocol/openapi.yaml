@@ -789,8 +789,10 @@ paths:
         (when `speakers` is present). Each successful PUT atomically increments the
         monotonic per-`(room_name, listener_identity)` `revision` and wakes mixer
         assignment long-polls. When the bounded preference store is full, the
-        least-recently-updated record idle for at least 10 minutes is evicted to make room
-        (its listener falls back to defaults); otherwise `503 audio_mix_store_full`.
+        least-recently-updated record whose listener is not currently connected to the room
+        and that has been idle for at least 10 minutes is evicted to make room (eviction wakes
+        the owning mixer; revisions stay strictly increasing); live listeners are never
+        evicted. Otherwise `503 audio_mix_store_full`.
 
         Anti-double-audio handshake:
         - Split-out (`split: false -> true`): PUT `split: true`, wait until
@@ -4761,7 +4763,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Forbidden Origin, CSRF failure, or insufficient role
+          description: Forbidden Origin, CSRF failure, or insufficient role; or the target is the reserved hidden server mixer `mumbo-mixer` (`error.code=reserved_identity`)
           content:
             application/json:
               schema:
@@ -4838,7 +4840,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Forbidden Origin, CSRF failure, or insufficient role
+          description: Forbidden Origin, CSRF failure, or insufficient role; or the target is the reserved hidden server mixer `mumbo-mixer` (`error.code=reserved_identity`)
           content:
             application/json:
               schema:
@@ -4922,7 +4924,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Forbidden Origin, CSRF failure, or insufficient role
+          description: Forbidden Origin, CSRF failure, or insufficient role; or the target is the reserved hidden server mixer `mumbo-mixer` (`error.code=reserved_identity`)
           content:
             application/json:
               schema:
@@ -5002,7 +5004,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Forbidden Origin, CSRF failure, or insufficient role
+          description: Forbidden Origin, CSRF failure, or insufficient role; or the target is the reserved hidden server mixer `mumbo-mixer` (`error.code=reserved_identity`)
           content:
             application/json:
               schema:
@@ -5864,7 +5866,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "403":
-          description: Forbidden Origin, CSRF failure, or insufficient role
+          description: Forbidden Origin, CSRF failure, or insufficient role; or the target is the reserved hidden server mixer `mumbo-mixer` (`error.code=reserved_identity`)
           content:
             application/json:
               schema:
@@ -9252,7 +9254,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Monotonic per-`(room_name, listener_identity)` preference revision, incremented by every PUT/DELETE.
+          description: Strictly increasing per-`(room_name, listener_identity)` preference revision, advanced by every PUT/DELETE (and by a changed `preferred_audio_mix_mode`). Values are allocated from a server-wide monotonic counter, so they may skip numbers and remain strictly increasing even if an idle record is evicted and later recreated.
         applied_revision:
           type: integer
           format: int64
