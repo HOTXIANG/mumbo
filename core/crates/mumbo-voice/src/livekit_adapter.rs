@@ -189,7 +189,6 @@ fn apply_audio_mix_room_actions(
                     for (_, pub_track) in remote.track_publications() {
                         if pub_track.kind() == TrackKind::Audio
                             && pub_track.name() == expected_mix
-                            && !pub_track.is_subscribed()
                             && !pub_track.is_desired()
                         {
                             pub_track.set_subscribed(true);
@@ -222,7 +221,6 @@ fn apply_audio_mix_room_actions(
                     for (_, pub_track) in remote.track_publications() {
                         if pub_track.kind() == TrackKind::Audio
                             && pub_track.source() == TrackSource::Microphone
-                            && !pub_track.is_subscribed()
                             && !pub_track.is_desired()
                         {
                             pub_track.set_subscribed(true);
@@ -897,6 +895,9 @@ impl SharedRoomState {
         self.input_gate_processed = false;
         self.loopback_active = false;
         self.stream_split = false;
+        self.options.e2ee_enabled = false;
+        self.options.e2ee_mode = "none".to_string();
+        self.options.e2ee_config = None;
         self.e2ee.clear_and_zeroize();
         self.channel_switch_validator.reset();
         self.channel_switch_inbox.clear();
@@ -2991,6 +2992,9 @@ impl LiveKitVoiceAdapter {
                     zeroize_livekit_key_provider(provider, &e2ee_cfg, &pids);
                 }
                 if let Ok(mut shared) = self.shared.lock() {
+                    shared.options.e2ee_enabled = false;
+                    shared.options.e2ee_mode = "none".to_string();
+                    shared.options.e2ee_config = None;
                     shared.e2ee.clear_and_zeroize();
                     shared.state = VoiceConnectionState::Failed {
                         reason: err.to_string(),
@@ -3616,6 +3620,9 @@ impl LiveKitVoiceAdapter {
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.clear_session();
                 }
+                if let Ok(mut am) = self.audio_mix.lock() {
+                    am.reset("");
+                }
             }
             return Ok(false);
         }
@@ -3638,11 +3645,17 @@ impl LiveKitVoiceAdapter {
                 take_and_stop_platform_audio(&self.platform_audio);
                 if let Ok(mut shared) = self.shared.lock() {
                     shared.clear_platform_audio_state();
+                    shared.options.e2ee_enabled = false;
+                    shared.options.e2ee_mode = "none".to_string();
+                    shared.options.e2ee_config = None;
                     shared.e2ee.clear_and_zeroize();
                     shared.recording_active = false;
                     shared.state = VoiceConnectionState::Failed {
                         reason: reason.clone(),
                     };
+                }
+                if let Ok(mut am) = self.audio_mix.lock() {
+                    am.reset("");
                 }
                 self.fail_warm_switch(generation, &reason);
                 return Err(VoiceError::Transport(reason));
@@ -3669,6 +3682,9 @@ impl LiveKitVoiceAdapter {
             take_and_stop_platform_audio(&self.platform_audio);
             if let Ok(mut shared) = self.shared.lock() {
                 shared.clear_session();
+            }
+            if let Ok(mut am) = self.audio_mix.lock() {
+                am.reset("");
             }
             return Ok(false);
         }
@@ -5510,7 +5526,12 @@ async fn run_room_event_loop(
                             let expected = am.coordinator.mix_track_name();
                             if !expected.is_empty() && publication.name() == expected {
                                 let now_ms = am.now_ms();
-                                let _ = am.handle_event(AudioMixEvent::MixTrackUnpublished, now_ms);
+                                let _ = am.handle_event(
+                                    AudioMixEvent::MixTrackUnpublished {
+                                        sid: Some(publication.sid().to_string()),
+                                    },
+                                    now_ms,
+                                );
                             }
                         }
                         true
@@ -5666,7 +5687,12 @@ async fn run_room_event_loop(
                     if am.is_hidden_mixer(&pid) {
                         let expected = am.coordinator.mix_track_name();
                         if !expected.is_empty() && publication.name() == expected {
-                            let _ = am.handle_event(AudioMixEvent::MixTrackUnsubscribed, now_ms);
+                            let _ = am.handle_event(
+                                AudioMixEvent::MixTrackUnsubscribed {
+                                    sid: Some(publication.sid().to_string()),
+                                },
+                                now_ms,
+                            );
                         }
                     } else if publication.source() == TrackSource::Microphone {
                         let _ = am.handle_event(
@@ -6838,14 +6864,21 @@ impl VoiceTransport for LiveKitVoiceAdapter {
                 }
             }
             let e2ee_status = shared.e2ee.status();
-            if shared.options.e2ee_enabled
-                || shared.options.e2ee_mode != "none"
-                || shared
-                    .options
-                    .e2ee_config
-                    .as_ref()
-                    .is_some_and(|c| c.enabled)
-                || e2ee_status.state != crate::E2eeRuntimeState::Disabled
+            let is_active = matches!(
+                shared.state,
+                VoiceConnectionState::Connecting
+                    | VoiceConnectionState::Connected
+                    | VoiceConnectionState::Reconnecting { .. }
+            );
+            if e2ee_status.state != crate::E2eeRuntimeState::Disabled
+                || (is_active
+                    && (shared.options.e2ee_enabled
+                        || shared.options.e2ee_mode != "none"
+                        || shared
+                            .options
+                            .e2ee_config
+                            .as_ref()
+                            .is_some_and(|c| c.enabled)))
             {
                 config.e2ee_active = true;
             }

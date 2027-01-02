@@ -4476,6 +4476,9 @@ impl VoiceTransport for MockVoiceTransport {
             coord.invalidate_for_disconnect();
         }
         self.state = VoiceConnectionState::Disconnected;
+        self.options.e2ee_enabled = false;
+        self.options.e2ee_mode = "none".to_string();
+        self.options.e2ee_config = None;
         if let Some(mut old) = self.active_join.take() {
             zeroize_string(&mut old.token);
         }
@@ -4804,9 +4807,16 @@ impl VoiceTransport for MockVoiceTransport {
                 config.own_identity = Some(join.identity.clone());
             }
         }
-        if self.options.e2ee_enabled
-            || self.options.e2ee_mode != "none"
-            || self.options.e2ee_config.as_ref().is_some_and(|c| c.enabled)
+        let is_active = matches!(
+            self.state,
+            VoiceConnectionState::Connecting
+                | VoiceConnectionState::Connected
+                | VoiceConnectionState::Reconnecting { .. }
+        );
+        if is_active
+            && (self.options.e2ee_enabled
+                || self.options.e2ee_mode != "none"
+                || self.options.e2ee_config.as_ref().is_some_and(|c| c.enabled))
         {
             config.e2ee_active = true;
         }

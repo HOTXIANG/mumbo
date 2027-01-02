@@ -331,8 +331,14 @@ pub enum AudioMixEvent {
         sid: String,
     },
     MixTrackSubscribed,
-    MixTrackUnsubscribed,
-    MixTrackUnpublished,
+    MixTrackUnsubscribed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sid: Option<String>,
+    },
+    MixTrackUnpublished {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sid: Option<String>,
+    },
     RequestSplit {
         identity: String,
     },
@@ -659,8 +665,12 @@ impl AudioMixCoordinator {
                 self.handle_mix_track_published(sid, now_ms)
             }
             AudioMixEvent::MixTrackSubscribed => self.handle_mix_track_subscribed(),
-            AudioMixEvent::MixTrackUnsubscribed => self.handle_mix_track_unsubscribed(now_ms),
-            AudioMixEvent::MixTrackUnpublished => self.handle_mix_track_unpublished(now_ms),
+            AudioMixEvent::MixTrackUnsubscribed { sid } => {
+                self.handle_mix_track_unsubscribed(sid, now_ms)
+            }
+            AudioMixEvent::MixTrackUnpublished { sid } => {
+                self.handle_mix_track_unpublished(sid, now_ms)
+            }
             AudioMixEvent::RequestSplit { identity } => self.handle_request_split(identity, now_ms),
             AudioMixEvent::RequestRefold { identity } => self.handle_request_refold(identity),
             AudioMixEvent::SetSpeakerVolume { identity, volume } => {
@@ -1046,8 +1056,28 @@ impl AudioMixCoordinator {
         Vec::new()
     }
 
+    fn is_stale_mix_sid(&self, sid: Option<&str>) -> bool {
+        let Some(incoming) = sid.filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let Some(current) = self.mix_track_sid.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        incoming != current
+    }
+
     fn handle_mix_track_published(&mut self, sid: String, now_ms: u64) -> Vec<AudioMixAction> {
         self.mixer_present = true;
+        let replaced_sid = self
+            .mix_track_sid
+            .as_deref()
+            .is_some_and(|prev| !prev.is_empty() && !sid.is_empty() && prev != sid);
+        if replaced_sid {
+            self.mix_track_subscribed = false;
+            if let Some(pending) = &mut self.pending_mode_switch_to_mixed {
+                pending.mix_subscribed = false;
+            }
+        }
         self.mix_track_sid = Some(sid);
 
         if self.effective_mode == DownlinkAudioMode::Mixed {
@@ -1098,7 +1128,14 @@ impl AudioMixCoordinator {
         Vec::new()
     }
 
-    fn handle_mix_track_unsubscribed(&mut self, now_ms: u64) -> Vec<AudioMixAction> {
+    fn handle_mix_track_unsubscribed(
+        &mut self,
+        sid: Option<String>,
+        now_ms: u64,
+    ) -> Vec<AudioMixAction> {
+        if self.is_stale_mix_sid(sid.as_deref()) {
+            return Vec::new();
+        }
         // Local unsubscribe (e.g., Mixed -> Direct or transient drop) leaves
         // `mix_track_sid` intact while the remote track remains published so a
         // prompt `SetMode(Mixed)` or return-to-mixed can re-subscribe without
@@ -1114,7 +1151,14 @@ impl AudioMixCoordinator {
         Vec::new()
     }
 
-    fn handle_mix_track_unpublished(&mut self, now_ms: u64) -> Vec<AudioMixAction> {
+    fn handle_mix_track_unpublished(
+        &mut self,
+        sid: Option<String>,
+        now_ms: u64,
+    ) -> Vec<AudioMixAction> {
+        if self.is_stale_mix_sid(sid.as_deref()) {
+            return Vec::new();
+        }
         self.mix_track_subscribed = false;
         self.mix_track_sid = None;
         self.return_stable_since_ms = None;
@@ -1481,16 +1525,20 @@ impl AudioMixCoordinator {
 
         // 4. Automatic return-to-mixed after AUDIO_MIX_RETURN_STABLE_MS of
         // continuous mixer + mix-track presence following a fallback.
-        if self.can_arm_return_to_mixed()
-            && self.mixer_present
-            && self.mix_track_sid.is_some()
-            && !self.return_to_mixed_subscribing
-            && self
-                .return_stable_since_ms
-                .is_some_and(|since| now_ms.saturating_sub(since) >= AUDIO_MIX_RETURN_STABLE_MS)
-        {
-            self.return_to_mixed_subscribing = true;
-            actions.push(AudioMixAction::SubscribeMix);
+        if self.can_arm_return_to_mixed() && self.mixer_present && self.mix_track_sid.is_some() {
+            match self.return_stable_since_ms {
+                None => {
+                    self.return_stable_since_ms = Some(now_ms);
+                }
+                Some(since)
+                    if !self.return_to_mixed_subscribing
+                        && now_ms.saturating_sub(since) >= AUDIO_MIX_RETURN_STABLE_MS =>
+                {
+                    self.return_to_mixed_subscribing = true;
+                    actions.push(AudioMixAction::SubscribeMix);
+                }
+                _ => {}
+            }
         }
 
         actions
@@ -2765,7 +2813,12 @@ mod tests {
 
         // SFU emits TrackUnsubscribed (local unsubscribe), while mixer has NOT unpublished the track.
         assert!(coord
-            .handle_event(AudioMixEvent::MixTrackUnsubscribed, 110)
+            .handle_event(
+                AudioMixEvent::MixTrackUnsubscribed {
+                    sid: Some("TR_mix_1".to_string())
+                },
+                110
+            )
             .is_empty());
 
         // Switching promptly back to Mixed (with no new TrackPublished) MUST emit both
@@ -2816,7 +2869,12 @@ mod tests {
             },
             300,
         );
-        coord.handle_event(AudioMixEvent::MixTrackUnpublished, 310);
+        coord.handle_event(
+            AudioMixEvent::MixTrackUnpublished {
+                sid: Some("TR_mix_1".to_string()),
+            },
+            310,
+        );
         let without_pub = coord.handle_event(
             AudioMixEvent::SetMode {
                 mode: DownlinkAudioMode::Mixed,
@@ -2831,5 +2889,84 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn stale_mix_track_sid_unsubscribe_and_unpublish_ignored_after_replacement() {
+        // Verify JSON backward compatibility when `sid` is omitted or present.
+        let legacy_unsub: AudioMixEvent =
+            serde_json::from_str(r#"{"type":"mix_track_unsubscribed"}"#).expect("legacy unsub");
+        assert_eq!(
+            legacy_unsub,
+            AudioMixEvent::MixTrackUnsubscribed { sid: None }
+        );
+        let legacy_unpub: AudioMixEvent =
+            serde_json::from_str(r#"{"type":"mix_track_unpublished"}"#).expect("legacy unpub");
+        assert_eq!(
+            legacy_unpub,
+            AudioMixEvent::MixTrackUnpublished { sid: None }
+        );
+
+        let mut coord = AudioMixCoordinator::new("alice");
+        coord.handle_event(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            0,
+        );
+        coord.handle_event(
+            AudioMixEvent::Configure {
+                config: session_cfg(mixed_token_config("alice"), false),
+            },
+            10,
+        );
+        coord.handle_event(AudioMixEvent::MixerPresence { present: true }, 20);
+        assert_eq!(
+            coord.handle_event(
+                AudioMixEvent::MixTrackPublished {
+                    sid: "TR_mix_1".to_string(),
+                },
+                25,
+            ),
+            vec![AudioMixAction::SubscribeMix]
+        );
+        coord.handle_event(AudioMixEvent::MixTrackSubscribed, 30);
+
+        // Mixer replaces track with TR_mix_2 -> resets mix_track_subscribed and re-subscribes.
+        assert_eq!(
+            coord.handle_event(
+                AudioMixEvent::MixTrackPublished {
+                    sid: "TR_mix_2".to_string(),
+                },
+                100,
+            ),
+            vec![AudioMixAction::SubscribeMix]
+        );
+        coord.handle_event(AudioMixEvent::MixTrackSubscribed, 110);
+
+        // Delayed unsubscribe/unpublish for stale TR_mix_1 must be ignored completely.
+        assert!(coord
+            .handle_event(
+                AudioMixEvent::MixTrackUnsubscribed {
+                    sid: Some("TR_mix_1".to_string()),
+                },
+                120,
+            )
+            .is_empty());
+        assert!(coord
+            .handle_event(
+                AudioMixEvent::MixTrackUnpublished {
+                    sid: Some("TR_mix_1".to_string()),
+                },
+                130,
+            )
+            .is_empty());
+
+        // Advancing well past AUDIO_MIX_GRACE_MS must NOT fall back to Direct because
+        // TR_mix_2 is still healthy and subscribed.
+        assert!(coord
+            .handle_event(AudioMixEvent::Tick, 130 + AUDIO_MIX_GRACE_MS + 1_000)
+            .is_empty());
+        assert_eq!(coord.effective_mode(), DownlinkAudioMode::Mixed);
     }
 }

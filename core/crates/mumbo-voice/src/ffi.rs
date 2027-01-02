@@ -451,6 +451,14 @@ pub unsafe extern "C" fn mumbo_voice_connect(
             }
         };
 
+        if (req.audio_mix.is_some() || !req.audio_mix_speakers.is_empty())
+            && validate_speaker_preferences(&req.audio_mix_speakers).is_err()
+        {
+            zeroize_string(&mut req.token);
+            session.last_error = Some("invalid audio_mix_speakers preference".to_string());
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+
         let options = req.take_media_options(&session.transport);
         let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
             Ok(cfg) => cfg,
@@ -475,13 +483,6 @@ pub unsafe extern "C" fn mumbo_voice_connect(
         let url = req.url.clone();
         let audio_mix_cfg = req.audio_mix.take();
         let audio_mix_speakers = std::mem::take(&mut req.audio_mix_speakers);
-        if (audio_mix_cfg.is_some() || !audio_mix_speakers.is_empty())
-            && validate_speaker_preferences(&audio_mix_speakers).is_err()
-        {
-            zeroize_string(&mut req.token);
-            session.last_error = Some("invalid audio_mix_speakers preference".to_string());
-            return MUMBO_VOICE_ERR_INVALID_ARG;
-        }
         let e2ee_active_for_mix = options.e2ee_enabled
             || options.e2ee_mode != "none"
             || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
@@ -2547,6 +2548,16 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
             }
         };
 
+        if (req.audio_mix.is_some() || !req.audio_mix_speakers.is_empty())
+            && validate_speaker_preferences(&req.audio_mix_speakers).is_err()
+        {
+            zeroize_string(&mut req.token);
+            let msg = "invalid audio_mix_speakers preference".to_string();
+            session.transport.fail_warm_switch(generation, &msg);
+            session.last_error = Some(msg);
+            return MUMBO_VOICE_ERR_INVALID_ARG;
+        }
+
         let options = req.take_media_options(&session.transport);
 
         let e2ee_cfg = match E2eeConfig::from_media_options(&options) {
@@ -2596,15 +2607,6 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
         let url = req.url.clone();
         let audio_mix_cfg = req.audio_mix.take();
         let audio_mix_speakers = std::mem::take(&mut req.audio_mix_speakers);
-        if (audio_mix_cfg.is_some() || !audio_mix_speakers.is_empty())
-            && validate_speaker_preferences(&audio_mix_speakers).is_err()
-        {
-            zeroize_string(&mut req.token);
-            let msg = "invalid audio_mix_speakers preference".to_string();
-            session.transport.fail_warm_switch(generation, &msg);
-            session.last_error = Some(msg);
-            return MUMBO_VOICE_ERR_INVALID_ARG;
-        }
         let e2ee_active_for_mix = options.e2ee_enabled
             || options.e2ee_mode != "none"
             || options.e2ee_config.as_ref().is_some_and(|c| c.enabled);
@@ -2691,6 +2693,7 @@ pub unsafe extern "C" fn mumbo_voice_switch_connect(
                 let msg = sanitize_switch_error(&err.to_string());
                 session.last_error = Some(msg);
                 if !matches!(session.transport.state(), VoiceConnectionState::Connected) {
+                    session.transport.reset_audio_mix();
                     session.active_room = None;
                     session.active_channel_id = None;
                     session.active_identity = None;
@@ -3316,6 +3319,12 @@ fn extract_optional_now_ms(raw: &str) -> Result<(Option<u64>, serde_json::Value)
 }
 
 fn session_e2ee_flags(session: &VoiceSession) -> (bool, bool) {
+    let is_active = matches!(
+        session.transport.state(),
+        VoiceConnectionState::Connecting
+            | VoiceConnectionState::Connected
+            | VoiceConnectionState::Reconnecting { .. }
+    );
     let opts = session.transport.media_options();
     #[cfg(not(feature = "livekit"))]
     let (ctrl_enabled, has_key) = {
@@ -3328,9 +3337,10 @@ fn session_e2ee_flags(session: &VoiceSession) -> (bool, bool) {
         (st.state != crate::E2eeRuntimeState::Disabled, st.has_key)
     };
     let e2ee_active = ctrl_enabled
-        || opts.e2ee_enabled
-        || opts.e2ee_mode != "none"
-        || opts.e2ee_config.as_ref().is_some_and(|c| c.enabled);
+        || (is_active
+            && (opts.e2ee_enabled
+                || opts.e2ee_mode != "none"
+                || opts.e2ee_config.as_ref().is_some_and(|c| c.enabled)));
     (e2ee_active, has_key)
 }
 
@@ -6303,6 +6313,188 @@ mod tests {
                 header.contains(symbol),
                 "expected C header include/mumbo_voice.h to declare {symbol}"
             );
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_audio_mix_e2ee_disconnect_then_non_e2ee_mixed_does_not_stay_locked() {
+        unsafe {
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+
+            // 1. Install E2EE key and connect to an E2EE room.
+            let passphrase = b"correct-horse-battery-staple";
+            assert_eq!(
+                mumbo_voice_set_e2ee_key(
+                    handle,
+                    ptr::null(),
+                    0,
+                    passphrase.as_ptr(),
+                    passphrase.len(),
+                    0,
+                ),
+                MUMBO_VOICE_OK
+            );
+            let e2ee_connect = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "eyJhbGciOiJIUzI1NiJ9.e2ee.sig",
+                    "channel_id": "secret",
+                    "room_name": "mumbo-secret",
+                    "identity": "alice",
+                    "options": {
+                        "muted": false,
+                        "deafened": false,
+                        "echo_cancellation": true,
+                        "noise_suppression": true,
+                        "auto_gain_control": true,
+                        "e2ee_enabled": true,
+                        "e2ee_mode": "sframe_shared_key",
+                        "allow_screen_share": false,
+                        "allow_video": false
+                    },
+                    "audio_mix": {
+                        "mode": "mixed",
+                        "reason": "default",
+                        "mixer_identity": "mumbo-mixer",
+                        "mix_track_name": "mumbo-mix:alice",
+                        "sample_rate_hz": 48000,
+                        "channels": 2
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, e2ee_connect.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let e2ee_status = read_and_free(mumbo_voice_audio_mix_status_json(handle));
+            assert_eq!(e2ee_status["effective_mode"], "direct");
+            assert_eq!(e2ee_status["reason"], "e2ee");
+
+            // 2. Disconnect clears per-room E2EE options and keys.
+            assert_eq!(mumbo_voice_disconnect(handle), MUMBO_VOICE_OK);
+
+            // 3. Connect to a non-E2EE Mixed room via embedded `audio_mix` -> must stay Mixed.
+            let plain_connect = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "eyJhbGciOiJIUzI1NiJ9.plain.sig",
+                    "channel_id": "general",
+                    "room_name": "mumbo-general",
+                    "identity": "alice",
+                    "audio_mix": {
+                        "mode": "mixed",
+                        "reason": "default",
+                        "mixer_identity": "mumbo-mixer",
+                        "mix_track_name": "mumbo-mix:alice",
+                        "sample_rate_hz": 48000,
+                        "channels": 2
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, plain_connect.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            let plain_status = read_and_free(mumbo_voice_audio_mix_status_json(handle));
+            assert_eq!(plain_status["effective_mode"], "mixed");
+            assert_eq!(plain_status["reason"], "default");
+
+            mumbo_voice_destroy(handle);
+        }
+    }
+
+    #[cfg(not(feature = "livekit"))]
+    #[test]
+    fn ffi_audio_mix_invalid_speakers_preserves_active_e2ee_and_loopback_state() {
+        unsafe {
+            let handle = mumbo_voice_create();
+            assert!(!handle.is_null());
+
+            let passphrase = b"active-session-e2ee-key";
+            assert_eq!(
+                mumbo_voice_set_e2ee_key(
+                    handle,
+                    ptr::null(),
+                    0,
+                    passphrase.as_ptr(),
+                    passphrase.len(),
+                    0,
+                ),
+                MUMBO_VOICE_OK
+            );
+            let connect_json = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "eyJhbGciOiJIUzI1NiJ9.active.sig",
+                    "channel_id": "secret",
+                    "room_name": "mumbo-secret",
+                    "identity": "alice",
+                    "options": {
+                        "muted": false,
+                        "deafened": false,
+                        "echo_cancellation": true,
+                        "noise_suppression": true,
+                        "auto_gain_control": true,
+                        "e2ee_enabled": true,
+                        "e2ee_mode": "sframe_shared_key",
+                        "allow_screen_share": false,
+                        "allow_video": false
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, connect_json.as_ptr()),
+                MUMBO_VOICE_OK
+            );
+            assert_eq!(mumbo_voice_set_loopback_local(handle, true), MUMBO_VOICE_OK);
+
+            // Invalid `audio_mix_speakers` on `mumbo_voice_connect` must return
+            // MUMBO_VOICE_ERR_INVALID_ARG without clearing E2EE keys or stopping loopback.
+            let bad_connect = CString::new(
+                serde_json::json!({
+                    "url": "ws://127.0.0.1:7880",
+                    "token": "eyJhbGciOiJIUzI1NiJ9.bad.sig",
+                    "channel_id": "other",
+                    "room_name": "mumbo-other",
+                    "identity": "alice",
+                    "audio_mix_speakers": {
+                        "bob": { "volume": 9.0, "muted": false, "split": true }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            assert_eq!(
+                mumbo_voice_connect(handle, bad_connect.as_ptr()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            let snap_after_connect = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(snap_after_connect["e2ee"]["has_key"], true);
+            assert_eq!(snap_after_connect["loopback_mode"], "local");
+
+            // Same guarantee on `mumbo_voice_switch_connect` (even when targeting a new room).
+            let ch = CString::new("other").unwrap();
+            let room = CString::new("mumbo-other").unwrap();
+            let url = CString::new("ws://127.0.0.1:7880").unwrap();
+            let gen = mumbo_voice_switch_begin(handle, ch.as_ptr(), room.as_ptr(), url.as_ptr());
+            assert!(gen >= 1);
+            assert_eq!(
+                mumbo_voice_switch_connect(handle, gen, bad_connect.as_ptr()),
+                MUMBO_VOICE_ERR_INVALID_ARG
+            );
+            let snap_after_switch = read_and_free(mumbo_voice_state_json(handle));
+            assert_eq!(snap_after_switch["e2ee"]["has_key"], true);
+            assert_eq!(snap_after_switch["loopback_mode"], "local");
+
+            mumbo_voice_destroy(handle);
         }
     }
 }
