@@ -2146,6 +2146,7 @@ impl VoiceTransport for MockVoiceTransport {
                 self.participants
                     .retain(|p| p.is_local || p.identity != *identity);
                 self.subscribed_direct_tracks.remove(identity);
+                self.local_speaker_gains.remove(identity);
             }
             _ => {}
         }

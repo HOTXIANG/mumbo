@@ -8465,6 +8465,15 @@ impl MumboSessionState {
             .into_iter()
             .chain(self.audio_mix_pending_splits.iter().cloned())
             .collect();
+        let mut reset_speakers: BTreeMap<String, SpeakerMixPreference> = BTreeMap::new();
+        for (id, setting) in &self.user_audio_settings {
+            if setting.manual_split {
+                split_ids.insert(id.clone());
+            }
+            if !setting.is_default() || setting.manual_split {
+                reset_speakers.insert(id.clone(), SpeakerMixPreference::default());
+            }
+        }
         for (track_key, effects) in &mut self.remote_user_effects {
             let had_enabled = effects.iter().any(|fx| fx.enabled);
             for fx in effects.iter_mut() {
@@ -8473,6 +8482,7 @@ impl MumboSessionState {
             if had_enabled {
                 if let Some(id) = parse_remote_user_track_key(track_key) {
                     split_ids.insert(id.to_string());
+                    reset_speakers.insert(id.to_string(), SpeakerMixPreference::default());
                 }
             }
         }
@@ -8484,7 +8494,21 @@ impl MumboSessionState {
                 .voice
                 .push_audio_mix_event_at(AudioMixEvent::RequestRefold { identity: id }, now_ms);
         }
-        let _ = self.voice.drain_audio_mix_actions();
+        // Clear any remaining non-default volumes/mutes/splits in the coordinator
+        // so subsequent PUTs or late joins never re-upload cleared preferences.
+        if !reset_speakers.is_empty() {
+            let _ = self.voice.push_audio_mix_event_at(
+                AudioMixEvent::HydrateSpeakerPreferences {
+                    speakers: reset_speakers,
+                },
+                now_ms,
+            );
+        }
+        for action in self.voice.drain_audio_mix_actions() {
+            if let AudioMixAction::ApplyLocalGain { identity, gain } = action {
+                let _ = self.voice.set_remote_speaker_local_gain(&identity, gain);
+            }
+        }
         self.user_audio_settings.clear();
         self.sync_persisted_user_audio_for_active_server();
         self.audio_mix_pending_splits.clear();
@@ -8950,7 +8974,9 @@ impl MumboSessionState {
                     let mut effective_due = due_at_ms;
                     if let Some(prev) = self.audio_mix_pending_push.take() {
                         merged_targets.extend(prev.split_targets);
-                        merged_mode_switch |= prev.is_mode_switch;
+                        if mode == DownlinkAudioMode::Mixed {
+                            merged_mode_switch |= prev.is_mode_switch;
+                        }
                         if !immediate_push && prev.due_at_ms <= now_ms {
                             effective_due = prev.due_at_ms;
                         }
@@ -9073,13 +9099,24 @@ impl MumboSessionState {
                             },
                         );
                     }
-                } else if !setting.is_default() {
+                } else if !setting.is_default() || wants_split {
                     let gain = if setting.muted {
                         0.0
                     } else {
                         clamp_speaker_volume(setting.volume as f32)
                     };
                     let _ = self.voice.set_remote_speaker_local_gain(&id, gain);
+                    // Also hydrate coordinator `speaker_prefs` in Direct mode (emits no PUT)
+                    // so a subsequent live `Direct -> Mixed` hot-switch preserves this
+                    // late-joined speaker's persisted mute/volume/split preferences.
+                    late_hydrate.insert(
+                        id,
+                        SpeakerMixPreference {
+                            volume: clamp_speaker_volume(setting.volume as f32),
+                            muted: setting.muted,
+                            split: wants_split,
+                        },
+                    );
                 }
             }
             if !late_hydrate.is_empty()
@@ -9313,6 +9350,18 @@ impl MumboSessionState {
                                     let _ =
                                         self.voice.set_remote_speaker_local_gain(&identity, gain);
                                 }
+                            }
+                        }
+                        if !self.audio_mix_is_e2ee_channel
+                            && self.voice.audio_mix_status().reason
+                                == AudioMixReason::ClientOverride
+                        {
+                            self.audio_mix_mixer_healthy = true;
+                        }
+                        if let Some(pending) = self.audio_mix_pending_push.as_mut() {
+                            if pending.mode == DownlinkAudioMode::Mixed {
+                                pending.mode = DownlinkAudioMode::Direct;
+                                pending.is_mode_switch = false;
                             }
                         }
                         return true;
@@ -21408,6 +21457,159 @@ mod audio_mix_tests {
         assert_eq!(st_ok.effective_mode, DownlinkAudioMode::Mixed);
         assert!(!st_ok.is_mode_switch_in_flight);
         assert_eq!(http.recorded().len(), 2);
+    }
+
+    #[test]
+    fn audio_mix_direct_to_mixed_slow_timeout_and_inflight_split_rollback_safely() {
+        let http = ScriptedHttp::new(vec![
+            json_resp(
+                504,
+                r#"{"error":{"code":"gateway_timeout","message":"slow mixer put timeout"}}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"mode":"direct","reason":"client_override","revision":2,"applied_revision":2,"sync_state":"applied","speakers":{"bob":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+            json_resp(
+                200,
+                r#"{"mode":"mixed","reason":"default","revision":3,"applied_revision":3,"sync_state":"applied","speakers":{"bob":{"volume":1.0,"muted":false,"split":true}}}"#,
+            ),
+        ]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Direct, 0);
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Direct,
+            AudioMixReason::ClientOverride,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix".to_string(),
+            },
+            10,
+        );
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "bob".to_string(),
+            },
+            12,
+        );
+
+        // Start Direct -> Mixed PUT and keep it in-flight past the 3s grace deadline.
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Mixed, 20);
+        let slow_work = session
+            .take_due_audio_mix_network_work_at(20)
+            .expect("mode switch PUT in flight");
+
+        // While PUT is in-flight, user edits bob's split preference (queuing a pending push
+        // while coordinator requested_mode is temporarily Mixed).
+        session.set_user_manual_split_at("bob", true, 50);
+
+        // Grace timer expires at > 3s while PUT is still in flight -> sets mixer_healthy = false.
+        session.tick_audio_mix_at(3_500);
+        assert!(!session.downlink_audio_status().is_mixer_healthy);
+
+        // Slow PUT finally fails with 504 -> rollback MUST restore mixer_healthy = true,
+        // ClientOverride reason, Direct preferred mode, AND rewrite pending push to mode: Direct!
+        let outcome = slow_work.execute();
+        assert!(session.apply_audio_mix_network_outcome_at(outcome, 3_510));
+        assert_eq!(
+            session.preferred_downlink_audio_mode(),
+            DownlinkAudioMode::Direct
+        );
+        let st = session.downlink_audio_status();
+        assert!(
+            st.is_mixer_healthy,
+            "slow >3s Direct->Mixed failure rollback must restore is_mixer_healthy=true"
+        );
+        assert_eq!(st.reason, AudioMixReason::ClientOverride);
+        assert_eq!(session.downlink_audio_picker_state().disabled_reason, None);
+
+        // Flush the queued split edit -> MUST send mode:"direct" (never stale mode:"mixed").
+        assert!(session.flush_due_audio_mix_network_work_at(3_520));
+        let reqs = http.recorded();
+        assert_eq!(reqs.len(), 2);
+        let split_body = String::from_utf8(reqs[1].body.clone().unwrap()).unwrap();
+        assert!(
+            split_body.contains("\"mode\":\"direct\""),
+            "pending split push after mode-switch rollback must send mode:direct, got {split_body}"
+        );
+        assert!(split_body.contains("\"split\":true"));
+
+        // Retry Direct -> Mixed immediately after rollback succeeds cleanly.
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Mixed, 3_600);
+        assert!(session.flush_due_audio_mix_network_work_at(3_600));
+        let _ = session
+            .voice
+            .push_audio_mix_event_at(AudioMixEvent::MixTrackSubscribed, 3_610);
+        session.tick_audio_mix_at(3_615);
+        assert_eq!(
+            session.downlink_audio_status().effective_mode,
+            DownlinkAudioMode::Mixed
+        );
+    }
+
+    #[test]
+    fn audio_mix_direct_late_join_persisted_mute_and_volume_preserved_on_switch_to_mixed() {
+        let http = ScriptedHttp::new(vec![json_resp(
+            200,
+            r#"{"mode":"mixed","reason":"default","revision":1,"applied_revision":1,"sync_state":"applied","speakers":{"late-muted":{"volume":0.6,"muted":true,"split":false}}}"#,
+        )]);
+        let mut session = connected_session_with_http(http.clone(), "http://127.0.0.1:8080", true);
+        // Persist mute + custom volume for an off-room non-split speaker before joining in Direct mode.
+        session.set_user_volume_at("late-muted", 0.6, 1);
+        session.set_user_muted_at("late-muted", true, 2);
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Direct, 3);
+
+        let tok = make_mixed_token(
+            "root",
+            DownlinkAudioMode::Direct,
+            AudioMixReason::ClientOverride,
+            false,
+            "2099-01-01T00:00:00Z",
+        );
+        session.apply_join_token("root", &tok).unwrap();
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::MixTrackPublished {
+                sid: "TR_mix".to_string(),
+            },
+            10,
+        );
+
+        // Speaker late-joins while in Direct mode -> local gain muted (0.0), NO PUT sent yet,
+        // and coordinator speaker_prefs is hydrated silently.
+        let _ = session.voice.push_audio_mix_event_at(
+            AudioMixEvent::RemoteParticipantJoined {
+                identity: "late-muted".to_string(),
+            },
+            20,
+        );
+        session.tick_audio_mix_at(25);
+        assert_eq!(
+            session.voice.remote_speaker_local_gain("late-muted"),
+            Some(0.0)
+        );
+        assert!(
+            !session.flush_due_audio_mix_network_work_at(30),
+            "Direct late-join hydration must not trigger a server PUT"
+        );
+
+        // User hot-switches Direct -> Mixed -> SetMode(Mixed) PUT MUST include `late-muted`
+        // with `muted: true` and `volume: 0.6` so the mixer keeps them muted!
+        session.set_preferred_downlink_audio_mode_at(DownlinkAudioMode::Mixed, 40);
+        assert!(session.flush_due_audio_mix_network_work_at(40));
+        let reqs = http.recorded();
+        assert_eq!(reqs.len(), 1);
+        let body = String::from_utf8(reqs[0].body.clone().unwrap()).unwrap();
+        assert!(
+            body.contains("\"late-muted\""),
+            "Direct->Mixed PUT must include late-joined muted speaker, got {body}"
+        );
+        assert!(body.contains("\"muted\":true"));
+        assert!(body.contains("0.6"));
     }
 
     #[test]
