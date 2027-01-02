@@ -11,13 +11,18 @@ use gtk4 as gtk;
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use crate::chat_presentation::{effective_motion_duration_ms, MOTION_BANNER_SLIDE_MS};
 use crate::liquid_glass::{MumboGlassSurface, TIER1_BLUR_RADIUS_PX};
 use crate::state::ToastSeverity;
 
 const TOAST_VISIBLE_DURATION: Duration = Duration::from_secs(5);
 const TOAST_ACTION_VISIBLE_DURATION: Duration = Duration::from_secs(6);
-const TOAST_TRANSITION_MS: u32 = 220;
 const TOAST_CORNER_RADIUS: f64 = 24.0;
+
+fn toast_transition_ms() -> u32 {
+    let animate = gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+    effective_motion_duration_ms(MOTION_BANNER_SLIDE_MS, animate)
+}
 const SEVERITY_CLASSES: [&str; 4] = [
     "mumbo-toast-info",
     "mumbo-toast-success",
@@ -119,6 +124,7 @@ impl ToastBanner {
                 source.remove();
             }
             if let Some(r) = revealer_weak_act.upgrade() {
+                r.set_transition_duration(toast_transition_ms());
                 r.set_reveal_child(false);
             }
             let cb = callback_slot.borrow_mut().take();
@@ -137,6 +143,7 @@ impl ToastBanner {
             }
             callback_slot_dismiss.borrow_mut().take();
             if let Some(r) = revealer_weak.upgrade() {
+                r.set_transition_duration(toast_transition_ms());
                 r.set_reveal_child(false);
             }
         });
@@ -191,9 +198,7 @@ impl ToastBanner {
             }
         };
 
-        let animate = gtk::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
-        self.revealer
-            .set_transition_duration(if animate { TOAST_TRANSITION_MS } else { 0 });
+        self.revealer.set_transition_duration(toast_transition_ms());
         self.revealer.set_visible(true);
         self.revealer.set_reveal_child(true);
 
@@ -212,6 +217,7 @@ impl ToastBanner {
             slot.borrow_mut().take();
             cb_slot.borrow_mut().take();
             if let Some(r) = revealer_weak.upgrade() {
+                r.set_transition_duration(toast_transition_ms());
                 r.set_reveal_child(false);
             }
         });

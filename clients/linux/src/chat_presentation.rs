@@ -66,6 +66,61 @@ pub const TYPING_IDLE_TIMEOUT_MS: i64 = 4_000;
 pub const SCROLL_TO_BOTTOM_BUTTON_SIZE: i32 = 36;
 /// Distance (px) above the bottom before showing the scroll-to-bottom pill.
 pub const SCROLL_TO_BOTTOM_THRESHOLD_PX: f64 = 152.0;
+/// Hysteresis hide threshold (px): once shown, the jump button hides as soon as
+/// the user scrolls back within this distance of the bottom (or content shrinks).
+pub const SCROLL_TO_BOTTOM_HIDE_THRESHOLD_PX: f64 = 48.0;
+
+/// Canonical motion durations (ms) replicating `docs/ui-reference/ui-motion-and-chat-polish/README.md`.
+pub const MOTION_FLOATING_CONTROL_MS: u32 = 260;
+pub const MOTION_BANNER_SLIDE_MS: u32 = 260;
+pub const MOTION_BADGE_POP_MS: u32 = 240;
+pub const MOTION_INTERACTIVE_PRESS_MS: u32 = 160;
+pub const MOTION_SELECTION_HIGHLIGHT_MS: u32 = 220;
+pub const MOTION_STATE_CROSSFADE_MS: u32 = 180;
+/// Canonical spatial motion constants matching Apple `MumboMotionTokens`.
+pub const MOTION_FLOATING_CONTROL_SCALE: f64 = 0.85;
+pub const MOTION_FLOATING_CONTROL_OFFSET_Y_PX: f64 = 8.0;
+pub const MOTION_INTERACTIVE_PRESS_SCALE: f64 = 0.94;
+pub const MOTION_ATTACHMENT_TILE_SCALE: f64 = 0.88;
+pub const MOTION_TYPING_INDICATOR_SCALE: f64 = 0.90;
+pub const MOTION_TOOLBAR_CONTROL_SCALE: f64 = 0.82;
+
+/// Returns `base_ms` when animations are enabled, or `0` (instant) under Reduced Motion.
+pub const fn effective_motion_duration_ms(base_ms: u32, animations_enabled: bool) -> u32 {
+    if animations_enabled {
+        base_ms
+    } else {
+        0
+    }
+}
+
+/// Canonical rotation angle (degrees) for channel & DM disclosure chevrons (`0°` collapsed, `90°` expanded).
+pub const fn disclosure_chevron_degrees(is_expanded: bool) -> f64 {
+    if is_expanded {
+        90.0
+    } else {
+        0.0
+    }
+}
+
+/// Target `(opacity, scale, translate_y_px)` for the jump-to-bottom floating control.
+/// Under Reduced Motion, spatial scale/offset remain strictly neutral (`1.0`, `0.0`).
+pub const fn scroll_to_bottom_motion_state(
+    visible: bool,
+    animations_enabled: bool,
+) -> (f64, f64, f64) {
+    if visible {
+        (1.0, 1.0, 0.0)
+    } else if animations_enabled {
+        (
+            0.0,
+            MOTION_FLOATING_CONTROL_SCALE,
+            MOTION_FLOATING_CONTROL_OFFSET_Y_PX,
+        )
+    } else {
+        (0.0, 1.0, 0.0)
+    }
+}
 
 /// Entrance animation durations (ms).
 pub const OUTGOING_ENTRANCE_DURATION_MS: f64 = 340.0;
@@ -105,10 +160,34 @@ pub const PHOTO_STACK_GRID_CORNER_RADIUS: i32 = 12;
 pub const SENDER_PILL_DEFAULT_HEIGHT: f64 = 24.0;
 /// Equal leading, top, and bottom inset (px) keeping the circular avatar concentric with the capsule.
 pub const SENDER_PILL_PADDING: f64 = 3.0;
-/// Trailing horizontal padding (px) beside the sender label and timestamp.
+/// Trailing horizontal padding (px) beside the sender label.
 pub const SENDER_PILL_TRAILING_PADDING: f64 = 10.0;
 /// Minimum circular avatar diameter (px) enforced inside sender pills.
 pub const SENDER_PILL_MIN_AVATAR_DIAMETER: f64 = 12.0;
+/// Borderless sticky & inline sender ID pill contract (`#1058` / `docs/ui-reference/sticky-sender-headers/README.md`).
+pub const SENDER_PILL_SHOWS_BORDER_STROKE: bool = false;
+/// Timestamp-free sender ID pill contract (`#1058` / `docs/ui-reference/sticky-sender-headers/README.md`).
+pub const SENDER_PILL_SHOWS_TIMESTAMP: bool = false;
+
+/// Formats a legacy inline PM sender pill label without any inline timestamp
+/// (`docs/ui-reference/sticky-sender-headers/README.md` §5 & §7).
+pub fn format_pm_sender_header_label(
+    is_local: bool,
+    peer: Option<&str>,
+    sender_display_name: &str,
+) -> String {
+    if is_local {
+        let peer_label = peer
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("User");
+        format!("PM to {peer_label}")
+    } else {
+        let sender = sender_display_name.trim();
+        let sender_label = if sender.is_empty() { "User" } else { sender };
+        format!("PM from {sender_label}")
+    }
+}
 
 /// Exact concentric circle-in-capsule metrics for chat sender header pills.
 ///
@@ -914,11 +993,62 @@ fn distance_from_bottom(upper: f64, value: f64, page_size: f64) -> Option<f64> {
     distance.is_finite().then_some(distance)
 }
 
+fn scrollable_distance_from_bottom(upper: f64, value: f64, page_size: f64) -> Option<(f64, f64)> {
+    if !upper.is_finite() || !value.is_finite() || !page_size.is_finite() {
+        return None;
+    }
+    if upper <= 0.0 || page_size <= 0.0 {
+        return None;
+    }
+    let max_scroll = upper - page_size;
+    if max_scroll <= 1.0 {
+        return None;
+    }
+    let clamped_value = value.clamp(0.0, max_scroll);
+    let distance = (max_scroll - clamped_value).max(0.0);
+    distance.is_finite().then_some((max_scroll, distance))
+}
+
 /// Returns `true` when the chat scroll viewport is far enough above the bottom
 /// to reveal the floating glass scroll-to-bottom button.
+///
+/// Always returns `false` for non-finite metrics, unallocated viewports (`page_size <= 0`),
+/// empty or short non-scrollable content (`upper <= page_size + 1`), or negative overscroll.
 pub fn should_show_scroll_to_bottom(upper: f64, value: f64, page_size: f64) -> bool {
-    distance_from_bottom(upper, value, page_size)
-        .is_some_and(|distance| distance >= SCROLL_TO_BOTTOM_THRESHOLD_PX)
+    scrollable_distance_from_bottom(upper, value, page_size)
+        .is_some_and(|(_, distance)| distance >= SCROLL_TO_BOTTOM_THRESHOLD_PX)
+}
+
+/// Hardened hysteresis evaluator for the floating jump-to-bottom button.
+///
+/// - Empty timelines (`!has_messages`), unallocated adjustments (`page_size <= 0`),
+///   or short non-scrollable timelines always hide the button immediately.
+/// - Scrolling up past [`SCROLL_TO_BOTTOM_THRESHOLD_PX`] reveals the button.
+/// - Once shown, it remains visible until the user scrolls back within
+///   [`SCROLL_TO_BOTTOM_HIDE_THRESHOLD_PX`] of the bottom (or content shrinks),
+///   preventing edge flutter while guaranteeing reliable auto-hide on return to bottom.
+pub fn should_show_scroll_to_bottom_with_hysteresis(
+    upper: f64,
+    value: f64,
+    page_size: f64,
+    has_messages: bool,
+    currently_visible: bool,
+) -> bool {
+    if !has_messages {
+        return false;
+    }
+    let Some((max_scroll, distance)) = scrollable_distance_from_bottom(upper, value, page_size)
+    else {
+        return false;
+    };
+    if max_scroll <= SCROLL_TO_BOTTOM_HIDE_THRESHOLD_PX {
+        return false;
+    }
+    if currently_visible {
+        distance > SCROLL_TO_BOTTOM_HIDE_THRESHOLD_PX
+    } else {
+        distance >= SCROLL_TO_BOTTOM_THRESHOLD_PX
+    }
 }
 
 /// Returns `true` when the timeline is settled at its newest message.
@@ -1797,6 +1927,7 @@ pub enum ComposerKeyAction {
     DismissPopover,
     EditLastMessage,
     CancelEdit,
+    CancelReply,
 }
 
 /// Scans `messages` newest-to-oldest and returns the latest own, non-system,
@@ -1861,6 +1992,9 @@ pub fn decide_composer_key_with_quick_edit(
         "Escape" if !has_modifiers && !has_shift_or_alt && is_editing => {
             ComposerKeyAction::CancelEdit
         }
+        "Escape" if !has_modifiers && !has_shift_or_alt && is_replying => {
+            ComposerKeyAction::CancelReply
+        }
         _ => ComposerKeyAction::PassThrough,
     }
 }
@@ -1894,6 +2028,276 @@ pub fn menu_edit_message_label(locale: ReaderLocale) -> &'static str {
     match locale {
         ReaderLocale::En => "Edit",
         ReaderLocale::ZhHans => "编辑",
+    }
+}
+
+/// Canonical 6 quick reaction emojis matching Apple `MumboReactionPolicy.quickEmojis`.
+pub const QUICK_REACTION_EMOJIS: [&str; 6] = ["👍", "❤️", "😂", "🎉", "😮", "😢"];
+
+/// Curated palette shown in the `More Emoji…` reaction picker alongside custom input.
+pub const MORE_REACTION_EMOJIS: [&str; 24] = [
+    "👍", "❤️", "😂", "🎉", "😮", "😢", "🔥", "👏", "🙏", "💯", "✨", "🚀", "👀", "🤔", "😍", "🥳",
+    "😎", "🤯", "😅", "😭", "👌", "🙌", "💪", "✅",
+];
+
+/// Localized context menu label for opening the full reaction picker.
+pub fn menu_more_emoji_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "More Emoji…",
+        ReaderLocale::ZhHans => "更多表情…",
+    }
+}
+
+/// Localized context menu label for replying to a message.
+pub fn menu_reply_message_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Reply",
+        ReaderLocale::ZhHans => "回复",
+    }
+}
+
+/// Localized context menu label for deleting a message.
+pub fn menu_delete_message_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Delete",
+        ReaderLocale::ZhHans => "删除",
+    }
+}
+
+/// Localized context menu label for copying an image to clipboard.
+pub fn menu_copy_image_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Copy Image",
+        ReaderLocale::ZhHans => "复制图片",
+    }
+}
+
+/// Localized context menu label for copying a message's text caption in image menus.
+pub fn menu_copy_text_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Copy Text",
+        ReaderLocale::ZhHans => "复制文本",
+    }
+}
+
+/// Localized context menu label for opening Quick Look.
+pub fn menu_open_quick_look_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Open in Quick Look",
+        ReaderLocale::ZhHans => "在快速查看中打开",
+    }
+}
+
+/// Localized layout toggle label (`Show as Grid` vs `Show as Stack`).
+pub fn menu_image_layout_toggle_label(
+    action: ImageLayoutToggleAction,
+    locale: ReaderLocale,
+) -> &'static str {
+    match (action, locale) {
+        (ImageLayoutToggleAction::ShowAsGrid, ReaderLocale::En) => "Show as Grid",
+        (ImageLayoutToggleAction::ShowAsGrid, ReaderLocale::ZhHans) => "以网格显示",
+        (ImageLayoutToggleAction::ShowAsStack, ReaderLocale::En) => "Show as Stack",
+        (ImageLayoutToggleAction::ShowAsStack, ReaderLocale::ZhHans) => "以堆叠显示",
+    }
+}
+
+/// Localized composer Reply banner heading (`Replying to <sender>`).
+pub fn reply_banner_title_label(sender_name: &str, locale: ReaderLocale) -> String {
+    let trimmed = sender_name.trim();
+    let display = if trimmed.is_empty() { "User" } else { trimmed };
+    match locale {
+        ReaderLocale::En => format!("Replying to {display}"),
+        ReaderLocale::ZhHans => format!("回复 {display}"),
+    }
+}
+
+/// Localized composer Reply banner cancel accessibility label.
+pub fn reply_banner_cancel_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Cancel reply",
+        ReaderLocale::ZhHans => "取消回复",
+    }
+}
+
+/// Localized deleted-message tombstone text.
+pub fn deleted_tombstone_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "This message was deleted",
+        ReaderLocale::ZhHans => "此消息已删除",
+    }
+}
+
+/// Localized quoted-reply text when the referenced message was deleted.
+pub fn original_message_deleted_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Original message was deleted",
+        ReaderLocale::ZhHans => "原消息已删除",
+    }
+}
+
+/// Localized quoted-reply text when the referenced message is outside loaded history.
+pub fn original_message_unavailable_label(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Original message unavailable",
+        ReaderLocale::ZhHans => "原消息不可用",
+    }
+}
+
+/// Localized confirmation dialog title for message deletion.
+pub fn delete_message_confirm_title(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "Delete Message?",
+        ReaderLocale::ZhHans => "删除消息？",
+    }
+}
+
+/// Localized confirmation dialog body for message deletion.
+pub fn delete_message_confirm_body(locale: ReaderLocale) -> &'static str {
+    match locale {
+        ReaderLocale::En => "This message will be removed for everyone in this conversation.",
+        ReaderLocale::ZhHans => "此消息将在此对话中对所有人移除。",
+    }
+}
+
+/// Localized accessibility label for a message reaction pill.
+pub fn format_reaction_pill_a11y_label(
+    emoji: &str,
+    count: usize,
+    reacted_by_me: bool,
+    locale: ReaderLocale,
+) -> String {
+    match (locale, reacted_by_me) {
+        (ReaderLocale::En, true) => format!("{emoji}, {count} reactions, reacted by you"),
+        (ReaderLocale::En, false) => format!("{emoji}, {count} reactions"),
+        (ReaderLocale::ZhHans, true) => format!("{emoji}，{count} 个回应，你已回应"),
+        (ReaderLocale::ZhHans, false) => format!("{emoji}，{count} 个回应"),
+    }
+}
+
+/// Returns `true` when `msg` may be edited by `local_identity` (author-only,
+/// persisted, non-system, non-deleted).
+pub fn can_edit_message(msg: &ChannelMessage, local_identity: Option<&str>) -> bool {
+    let Some(local_id) = local_identity.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    msg.is_local
+        && !msg.is_system
+        && msg.deleted_at.is_none()
+        && msg.sender_identity.trim() == local_id
+        && msg
+            .server_id
+            .as_deref()
+            .is_some_and(|sid| !sid.trim().is_empty())
+}
+
+/// Returns `true` when `msg` may be deleted by `local_identity`.
+/// Authors may delete their own channel or DM messages; moderators may delete
+/// others' channel messages but NEVER another user's direct message.
+pub fn can_delete_message(
+    msg: &ChannelMessage,
+    local_identity: Option<&str>,
+    can_moderate_channel: bool,
+) -> bool {
+    let Some(local_id) = local_identity.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if msg.is_system
+        || msg.deleted_at.is_some()
+        || msg
+            .server_id
+            .as_deref()
+            .is_none_or(|sid| sid.trim().is_empty())
+    {
+        return false;
+    }
+    let is_author = msg.sender_identity.trim() == local_id;
+    if msg.is_direct {
+        is_author
+    } else {
+        is_author || can_moderate_channel
+    }
+}
+
+/// Layout toggle item shown in multi-image Photo Stack / Grid context menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLayoutToggleAction {
+    ShowAsGrid,
+    ShowAsStack,
+}
+
+/// Pure, unit-testable inventory of unified image + message context menu items
+/// mirroring Apple's `IMessagePhotoContextMenuItems` (`docs/ui-reference/ui-motion-and-chat-polish/README.md` §3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedImageContextMenuModel {
+    pub quick_reaction_emojis: &'static [&'static str],
+    pub shows_more_emoji: bool,
+    pub copy_text_action: MessageCopyAction,
+    pub shows_reply: bool,
+    pub shows_edit: bool,
+    pub shows_read_by: bool,
+    pub shows_delete: bool,
+    pub shows_copy_image: bool,
+    pub copy_image_enabled: bool,
+    pub shows_open_in_quick_look: bool,
+    pub layout_toggle: Option<ImageLayoutToggleAction>,
+}
+
+impl UnifiedImageContextMenuModel {
+    /// Returns `true` if any message-level action (reactions, reply, edit, read-by, delete, or copy text) is present.
+    pub fn has_message_actions(&self) -> bool {
+        !self.quick_reaction_emojis.is_empty()
+            || self.shows_more_emoji
+            || self.copy_text_action != MessageCopyAction::None
+            || self.shows_reply
+            || self.shows_edit
+            || self.shows_read_by
+            || self.shows_delete
+    }
+
+    /// Returns `true` if any image-level action (`Copy Image`, `Open in Quick Look`, or `Stack ↔ Grid`) is present.
+    pub fn has_image_actions(&self) -> bool {
+        self.shows_copy_image || self.shows_open_in_quick_look || self.layout_toggle.is_some()
+    }
+}
+
+/// Resolves the exact unified context menu items for any single image, stacked
+/// photo deck, grid tile, captioned image, or expired image message.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_unified_image_context_menu(
+    is_expired: bool,
+    can_copy_image: bool,
+    can_open_quick_look: bool,
+    layout_toggle: Option<ImageLayoutToggleAction>,
+    raw_body: &str,
+    is_deleted: bool,
+    is_system: bool,
+    has_server_id: bool,
+    can_edit: bool,
+    can_delete: bool,
+    has_read_by: bool,
+) -> UnifiedImageContextMenuModel {
+    let shows_actions = !is_system && !is_deleted && has_server_id;
+    let copy_text_action = if is_system || raw_body.trim().is_empty() {
+        MessageCopyAction::None
+    } else {
+        resolve_message_copy_action(raw_body, is_deleted, None)
+    };
+    UnifiedImageContextMenuModel {
+        quick_reaction_emojis: if shows_actions {
+            &QUICK_REACTION_EMOJIS
+        } else {
+            &[]
+        },
+        shows_more_emoji: shows_actions,
+        copy_text_action,
+        shows_reply: shows_actions,
+        shows_edit: shows_actions && can_edit,
+        shows_read_by: shows_actions && has_read_by,
+        shows_delete: shows_actions && can_delete,
+        shows_copy_image: !is_expired && !is_deleted,
+        copy_image_enabled: !is_expired && !is_deleted && can_copy_image,
+        shows_open_in_quick_look: !is_expired && !is_deleted && can_open_quick_look,
+        layout_toggle: if is_deleted { None } else { layout_toggle },
     }
 }
 
@@ -3118,6 +3522,7 @@ pub struct TimelineRowStructuralKey {
     pub timestamp_label: String,
     pub show_header: bool,
     pub show_time_separator: bool,
+    pub reply_to_id: Option<String>,
     pub edited_at: Option<String>,
     pub deleted_at: Option<String>,
 }
@@ -3128,6 +3533,7 @@ pub struct TimelineRenderKey {
     pub structural: TimelineRowStructuralKey,
     pub position: BubblePosition,
     pub shows_tail: bool,
+    pub reactions_sig: String,
     pub delivery_caption: Option<String>,
     pub watermark_sig: String,
     pub show_inline_watermark_summary: bool,
@@ -3142,6 +3548,8 @@ pub enum TimelineDiffOp {
     Incremental {
         /// Existing indices whose bubble tail/group position changed (e.g. previous tail neighbor).
         updated_tail_indices: Vec<usize>,
+        /// Existing indices whose reaction pill bar changed (patched in place without recreating Photo Stacks).
+        updated_reaction_indices: Vec<usize>,
         /// Existing indices whose receipt/watermark/delivery footer changed.
         updated_receipt_indices: Vec<usize>,
         /// Start index (`..next.len()`) of newly appended rows.
@@ -3155,8 +3563,8 @@ pub enum TimelineDiffOp {
 /// Guarantees:
 /// - Identical slices return [`TimelineDiffOp::NoOp`].
 /// - Empty-to-non-empty, non-empty-to-empty, shrinks, or structural edits return [`TimelineDiffOp::Reset`].
-/// - Single appends, tail-neighbor grouping updates, and read-receipt/watermark advances return
-///   [`TimelineDiffOp::Incremental`] so existing Photo Stack widgets remain alive.
+/// - Single appends, tail-neighbor grouping updates, reaction toggles, and read-receipt/watermark
+///   advances return [`TimelineDiffOp::Incremental`] so existing Photo Stack widgets remain alive.
 pub fn plan_timeline_diff(
     prev: &[TimelineRenderKey],
     next: &[TimelineRenderKey],
@@ -3168,6 +3576,7 @@ pub fn plan_timeline_diff(
         return TimelineDiffOp::Reset;
     }
     let mut updated_tail_indices = Vec::new();
+    let mut updated_reaction_indices = Vec::new();
     let mut updated_receipt_indices = Vec::new();
     for (idx, (old_k, new_k)) in prev.iter().zip(next.iter()).enumerate() {
         if old_k.structural != new_k.structural {
@@ -3175,6 +3584,9 @@ pub fn plan_timeline_diff(
         }
         if old_k.position != new_k.position || old_k.shows_tail != new_k.shows_tail {
             updated_tail_indices.push(idx);
+        }
+        if old_k.reactions_sig != new_k.reactions_sig {
+            updated_reaction_indices.push(idx);
         }
         if old_k.delivery_caption != new_k.delivery_caption
             || old_k.watermark_sig != new_k.watermark_sig
@@ -3187,6 +3599,7 @@ pub fn plan_timeline_diff(
     }
     TimelineDiffOp::Incremental {
         updated_tail_indices,
+        updated_reaction_indices,
         updated_receipt_indices,
         appended_start: prev.len(),
     }
@@ -3459,8 +3872,10 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            reply_to_id: None,
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -3482,8 +3897,10 @@ mod tests {
             attachment_ids: Vec::new(),
             mention_identities: Vec::new(),
             mention_all: false,
+            reply_to_id: None,
             edited_at: None,
             deleted_at: None,
+            reactions: Vec::new(),
         }
     }
 
@@ -4940,11 +5357,13 @@ mod tests {
                 timestamp_label: "10:00".to_string(),
                 show_header: false,
                 show_time_separator: false,
+                reply_to_id: None,
                 edited_at: None,
                 deleted_at: None,
             },
             position: pos,
             shows_tail: pos.shows_tail(),
+            reactions_sig: String::new(),
             delivery_caption: None,
             watermark_sig: wm.to_string(),
             show_inline_watermark_summary: !wm.is_empty(),
@@ -4977,6 +5396,7 @@ mod tests {
             plan_timeline_diff(std::slice::from_ref(&a), &[a_top.clone(), b.clone()]),
             TimelineDiffOp::Incremental {
                 updated_tail_indices: vec![0],
+                updated_reaction_indices: vec![],
                 updated_receipt_indices: vec![],
                 appended_start: 1,
             }
@@ -4989,6 +5409,7 @@ mod tests {
             plan_timeline_diff(&[a_top.clone(), b.clone()], &[a_top.clone(), b_read]),
             TimelineDiffOp::Incremental {
                 updated_tail_indices: vec![],
+                updated_reaction_indices: vec![],
                 updated_receipt_indices: vec![1],
                 appended_start: 2,
             }
@@ -5554,6 +5975,477 @@ mod tests {
             assert_eq!(none_action.menu_label(ReaderLocale::En), None);
             assert_eq!(none_action.menu_label(ReaderLocale::ZhHans), None);
             assert_eq!(none_action.payload(), None);
+        }
+    }
+
+    #[test]
+    fn issue_1061_borderless_timestamp_free_sender_pill_invariants() {
+        const _: () = assert!(!SENDER_PILL_SHOWS_BORDER_STROKE);
+        const _: () = assert!(!SENDER_PILL_SHOWS_TIMESTAMP);
+        assert_eq!(
+            format_pm_sender_header_label(true, Some("alice"), "Me"),
+            "PM to alice"
+        );
+        assert_eq!(
+            format_pm_sender_header_label(false, Some("alice"), "Alice"),
+            "PM from Alice"
+        );
+        assert_eq!(
+            format_pm_sender_header_label(true, Some("   "), "Me"),
+            "PM to User"
+        );
+        assert_eq!(
+            format_pm_sender_header_label(false, None, ""),
+            "PM from User"
+        );
+
+        let views_src = include_str!("views.rs");
+
+        // All inline & sticky sender pill CSS rules (dark/light/:backdrop) must use `border: none;`.
+        for selector in [
+            ".mumbo-sender-pill {",
+            ".mumbo-dark .mumbo-sender-pill {",
+            ".mumbo-dark .mumbo-sender-pill:backdrop {",
+            ".mumbo-light .mumbo-sender-pill {",
+            ".mumbo-light .mumbo-sender-pill:backdrop {",
+            ".mumbo-dark .mumbo-sticky-sender-pill {",
+            ".mumbo-dark .mumbo-sticky-sender-pill:backdrop {",
+            ".mumbo-light .mumbo-sticky-sender-pill {",
+            ".mumbo-light .mumbo-sticky-sender-pill:backdrop {",
+        ] {
+            let start = views_src
+                .find(selector)
+                .unwrap_or_else(|| panic!("missing CSS selector {selector}"));
+            let rest = &views_src[start..];
+            let end = rest.find('}').expect("CSS block closed");
+            let block = &rest[..=end];
+            assert!(
+                block.contains("border: none;"),
+                "selector {selector} must use `border: none;`, got:\n{block}"
+            );
+            assert!(
+                !block.contains("1px solid"),
+                "selector {selector} must not carry a 1px border stroke, got:\n{block}"
+            );
+            if selector.contains(".mumbo-dark .mumbo-sticky-sender-pill") {
+                assert!(
+                    block.contains("box-shadow: none;"),
+                    "dark sticky sender pill must have zero drop shadow, got:\n{block}"
+                );
+            }
+            if selector == ".mumbo-light .mumbo-sticky-sender-pill {" {
+                assert!(
+                    block.contains("box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);"),
+                    "light sticky sender pill must retain subtle elevation shadow, got:\n{block}"
+                );
+            }
+        }
+
+        // Verify `build_sender_header_widget` omits inline timestamps & PM timestamp suffix.
+        let fn_start = views_src
+            .find("fn build_sender_header_widget(")
+            .expect("build_sender_header_widget must exist");
+        let fn_body = &views_src[fn_start..fn_start + 3500];
+        assert!(
+            !fn_body.contains("time_lbl"),
+            "build_sender_header_widget must not create an inline time_lbl"
+        );
+        assert!(
+            !fn_body.contains("mumbo-sender-time"),
+            "build_sender_header_widget must not attach mumbo-sender-time"
+        );
+        assert!(
+            !fn_body.contains("timestamp_label"),
+            "build_sender_header_widget must not format msg.timestamp_label into sender pill"
+        );
+        assert!(
+            fn_body.contains("format_pm_sender_header_label("),
+            "PM sender header must use format_pm_sender_header_label"
+        );
+
+        // Centered 15-minute time separators and left-swipe/hover per-message timestamps remain intact.
+        assert!(views_src.contains(".mumbo-time-separator {"));
+        assert!(views_src.contains(".mumbo-msg-hover-time {"));
+    }
+
+    #[test]
+    fn issue_1061_scroll_to_bottom_hysteresis_and_auto_hide() {
+        // Basic threshold checks.
+        assert!(!should_show_scroll_to_bottom(1000.0, 600.0, 400.0)); // distance 0
+        assert!(!should_show_scroll_to_bottom(1000.0, 450.0, 400.0)); // distance 150 < 152
+        assert!(should_show_scroll_to_bottom(1000.0, 448.0, 400.0)); // distance 152 == threshold
+        assert!(should_show_scroll_to_bottom(1000.0, 200.0, 400.0)); // distance 400
+
+        // Short / non-scrollable / unallocated / invalid adjustments MUST hide.
+        assert!(!should_show_scroll_to_bottom(300.0, 0.0, 400.0));
+        assert!(!should_show_scroll_to_bottom(400.0, 0.0, 400.0));
+        assert!(!should_show_scroll_to_bottom(401.0, 0.0, 400.0));
+        assert!(!should_show_scroll_to_bottom(1000.0, 0.0, 0.0));
+        assert!(!should_show_scroll_to_bottom(0.0, 0.0, 400.0));
+        assert!(!should_show_scroll_to_bottom(f64::NAN, 0.0, 400.0));
+        assert!(!should_show_scroll_to_bottom(1000.0, f64::INFINITY, 400.0));
+        assert!(!should_show_scroll_to_bottom(1000.0, 700.0, 400.0)); // overscroll past bottom
+
+        // Hysteresis state machine:
+        // 1. Empty timeline always hides even if stale adjustment looks scrolled up.
+        assert!(!should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 100.0, 400.0, false, true
+        ));
+        // 2. Hidden -> stays hidden until distance >= 152px.
+        assert!(!should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 650.0, 400.0, true, false
+        )); // distance 150
+        assert!(should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 648.0, 400.0, true, false
+        )); // distance 152 -> reveals
+            // 3. Visible -> remains visible inside hysteresis band (48 < distance < 152).
+        assert!(should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 700.0, 400.0, true, true
+        )); // distance 100 -> stays shown
+        assert!(should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 751.0, 400.0, true, true
+        )); // distance 49 -> stays shown
+            // 4. Visible -> hides reliably once back within 48px of bottom.
+        assert!(!should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 752.0, 400.0, true, true
+        )); // distance 48 -> hides
+        assert!(!should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 776.0, 400.0, true, true
+        )); // distance 24 -> hides
+        assert!(!should_show_scroll_to_bottom_with_hysteresis(
+            1200.0, 800.0, 400.0, true, true
+        )); // distance 0 -> hides
+            // 5. Window resize grows page_size so content becomes short -> auto-hides even when previously visible.
+        assert!(!should_show_scroll_to_bottom_with_hysteresis(
+            440.0, 0.0, 400.0, true, true
+        )); // max_scroll 40 <= 48 -> hides
+
+        // Verify views.rs uses gtk::Revealer + CSS transitions (never bare `scroll_to_bottom_wrap.set_visible`)
+        // and hooks `value_changed`, `changed`, `notify::upper`, `notify::page-size`, and `scroll-end`.
+        let views_src = include_str!("views.rs");
+        assert!(!views_src.contains("scroll_to_bottom_wrap.set_visible("));
+        assert!(views_src.contains("scroll_to_bottom_revealer"));
+        assert!(views_src.contains("scroll_to_bottom_badge_revealer"));
+        assert!(views_src.contains("should_show_scroll_to_bottom_with_hysteresis("));
+        assert!(views_src.contains("connect_notify_local(Some(\"upper\")"));
+        assert!(views_src.contains("connect_notify_local(Some(\"page-size\")"));
+        assert!(views_src.contains("connect_scroll_end"));
+        assert!(views_src.contains(".mumbo-scroll-bottom-wrap {"));
+        assert!(views_src.contains(".mumbo-scroll-bottom-visible {"));
+    }
+
+    #[test]
+    fn issue_1061_unified_image_context_menu_action_model() {
+        // 1. Single image-only message (author): Quick Reactions + More Emoji + Reply/Edit/Read By/Delete
+        //    + Copy Image + Quick Look; omits Copy Text because raw body is empty!
+        let mut own_img = msg(1, "alice", "", "10:00", true);
+        own_img.server_id = Some("m-img-1".to_string());
+        own_img.attachment_ids = vec!["att-1".to_string()];
+        assert!(can_edit_message(&own_img, Some("alice")));
+        assert!(can_delete_message(&own_img, Some("alice"), false));
+
+        let single_own = resolve_unified_image_context_menu(
+            false,
+            true,
+            true,
+            None,
+            &own_img.body,
+            own_img.deleted_at.is_some(),
+            own_img.is_system,
+            own_img.server_id.is_some(),
+            can_edit_message(&own_img, Some("alice")),
+            can_delete_message(&own_img, Some("alice"), false),
+            true,
+        );
+        assert_eq!(single_own.quick_reaction_emojis, &QUICK_REACTION_EMOJIS);
+        assert!(single_own.shows_more_emoji);
+        assert_eq!(single_own.copy_text_action, MessageCopyAction::None);
+        assert!(single_own.shows_reply);
+        assert!(single_own.shows_edit);
+        assert!(single_own.shows_read_by);
+        assert!(single_own.shows_delete);
+        assert!(single_own.shows_copy_image);
+        assert!(single_own.copy_image_enabled);
+        assert!(single_own.shows_open_in_quick_look);
+        assert_eq!(single_own.layout_toggle, None);
+        assert!(single_own.has_message_actions());
+        assert!(single_own.has_image_actions());
+
+        // 2. Multi-image stack (non-author, non-moderator, no caption):
+        //    Quick Reactions + More Emoji + Reply + Read By + Copy Image + Quick Look + Show as Grid;
+        //    omits Edit, Delete, and Copy Text.
+        let mut peer_stack = msg(2, "bob", "   ", "10:01", false);
+        peer_stack.server_id = Some("m-stack-2".to_string());
+        peer_stack.attachment_ids = vec!["att-a".to_string(), "att-b".to_string()];
+        assert!(!can_edit_message(&peer_stack, Some("alice")));
+        assert!(!can_delete_message(&peer_stack, Some("alice"), false));
+
+        let stack_menu = resolve_unified_image_context_menu(
+            false,
+            true,
+            true,
+            Some(ImageLayoutToggleAction::ShowAsGrid),
+            &peer_stack.body,
+            false,
+            false,
+            true,
+            can_edit_message(&peer_stack, Some("alice")),
+            can_delete_message(&peer_stack, Some("alice"), false),
+            true,
+        );
+        assert_eq!(stack_menu.quick_reaction_emojis.len(), 6);
+        assert!(stack_menu.shows_more_emoji);
+        assert_eq!(stack_menu.copy_text_action, MessageCopyAction::None);
+        assert!(stack_menu.shows_reply);
+        assert!(!stack_menu.shows_edit);
+        assert!(stack_menu.shows_read_by);
+        assert!(!stack_menu.shows_delete);
+        assert_eq!(
+            stack_menu.layout_toggle,
+            Some(ImageLayoutToggleAction::ShowAsGrid)
+        );
+        assert_eq!(
+            menu_image_layout_toggle_label(ImageLayoutToggleAction::ShowAsGrid, ReaderLocale::En),
+            "Show as Grid"
+        );
+        assert_eq!(
+            menu_image_layout_toggle_label(
+                ImageLayoutToggleAction::ShowAsStack,
+                ReaderLocale::ZhHans
+            ),
+            "以堆叠显示"
+        );
+
+        // 3. Multi-image grid tile with caption (channel moderator on another user's message):
+        //    has Copy Text + Copy Image + Delete + Show as Stack, omits Edit.
+        let mut captioned = msg(3, "bob", "Look at this!", "10:02", false);
+        captioned.server_id = Some("m-grid-3".to_string());
+        assert!(!can_edit_message(&captioned, Some("mod")));
+        assert!(can_delete_message(&captioned, Some("mod"), true));
+        let grid_mod = resolve_unified_image_context_menu(
+            false,
+            true,
+            true,
+            Some(ImageLayoutToggleAction::ShowAsStack),
+            &captioned.body,
+            false,
+            false,
+            true,
+            can_edit_message(&captioned, Some("mod")),
+            can_delete_message(&captioned, Some("mod"), true),
+            true,
+        );
+        assert_eq!(
+            grid_mod.copy_text_action,
+            MessageCopyAction::CopyMessage {
+                text: "Look at this!".to_string()
+            }
+        );
+        assert!(!grid_mod.shows_edit);
+        assert!(grid_mod.shows_delete);
+        assert_eq!(
+            grid_mod.layout_toggle,
+            Some(ImageLayoutToggleAction::ShowAsStack)
+        );
+
+        // 4. DM non-author cannot delete even when `can_moderate_channel` is true.
+        let mut dm_peer = msg(4, "bob", "", "10:03", false);
+        dm_peer.is_direct = true;
+        dm_peer.direct_peer = Some("bob".to_string());
+        dm_peer.server_id = Some("dm-4".to_string());
+        assert!(!can_delete_message(&dm_peer, Some("mod"), true));
+
+        // 5. Expired image omits Copy Image & Quick Look while keeping message actions (reactions/Reply/Delete).
+        let expired = resolve_unified_image_context_menu(
+            true, false, false, None, "", false, false, true, false, true, true,
+        );
+        assert!(expired.has_message_actions());
+        assert!(!expired.shows_copy_image);
+        assert!(!expired.shows_open_in_quick_look);
+        assert!(expired.shows_reply);
+        assert!(expired.shows_delete);
+        assert_eq!(expired.quick_reaction_emojis, &QUICK_REACTION_EMOJIS);
+
+        // 6. Reaction updates patch incrementally (`updated_reaction_indices`) without Reset
+        //    so active Photo Stack widgets remain alive.
+        let key_before = TimelineRenderKey {
+            structural: TimelineRowStructuralKey {
+                id: 1,
+                server_id: Some("m-img-1".to_string()),
+                is_system: false,
+                is_local: true,
+                is_direct: false,
+                sender_identity: "alice".to_string(),
+                sender_display_name_hash: stable_text_hash("alice"),
+                body_hash: stable_text_hash(""),
+                attachment_ids: vec!["att-1".to_string()],
+                timestamp_label: "10:00".to_string(),
+                show_header: true,
+                show_time_separator: false,
+                reply_to_id: None,
+                edited_at: None,
+                deleted_at: None,
+            },
+            position: BubblePosition::Single,
+            shows_tail: true,
+            reactions_sig: String::new(),
+            delivery_caption: None,
+            watermark_sig: String::new(),
+            show_inline_watermark_summary: false,
+            is_dm_read: false,
+            dm_receipt_sig: String::new(),
+        };
+        let mut key_after = key_before.clone();
+        key_after.reactions_sig = "👍:1:1;".to_string();
+        assert_eq!(
+            plan_timeline_diff(&[key_before], &[key_after]),
+            TimelineDiffOp::Incremental {
+                updated_tail_indices: vec![],
+                updated_reaction_indices: vec![0],
+                updated_receipt_indices: vec![],
+                appended_start: 1,
+            }
+        );
+
+        // 7. Localized reaction pill a11y labels & GUI wiring assertions.
+        assert_eq!(
+            format_reaction_pill_a11y_label("👍", 3, true, ReaderLocale::En),
+            "👍, 3 reactions, reacted by you"
+        );
+        assert_eq!(
+            format_reaction_pill_a11y_label("🔥", 2, false, ReaderLocale::ZhHans),
+            "🔥，2 个回应"
+        );
+
+        let photo_stack_src = include_str!("photo_stack.rs");
+        assert!(photo_stack_src.contains("pub struct MediaContextMenuRequest"));
+        assert!(photo_stack_src.contains("pub on_context_menu: Option<MediaContextMenuHandler>"));
+        assert!(
+            photo_stack_src.contains("pub layout_toggle: Option<(PhotoStackMode, Rc<dyn Fn()>)>")
+        );
+
+        let views_src = include_str!("views.rs");
+        assert!(views_src.contains("fn present_unified_message_context_menu("));
+        assert!(views_src.contains("fn open_more_emoji_picker_popover("));
+        assert!(views_src.contains("fn build_message_reactions_row("));
+        assert!(views_src.contains("resolve_unified_image_context_menu("));
+        assert!(views_src.contains("ImageLayoutToggleAction::ShowAsGrid"));
+        assert!(views_src.contains("ImageLayoutToggleAction::ShowAsStack"));
+    }
+
+    #[test]
+    fn issue_1061_motion_tokens_and_reduced_motion_gating() {
+        // Canonical Apple motion token parity (docs/ui-reference/ui-motion-and-chat-polish/README.md).
+        assert_eq!(
+            effective_motion_duration_ms(MOTION_FLOATING_CONTROL_MS, true),
+            260
+        );
+        assert_eq!(
+            effective_motion_duration_ms(MOTION_BANNER_SLIDE_MS, true),
+            260
+        );
+        assert_eq!(effective_motion_duration_ms(MOTION_BADGE_POP_MS, true), 240);
+        assert_eq!(
+            effective_motion_duration_ms(MOTION_INTERACTIVE_PRESS_MS, true),
+            160
+        );
+        assert_eq!(
+            effective_motion_duration_ms(MOTION_SELECTION_HIGHLIGHT_MS, true),
+            220
+        );
+        assert_eq!(
+            effective_motion_duration_ms(MOTION_STATE_CROSSFADE_MS, true),
+            180
+        );
+
+        // Under Reduced Motion, every duration collapses strictly to 0ms.
+        for base in [
+            MOTION_FLOATING_CONTROL_MS,
+            MOTION_BANNER_SLIDE_MS,
+            MOTION_BADGE_POP_MS,
+            MOTION_INTERACTIVE_PRESS_MS,
+            MOTION_SELECTION_HIGHLIGHT_MS,
+            MOTION_STATE_CROSSFADE_MS,
+        ] {
+            assert_eq!(effective_motion_duration_ms(base, false), 0);
+        }
+
+        // Scroll-to-bottom spatial target collapses to neutral scale/offset under Reduced Motion.
+        assert_eq!(scroll_to_bottom_motion_state(true, true), (1.0, 1.0, 0.0));
+        assert_eq!(scroll_to_bottom_motion_state(false, true), (0.0, 0.85, 8.0));
+        assert_eq!(scroll_to_bottom_motion_state(false, false), (0.0, 1.0, 0.0));
+
+        // Disclosure chevron rotation mapping (`0°` collapsed <-> `90°` expanded).
+        assert_eq!(disclosure_chevron_degrees(false), 0.0);
+        assert_eq!(disclosure_chevron_degrees(true), 90.0);
+
+        // Reply Escape cancel action exists cleanly alongside mention dismiss.
+        assert_eq!(
+            decide_composer_mention_key("Escape", false, false, 0),
+            ComposerKeyAction::PassThrough
+        );
+        assert_ne!(
+            ComposerKeyAction::CancelReply,
+            ComposerKeyAction::PassThrough
+        );
+
+        // Verify all required GTK4 revealers, transitions, audio-mix crossfade, reduced-motion overrides,
+        // and strict absence of forbidden rendering APIs.
+        let views_src = include_str!("views.rs");
+        let toast_src = include_str!("toast_banner.rs");
+        let live_src = include_str!("live_stage_view.rs");
+        let photo_src = include_str!("photo_stack.rs");
+
+        for required in [
+            "composer_notice_revealer",
+            "mention_popover_revealer",
+            "composer_banner_revealer",
+            "dm_guest_banner_revealer",
+            "pending_attachments_revealer",
+            "typing_revealer",
+            "leave_button_revealer",
+            "dm_list_revealer",
+            "scroll_to_bottom_revealer",
+            "scroll_to_bottom_badge_revealer",
+            "mumbo-disclosure-chevron",
+            "mumbo-disclosure-expanded",
+            "mumbo-reaction-pill",
+            "mumbo-reaction-pill-active",
+            "mumbo-msg-highlight-target",
+            "mumbo-sticky-pill-enter",
+            "mumbo-pending-thumb-enter",
+            "mumbo-reduced-motion",
+            "badge_stack: gtk::Stack",
+            "effective_motion_duration_ms(",
+        ] {
+            assert!(
+                views_src.contains(required),
+                "views.rs must contain {required}"
+            );
+        }
+        assert!(toast_src.contains("MOTION_BANNER_SLIDE_MS"));
+        assert!(toast_src.contains("effective_motion_duration_ms("));
+        assert!(live_src.contains(".mumbo-live-badge-enter"));
+        assert!(live_src.contains(".mumbo-reduced-motion"));
+
+        for (name, src) in [
+            ("views.rs", views_src),
+            ("toast_banner.rs", toast_src),
+            ("live_stage_view.rs", live_src),
+            ("photo_stack.rs", photo_src),
+        ] {
+            for forbidden in [
+                "GskGLShader",
+                "GLShaderNode",
+                "wgpu::",
+                "WebKitWebView",
+                "backdrop-filter",
+            ] {
+                assert!(
+                    !src.contains(forbidden),
+                    "{name} must never use forbidden token {forbidden}"
+                );
+            }
         }
     }
 }
