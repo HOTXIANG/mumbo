@@ -24,10 +24,12 @@ import type {
   MediaNodeHealthStatus,
   MediaNodeSummary,
   MediaQoSSnapshot,
+  MessageReactionsUpdatedPayload,
   OriginalDownloadState,
   PeerReadReceipt,
   PresenceParticipant,
   PublicEvent,
+  ReactionSummary,
   ReadCursor,
   ReadCursorUpdatedPayload,
   ScreenSharePreset,
@@ -41,13 +43,17 @@ import {
   AUDIO_MIX_MAX_VOLUME,
   DIRECT_MESSAGES_REQUIRE_ACCOUNT_MESSAGE,
   DIRECT_MESSAGE_SIGN_IN_REQUIRED_REASON,
+  MAX_REACTIONS_PER_MESSAGE,
+  QUICK_REACTION_EMOJIS,
   isMixerServiceIdentity,
   isValidAudioMixSpeakerKey,
+  isValidReactionEmoji,
   normalizeAuthMode,
   normalizeAuthUsername,
   normalizeDownlinkAudioMode,
   redactSecretsFromError,
   sanitizeLiveStream,
+  sanitizeReactionSummaries,
   validateAttachmentIds,
   validateAuthRegistrationPassword,
   validateAuthUsername,
@@ -67,11 +73,12 @@ import {
   TYPING_UI_TOKENS,
   bubbleShowsTail,
   computeBubblePosition,
+  resolveMessageCopyAction,
   resolveMessageTails,
   formatTimeSeparatorLabel,
   shouldInsertTimeSeparator,
 } from "./imessage.ts";
-import type { BubblePosition } from "./imessage.ts";
+import type { BubblePosition, MessageCopyAction } from "./imessage.ts";
 import { INITIAL_LOOPBACK_STATE } from "../loopback.ts";
 import type { LoopbackStateSnapshot } from "../loopback.ts";
 import { createInitialWebUpdateState, getRuntimeWebVersion } from "../update-checker.ts";
@@ -1102,6 +1109,8 @@ export interface ChatMessageEntry {
   sentAtIso: string;
   editedAt?: string;
   deletedAt?: string;
+  replyToId?: string;
+  reactions?: ReactionSummary[];
   status: ChatDeliveryStatus;
   errorMessage?: string;
   variant?: "friend" | "pm";
@@ -1261,25 +1270,93 @@ export const CHAT_AUTO_SCROLL_THRESHOLD_PX = 24;
 export const CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX = 120;
 /** Allowance for the newest row before the reveal threshold starts counting. */
 export const CHAT_LATEST_ROW_ALLOWANCE_PX = 32;
+export const CHAT_SCROLL_TO_BOTTOM_HIDE_THRESHOLD_PX = CHAT_AUTO_SCROLL_THRESHOLD_PX;
+export const CHAT_SCROLL_TO_BOTTOM_SHOW_THRESHOLD_PX =
+  CHAT_LATEST_ROW_ALLOWANCE_PX + CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX;
 /** Mirrors Apple `MumboChatStyle.autoFoldMessageWindow` / `autoFoldIdleDelaySeconds`. */
 export const CHAT_AUTO_FOLD_MESSAGE_WINDOW = 50;
 export const CHAT_AUTO_FOLD_IDLE_DELAY_MS = 15_000;
 
+export interface ScrollViewportMetrics {
+  scrollHeight: number;
+  scrollTop: number;
+  clientHeight: number;
+}
+
 /**
- * Bottom-lock and jump-to-latest visibility for a timeline scroll position.
- * While a jump to the latest message is animating the button stays hidden and
- * the timeline stays locked, so it cannot flash back mid-scroll.
+ * Computes quantized whole-pixel distance from the bottom of a scroll container.
+ * Returns `0` when inputs are non-finite, unmeasured, or content fits cleanly
+ * inside the visible viewport (`scrollHeight <= clientHeight + 1`).
+ */
+export function computeScrollDistanceFromBottom(metrics: ScrollViewportMetrics): number {
+  const { scrollHeight, scrollTop, clientHeight } = metrics;
+  if (
+    !Number.isFinite(scrollHeight) ||
+    !Number.isFinite(scrollTop) ||
+    !Number.isFinite(clientHeight) ||
+    scrollHeight <= 0 ||
+    clientHeight <= 0
+  ) {
+    return 0;
+  }
+  if (scrollHeight <= clientHeight + 1) {
+    return 0;
+  }
+  const raw = Math.max(0, scrollHeight - scrollTop - clientHeight);
+  const rounded = Math.round(raw);
+  return rounded === 0 ? 0 : rounded;
+}
+
+export interface ResolveScrollToBottomOptions {
+  /** Whether the jump-to-bottom button was already visible (enables deadband hysteresis). */
+  currentlyShowing?: boolean;
+  /** Whether the active timeline has at least one message. */
+  hasMessages?: boolean;
+  /** Whether the entire timeline fits inside the viewport without overflow. */
+  contentFitsInViewport?: boolean;
+  /** Override distance at/above which the button reveals (default `152 px`). */
+  showThresholdPx?: number;
+  /** Override distance at/below which the button hides (default `24 px`). */
+  hideThresholdPx?: number;
+}
+
+/**
+ * Bottom-lock and jump-to-latest visibility for a timeline scroll position
+ * with explicit show/hide hysteresis matching Apple `MumboScrollBottomPolicy`.
+ * - Empty timelines or content that fits within the viewport always auto-hide.
+ * - While a programmatic jump to latest is animating, stays locked and hidden.
+ * - `distance <= hideThreshold` hides immediately.
+ * - `distance >= showThreshold` reveals the button.
+ * - Distances inside `(hideThreshold, showThreshold)` preserve `currentlyShowing`.
  */
 export function resolveScrollToBottomState(
   distancePx: number,
   isJumpingToLatest = false,
+  options?: ResolveScrollToBottomOptions,
 ): { locked: boolean; showButton: boolean } {
   if (isJumpingToLatest) return { locked: true, showButton: false };
-  return {
-    locked: distancePx <= CHAT_AUTO_SCROLL_THRESHOLD_PX,
-    showButton:
-      distancePx >= CHAT_LATEST_ROW_ALLOWANCE_PX + CHAT_SCROLL_TO_BOTTOM_REVEAL_THRESHOLD_PX,
-  };
+  if (options?.hasMessages === false || options?.contentFitsInViewport === true) {
+    return { locked: true, showButton: false };
+  }
+  const safeDistance = Number.isFinite(distancePx) ? Math.max(0, distancePx) : 0;
+  const hideThreshold =
+    typeof options?.hideThresholdPx === "number" && Number.isFinite(options.hideThresholdPx)
+      ? Math.max(0, options.hideThresholdPx)
+      : CHAT_SCROLL_TO_BOTTOM_HIDE_THRESHOLD_PX;
+  const showThreshold =
+    typeof options?.showThresholdPx === "number" && Number.isFinite(options.showThresholdPx)
+      ? Math.max(hideThreshold, options.showThresholdPx)
+      : CHAT_SCROLL_TO_BOTTOM_SHOW_THRESHOLD_PX;
+  const locked = safeDistance <= CHAT_AUTO_SCROLL_THRESHOLD_PX;
+  let showButton: boolean;
+  if (safeDistance <= hideThreshold) {
+    showButton = false;
+  } else if (safeDistance >= showThreshold) {
+    showButton = true;
+  } else {
+    showButton = options?.currentlyShowing === true;
+  }
+  return { locked, showButton };
 }
 
 /** Whether centering a message in a timeline scrolls up far enough to unlock it from the bottom. */
@@ -2562,21 +2639,27 @@ export function dtoToChatMessageEntry(
   const mentions = dto.mention_identities
     ? sanitizeMentionIdentities(dto.mention_identities)
     : [];
+  const reactions =
+    !dto.deleted_at && Array.isArray(dto.reactions)
+      ? sanitizeReactionSummaries(dto.reactions)
+      : [];
   return {
     id: dto.id,
     channelId,
     kind: "chat",
     senderId: dto.sender_identity,
     senderName: dto.sender_display_name || dto.sender_identity,
-    body: dto.body,
-    ...(dto.attachment_ids && dto.attachment_ids.length > 0
+    body: dto.deleted_at ? "" : dto.body,
+    ...(!dto.deleted_at && dto.attachment_ids && dto.attachment_ids.length > 0
       ? { attachmentIds: validateAttachmentIds(dto.attachment_ids) }
       : {}),
-    ...(mentions.length > 0 ? { mentionIdentities: mentions } : {}),
-    ...(!isDirect && dto.mention_all === true ? { mentionAll: true } : {}),
+    ...(!dto.deleted_at && mentions.length > 0 ? { mentionIdentities: mentions } : {}),
+    ...(!dto.deleted_at && !isDirect && dto.mention_all === true ? { mentionAll: true } : {}),
     sentAtIso: dto.created_at || new Date().toISOString(),
-    ...(dto.edited_at ? { editedAt: dto.edited_at } : {}),
+    ...(!dto.deleted_at && dto.edited_at ? { editedAt: dto.edited_at } : {}),
     ...(dto.deleted_at ? { deletedAt: dto.deleted_at } : {}),
+    ...(dto.reply_to_id ? { replyToId: dto.reply_to_id } : {}),
+    ...(reactions.length > 0 ? { reactions } : {}),
     status: "sent",
     ...(isDirect ? { variant: "pm" as const } : {}),
     ...(typeof dto.seq === "number" && Number.isFinite(dto.seq) && dto.seq > 0
@@ -2635,17 +2718,21 @@ export function dedupeAndMergeMessages(
             ...entry,
             ...(isNewerMutationAtSameSeq
               ? {
-                  mentionIdentities: entry.mentionIdentities,
-                  mentionAll: entry.mentionAll,
-                  editedAt: entry.editedAt ?? prev.editedAt,
+                  mentionIdentities: entry.deletedAt ? undefined : entry.mentionIdentities,
+                  mentionAll: entry.deletedAt ? undefined : entry.mentionAll,
+                  editedAt: entry.deletedAt ? undefined : (entry.editedAt ?? prev.editedAt),
                   deletedAt: entry.deletedAt ?? prev.deletedAt,
+                  reactions: entry.deletedAt ? undefined : (entry.reactions ?? prev.reactions),
                 }
-              : {}),
+              : {
+                  reactions: entry.deletedAt ? undefined : (entry.reactions ?? prev.reactions),
+                }),
+            replyToId: entry.replyToId ?? prev.replyToId,
             attachmentIds:
-              entry.attachmentIds && entry.attachmentIds.length > 0
-                ? entry.attachmentIds
-                : entry.deletedAt
-                  ? undefined
+              entry.deletedAt
+                ? undefined
+                : entry.attachmentIds && entry.attachmentIds.length > 0
+                  ? entry.attachmentIds
                   : prev.attachmentIds,
             clientMsgId: entry.clientMsgId ?? prev.clientMsgId ?? (prev.id !== entry.id ? prev.id : undefined),
             seq: Math.max(prevSeq, entrySeq) || undefined,
@@ -2653,11 +2740,13 @@ export function dedupeAndMergeMessages(
         : {
             ...entry,
             ...prev,
+            replyToId: prev.replyToId ?? entry.replyToId,
+            reactions: prev.deletedAt ? undefined : (prev.reactions ?? entry.reactions),
             attachmentIds:
-              prev.attachmentIds && prev.attachmentIds.length > 0
-                ? prev.attachmentIds
-                : prev.deletedAt
-                  ? undefined
+              prev.deletedAt
+                ? undefined
+                : prev.attachmentIds && prev.attachmentIds.length > 0
+                  ? prev.attachmentIds
                   : entry.attachmentIds,
             clientMsgId: prev.clientMsgId ?? entry.clientMsgId,
             seq: Math.max(prevSeq, entrySeq) || undefined,
@@ -4008,8 +4097,11 @@ export function applyPublicEvent(
   liveStreamsByChannel?: Record<string, LiveStream[]>;
   messageCreated?: { channelId: string; entry: ChatMessageEntry };
   messageUpdated?: { channelId: string; entry: ChatMessageEntry };
+  messageDeleted?: { channelId: string; entry: ChatMessageEntry };
   directMessageCreated?: { peerIdentity: string; entry: ChatMessageEntry };
   directMessageUpdated?: { peerIdentity: string; entry: ChatMessageEntry };
+  directMessageDeleted?: { peerIdentity: string; entry: ChatMessageEntry };
+  messageReactionsUpdated?: MessageReactionsUpdatedPayload;
   readCursorUpdated?: ReadCursorUpdatedPayload;
   typingUpdated?: TypingUpdatedPayload;
   systemNotice?: string;
@@ -4161,6 +4253,59 @@ export function applyPublicEvent(
               },
             }
           : {}),
+      };
+    }
+    case "message_deleted": {
+      const msg = event.message;
+      const isDirectLeak =
+        !msg ||
+        msg.scope === "direct" ||
+        (typeof msg.recipient_identity === "string" && msg.recipient_identity.trim().length > 0);
+      const channelId = event.channel_id ?? msg?.channel_id ?? "";
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(!isDirectLeak && channelId
+          ? {
+              messageDeleted: {
+                channelId,
+                entry: dtoToChatMessageEntry(
+                  { ...msg, deleted_at: msg.deleted_at || event.timestamp || new Date().toISOString() },
+                  channelId,
+                ),
+              },
+            }
+          : {}),
+      };
+    }
+    case "direct_message_deleted": {
+      const msg = event.message;
+      const peerIdentity = resolveDirectPeerIdentity(msg, localIdentity);
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(msg && peerIdentity
+          ? {
+              directMessageDeleted: {
+                peerIdentity,
+                entry: dtoToChatMessageEntry({
+                  ...msg,
+                  mention_all: undefined,
+                  deleted_at: msg.deleted_at || event.timestamp || new Date().toISOString(),
+                }),
+              },
+            }
+          : {}),
+      };
+    }
+    case "message_reactions_updated": {
+      return {
+        channels: [...channels],
+        participants: [...participants],
+        ...(liveStreamsByChannel ? { liveStreamsByChannel: { ...liveStreamsByChannel } } : {}),
+        ...(event.reaction ? { messageReactionsUpdated: event.reaction } : {}),
       };
     }
     case "read_cursor_updated": {
@@ -6394,6 +6539,25 @@ export interface ChatGroupRowComparable {
   historySenderNames: Readonly<Record<string, string>>;
 }
 
+function areReactionSummaryArraysEqual(
+  a?: readonly ReactionSummary[],
+  b?: readonly ReactionSummary[],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a?.length ?? 0) === 0 && (b?.length ?? 0) === 0;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].emoji !== b[i].emoji ||
+      a[i].count !== b[i].count ||
+      a[i].reacted_by_me !== b[i].reacted_by_me
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function areChatGroupEntriesEqual(prev: ChatMessageGroup, next: ChatMessageGroup): boolean {
   if (prev === next) return true;
   if (
@@ -6433,6 +6597,7 @@ function areChatGroupEntriesEqual(prev: ChatMessageGroup, next: ChatMessageGroup
       ea.sentAtIso !== eb.sentAtIso ||
       ea.editedAt !== eb.editedAt ||
       ea.deletedAt !== eb.deletedAt ||
+      ea.replyToId !== eb.replyToId ||
       ea.status !== eb.status ||
       ea.errorMessage !== eb.errorMessage ||
       ea.variant !== eb.variant ||
@@ -6441,7 +6606,8 @@ function areChatGroupEntriesEqual(prev: ChatMessageGroup, next: ChatMessageGroup
       ea.recipientIdentity !== eb.recipientIdentity ||
       ea.mentionAll !== eb.mentionAll ||
       !areOptionalStringArraysEqual(ea.attachmentIds, eb.attachmentIds) ||
-      !areOptionalStringArraysEqual(ea.mentionIdentities, eb.mentionIdentities)
+      !areOptionalStringArraysEqual(ea.mentionIdentities, eb.mentionIdentities) ||
+      !areReactionSummaryArraysEqual(ea.reactions, eb.reactions)
     ) {
       return false;
     }
@@ -6719,4 +6885,335 @@ export function resolveComposerQuickEditKeyAction(
   }
 
   return "pass_through";
+}
+
+export interface MessageDeleteResult {
+  ok: boolean;
+  error?: string;
+  status?: number;
+}
+
+export interface MessageReactionResult {
+  ok: boolean;
+  error?: string;
+  status?: number;
+}
+
+export interface MessageActionsLabels {
+  addReactionLabel: string;
+  moreEmojiLabel: string;
+  replyMenuItem: string;
+  replyingToTitle: (senderName: string) => string;
+  cancelReplyAria: string;
+  deleteMenuItem: string;
+  deleteConfirmTitle: string;
+  deleteConfirmBody: string;
+  deleteConfirmButton: string;
+  cancelLabel: string;
+  deletedTombstoneText: string;
+  originalDeletedText: string;
+  originalUnavailableText: string;
+  copyTextMenuItem: string;
+  copyImageMenuItem: string;
+  openQuickLookMenuItem: string;
+  showAsGridMenuItem: string;
+  showAsStackMenuItem: string;
+  customEmojiPlaceholder: string;
+  customEmojiSubmitLabel: string;
+  deleteFailedTitle: string;
+  reactionFailedTitle: string;
+  reactionLimitDetail: string;
+}
+
+export function getMessageActionsLabels(locale?: string): MessageActionsLabels {
+  const isZh = typeof locale === "string" && locale.toLowerCase().startsWith("zh");
+  if (isZh) {
+    return {
+      addReactionLabel: "添加反应",
+      moreEmojiLabel: "更多表情…",
+      replyMenuItem: "回复",
+      replyingToTitle: (name) => `正在回复 ${name}`,
+      cancelReplyAria: "取消回复",
+      deleteMenuItem: "删除",
+      deleteConfirmTitle: "删除消息？",
+      deleteConfirmBody: "删除后所有人将看到“此消息已删除”占位提示。",
+      deleteConfirmButton: "删除",
+      cancelLabel: "取消",
+      deletedTombstoneText: "此消息已删除",
+      originalDeletedText: "原消息已删除",
+      originalUnavailableText: "原消息不可用",
+      copyTextMenuItem: "复制文本",
+      copyImageMenuItem: "复制图片",
+      openQuickLookMenuItem: "快速查看",
+      showAsGridMenuItem: "网格视图",
+      showAsStackMenuItem: "堆叠视图",
+      customEmojiPlaceholder: "输入单个表情…",
+      customEmojiSubmitLabel: "添加",
+      deleteFailedTitle: "删除消息失败",
+      reactionFailedTitle: "更新表情反应失败",
+      reactionLimitDetail: "每条消息最多添加 20 种不同表情。",
+    };
+  }
+  return {
+    addReactionLabel: "Add Reaction",
+    moreEmojiLabel: "More Emoji…",
+    replyMenuItem: "Reply",
+    replyingToTitle: (name) => `Replying to ${name}`,
+    cancelReplyAria: "Cancel reply",
+    deleteMenuItem: "Delete",
+    deleteConfirmTitle: "Delete Message?",
+    deleteConfirmBody: "This message will be replaced with a deleted placeholder for everyone.",
+    deleteConfirmButton: "Delete",
+    cancelLabel: "Cancel",
+    deletedTombstoneText: "This message was deleted",
+    originalDeletedText: "Original message was deleted",
+    originalUnavailableText: "Original message unavailable",
+    copyTextMenuItem: "Copy Text",
+    copyImageMenuItem: "Copy Image",
+    openQuickLookMenuItem: "Open in Quick Look",
+    showAsGridMenuItem: "Show as Grid",
+    showAsStackMenuItem: "Show as Stack",
+    customEmojiPlaceholder: "Custom emoji…",
+    customEmojiSubmitLabel: "Add",
+    deleteFailedTitle: "Failed to delete message",
+    reactionFailedTitle: "Failed to update reaction",
+    reactionLimitDetail: "Maximum of 20 distinct emoji reactions per message.",
+  };
+}
+
+/**
+ * Returns whether `entry` can be deleted by `localIdentity`.
+ * Author may delete own messages in channels & DMs; `manage_messages` applies
+ * strictly to channel messages and NEVER to direct messages.
+ */
+export function isMessageDeletableByUser(
+  entry: Pick<ChatMessageEntry, "id" | "kind" | "status" | "senderId" | "deletedAt" | "variant">,
+  localIdentity: string | null | undefined,
+  options?: { isDirectMode?: boolean; canManageChannelMessages?: boolean },
+): boolean {
+  const selfId = typeof localIdentity === "string" ? localIdentity.trim() : "";
+  if (!selfId) return false;
+  if (entry.kind !== "chat") return false;
+  if (entry.status !== "sent") return false;
+  if (entry.deletedAt) return false;
+  if (!entry.id || entry.id.trim().length === 0) return false;
+  if (entry.senderId === selfId) return true;
+  const isDirect = options?.isDirectMode === true || entry.variant === "pm";
+  if (isDirect) return false;
+  return options?.canManageChannelMessages === true;
+}
+
+/**
+ * Applies an optimistic emoji toggle on a message's reaction list while respecting
+ * the 20 distinct emoji cap.
+ */
+export function applyOptimisticReactionToggle(
+  reactions: readonly ReactionSummary[] | undefined,
+  rawEmoji: string,
+): { nextReactions: ReactionSummary[]; action: "add" | "remove"; limitExceeded?: boolean } {
+  const emoji = rawEmoji.trim();
+  const list = (reactions ?? []).map((r) => ({ ...r }));
+  const idx = list.findIndex((r) => r.emoji === emoji);
+  if (idx >= 0) {
+    const existing = list[idx];
+    if (existing.reacted_by_me) {
+      const nextCount = existing.count - 1;
+      if (nextCount <= 0) {
+        list.splice(idx, 1);
+      } else {
+        list[idx] = { emoji, count: nextCount, reacted_by_me: false };
+      }
+      return { nextReactions: list, action: "remove" };
+    }
+    list[idx] = { emoji, count: existing.count + 1, reacted_by_me: true };
+    return { nextReactions: list, action: "add" };
+  }
+  if (list.length >= MAX_REACTIONS_PER_MESSAGE) {
+    return { nextReactions: list, action: "add", limitExceeded: true };
+  }
+  list.push({ emoji, count: 1, reacted_by_me: true });
+  return { nextReactions: list, action: "add" };
+}
+
+/**
+ * Reconciles an incoming `message_reactions_updated` SSE event into a message's
+ * reaction summaries while preserving the viewer's own `reacted_by_me` state
+ * when another user is the actor (`actor !== localIdentity`).
+ */
+export function applyReactionUpdatedEvent(
+  reactions: readonly ReactionSummary[] | undefined,
+  payload: MessageReactionsUpdatedPayload,
+  localIdentity: string | null | undefined,
+): ReactionSummary[] {
+  const selfId = typeof localIdentity === "string" ? localIdentity.trim() : "";
+  const isSelfActor = Boolean(selfId) && payload.actor === selfId;
+  const list = (reactions ?? []).map((r) => ({ ...r }));
+  const idx = list.findIndex((r) => r.emoji === payload.emoji);
+  const nextCount = Math.max(0, Math.floor(payload.count));
+
+  if (nextCount <= 0) {
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    }
+    return list;
+  }
+
+  if (idx >= 0) {
+    const prev = list[idx];
+    list[idx] = {
+      emoji: payload.emoji,
+      count: nextCount,
+      reacted_by_me: isSelfActor ? payload.action === "added" : prev.reacted_by_me,
+    };
+    return list;
+  }
+
+  if (!isValidReactionEmoji(payload.emoji)) {
+    return list;
+  }
+
+  list.push({
+    emoji: payload.emoji,
+    count: nextCount,
+    reacted_by_me: isSelfActor ? payload.action === "added" : false,
+  });
+  return list;
+}
+
+/**
+ * Fail-closed DM peer resolution for `message_reactions_updated` (`scope: "direct"`):
+ * resolves the conversation peer symmetrically relative to `localIdentity` and
+ * rejects third-party events where neither `actor` nor `peer_identity` is local.
+ */
+export function resolveDirectReactionPeerIdentity(
+  payload: MessageReactionsUpdatedPayload,
+  localIdentity: string | null | undefined,
+): string | null {
+  if (payload.scope !== "direct") return null;
+  const selfId = typeof localIdentity === "string" ? localIdentity.trim() : "";
+  const actor = payload.actor.trim();
+  const peer = typeof payload.peer_identity === "string" ? payload.peer_identity.trim() : "";
+  if (!selfId || !actor || !peer) return null;
+  if (actor === selfId) return peer;
+  if (peer === selfId) return actor;
+  return null;
+}
+
+export type PhotoLayoutToggleAction = "show_as_grid" | "show_as_stack";
+
+export interface UnifiedMessageContextMenuPhotoInput {
+  attachmentId: string;
+  isExpired: boolean;
+  canCopyImage: boolean;
+  canOpenQuickLook: boolean;
+  layoutToggle: PhotoLayoutToggleAction | null;
+}
+
+export interface UnifiedMessageContextMenuInput {
+  entry: Pick<
+    ChatMessageEntry,
+    "id" | "kind" | "status" | "senderId" | "body" | "deletedAt" | "variant" | "attachmentIds"
+  >;
+  selectedText?: string | null;
+  locale?: string;
+  selfIdentity?: string | null;
+  isDirectMode?: boolean;
+  canManageChannelMessages?: boolean;
+  hasReactionCallback?: boolean;
+  hasReplyCallback?: boolean;
+  hasEditCallback?: boolean;
+  hasDeleteCallback?: boolean;
+  hasReadByAction?: boolean;
+  photo?: UnifiedMessageContextMenuPhotoInput | null;
+}
+
+export interface UnifiedMessageContextMenuModel {
+  copyTextAction: MessageCopyAction;
+  quickReactionEmojis: readonly string[];
+  showsMoreEmoji: boolean;
+  showsReply: boolean;
+  showsEdit: boolean;
+  showsReadBy: boolean;
+  showsDelete: boolean;
+  showsCopyImage: boolean;
+  showsOpenInQuickLook: boolean;
+  layoutToggle: PhotoLayoutToggleAction | null;
+  hasMessageActions: boolean;
+  hasImageActions: boolean;
+}
+
+/**
+ * Pure, unit-testable unified context-menu inventory matching Apple's
+ * `IMessagePhotoContextMenuItems.resolve` & `MumboMessageBubbleMenuDescriptor`
+ * across text bubbles, single images, multi-image stacks, grid tiles, captioned
+ * images, and expired images.
+ */
+export function resolveUnifiedMessageContextMenu(
+  input: UnifiedMessageContextMenuInput,
+): UnifiedMessageContextMenuModel {
+  const { entry, photo } = input;
+  const isActionableMessage =
+    entry.kind === "chat" &&
+    entry.status === "sent" &&
+    !entry.deletedAt &&
+    Boolean(entry.id && entry.id.trim().length > 0);
+
+  const rawCopyAction = resolveMessageCopyAction({
+    body: entry.body,
+    deletedAt: entry.deletedAt,
+    selectedText: photo ? "" : (input.selectedText ?? ""),
+    locale: input.locale,
+  });
+  // When photo actions are also present alongside non-empty text, label full-body copy as "Copy Text".
+  const labels = getMessageActionsLabels(input.locale);
+  const copyTextAction: MessageCopyAction =
+    photo && rawCopyAction.kind === "copy_message"
+      ? { ...rawCopyAction, label: labels.copyTextMenuItem }
+      : rawCopyAction;
+
+  const canReact = isActionableMessage && input.hasReactionCallback === true;
+  const quickReactionEmojis = canReact ? QUICK_REACTION_EMOJIS : [];
+  const showsMoreEmoji = canReact;
+  const showsReply = isActionableMessage && input.hasReplyCallback === true;
+  const showsEdit =
+    isActionableMessage &&
+    input.hasEditCallback === true &&
+    isMessageEditableByUser(entry as ChatMessageEntry, input.selfIdentity);
+  const showsReadBy = isActionableMessage && input.hasReadByAction !== false;
+  const showsDelete =
+    isActionableMessage &&
+    input.hasDeleteCallback === true &&
+    isMessageDeletableByUser(entry, input.selfIdentity, {
+      isDirectMode: input.isDirectMode,
+      canManageChannelMessages: input.canManageChannelMessages,
+    });
+
+  const showsCopyImage = Boolean(photo && !photo.isExpired);
+  const showsOpenInQuickLook = Boolean(photo && !photo.isExpired && photo.canOpenQuickLook);
+  const layoutToggle = photo?.layoutToggle ?? null;
+
+  const hasMessageActions =
+    copyTextAction.kind !== "none" ||
+    quickReactionEmojis.length > 0 ||
+    showsMoreEmoji ||
+    showsReply ||
+    showsEdit ||
+    showsReadBy ||
+    showsDelete;
+  const hasImageActions = showsCopyImage || showsOpenInQuickLook || layoutToggle !== null;
+
+  return {
+    copyTextAction,
+    quickReactionEmojis,
+    showsMoreEmoji,
+    showsReply,
+    showsEdit,
+    showsReadBy,
+    showsDelete,
+    showsCopyImage,
+    showsOpenInQuickLook,
+    layoutToggle,
+    hasMessageActions,
+    hasImageActions,
+  };
 }

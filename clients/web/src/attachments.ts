@@ -109,6 +109,38 @@ export interface UpdateMessageRequest {
   mention_all?: boolean;
 }
 
+/** Mirrors `ReactionSummary` in protocol/openapi.yaml 1:1. */
+export interface ReactionSummary {
+  emoji: string;
+  count: number;
+  reacted_by_me: boolean;
+}
+
+/** Mirrors `MessageReactionResponse` in protocol/openapi.yaml 1:1. */
+export interface MessageReactionResponse {
+  message_id: string;
+  scope: "channel" | "direct";
+  channel_id?: string;
+  emoji: string;
+  count: number;
+  action: "added" | "removed";
+  changed: boolean;
+  reactions: ReactionSummary[];
+}
+
+/** Mirrors `MessageReactionsUpdatedPayload` in protocol/openapi.yaml 1:1. */
+export interface MessageReactionsUpdatedPayload {
+  message_id: string;
+  scope: "channel" | "direct";
+  channel_id?: string;
+  peer_identity?: string;
+  emoji: string;
+  count: number;
+  actor: string;
+  action: "added" | "removed";
+  updated_at: string;
+}
+
 /** Mirrors `Message` in protocol/openapi.yaml 1:1. */
 export interface ChannelMessageDTO {
   id: string;
@@ -129,12 +161,95 @@ export interface ChannelMessageDTO {
   created_at: string;
   edited_at?: string;
   deleted_at?: string;
+  reactions?: ReactionSummary[];
 }
 
 /** Mirrors `MessageMutationResponse` in protocol/openapi.yaml 1:1. */
 export interface MessageMutationResponse {
   message: ChannelMessageDTO;
   deduplicated: boolean;
+}
+
+/** Mirrors `MessageDeleteResponse` in protocol/openapi.yaml 1:1. */
+export interface MessageDeleteResponse {
+  message: ChannelMessageDTO;
+  already_deleted: boolean;
+}
+
+/** Canonical quick-reaction emojis matching Apple `MumboReactionPolicy.quickEmojis`. */
+export const QUICK_REACTION_EMOJIS = Object.freeze([
+  "👍",
+  "❤️",
+  "😂",
+  "🎉",
+  "😮",
+  "😢",
+] as const);
+
+export const MAX_REACTIONS_PER_MESSAGE = 20;
+export const MAX_REACTION_EMOJI_BYTES = 64;
+
+const REACTION_CONTROL_OR_SPACE_RE = /[\s\u0000-\u001F\u007F]/;
+const REACTION_EMOJI_CHAR_RE = /\p{Extended_Pictographic}|\p{Emoji_Presentation}|[0-9#*]\uFE0F?\u20E3|[\u{1F1E6}-\u{1F1FF}]{2}/u;
+const REACTION_GRAPHEME_FALLBACK_RE =
+  /\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}|[\u{1F1E6}-\u{1F1FF}]{2}|[0-9#*]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:[\uFE0E\uFE0F]|\p{Emoji_Modifier})*(?:\u200D\p{Extended_Pictographic}(?:[\uFE0E\uFE0F]|\p{Emoji_Modifier})*)*|[\s\S]/gu;
+const reactionTextEncoder = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+
+/**
+ * Validates that `raw` is a single Unicode emoji grapheme sequence within the
+ * 64-byte UTF-8 protocol cap (`protocol/openapi.yaml`).
+ */
+export function isValidReactionEmoji(raw: string): boolean {
+  if (typeof raw !== "string") return false;
+  const trimmed = raw.trim();
+  if (!trimmed || REACTION_CONTROL_OR_SPACE_RE.test(trimmed)) return false;
+  const byteLen = reactionTextEncoder
+    ? reactionTextEncoder.encode(trimmed).byteLength
+    : Buffer.byteLength(trimmed, "utf8");
+  if (byteLen < 1 || byteLen > MAX_REACTION_EMOJI_BYTES) return false;
+  if (!REACTION_EMOJI_CHAR_RE.test(trimmed)) return false;
+
+  if (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function") {
+    const seg = new Intl.Segmenter("en", { granularity: "grapheme" });
+    let count = 0;
+    for (const _ of seg.segment(trimmed)) {
+      count += 1;
+      if (count > 1) return false;
+    }
+    return count === 1;
+  }
+
+  const parts = trimmed.match(REACTION_GRAPHEME_FALLBACK_RE) ?? [];
+  return parts.length === 1;
+}
+
+/**
+ * Validates and normalizes `ReactionSummary[]` from server responses or SSE events.
+ */
+export function sanitizeReactionSummaries(
+  raw: unknown,
+  maxCount: number = MAX_REACTIONS_PER_MESSAGE,
+): ReactionSummary[] {
+  if (!Array.isArray(raw) || maxCount <= 0) return [];
+  const seen = new Set<string>();
+  const out: ReactionSummary[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const emoji = typeof obj.emoji === "string" ? obj.emoji.trim() : "";
+    if (!emoji || seen.has(emoji) || !isValidReactionEmoji(emoji)) continue;
+    const count =
+      typeof obj.count === "number" && Number.isFinite(obj.count) ? Math.floor(obj.count) : 0;
+    if (count < 1) continue;
+    seen.add(emoji);
+    out.push({
+      emoji,
+      count,
+      reacted_by_me: obj.reacted_by_me === true,
+    });
+    if (out.length >= maxCount) break;
+  }
+  return out;
 }
 
 export const DEFAULT_ATTACHMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;

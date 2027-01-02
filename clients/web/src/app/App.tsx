@@ -545,8 +545,9 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       body: string,
       retryId?: string,
       mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+      replyToId?: string,
     ) => {
-      void controller.sendChatMessage(body, retryId, undefined, mentions);
+      void controller.sendChatMessage(body, retryId, undefined, mentions, replyToId);
     },
     [controller],
   );
@@ -556,6 +557,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       body: string,
       retryId?: string,
       mentionIdentities?: string[],
+      replyToId?: string,
     ) => {
       void controller.sendDirectMessage(
         peerIdentity,
@@ -563,6 +565,7 @@ export function App({ controller, onRefreshQoS }: AppProps) {
         retryId,
         undefined,
         mentionIdentities,
+        replyToId,
       );
     },
     [controller],
@@ -583,6 +586,26 @@ export function App({ controller, onRefreshQoS }: AppProps) {
       body: string,
       mentionIdentities?: string[],
     ) => controller.editDirectMessage(peerIdentity, messageId, body, mentionIdentities),
+    [controller],
+  );
+  const handleDeleteMessage = useCallback(
+    (channelId: string, messageId: string) =>
+      controller.deleteChannelMessage(channelId, messageId),
+    [controller],
+  );
+  const handleDeleteDirectMessage = useCallback(
+    (peerIdentity: string, messageId: string) =>
+      controller.deleteDirectMessage(peerIdentity, messageId),
+    [controller],
+  );
+  const handleToggleReaction = useCallback(
+    (channelId: string, messageId: string, emoji: string) =>
+      controller.toggleChannelMessageReaction(channelId, messageId, emoji),
+    [controller],
+  );
+  const handleToggleDirectReaction = useCallback(
+    (peerIdentity: string, messageId: string, emoji: string) =>
+      controller.toggleDirectMessageReaction(peerIdentity, messageId, emoji),
     [controller],
   );
   const handleOpenDirectMessage = useCallback(
@@ -928,17 +951,19 @@ export function App({ controller, onRefreshQoS }: AppProps) {
               {state.isMuted || state.isDeafened ? <IconMicOff /> : <IconMic />}
             </button>
 
-            {inVoice && (
-              <button
-                type="button"
-                class="toolbar-icon-btn state-hangup"
-                onClick={() => void controller.leaveChannel()}
-                title="Leave voice channel"
-                aria-label="Leave voice channel"
-              >
-                <IconPhoneDown />
-              </button>
-            )}
+            <button
+              type="button"
+              class="toolbar-icon-btn state-hangup"
+              data-visible={inVoice ? "true" : "false"}
+              aria-hidden={!inVoice}
+              disabled={!inVoice}
+              tabIndex={inVoice ? 0 : -1}
+              onClick={() => void controller.leaveChannel()}
+              title="Leave voice channel"
+              aria-label="Leave voice channel"
+            >
+              <IconPhoneDown />
+            </button>
           </div>
 
           <div
@@ -1198,6 +1223,10 @@ export function App({ controller, onRefreshQoS }: AppProps) {
                   onSendDirectMessage={handleSendDirectMessage}
                   onEditMessage={handleEditMessage}
                   onEditDirectMessage={handleEditDirectMessage}
+                  onDeleteMessage={handleDeleteMessage}
+                  onDeleteDirectMessage={handleDeleteDirectMessage}
+                  onToggleReaction={handleToggleReaction}
+                  onToggleDirectReaction={handleToggleDirectReaction}
                   onOpenDirectMessage={handleOpenDirectMessage}
                   onCloseDirectMessage={handleCloseDirectMessage}
                   onOpenAccountAuth={() => controller.openAccountAuthModal()}

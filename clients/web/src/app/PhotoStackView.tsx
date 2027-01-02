@@ -61,7 +61,22 @@ export interface PhotoOpenPayload {
   triggerElement: HTMLElement | null;
 }
 
+export interface PhotoContextMenuRequest {
+  event: MouseEvent;
+  messageId?: string;
+  attachmentId: string;
+  isExpired: boolean;
+  canCopyImage: boolean;
+  canOpenQuickLook: boolean;
+  layoutToggle: "show_as_grid" | "show_as_stack" | null;
+  triggerEl: HTMLElement | null;
+  onCopyImage: () => void;
+  onOpenQuickLook: () => void;
+  onToggleLayout?: () => void;
+}
+
 export interface PhotoStackViewProps {
+  messageId?: string;
   attachmentIds: readonly string[];
   metadataById: Record<string, Attachment>;
   originalDownloadStatesById?: Readonly<Record<string, OriginalDownloadState>>;
@@ -88,6 +103,12 @@ export interface PhotoStackViewProps {
   ) => Promise<{ blob: Blob; filename: string; mimeType: string } | null>;
   onNotify?: (tone: "info" | "success" | "error", title: string, detail?: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
+  /**
+   * Optional unified message context-menu handler supplied by `ChatPane` so
+   * right-clicking any single image, stacked photo deck, grid tile, or expired
+   * image opens one unified menu combining reactions/message actions with image actions.
+   */
+  onPhotoContextMenu?: (request: PhotoContextMenuRequest) => void;
   onStackDragChange?: (dragging: boolean) => void;
   onStackInteractionLockChange?: (locked: boolean) => void;
 }
@@ -161,6 +182,8 @@ function useStackVisibility(ref: { readonly current: HTMLElement | null }): bool
 
 function arePhotoStackPropsEqual(prev: PhotoStackViewProps, next: PhotoStackViewProps): boolean {
   if (
+    prev.messageId !== next.messageId ||
+    prev.onPhotoContextMenu !== next.onPhotoContextMenu ||
     prev.cacheEpoch !== next.cacheEpoch ||
     prev.isSelf !== next.isSelf ||
     prev.showsSingleTail !== next.showsSingleTail ||
@@ -790,7 +813,12 @@ function SinglePhotoCard({
   onEnqueueOriginal?: (attachmentId: string) => void;
   onRetryOriginal?: (attachmentId: string) => void;
   onOpen: (payload: PhotoOpenPayload) => void;
-  onContextMenuRequest?: (e: MouseEvent, attachmentId: string, triggerEl: HTMLElement | null) => void;
+  onContextMenuRequest?: (
+    e: MouseEvent,
+    attachmentId: string,
+    triggerEl: HTMLElement | null,
+    isExpired: boolean,
+  ) => void;
   tileClassName?: string;
   showCaptionOverlay?: boolean;
   isVisible?: boolean;
@@ -919,6 +947,12 @@ function SinglePhotoCard({
         class={`chat-attachment-card expired${sizedClass}${tileClassName ? ` ${tileClassName}` : ""}`}
         style={cardStyle}
         data-original-state="expired"
+        onContextMenu={(e) => {
+          if (!onContextMenuRequest) return;
+          e.preventDefault();
+          e.stopPropagation();
+          onContextMenuRequest(e, attachmentId, e.currentTarget as HTMLElement, true);
+        }}
       >
         <ExpiredMediaPlaceholder
           compact={showCaptionOverlay}
@@ -949,10 +983,15 @@ function SinglePhotoCard({
         if (isLivePhoto) livePlayback.stopPlayback(true);
       }}
       onContextMenu={(e) => {
-        if (!displayUrl || !onContextMenuRequest) return;
+        if (!onContextMenuRequest) return;
         e.preventDefault();
         e.stopPropagation();
-        onContextMenuRequest(e, attachmentId, triggerRef.current);
+        onContextMenuRequest(
+          e,
+          attachmentId,
+          triggerRef.current ?? (e.currentTarget as HTMLElement),
+          false,
+        );
       }}
     >
       {displayUrl ? (
@@ -1144,6 +1183,7 @@ function StackLayerImage({
 }
 
 function PhotoStackViewInner({
+  messageId,
   attachmentIds,
   metadataById,
   originalDownloadStatesById,
@@ -1163,6 +1203,7 @@ function PhotoStackViewInner({
   onDownloadAttachment,
   onNotify,
   onOpen,
+  onPhotoContextMenu,
   onStackDragChange,
   onStackInteractionLockChange,
 }: PhotoStackViewProps) {
@@ -1339,7 +1380,23 @@ function PhotoStackViewInner({
           onEnqueueOriginal={onEnqueueOriginal}
           onRetryOriginal={onRetryOriginal}
           onOpen={onOpen}
-          onContextMenuRequest={(e, attId, triggerEl) => {
+          onContextMenuRequest={(e, attId, triggerEl, isExpiredCard) => {
+            if (onPhotoContextMenu) {
+              onPhotoContextMenu({
+                event: e,
+                messageId,
+                attachmentId: attId,
+                isExpired: isExpiredCard,
+                canCopyImage: canCopyImage && !isExpiredCard,
+                canOpenQuickLook: !isExpiredCard,
+                layoutToggle: null,
+                triggerEl,
+                onCopyImage: () => void copyAttachmentById(attId),
+                onOpenQuickLook: () => openAttachmentById(attId, triggerEl, undefined, false),
+              });
+              return;
+            }
+            if (isExpiredCard) return;
             setContextMenu({
               attachmentId: attId,
               x: e.clientX,
@@ -1401,7 +1458,25 @@ function PhotoStackViewInner({
               onOpen={(payload) =>
                 onOpen({ ...payload, groupIds: attachmentIds })
               }
-              onContextMenuRequest={(e, targetId, triggerEl) => {
+              onContextMenuRequest={(e, targetId, triggerEl, isExpiredCard) => {
+                if (onPhotoContextMenu) {
+                  onPhotoContextMenu({
+                    event: e,
+                    messageId,
+                    attachmentId: targetId,
+                    isExpired: isExpiredCard,
+                    canCopyImage: canCopyImage && !isExpiredCard,
+                    canOpenQuickLook: !isExpiredCard,
+                    layoutToggle: "show_as_stack",
+                    triggerEl,
+                    onCopyImage: () => void copyAttachmentById(targetId),
+                    onOpenQuickLook: () =>
+                      openAttachmentById(targetId, triggerEl, attachmentIds, true),
+                    onToggleLayout: () => setMode("stack"),
+                  });
+                  return;
+                }
+                if (isExpiredCard) return;
                 setContextMenu({
                   attachmentId: targetId,
                   x: e.clientX,
@@ -1611,7 +1686,30 @@ function PhotoStackViewInner({
         onPointerCancel={finishDrag}
         onWheel={handleWheel}
         onContextMenu={(e) => {
-          if (!frontId || frontIsExpired) return;
+          if (!frontId) return;
+          if (onPhotoContextMenu) {
+            e.preventDefault();
+            e.stopPropagation();
+            onPhotoContextMenu({
+              event: e,
+              messageId,
+              attachmentId: frontId,
+              isExpired: frontIsExpired,
+              canCopyImage: canCopyImage && !frontIsExpired,
+              canOpenQuickLook: !frontIsExpired,
+              layoutToggle: "show_as_grid",
+              triggerEl: frontCardRef.current,
+              onCopyImage: () => void copyAttachmentById(frontId),
+              onOpenQuickLook: () =>
+                openAttachmentById(frontId, frontCardRef.current, attachmentIds, true),
+              onToggleLayout: () => {
+                stackLivePlayback.stopPlayback(true);
+                setMode("grid");
+              },
+            });
+            return;
+          }
+          if (frontIsExpired) return;
           e.preventDefault();
           e.stopPropagation();
           setContextMenu({

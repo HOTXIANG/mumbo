@@ -8,6 +8,7 @@ import {
   isAllowedAttachmentMimeType,
   isAllowedLiveVideoMimeType,
   isValidAttachmentId,
+  isValidReactionEmoji,
   normalizeMimeType,
   redactSecretsFromError,
   sanitizeMentionIdentities,
@@ -19,7 +20,9 @@ import type {
   AttachmentDownloadResult,
   AttachmentVariant,
   ChannelMessageDTO,
+  MessageDeleteResponse,
   MessageMutationResponse,
+  MessageReactionResponse,
   SendChannelMessageRequest,
   UpdateMessageRequest,
 } from "./attachments.ts";
@@ -698,6 +701,8 @@ export interface EffectivePermissions {
   write_acl: boolean;
   /** Optional for older servers; defaults to `false` when omitted. */
   move?: boolean;
+  /** Optional for older servers; may delete other users' channel messages (never DMs). */
+  manage_messages?: boolean;
   /** Optional for older servers; may create invite links for the channel. */
   create_invite?: boolean;
 }
@@ -3143,6 +3148,192 @@ export class MumboAPIClient {
     return (await res.json()) as MessageMutationResponse;
   }
 
+  async deleteChannelMessage(
+    channelId: string,
+    messageId: string,
+    token: string,
+  ): Promise<MessageDeleteResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+      {
+        method: "DELETE",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageDeleteResponse;
+  }
+
+  async deleteDirectMessage(
+    peerIdentity: string,
+    messageId: string,
+    token: string,
+  ): Promise<MessageDeleteResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/messages/${encodeURIComponent(trimmedMessageId)}`,
+      {
+        method: "DELETE",
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageDeleteResponse;
+  }
+
+  async addChannelMessageReaction(
+    channelId: string,
+    messageId: string,
+    emoji: string,
+    token: string,
+  ): Promise<MessageReactionResponse> {
+    return this.mutateChannelMessageReaction("PUT", channelId, messageId, emoji, token);
+  }
+
+  async removeChannelMessageReaction(
+    channelId: string,
+    messageId: string,
+    emoji: string,
+    token: string,
+  ): Promise<MessageReactionResponse> {
+    return this.mutateChannelMessageReaction("DELETE", channelId, messageId, emoji, token);
+  }
+
+  async addDirectMessageReaction(
+    peerIdentity: string,
+    messageId: string,
+    emoji: string,
+    token: string,
+  ): Promise<MessageReactionResponse> {
+    return this.mutateDirectMessageReaction("PUT", peerIdentity, messageId, emoji, token);
+  }
+
+  async removeDirectMessageReaction(
+    peerIdentity: string,
+    messageId: string,
+    emoji: string,
+    token: string,
+  ): Promise<MessageReactionResponse> {
+    return this.mutateDirectMessageReaction("DELETE", peerIdentity, messageId, emoji, token);
+  }
+
+  private async mutateChannelMessageReaction(
+    method: "PUT" | "DELETE",
+    channelId: string,
+    messageId: string,
+    emoji: string,
+    token: string,
+  ): Promise<MessageReactionResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedEmoji = emoji.trim();
+    if (!isValidReactionEmoji(trimmedEmoji)) {
+      throw new MumboAPIError(400, "invalid_emoji", "Reaction must be a single Unicode emoji.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/messages/${encodeURIComponent(trimmedMessageId)}/reactions/${encodeURIComponent(trimmedEmoji)}`,
+      {
+        method,
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageReactionResponse;
+  }
+
+  private async mutateDirectMessageReaction(
+    method: "PUT" | "DELETE",
+    peerIdentity: string,
+    messageId: string,
+    emoji: string,
+    token: string,
+  ): Promise<MessageReactionResponse> {
+    const trimmedPeer = peerIdentity.trim();
+    if (!trimmedPeer) {
+      throw new MumboAPIError(400, "invalid_request", "Peer identity is required.");
+    }
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) {
+      throw new MumboAPIError(400, "invalid_message_id", "Message ID is required.");
+    }
+    const trimmedEmoji = emoji.trim();
+    if (!isValidReactionEmoji(trimmedEmoji)) {
+      throw new MumboAPIError(400, "invalid_emoji", "Reaction must be a single Unicode emoji.");
+    }
+    const trimmedToken = token.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/direct-messages/${encodeURIComponent(trimmedPeer)}/messages/${encodeURIComponent(trimmedMessageId)}/reactions/${encodeURIComponent(trimmedEmoji)}`,
+      {
+        method,
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return (await res.json()) as MessageReactionResponse;
+  }
+
   private async parseAPIError(
     res: Response,
     secrets: readonly (string | null | undefined)[] = [],
@@ -3388,6 +3579,7 @@ export {
   SseLineParser,
   buildEventsStreamUrl,
   sanitizeLiveStream,
+  sanitizeMessageReactionsUpdatedPayload,
   sanitizeReadCursorPayload,
   sanitizeTypingUpdatedPayload,
   shouldAdvancePublicEventID,
@@ -3548,12 +3740,17 @@ export {
   isHdrAttachment,
   isLivePhotoAttachment,
   isValidAttachmentId,
+  isValidReactionEmoji,
+  MAX_REACTION_EMOJI_BYTES,
+  MAX_REACTIONS_PER_MESSAGE,
   normalizeCacheServerUrl,
   normalizeMimeType,
+  QUICK_REACTION_EMOJIS,
   redactSecretsFromError,
   replaceFilenameExtension,
   resolveLivePhotoAudioPolicy,
   sanitizeOriginalDownloadError,
+  sanitizeReactionSummaries,
   sanitizeUploadFilename,
   selectCompressionPlan,
   stepGalleryIndex,
@@ -3578,11 +3775,15 @@ export type {
   ImageCompressionDeps,
   LivePhotoAudioPolicy,
   LivePhotoAudioPolicyInput,
+  MessageDeleteResponse,
   MessageMutationResponse,
+  MessageReactionResponse,
+  MessageReactionsUpdatedPayload,
   OriginalDownloadLoader,
   OriginalDownloadState,
   OriginalDownloadStateChange,
   QuickLookOpenGate,
+  ReactionSummary,
   SendChannelMessageRequest,
   UpdateMessageRequest,
 } from "./attachments.ts";

@@ -31,6 +31,7 @@ import {
   isStreamNotSplitError,
   isValidAttachmentId,
   isValidAudioMixSpeakerKey,
+  isValidReactionEmoji,
   mapAccountAuthErrorMessage,
   redactMediaErrorMessage,
   redactSecretsFromError,
@@ -91,7 +92,9 @@ import {
   SERVER_MIX_VOLUME_MAX,
   TOAST_CHAT_DURATION_MS,
   TOAST_SYSTEM_DURATION_MS,
+  applyOptimisticReactionToggle,
   applyPublicEvent,
+  applyReactionUpdatedEvent,
   applyReadCursorUpdatedEvent,
   applyTypingUpdatedEvent,
   areChannelSwitchStatesEqual,
@@ -111,12 +114,14 @@ import {
   formatLiveStreamError,
   getActiveLiveStreams,
   getChannelMaxConcurrentStreams,
+  getMessageActionsLabels,
   getMessageEditLabels,
   getUploadedAttachmentIds,
   hasInFlightPendingAttachments,
   isAuthTokenExpiringSoon,
   isInternalUserId,
   isLocalMicPreviewStructuralChange,
+  isMessageDeletableByUser,
   isMessageEditableByUser,
   isSignedInToAccount,
   isSystemDefaultDeviceId,
@@ -130,6 +135,7 @@ import {
   normalizePreconnectServerUrl,
   preferredDisplayLabel,
   pruneExpiredTyping,
+  resolveDirectReactionPeerIdentity,
   resolveEffectiveLocalIdentity,
   resolveSelectedDeviceId,
   sanitizeIdentity,
@@ -149,8 +155,12 @@ import {
   sortDirectConversations,
   upsertDirectConversationFromMessage,
 } from "./state.ts";
-import type { MessageEditResult } from "./state.ts";
-import { sanitizeMentionIdentities } from "../attachments.ts";
+import type {
+  MessageDeleteResult,
+  MessageEditResult,
+  MessageReactionResult,
+} from "./state.ts";
+import { sanitizeMentionIdentities, sanitizeReactionSummaries } from "../attachments.ts";
 import { TypingComposerEmitter } from "./imessage.ts";
 import type { TypingStopReason, TypingTarget } from "./imessage.ts";
 import type {
@@ -6307,12 +6317,435 @@ export class MumboWebClientController {
     }
   }
 
+  async deleteChannelMessage(
+    channelId: string,
+    messageId: string,
+  ): Promise<MessageDeleteResult> {
+    const trimmedChannelId = channelId.trim();
+    const trimmedMessageId = messageId.trim();
+    const labels = getMessageActionsLabels(detectPreferredLocale());
+    if (!trimmedChannelId || !trimmedMessageId) {
+      return { ok: false, error: labels.deleteFailedTitle };
+    }
+    const existingList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry) {
+      return { ok: false, error: labels.deleteFailedTitle };
+    }
+    const channelRecord = this.state.channels.find((c) => c.id === trimmedChannelId);
+    const canManageChannelMessages = Boolean(channelRecord?.my_permissions?.manage_messages);
+    if (
+      !isMessageDeletableByUser(prevEntry, this.effectiveLocalIdentity(), {
+        isDirectMode: false,
+        canManageChannelMessages,
+      })
+    ) {
+      this.pushToast("error", labels.deleteFailedTitle, "You do not have permission to delete this message.");
+      return { ok: false, error: "Permission denied", status: 403 };
+    }
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.deleteFailedTitle, "Join a channel to delete messages.");
+      return { ok: false, error: "Join a channel to delete messages.", status: 401 };
+    }
+
+    const optimisticDeletedAt = new Date().toISOString();
+    const tombstone: ChatMessageEntry = {
+      ...prevEntry,
+      body: "",
+      attachmentIds: undefined,
+      mentionIdentities: undefined,
+      mentionAll: undefined,
+      editedAt: undefined,
+      reactions: undefined,
+      deletedAt: optimisticDeletedAt,
+    };
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.effectiveLocalIdentity();
+
+    this.patch({
+      messagesByChannel: {
+        ...this.state.messagesByChannel,
+        [trimmedChannelId]: existingList.map((m) => (m.id === trimmedMessageId ? tombstone : m)),
+      },
+    });
+
+    try {
+      const res = await api.deleteChannelMessage(trimmedChannelId, trimmedMessageId, token);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.effectiveLocalIdentity()
+      ) {
+        return { ok: true };
+      }
+      const canonical = dtoToChatMessageEntry(
+        {
+          ...res.message,
+          deleted_at: res.message.deleted_at || optimisticDeletedAt,
+        },
+        trimmedChannelId,
+      );
+      const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+      this.patch({
+        messagesByChannel: {
+          ...this.state.messagesByChannel,
+          [trimmedChannelId]: dedupeAndMergeMessages(currentList, [canonical]),
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const detail = redactSecretsFromError(
+        err instanceof Error ? err.message : String(err),
+        [token],
+      );
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.effectiveLocalIdentity()
+      ) {
+        const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+        this.patch({
+          messagesByChannel: {
+            ...this.state.messagesByChannel,
+            [trimmedChannelId]: currentList.map((m) =>
+              m.id === trimmedMessageId && m.deletedAt === optimisticDeletedAt ? prevEntry : m,
+            ),
+          },
+        });
+        this.pushToast("error", labels.deleteFailedTitle, detail);
+      }
+      return { ok: false, error: detail, status };
+    }
+  }
+
+  async deleteDirectMessage(
+    peerIdentity: string,
+    messageId: string,
+  ): Promise<MessageDeleteResult> {
+    const trimmedPeer = peerIdentity.trim();
+    const trimmedMessageId = messageId.trim();
+    const labels = getMessageActionsLabels(detectPreferredLocale());
+    if (!trimmedPeer || !trimmedMessageId) {
+      return { ok: false, error: labels.deleteFailedTitle };
+    }
+    const existingList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry) {
+      return { ok: false, error: labels.deleteFailedTitle };
+    }
+    if (
+      !isMessageDeletableByUser(prevEntry, this.effectiveLocalIdentity(), {
+        isDirectMode: true,
+        canManageChannelMessages: false,
+      })
+    ) {
+      this.pushToast("error", labels.deleteFailedTitle, "Only the author can delete a direct message.");
+      return { ok: false, error: "Permission denied", status: 403 };
+    }
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.deleteFailedTitle, "Join a channel to activate direct messaging.");
+      return { ok: false, error: "Direct message unavailable.", status: 401 };
+    }
+
+    const optimisticDeletedAt = new Date().toISOString();
+    const tombstone: ChatMessageEntry = {
+      ...prevEntry,
+      body: "",
+      attachmentIds: undefined,
+      mentionIdentities: undefined,
+      mentionAll: undefined,
+      editedAt: undefined,
+      reactions: undefined,
+      deletedAt: optimisticDeletedAt,
+    };
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.effectiveLocalIdentity();
+
+    this.patch({
+      directMessagesByPeer: {
+        ...this.state.directMessagesByPeer,
+        [trimmedPeer]: existingList.map((m) => (m.id === trimmedMessageId ? tombstone : m)),
+      },
+    });
+
+    try {
+      const res = await api.deleteDirectMessage(trimmedPeer, trimmedMessageId, token);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.effectiveLocalIdentity()
+      ) {
+        return { ok: true };
+      }
+      const canonical = dtoToChatMessageEntry({
+        ...res.message,
+        mention_all: undefined,
+        deleted_at: res.message.deleted_at || optimisticDeletedAt,
+      });
+      const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: dedupeAndMergeMessages(currentList, [canonical]),
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const detail = redactSecretsFromError(
+        err instanceof Error ? err.message : String(err),
+        [token],
+      );
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.effectiveLocalIdentity()
+      ) {
+        const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+        this.patch({
+          directMessagesByPeer: {
+            ...this.state.directMessagesByPeer,
+            [trimmedPeer]: currentList.map((m) =>
+              m.id === trimmedMessageId && m.deletedAt === optimisticDeletedAt ? prevEntry : m,
+            ),
+          },
+        });
+        this.pushToast("error", labels.deleteFailedTitle, detail);
+      }
+      return { ok: false, error: detail, status };
+    }
+  }
+
+  async toggleChannelMessageReaction(
+    channelId: string,
+    messageId: string,
+    rawEmoji: string,
+  ): Promise<MessageReactionResult> {
+    const trimmedChannelId = channelId.trim();
+    const trimmedMessageId = messageId.trim();
+    const emoji = rawEmoji.trim();
+    const labels = getMessageActionsLabels(detectPreferredLocale());
+    if (!trimmedChannelId || !trimmedMessageId || !isValidReactionEmoji(emoji)) {
+      return { ok: false, error: labels.reactionFailedTitle, status: 400 };
+    }
+    const existingList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry || prevEntry.deletedAt || prevEntry.status !== "sent") {
+      return { ok: false, error: labels.reactionFailedTitle, status: 404 };
+    }
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.reactionFailedTitle, "Join a channel to react to messages.");
+      return { ok: false, error: "Join a channel to react to messages.", status: 401 };
+    }
+
+    const prevReactions = prevEntry.reactions;
+    const toggled = applyOptimisticReactionToggle(prevReactions, emoji);
+    if (toggled.limitExceeded) {
+      this.pushToast("error", labels.reactionFailedTitle, labels.reactionLimitDetail);
+      return { ok: false, error: labels.reactionLimitDetail, status: 409 };
+    }
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.effectiveLocalIdentity();
+
+    this.patch({
+      messagesByChannel: {
+        ...this.state.messagesByChannel,
+        [trimmedChannelId]: existingList.map((m) =>
+          m.id === trimmedMessageId
+            ? {
+                ...m,
+                reactions: toggled.nextReactions.length > 0 ? toggled.nextReactions : undefined,
+              }
+            : m,
+        ),
+      },
+    });
+
+    try {
+      const res =
+        toggled.action === "add"
+          ? await api.addChannelMessageReaction(trimmedChannelId, trimmedMessageId, emoji, token)
+          : await api.removeChannelMessageReaction(trimmedChannelId, trimmedMessageId, emoji, token);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.effectiveLocalIdentity()
+      ) {
+        return { ok: true };
+      }
+      const canonicalReactions = sanitizeReactionSummaries(res.reactions);
+      const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+      this.patch({
+        messagesByChannel: {
+          ...this.state.messagesByChannel,
+          [trimmedChannelId]: currentList.map((m) =>
+            m.id === trimmedMessageId && !m.deletedAt
+              ? {
+                  ...m,
+                  reactions: canonicalReactions.length > 0 ? canonicalReactions : undefined,
+                }
+              : m,
+          ),
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const code = err instanceof MumboAPIError ? err.code : "";
+      const detail =
+        status === 409 || code === "reaction_limit_exceeded"
+          ? labels.reactionLimitDetail
+          : redactSecretsFromError(err instanceof Error ? err.message : String(err), [token]);
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.effectiveLocalIdentity()
+      ) {
+        const currentList = this.state.messagesByChannel[trimmedChannelId] ?? [];
+        this.patch({
+          messagesByChannel: {
+            ...this.state.messagesByChannel,
+            [trimmedChannelId]: currentList.map((m) =>
+              m.id === trimmedMessageId ? { ...m, reactions: prevReactions } : m,
+            ),
+          },
+        });
+        this.pushToast("error", labels.reactionFailedTitle, detail);
+      }
+      return { ok: false, error: detail, status };
+    }
+  }
+
+  async toggleDirectMessageReaction(
+    peerIdentity: string,
+    messageId: string,
+    rawEmoji: string,
+  ): Promise<MessageReactionResult> {
+    const trimmedPeer = peerIdentity.trim();
+    const trimmedMessageId = messageId.trim();
+    const emoji = rawEmoji.trim();
+    const labels = getMessageActionsLabels(detectPreferredLocale());
+    if (!trimmedPeer || !trimmedMessageId || !isValidReactionEmoji(emoji)) {
+      return { ok: false, error: labels.reactionFailedTitle, status: 400 };
+    }
+    const existingList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+    const prevEntry = existingList.find((m) => m.id === trimmedMessageId);
+    if (!prevEntry || prevEntry.deletedAt || prevEntry.status !== "sent") {
+      return { ok: false, error: labels.reactionFailedTitle, status: 404 };
+    }
+    const api = this.api;
+    const token = this.activeJoinToken;
+    if (!api || !token) {
+      this.pushToast("error", labels.reactionFailedTitle, "Join a channel to activate direct messaging.");
+      return { ok: false, error: "Direct message unavailable.", status: 401 };
+    }
+
+    const prevReactions = prevEntry.reactions;
+    const toggled = applyOptimisticReactionToggle(prevReactions, emoji);
+    if (toggled.limitExceeded) {
+      this.pushToast("error", labels.reactionFailedTitle, labels.reactionLimitDetail);
+      return { ok: false, error: labels.reactionLimitDetail, status: 409 };
+    }
+
+    const expectedScope = this.sessionScopeGeneration;
+    const expectedServerUrl = this.state.serverUrl;
+    const expectedIdentity = this.effectiveLocalIdentity();
+
+    this.patch({
+      directMessagesByPeer: {
+        ...this.state.directMessagesByPeer,
+        [trimmedPeer]: existingList.map((m) =>
+          m.id === trimmedMessageId
+            ? {
+                ...m,
+                reactions: toggled.nextReactions.length > 0 ? toggled.nextReactions : undefined,
+              }
+            : m,
+        ),
+      },
+    });
+
+    try {
+      const res =
+        toggled.action === "add"
+          ? await api.addDirectMessageReaction(trimmedPeer, trimmedMessageId, emoji, token)
+          : await api.removeDirectMessageReaction(trimmedPeer, trimmedMessageId, emoji, token);
+      if (
+        this.disposed ||
+        expectedScope !== this.sessionScopeGeneration ||
+        expectedServerUrl !== this.state.serverUrl ||
+        expectedIdentity !== this.effectiveLocalIdentity()
+      ) {
+        return { ok: true };
+      }
+      const canonicalReactions = sanitizeReactionSummaries(res.reactions);
+      const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+      this.patch({
+        directMessagesByPeer: {
+          ...this.state.directMessagesByPeer,
+          [trimmedPeer]: currentList.map((m) =>
+            m.id === trimmedMessageId && !m.deletedAt
+              ? {
+                  ...m,
+                  reactions: canonicalReactions.length > 0 ? canonicalReactions : undefined,
+                }
+              : m,
+          ),
+        },
+      });
+      return { ok: true };
+    } catch (err) {
+      const status = err instanceof MumboAPIError ? err.status : undefined;
+      const code = err instanceof MumboAPIError ? err.code : "";
+      const detail =
+        status === 409 || code === "reaction_limit_exceeded"
+          ? labels.reactionLimitDetail
+          : redactSecretsFromError(err instanceof Error ? err.message : String(err), [token]);
+      if (
+        !this.disposed &&
+        expectedScope === this.sessionScopeGeneration &&
+        expectedServerUrl === this.state.serverUrl &&
+        expectedIdentity === this.effectiveLocalIdentity()
+      ) {
+        const currentList = this.state.directMessagesByPeer[trimmedPeer] ?? [];
+        this.patch({
+          directMessagesByPeer: {
+            ...this.state.directMessagesByPeer,
+            [trimmedPeer]: currentList.map((m) =>
+              m.id === trimmedMessageId ? { ...m, reactions: prevReactions } : m,
+            ),
+          },
+        });
+        this.pushToast("error", labels.reactionFailedTitle, detail);
+      }
+      return { ok: false, error: detail, status };
+    }
+  }
+
   async sendDirectMessage(
     peerIdentity: string,
     rawBody: string,
     retryMessageId?: string,
     explicitAttachmentIds?: string[],
     explicitMentionIdentities?: string[],
+    replyToId?: string,
   ): Promise<boolean> {
     const trimmedPeer = peerIdentity.trim();
     const body = rawBody.trim();
@@ -6353,6 +6786,14 @@ export class MumboWebClientController {
     const senderId = this.effectiveLocalIdentity() || "local-user";
     const senderName = this.effectiveLocalDisplayName();
 
+    const trimmedReplyToId =
+      typeof replyToId === "string" && replyToId.trim().length > 0
+        ? replyToId.trim()
+        : retryMessageId
+          ? this.state.directMessagesByPeer[trimmedPeer]?.find((m) => m.id === retryMessageId)
+              ?.replyToId
+          : undefined;
+
     const entry: ChatMessageEntry = {
       id: msgId,
       channelId: "",
@@ -6364,6 +6805,7 @@ export class MumboWebClientController {
       variant: "pm",
       ...(attachmentIds.length > 0 ? { attachmentIds } : {}),
       ...(mentionIdentities.length > 0 ? { mentionIdentities } : {}),
+      ...(trimmedReplyToId ? { replyToId: trimmedReplyToId } : {}),
       sentAtIso,
       status: "pending",
       clientMsgId: msgId,
@@ -6415,6 +6857,7 @@ export class MumboWebClientController {
           client_msg_id: msgId,
           sender_display_name: senderName,
           body,
+          ...(trimmedReplyToId ? { reply_to_id: trimmedReplyToId } : {}),
           ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
           ...(mentionIdentities.length > 0 ? { mention_identities: mentionIdentities } : {}),
         },
@@ -6834,6 +7277,7 @@ export class MumboWebClientController {
     retryMessageId?: string,
     explicitAttachmentIds?: string[],
     explicitMentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+    replyToId?: string,
   ): Promise<void> {
     const body = rawBody.trim();
     const channelId = this.state.joinedChannelId ?? this.state.selectedChannelId;
@@ -6875,6 +7319,10 @@ export class MumboWebClientController {
       explicitMentions?.mentionAll !== undefined
         ? explicitMentions.mentionAll === true
         : retryEntry?.mentionAll === true;
+    const trimmedReplyToId =
+      typeof replyToId === "string" && replyToId.trim().length > 0
+        ? replyToId.trim()
+        : retryEntry?.replyToId;
 
     const msgId = retryMessageId ?? generateClientMessageUuid();
     const sentAtIso = new Date().toISOString();
@@ -6891,6 +7339,7 @@ export class MumboWebClientController {
       attachmentIds: attachmentIds.length > 0 ? attachmentIds : undefined,
       ...(mentionIdentities.length > 0 ? { mentionIdentities } : {}),
       ...(mentionAll ? { mentionAll: true } : {}),
+      ...(trimmedReplyToId ? { replyToId: trimmedReplyToId } : {}),
       sentAtIso,
       status: "pending",
     };
@@ -6943,6 +7392,7 @@ export class MumboWebClientController {
               client_msg_id: msgId,
               sender_display_name: senderName,
               body,
+              ...(trimmedReplyToId ? { reply_to_id: trimmedReplyToId } : {}),
               ...(attachmentIds.length > 0 ? { attachment_ids: attachmentIds } : {}),
               ...(mentionIdentities.length > 0 ? { mention_identities: mentionIdentities } : {}),
               ...(mentionAll ? { mention_all: true } : {}),
@@ -8085,6 +8535,94 @@ export class MumboWebClientController {
         }
       }
       // Strictly never bump unread counts, log DM payloads, or trigger notifications on edit.
+    }
+
+    if (next.messageDeleted) {
+      const { channelId, entry } = next.messageDeleted;
+      const existing = nextMessagesByChannel[channelId] ?? [];
+      const exists = existing.some(
+        (m) =>
+          m.id === entry.id ||
+          (entry.clientMsgId
+            ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+            : m.clientMsgId === entry.id),
+      );
+      if (exists) {
+        nextMessagesByChannel = {
+          ...nextMessagesByChannel,
+          [channelId]: dedupeAndMergeMessages(existing, [entry]),
+        };
+      }
+    }
+
+    if (next.directMessageDeleted) {
+      const { peerIdentity, entry } = next.directMessageDeleted;
+      const localIdentity = this.effectiveLocalIdentity();
+      const isSelf = Boolean(localIdentity) && entry.senderId === localIdentity;
+      const isIgnored = !isSelf && this.state.ignoredIdentities.includes(entry.senderId);
+      if (!isIgnored) {
+        const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
+        const exists = existing.some(
+          (m) =>
+            m.id === entry.id ||
+            (entry.clientMsgId
+              ? m.id === entry.clientMsgId || m.clientMsgId === entry.clientMsgId
+              : m.clientMsgId === entry.id),
+        );
+        if (exists) {
+          nextDirectMessagesByPeer = {
+            ...nextDirectMessagesByPeer,
+            [peerIdentity]: dedupeAndMergeMessages(existing, [entry]),
+          };
+        }
+      }
+    }
+
+    if (next.messageReactionsUpdated) {
+      const payload = next.messageReactionsUpdated;
+      const localIdentity = this.effectiveLocalIdentity();
+      if (payload.scope === "channel" && payload.channel_id) {
+        const existing = nextMessagesByChannel[payload.channel_id] ?? [];
+        if (existing.some((m) => m.id === payload.message_id && !m.deletedAt)) {
+          nextMessagesByChannel = {
+            ...nextMessagesByChannel,
+            [payload.channel_id]: existing.map((m) => {
+              if (m.id !== payload.message_id || m.deletedAt) return m;
+              const updatedReactions = applyReactionUpdatedEvent(
+                m.reactions,
+                payload,
+                localIdentity,
+              );
+              return {
+                ...m,
+                reactions: updatedReactions.length > 0 ? updatedReactions : undefined,
+              };
+            }),
+          };
+        }
+      } else if (payload.scope === "direct") {
+        const peerIdentity = resolveDirectReactionPeerIdentity(payload, localIdentity);
+        if (peerIdentity) {
+          const existing = nextDirectMessagesByPeer[peerIdentity] ?? [];
+          if (existing.some((m) => m.id === payload.message_id && !m.deletedAt)) {
+            nextDirectMessagesByPeer = {
+              ...nextDirectMessagesByPeer,
+              [peerIdentity]: existing.map((m) => {
+                if (m.id !== payload.message_id || m.deletedAt) return m;
+                const updatedReactions = applyReactionUpdatedEvent(
+                  m.reactions,
+                  payload,
+                  localIdentity,
+                );
+                return {
+                  ...m,
+                  reactions: updatedReactions.length > 0 ? updatedReactions : undefined,
+                };
+              }),
+            };
+          }
+        }
+      }
     }
 
     if (next.directMessageCreated) {

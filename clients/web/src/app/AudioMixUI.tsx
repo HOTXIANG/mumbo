@@ -42,19 +42,22 @@ export function AudioMixRouteBadge({
   return (
     <span
       class={`audio-mix-badge ${variantClass}`}
+      data-mix-kind={kind}
       aria-label={`${AUDIO_MIX_UI_COPY.downlinkAudioTitle}: ${ariaValue}`}
     >
-      {isPending ? (
-        <span
-          class={`audio-mix-mini-spinner${isOnAccentBackground ? " on-accent" : ""}`}
-          aria-hidden="true"
-        />
-      ) : isSplit ? (
-        <IconSliders size={11} />
-      ) : (
-        <IconWaveform size={11} />
-      )}
-      <span>{label}</span>
+      <span key={`${kind}-${isPending ? "pending" : "idle"}`} class="audio-mix-badge-content">
+        {isPending ? (
+          <span
+            class={`audio-mix-mini-spinner${isOnAccentBackground ? " on-accent" : ""}`}
+            aria-hidden="true"
+          />
+        ) : isSplit ? (
+          <IconSliders size={11} />
+        ) : (
+          <IconWaveform size={11} />
+        )}
+        <span>{label}</span>
+      </span>
     </span>
   );
 }

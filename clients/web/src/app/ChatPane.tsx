@@ -5,6 +5,7 @@ import {
   IDLE_ORIGINAL_DOWNLOAD_STATE,
   evaluateQuickLookOpenGate,
   isAllowedAttachmentMimeType,
+  isValidReactionEmoji,
   sanitizeUploadFilename,
 } from "../attachments.ts";
 import type { AttachmentVariant } from "../attachments.ts";
@@ -29,6 +30,7 @@ import {
   buildReaderInspectorModel,
   canSendComposerDraft,
   collectChannelGalleryAttachmentIds,
+  computeScrollDistanceFromBottom,
   computeWatermarkReadersByMessage,
   createRafCoalescer,
   detectPreferredLocale,
@@ -45,11 +47,13 @@ import {
   getDirectMessageLabels,
   getInitials,
   getMentionLabels,
+  getMessageActionsLabels,
   getMessageEditLabels,
   getReadReceiptLabels,
   groupChatMessages,
   hasInFlightPendingAttachments,
   isInternalUserId,
+  isMessageDeletableByUser,
   isMessageEditableByUser,
   isMessageMentioningUser,
   isUnchangedMessageEdit,
@@ -59,6 +63,7 @@ import {
   resolveLatestEditableMessage,
   resolveReaderDisplayName,
   resolveScrollToBottomState,
+  resolveUnifiedMessageContextMenu,
   shouldScheduleAutoFold,
   shouldShowChatSenderHeader,
   shouldShowGuestDirectMessageBanner,
@@ -71,10 +76,14 @@ import type {
   ChatGroupRowComparable,
   ChatMessageEntry,
   MentionCandidate,
+  MessageActionsLabels,
+  MessageDeleteResult,
   MessageEditLabels,
   MessageEditResult,
+  MessageReactionResult,
   ToastTone,
   TypingParticipantEntry,
+  UnifiedMessageContextMenuPhotoInput,
   WebAppViewState,
 } from "./state.ts";
 import type { PresenceParticipant } from "../index.ts";
@@ -112,7 +121,7 @@ import {
 import { ScrollEdgeOverlays, useScrollEdges } from "./useScrollEdges.tsx";
 import { ImageGalleryModal } from "./ImageGalleryModal.tsx";
 import { PhotoStackView } from "./PhotoStackView.tsx";
-import type { PhotoOpenPayload } from "./PhotoStackView.tsx";
+import type { PhotoContextMenuRequest, PhotoOpenPayload } from "./PhotoStackView.tsx";
 import {
   ReaderAvatar,
   ReaderAvatarStack,
@@ -127,6 +136,8 @@ import {
   IconClose,
   IconCopy,
   IconEdit,
+  IconEye,
+  IconGrid,
   IconImagePlus,
   IconLock,
   IconMessage,
@@ -135,8 +146,12 @@ import {
   IconPlay,
   IconPlus,
   IconRefresh,
+  IconReply,
   IconSend,
   IconSliders,
+  IconSmilePlus,
+  IconStack,
+  IconTrash,
   IconUser,
 } from "./Icons.tsx";
 
@@ -152,12 +167,14 @@ interface ChatPaneProps {
     body: string,
     retryId?: string,
     mentions?: { mentionIdentities?: string[]; mentionAll?: boolean },
+    replyToId?: string,
   ) => void;
   onSendDirectMessage?: (
     peerIdentity: string,
     body: string,
     retryId?: string,
     mentionIdentities?: string[],
+    replyToId?: string,
   ) => void;
   onEditMessage?: (
     channelId: string,
@@ -171,6 +188,18 @@ interface ChatPaneProps {
     body: string,
     mentionIdentities?: string[],
   ) => Promise<MessageEditResult>;
+  onDeleteMessage?: (channelId: string, messageId: string) => Promise<MessageDeleteResult>;
+  onDeleteDirectMessage?: (peerIdentity: string, messageId: string) => Promise<MessageDeleteResult>;
+  onToggleReaction?: (
+    channelId: string,
+    messageId: string,
+    emoji: string,
+  ) => Promise<MessageReactionResult>;
+  onToggleDirectReaction?: (
+    peerIdentity: string,
+    messageId: string,
+    emoji: string,
+  ) => Promise<MessageReactionResult>;
   onOpenDirectMessage?: (peerIdentity: string, displayName?: string) => void;
   onCloseDirectMessage?: () => void;
   onOpenAccountAuth?: () => void;
@@ -214,13 +243,46 @@ interface AnchorRect {
   right: number;
 }
 
+interface MessageContextMenuPhotoState extends UnifiedMessageContextMenuPhotoInput {
+  onCopyImage: () => void;
+  onOpenQuickLook: () => void;
+  onToggleLayout?: () => void;
+}
+
 interface MessageContextMenuState {
   messageId: string;
   x: number;
   y: number;
   anchorRect: AnchorRect;
   selectedText: string;
+  photo?: MessageContextMenuPhotoState | null;
 }
+
+interface ReplyingMessageState {
+  id: string;
+  senderName: string;
+  preview: string;
+  isDirect: boolean;
+  targetId: string;
+}
+
+interface ReactionPickerState {
+  messageId: string;
+  x: number;
+  y: number;
+}
+
+interface ConfirmDeleteState {
+  messageId: string;
+  isDirect: boolean;
+  targetId: string;
+}
+
+const EXTENDED_REACTION_EMOJIS = Object.freeze([
+  "👍", "👎", "❤️", "🔥", "😂", "🎉", "😮", "😢",
+  "🙏", "👏", "🤔", "😍", "🥳", "😎", "🤯", "💯",
+  "👀", "✨", "🚀", "🙌", "🤝", "🎵", "🎮", "☕️",
+] as const);
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   if (
@@ -341,10 +403,17 @@ interface ChatGroupRowProps extends ChatGroupRowComparable {
   activeDirectPeer: string | null;
   receiptLabels: ReturnType<typeof getReadReceiptLabels>;
   editLabels: MessageEditLabels;
+  actionLabels: MessageActionsLabels;
+  messageById: Readonly<Record<string, ChatMessageEntry | undefined>>;
+  canReact: boolean;
   canOpenDirectMessage: boolean;
   onProfilePopoverOpen: (state: ProfilePopoverState) => void;
   onSenderContextMenuOpen: (state: SenderContextMenuState) => void;
   onMsgContextMenuOpen: (state: MessageContextMenuState, trigger: HTMLElement) => void;
+  onPhotoContextMenuOpen: (request: PhotoContextMenuRequest) => void;
+  onToggleReaction?: (messageId: string, emoji: string) => void;
+  onOpenReactionPicker?: (messageId: string, anchorRect: AnchorRect) => void;
+  onJumpToMessage?: (messageId: string) => void;
   onOpenReaderInspector: (messageId: string, anchorEl: HTMLElement | null) => void;
   onRetryMessage: (entry: ChatMessageEntry) => void;
   onLoadAttachmentUrl?: ChatPaneProps["onLoadAttachmentUrl"];
@@ -365,7 +434,15 @@ interface ChatGroupRowProps extends ChatGroupRowComparable {
 
 class ChatGroupRow extends Component<ChatGroupRowProps> {
   shouldComponentUpdate(nextProps: Readonly<ChatGroupRowProps>): boolean {
-    return !areChatGroupRowPropsEqual(this.props, nextProps);
+    if (this.props.canReact !== nextProps.canReact) return true;
+    if (!areChatGroupRowPropsEqual(this.props, nextProps)) return true;
+    for (const item of nextProps.group.items) {
+      const replyId = item.entry.replyToId;
+      if (replyId && this.props.messageById[replyId] !== nextProps.messageById[replyId]) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private renderContent(entry: ChatMessageEntry) {
@@ -453,10 +530,17 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
       historySenderNames,
       receiptLabels,
       editLabels,
+      actionLabels,
+      messageById,
+      canReact,
       canOpenDirectMessage,
       onProfilePopoverOpen,
       onSenderContextMenuOpen,
       onMsgContextMenuOpen,
+      onPhotoContextMenuOpen,
+      onToggleReaction,
+      onOpenReactionPicker,
+      onJumpToMessage,
       onOpenReaderInspector,
       onRetryMessage,
       onLoadAttachmentUrl,
@@ -498,7 +582,7 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
 
         <div class={`chat-group ${group.isSelf ? "self" : "peer"}`}>
           {showSenderHeader && (() => {
-            const pillMetrics = getConcentricSenderPillMetrics(24, 3, 1);
+            const pillMetrics = getConcentricSenderPillMetrics(24, 3, 0);
             const canDmSender = !group.isSelf && canOpenDirectMessage;
             return (
               <button
@@ -544,9 +628,6 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                   {getInitials(group.senderName)}
                 </span>
                 <span class="chat-sender-name">{group.senderName}</span>
-                {group.items.length > 0 && (
-                  <span class="chat-sender-time">{group.items[0].timeLabel}</span>
-                )}
               </button>
             );
           })()}
@@ -623,7 +704,8 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
               const showWatermarkStackOnly =
                 watermarkReaders.length > 0 && !isChannelReadSummary;
               const showDeliveryCaption = receipt.kind !== "none";
-              const canInspectMessage = entry.kind === "chat" && entry.status === "sent";
+              const isDeleted = Boolean(entry.deletedAt);
+              const canInspectMessage = entry.kind === "chat" && entry.status === "sent" && !isDeleted;
               const handleBubbleContextMenu = (e: MouseEvent) => {
                 if (!canInspectMessage) return;
                 e.preventDefault();
@@ -640,8 +722,8 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                   selectedText,
                   locale,
                 }).kind;
-                const menuW = 208;
-                const menuH = copyActionKind !== "none" ? 132 : 88;
+                const menuW = 244;
+                const menuH = copyActionKind !== "none" ? 268 : 228;
                 const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
                 const vh = typeof window !== "undefined" ? window.innerHeight : 768;
                 const pos = clampContextMenuPosition(e.clientX, e.clientY, menuW, menuH, vw, vh);
@@ -686,14 +768,54 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                 isMessageMentioningUser(entry, selfIdentity, {
                   ignoredIdentities: ignoredIdentities,
                 });
+              const replyTarget = !isDeleted && entry.replyToId ? messageById[entry.replyToId] : undefined;
+              const replySenderName = replyTarget
+                ? (this.props.displayNameByIdentity[replyTarget.senderId] ?? replyTarget.senderName)
+                : "";
+              const replyPreviewText = replyTarget
+                ? replyTarget.deletedAt
+                  ? actionLabels.originalDeletedText
+                  : replyTarget.body.trim() ||
+                    (replyTarget.attachmentIds?.length
+                      ? `[${replyTarget.attachmentIds.length > 1 ? `${replyTarget.attachmentIds.length} images` : "Image"}]`
+                      : actionLabels.originalUnavailableText)
+                : actionLabels.originalUnavailableText;
+              const replyIsUnavailable = !replyTarget || Boolean(replyTarget.deletedAt);
+
               return (
                 <div
                   key={entry.id}
                   data-message-id={entry.id}
-                  class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail && !isEmojiOnly ? " has-tail" : ""}${isEmojiOnly ? " has-emoji-only" : ""}`}
+                  class={`chat-item ${group.isSelf ? "self" : "peer"} pos-${position}${effectiveShowsTail && !isEmojiOnly && !isDeleted ? " has-tail" : ""}${isEmojiOnly && !isDeleted ? " has-emoji-only" : ""}`}
                 >
-                  {hasAttachments && entry.attachmentIds && (
+                  {!isDeleted && entry.replyToId && (
+                    <button
+                      type="button"
+                      class={`chat-reply-quote${replyIsUnavailable ? " unavailable" : ""}`}
+                      aria-label={
+                        replySenderName
+                          ? `Reply to ${replySenderName}: ${replyPreviewText}`
+                          : replyPreviewText
+                      }
+                      onContextMenu={handleBubbleContextMenu}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (entry.replyToId) onJumpToMessage?.(entry.replyToId);
+                      }}
+                    >
+                      <span class="chat-reply-quote-bar" aria-hidden="true" />
+                      <span class="chat-reply-quote-body">
+                        {replySenderName && !replyTarget?.deletedAt && (
+                          <span class="chat-reply-quote-sender">{replySenderName}</span>
+                        )}
+                        <span class="chat-reply-quote-text">{replyPreviewText}</span>
+                      </span>
+                    </button>
+                  )}
+
+                  {!isDeleted && hasAttachments && entry.attachmentIds && (
                     <PhotoStackView
+                      messageId={entry.id}
                       attachmentIds={entry.attachmentIds}
                       metadataById={attachmentsById as Record<string, typeof attachmentsById[string]>}
                       originalDownloadStatesById={originalDownloadStatesById}
@@ -714,13 +836,19 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                       onDownloadAttachment={onDownloadAttachment}
                       onNotify={onNotify}
                       onOpen={onOpenGallery}
+                      onPhotoContextMenu={canInspectMessage ? onPhotoContextMenuOpen : undefined}
                       onStackDragChange={onStackDragChange}
                       onStackInteractionLockChange={onStackInteractionLockChange}
                     />
                   )}
 
                   <div class="chat-item-row">
-                    {hasBody &&
+                    {isDeleted ? (
+                      <div class="chat-bubble deleted" style={bubbleStyle}>
+                        {actionLabels.deletedTombstoneText}
+                      </div>
+                    ) : (
+                      hasBody &&
                       (isEmojiOnly ? (
                         <div
                           class={`chat-bubble chat-emoji-only ${emojiKind}`}
@@ -763,7 +891,8 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                           )}
                           {effectiveShowsTail && <BubbleTail isSelf={group.isSelf} />}
                         </div>
-                      ))}
+                      ))
+                    )}
 
                     {timeLabel && (
                       <span class="chat-hover-time" aria-hidden="true">
@@ -771,6 +900,55 @@ class ChatGroupRow extends Component<ChatGroupRowProps> {
                       </span>
                     )}
                   </div>
+
+                  {!isDeleted && entry.reactions && entry.reactions.length > 0 && (
+                    <div
+                      class={`chat-reactions-row ${group.isSelf ? "self" : "peer"}`}
+                      role="group"
+                      aria-label="Message reactions"
+                      onContextMenu={handleBubbleContextMenu}
+                    >
+                      {entry.reactions.map((reaction) => (
+                        <button
+                          key={reaction.emoji}
+                          type="button"
+                          class={`chat-reaction-pill${reaction.reacted_by_me ? " active" : ""}`}
+                          aria-pressed={reaction.reacted_by_me}
+                          aria-label={`${reaction.emoji}, ${reaction.count} ${reaction.count === 1 ? "reaction" : "reactions"}${reaction.reacted_by_me ? ", reacted by you" : ""}`}
+                          disabled={!canReact}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleReaction?.(entry.id, reaction.emoji);
+                          }}
+                        >
+                          <span class="chat-reaction-emoji" aria-hidden="true">
+                            {reaction.emoji}
+                          </span>
+                          <span class="chat-reaction-count">{reaction.count}</span>
+                        </button>
+                      ))}
+                      {canReact && onOpenReactionPicker && (
+                        <button
+                          type="button"
+                          class="chat-reaction-add-btn"
+                          aria-label={actionLabels.addReactionLabel}
+                          title={actionLabels.addReactionLabel}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                            onOpenReactionPicker(entry.id, {
+                              top: r.top,
+                              left: r.left,
+                              bottom: r.bottom,
+                              right: r.right,
+                            });
+                          }}
+                        >
+                          <IconSmilePlus size={12} />
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {showWatermarkStackOnly && (
                     <div class={`chat-meta chat-watermark-row ${group.isSelf ? "self" : "peer"}`}>
@@ -969,6 +1147,10 @@ export function ChatPane({
   onSendDirectMessage,
   onEditMessage,
   onEditDirectMessage,
+  onDeleteMessage,
+  onDeleteDirectMessage,
+  onToggleReaction,
+  onToggleDirectReaction,
   onOpenDirectMessage,
   onCloseDirectMessage,
   onOpenAccountAuth,
@@ -998,6 +1180,7 @@ export function ChatPane({
   const [isLockedToBottom, setIsLockedToBottom] = useState(true);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const [unseenCount, setUnseenCount] = useState(0);
+  const [displayedUnseenCount, setDisplayedUnseenCount] = useState(0);
   const [windowLimit, setWindowLimit] = useState(CHAT_AUTO_FOLD_MESSAGE_WINDOW);
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [inspectedMessageId, setInspectedMessageId] = useState<string | null>(null);
@@ -1009,11 +1192,20 @@ export function ChatPane({
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
   const [editingMessage, setEditingMessage] = useState<EditingMessageState | null>(null);
+  const [replyingMessage, setReplyingMessage] = useState<ReplyingMessageState | null>(null);
+  const [reactionPicker, setReactionPicker] = useState<ReactionPickerState | null>(null);
+  const [customEmojiDraft, setCustomEmojiDraft] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<ConfirmDeleteState | null>(null);
 
   const paneRef = useRef<HTMLElement | null>(null);
   const dockRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const reactionPickerRef = useRef<HTMLDivElement | null>(null);
+  const showScrollToBottomRef = useRef(false);
+  showScrollToBottomRef.current = showScrollToBottom;
+  const entriesCountRef = useRef(0);
   const activeViewKeyRef = useRef<string>("");
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const highlightedElRef = useRef<HTMLElement | null>(null);
@@ -1079,6 +1271,7 @@ export function ChatPane({
   const mentionLabels = useMemo(() => getMentionLabels(locale), [locale]);
   const dmLabels = useMemo(() => getDirectMessageLabels(locale), [locale]);
   const editLabels = useMemo(() => getMessageEditLabels(locale), [locale]);
+  const actionLabels = useMemo(() => getMessageActionsLabels(locale), [locale]);
   const ignoredSet = useMemo(() => new Set(state.ignoredIdentities), [state.ignoredIdentities]);
 
   const isDirectMode = state.activeDirectPeer !== null;
@@ -1143,6 +1336,14 @@ export function ChatPane({
       ignoredSet,
     ],
   );
+  entriesCountRef.current = entries.length;
+  const messageById = useMemo<Record<string, ChatMessageEntry | undefined>>(() => {
+    const map: Record<string, ChatMessageEntry | undefined> = {};
+    for (const item of entries) {
+      map[item.id] = item;
+    }
+    return map;
+  }, [entries]);
   // While the reader is scrolled up, new messages widen the window instead of
   // sliding it, so the rows being read never drop off the top.
   const effectiveWindowLimit =
@@ -1181,6 +1382,14 @@ export function ChatPane({
     [entries, selfIdentity],
   );
   const hasEditCallback = isDirectMode ? Boolean(onEditDirectMessage) : Boolean(onEditMessage);
+  const hasDeleteCallback = isDirectMode ? Boolean(onDeleteDirectMessage) : Boolean(onDeleteMessage);
+  const hasReactionCallback = isDirectMode
+    ? Boolean(onToggleDirectReaction)
+    : Boolean(onToggleReaction);
+  const canManageChannelMessages = Boolean(
+    !isDirectMode && activeChannel?.my_permissions?.manage_messages,
+  );
+  const canReactInView = Boolean(canCompose && hasReactionCallback);
   const channelGalleryIds = useMemo(() => collectChannelGalleryAttachmentIds(entries), [entries]);
   const historySenderNames = useMemo(() => buildHistorySenderNames(entries), [entries]);
   const rawTypingEntries: TypingParticipantEntry[] = isDirectMode
@@ -1240,9 +1449,12 @@ export function ChatPane({
         highlightTimerRef.current = null;
       }
       if (highlightedElRef.current) {
-        highlightedElRef.current.classList.remove("edit-target-highlight");
+        highlightedElRef.current.classList.remove("edit-target-highlight", "reply-target-highlight");
         highlightedElRef.current = null;
       }
+      setReplyingMessage(null);
+      setReactionPicker(null);
+      setConfirmDelete(null);
       if (editingMessageRef.current) {
         setEditingMessage(null);
         setDraft("");
@@ -1294,6 +1506,39 @@ export function ChatPane({
     },
   );
 
+  useEffect(() => {
+    if (unseenCount > 0) {
+      setDisplayedUnseenCount(unseenCount);
+    }
+  }, [unseenCount]);
+
+  const recomputeScrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const hasMessages = entriesCountRef.current > 0;
+    const contentFitsInViewport = el.scrollHeight <= el.clientHeight + 1;
+    const distance = computeScrollDistanceFromBottom({
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      clientHeight: el.clientHeight,
+    });
+    if (distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX || contentFitsInViewport || !hasMessages) {
+      isJumpingRef.current = false;
+    }
+    const { locked, showButton } = resolveScrollToBottomState(distance, isJumpingRef.current, {
+      currentlyShowing: showScrollToBottomRef.current,
+      hasMessages,
+      contentFitsInViewport,
+    });
+    pinnedRef.current = locked && performance.now() >= leavingBottomUntilRef.current;
+    showScrollToBottomRef.current = showButton;
+    setIsLockedToBottom((prev) => (prev === locked ? prev : locked));
+    setShowScrollToBottom((prev) => (prev === showButton ? prev : showButton));
+    if (locked) {
+      setUnseenCount((prev) => (prev === 0 ? prev : 0));
+    }
+  }, []);
+
   // Anchor initial open & channel/DM switches to bottom before paint so there is zero scroll jump.
   useLayoutEffect(() => {
     const el = scrollRef.current;
@@ -1303,6 +1548,7 @@ export function ChatPane({
     if (viewChanged) {
       prevEntriesLenRef.current = entries.length;
       pinnedRef.current = true;
+      showScrollToBottomRef.current = false;
       setIsLockedToBottom(true);
       setShowScrollToBottom(false);
       setUnseenCount(0);
@@ -1340,18 +1586,21 @@ export function ChatPane({
       setUnseenCount((prev) => prev + added);
       setWindowLimit((prev) => prev + added);
     }
+    recomputeScrollToBottom();
   }, [
     entries.length,
     viewKey,
     windowLimit,
     pendingAttachments.length,
+    activeTypingParticipants.length,
     unseenCount,
     updateChatScrollEdges,
+    recomputeScrollToBottom,
   ]);
 
   // Publish the composer height and scrollbar width so the timeline padding and the
   // jump button follow the expandable capsule, and the dock never covers the scrollbar.
-  // Also keeps a pinned timeline at the bottom when either one resizes.
+  // Also keeps a pinned timeline at the bottom and re-evaluates auto-hide on resize/shrinkage.
   useLayoutEffect(() => {
     const pane = paneRef.current;
     const dock = dockRef.current;
@@ -1362,16 +1611,20 @@ export function ChatPane({
       pane.style.setProperty("--chat-scrollbar-w", `${el.offsetWidth - el.clientWidth}px`);
       if (pinnedRef.current && !isJumpingRef.current) {
         el.scrollTop = el.scrollHeight;
-        updateChatScrollEdges();
       }
+      recomputeScrollToBottom();
+      updateChatScrollEdges();
     };
     sync();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(sync);
     observer.observe(dock);
     observer.observe(el);
+    if (scrollContentRef.current) {
+      observer.observe(scrollContentRef.current);
+    }
     return () => observer.disconnect();
-  }, [viewKey, groups.length > 0, updateChatScrollEdges]);
+  }, [viewKey, groups.length > 0, updateChatScrollEdges, recomputeScrollToBottom]);
 
   // Fold older messages again once the reader has settled at the bottom.
   const isQuickLookOpen = galleryState !== null;
@@ -1404,10 +1657,50 @@ export function ChatPane({
     setMsgContextMenu(null);
     setSenderContextMenu(null);
     setProfilePopover(null);
+    setReactionPicker(null);
+    setConfirmDelete(null);
+    setReplyingMessage(null);
     setMentionQueryState(null);
     setMentionActiveIdx(0);
     setMentionDismissedAt(null);
   }, [viewKey]);
+
+  useEffect(() => {
+    if (!reactionPicker) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setReactionPicker(null);
+      }
+    };
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target;
+      if (target instanceof Node && reactionPickerRef.current?.contains(target)) return;
+      setReactionPicker(null);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("mousedown", onOutside, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("mousedown", onOutside, true);
+    };
+  }, [reactionPicker]);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setConfirmDelete(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [confirmDelete]);
 
   // Re-fire read-cursor report when joining an already-selected channel (false -> true).
   useEffect(() => {
@@ -1545,15 +1838,7 @@ export function ChatPane({
     const el = scrollRef.current;
     if (!el) return;
     const scrollCoalescer = createRafCoalescer(() => {
-      const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (distance <= CHAT_AUTO_SCROLL_THRESHOLD_PX) isJumpingRef.current = false;
-      const { locked, showButton } = resolveScrollToBottomState(distance, isJumpingRef.current);
-      pinnedRef.current = locked && performance.now() >= leavingBottomUntilRef.current;
-      setIsLockedToBottom((prev) => (prev === locked ? prev : locked));
-      setShowScrollToBottom((prev) => (prev === showButton ? prev : showButton));
-      if (locked) {
-        setUnseenCount((prev) => (prev === 0 ? prev : 0));
-      }
+      recomputeScrollToBottom();
     });
     const onScroll = () => scrollCoalescer.schedule();
     // Any reader input takes over from a running jump-to-latest animation.
@@ -1563,10 +1848,11 @@ export function ChatPane({
       scrollCoalescer.schedule();
     };
     const onScrollEnd = () => {
-      if (!isJumpingRef.current) return;
-      isJumpingRef.current = false;
-      el.scrollTop = el.scrollHeight;
-      scrollCoalescer.schedule();
+      if (isJumpingRef.current) {
+        isJumpingRef.current = false;
+        el.scrollTop = el.scrollHeight;
+      }
+      recomputeScrollToBottom();
     };
     const inputEvents = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
     el.addEventListener("scroll", onScroll, PASSIVE_SCROLL_LISTENER_OPTIONS);
@@ -1588,7 +1874,7 @@ export function ChatPane({
       swipeRafRef.current?.cancel();
       swipeRafRef.current = null;
     };
-  }, [viewKey]);
+  }, [viewKey, recomputeScrollToBottom]);
 
   const scrollToBottom = useCallback(() => {
     const el = scrollRef.current;
@@ -1606,16 +1892,19 @@ export function ChatPane({
         if (!isJumpingRef.current) return;
         isJumpingRef.current = false;
         el.scrollTop = el.scrollHeight;
+        recomputeScrollToBottom();
       }, 1500);
       el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
     } else {
+      isJumpingRef.current = false;
       el.scrollTop = el.scrollHeight;
     }
     pinnedRef.current = true;
+    showScrollToBottomRef.current = false;
     setIsLockedToBottom(true);
     setShowScrollToBottom(false);
     setUnseenCount(0);
-  }, []);
+  }, [recomputeScrollToBottom]);
 
   const showEarlierMessages = useCallback(() => {
     const el = scrollRef.current;
@@ -1817,13 +2106,17 @@ export function ChatPane({
       highlightTimerRef.current = null;
     }
     if (highlightedElRef.current) {
-      highlightedElRef.current.classList.remove("edit-target-highlight");
+      highlightedElRef.current.classList.remove("edit-target-highlight", "reply-target-highlight");
       highlightedElRef.current = null;
     }
   }, []);
 
-  const flashEditTargetMessage = useCallback(
-    (messageId: string, afterUnfold = false) => {
+  const flashTargetMessage = useCallback(
+    (
+      messageId: string,
+      highlightClass: "edit-target-highlight" | "reply-target-highlight",
+      afterUnfold = false,
+    ) => {
       clearEditTargetHighlight();
       const container = scrollRef.current;
       if (!container) return;
@@ -1835,12 +2128,17 @@ export function ChatPane({
       if (!target) {
         // The message can be folded away: show it first, then try once more.
         const index = entries.findIndex((entry) => entry.id === messageId);
-        if (index < 0 || afterUnfold) return;
+        if (index < 0 || afterUnfold) {
+          if (highlightClass === "reply-target-highlight") {
+            setIntakeError(actionLabels.originalUnavailableText);
+          }
+          return;
+        }
         setWindowLimit((prev) => Math.max(prev, entries.length - index));
-        requestAnimationFrame(() => flashEditTargetRef.current(messageId, true));
+        requestAnimationFrame(() => flashTargetRef.current(messageId, highlightClass, true));
         return;
       }
-      // The edit banner resizes the dock, which would pull a pinned timeline back
+      // The edit/reply banner resizes the dock, which would pull a pinned timeline back
       // to the bottom and cancel this scroll.
       if (
         centeringLeavesBottom(
@@ -1865,20 +2163,46 @@ export function ChatPane({
       } catch {
         // Ignore scrollIntoView errors in minimal environments.
       }
-      target.classList.add("edit-target-highlight");
+      target.classList.add(highlightClass);
       highlightedElRef.current = target;
       highlightTimerRef.current = setTimeout(() => {
         highlightTimerRef.current = null;
         if (highlightedElRef.current === target) {
-          target.classList.remove("edit-target-highlight");
+          target.classList.remove(highlightClass);
           highlightedElRef.current = null;
         }
       }, MESSAGE_EDIT_UI_STYLE.highlightDurationMs);
     },
-    [clearEditTargetHighlight, entries],
+    [actionLabels.originalUnavailableText, clearEditTargetHighlight, entries],
   );
-  const flashEditTargetRef = useRef(flashEditTargetMessage);
-  flashEditTargetRef.current = flashEditTargetMessage;
+  const flashTargetRef = useRef(flashTargetMessage);
+  flashTargetRef.current = flashTargetMessage;
+
+  const flashEditTargetMessage = useCallback(
+    (messageId: string) => flashTargetMessage(messageId, "edit-target-highlight"),
+    [flashTargetMessage],
+  );
+
+  const handleJumpToMessage = useCallback(
+    (messageId: string) => {
+      const targetEntry = entries.find((m) => m.id === messageId);
+      if (!targetEntry) {
+        setIntakeError(actionLabels.originalUnavailableText);
+        return;
+      }
+      if (targetEntry.deletedAt) {
+        setIntakeError(actionLabels.originalDeletedText);
+        return;
+      }
+      flashTargetMessage(messageId, "reply-target-highlight");
+    },
+    [
+      actionLabels.originalDeletedText,
+      actionLabels.originalUnavailableText,
+      entries,
+      flashTargetMessage,
+    ],
+  );
 
   const focusComposerAtEnd = useCallback((textLength: number) => {
     const el = composerRef.current;
@@ -1914,6 +2238,8 @@ export function ChatPane({
       setMsgContextMenu(null);
       setSenderContextMenu(null);
       setPlusMenuOpen(false);
+      setReactionPicker(null);
+      setReplyingMessage(null);
       setMentionQueryState(null);
       setMentionDismissedAt(null);
       setMentionActiveIdx(0);
@@ -1938,6 +2264,123 @@ export function ChatPane({
       focusComposerAtEnd,
     ],
   );
+
+  const startReplyingToMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      const targetId = isDirectMode ? activeDirectPeer : activeChannelId;
+      if (!targetId || entry.deletedAt || entry.status !== "sent") return;
+      const preview =
+        entry.body.trim() ||
+        (entry.attachmentIds?.length
+          ? `[${entry.attachmentIds.length > 1 ? `${entry.attachmentIds.length} images` : "Image"}]`
+          : "");
+      setMsgContextMenu(null);
+      setSenderContextMenu(null);
+      setReactionPicker(null);
+      setPlusMenuOpen(false);
+      if (editingMessageRef.current) {
+        setEditingMessage(null);
+        setDraft("");
+      }
+      setReplyingMessage({
+        id: entry.id,
+        senderName: entry.senderName,
+        preview,
+        isDirect: isDirectMode,
+        targetId,
+      });
+      focusComposerAtEnd(draft.length);
+    },
+    [activeChannelId, activeDirectPeer, draft.length, focusComposerAtEnd, isDirectMode],
+  );
+
+  const cancelReplying = useCallback(
+    (keepFocus = true) => {
+      setReplyingMessage(null);
+      if (keepFocus) {
+        composerRef.current?.focus({ preventScroll: true });
+      }
+    },
+    [],
+  );
+
+  const handleToggleMessageReaction = useCallback(
+    (messageId: string, emoji: string) => {
+      const trimmedEmoji = emoji.trim();
+      if (!isValidReactionEmoji(trimmedEmoji)) return;
+      if (isDirectMode && activeDirectPeer && onToggleDirectReaction) {
+        void onToggleDirectReaction(activeDirectPeer, messageId, trimmedEmoji);
+      } else if (!isDirectMode && activeChannelId && onToggleReaction) {
+        void onToggleReaction(activeChannelId, messageId, trimmedEmoji);
+      }
+    },
+    [
+      activeChannelId,
+      activeDirectPeer,
+      isDirectMode,
+      onToggleDirectReaction,
+      onToggleReaction,
+    ],
+  );
+
+  const openReactionPickerForMessage = useCallback((messageId: string, anchorRect: AnchorRect) => {
+    setMsgContextMenu(null);
+    setCustomEmojiDraft("");
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+    const pos = clampContextMenuPosition(anchorRect.left, anchorRect.bottom + 6, 256, 210, vw, vh);
+    setReactionPicker({
+      messageId,
+      x: pos.left,
+      y: pos.top,
+    });
+  }, []);
+
+  const requestDeleteMessage = useCallback(
+    (entry: ChatMessageEntry) => {
+      const targetId = isDirectMode ? activeDirectPeer : activeChannelId;
+      if (!targetId) return;
+      if (
+        !isMessageDeletableByUser(entry, selfIdentity, {
+          isDirectMode,
+          canManageChannelMessages,
+        })
+      ) {
+        return;
+      }
+      setMsgContextMenu(null);
+      setConfirmDelete({
+        messageId: entry.id,
+        isDirect: isDirectMode,
+        targetId,
+      });
+    },
+    [
+      activeChannelId,
+      activeDirectPeer,
+      canManageChannelMessages,
+      isDirectMode,
+      selfIdentity,
+    ],
+  );
+
+  const confirmDeleteAction = useCallback(() => {
+    if (!confirmDelete) return;
+    const target = confirmDelete;
+    setConfirmDelete(null);
+    if (editingMessageRef.current?.id === target.messageId) {
+      setEditingMessage(null);
+      setDraft("");
+    }
+    if (replyingMessage?.id === target.messageId) {
+      setReplyingMessage(null);
+    }
+    if (target.isDirect && onDeleteDirectMessage) {
+      void onDeleteDirectMessage(target.targetId, target.messageId);
+    } else if (!target.isDirect && onDeleteMessage) {
+      void onDeleteMessage(target.targetId, target.messageId);
+    }
+  }, [confirmDelete, onDeleteDirectMessage, onDeleteMessage, replyingMessage?.id]);
 
   const cancelEditing = useCallback(
     (keepFocus = true) => {
@@ -2022,17 +2465,20 @@ export function ChatPane({
     onComposerTypingStop?.("send");
     const knownIds = mentionCandidatePool.map((c) => c.identity);
     const extracted = extractMentionsFromBody(text, knownIds, isDirectMode);
+    const replyId = replyingMessage?.id;
     if (isDirectMode && activeDirectPeer && onSendDirectMessage) {
-      onSendDirectMessage(activeDirectPeer, text, undefined, extracted.mentionIdentities);
+      onSendDirectMessage(activeDirectPeer, text, undefined, extracted.mentionIdentities, replyId);
     } else {
-      onSendMessage(text, undefined, extracted);
+      onSendMessage(text, undefined, extracted, replyId);
     }
     setDraft("");
+    setReplyingMessage(null);
     setMentionQueryState(null);
     setMentionDismissedAt(null);
     setMentionActiveIdx(0);
     setIntakeError(null);
     pinnedRef.current = true;
+    showScrollToBottomRef.current = false;
     setIsLockedToBottom(true);
     setShowScrollToBottom(false);
     setUnseenCount(0);
@@ -2319,7 +2765,58 @@ export function ChatPane({
     (menuState: MessageContextMenuState, trigger: HTMLElement) => {
       lastInspectorTriggerRef.current = trigger;
       msgContextMenuBubbleRef.current = trigger;
+      setReactionPicker(null);
       setMsgContextMenu(menuState);
+    },
+    [],
+  );
+
+  const handlePhotoContextMenuOpen = useCallback(
+    (request: PhotoContextMenuRequest) => {
+      const messageId = request.messageId;
+      if (!messageId) return;
+      const target = request.triggerEl ?? (request.event.currentTarget as HTMLElement | null);
+      const rect = target?.getBoundingClientRect();
+      const vw = typeof window !== "undefined" ? window.innerWidth : 1024;
+      const vh = typeof window !== "undefined" ? window.innerHeight : 768;
+      const estHeight = request.layoutToggle ? 360 : 320;
+      const pos = clampContextMenuPosition(
+        request.event.clientX,
+        request.event.clientY,
+        244,
+        estHeight,
+        vw,
+        vh,
+      );
+      if (target) {
+        lastInspectorTriggerRef.current = target;
+        msgContextMenuBubbleRef.current = target;
+      }
+      setReactionPicker(null);
+      setMsgContextMenu({
+        messageId,
+        x: pos.left,
+        y: pos.top,
+        anchorRect: rect
+          ? { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right }
+          : {
+              top: request.event.clientY,
+              left: request.event.clientX,
+              bottom: request.event.clientY,
+              right: request.event.clientX,
+            },
+        selectedText: "",
+        photo: {
+          attachmentId: request.attachmentId,
+          isExpired: request.isExpired,
+          canCopyImage: request.canCopyImage,
+          canOpenQuickLook: request.canOpenQuickLook,
+          layoutToggle: request.layoutToggle,
+          onCopyImage: request.onCopyImage,
+          onOpenQuickLook: request.onOpenQuickLook,
+          onToggleLayout: request.onToggleLayout,
+        },
+      });
     },
     [],
   );
@@ -2451,6 +2948,7 @@ export function ChatPane({
           onPointerUp={handleScrollPointerEnd}
           onPointerCancel={handleScrollPointerEnd}
         >
+        <div class="chat-scroll-content" ref={scrollContentRef}>
         {groups.length === 0 ? (
           isDirectMode && activeDirectPeer ? (
             <div class="dm-empty-state">
@@ -2510,10 +3008,17 @@ export function ChatPane({
                 historySenderNames={historySenderNames}
                 receiptLabels={receiptLabels}
                 editLabels={editLabels}
+                actionLabels={actionLabels}
+                messageById={messageById}
+                canReact={canReactInView}
                 canOpenDirectMessage={Boolean(onOpenDirectMessage)}
                 onProfilePopoverOpen={setProfilePopover}
                 onSenderContextMenuOpen={setSenderContextMenu}
                 onMsgContextMenuOpen={handleMsgContextMenuOpen}
+                onPhotoContextMenuOpen={handlePhotoContextMenuOpen}
+                onToggleReaction={handleToggleMessageReaction}
+                onOpenReactionPicker={openReactionPickerForMessage}
+                onJumpToMessage={handleJumpToMessage}
                 onOpenReaderInspector={openReaderInspector}
                 onRetryMessage={handleRetryMessage}
                 onLoadAttachmentUrl={onLoadAttachmentUrl}
@@ -2545,31 +3050,41 @@ export function ChatPane({
           />
         )}
         </div>
+        </div>
         <ScrollEdgeOverlays edges={chatScrollEdges} />
       </div>
 
-      {showScrollToBottom && entries.length > 0 && (
-        <button
-          type="button"
-          class="chat-scroll-to-bottom"
-          data-glass-surface="static-chrome"
-          data-glass-role="popover"
-          onClick={scrollToBottom}
-          aria-label={
-            unseenCount > 0
-              ? `Jump to ${unseenCount} new messages`
-              : "Jump to latest messages"
-          }
-          title="Jump to latest"
-        >
-          <IconArrowDown size={16} />
-          {unseenCount > 0 && (
-            <span class="chat-scroll-badge" aria-hidden="true">
-              {unseenCount > 99 ? "99+" : unseenCount}
+      {(() => {
+        const isScrollButtonVisible = showScrollToBottom && entries.length > 0;
+        const badgeCount = unseenCount > 0 ? unseenCount : displayedUnseenCount;
+        return (
+          <button
+            type="button"
+            class="chat-scroll-to-bottom"
+            data-glass-surface="static-chrome"
+            data-glass-role="popover"
+            data-visible={isScrollButtonVisible ? "true" : "false"}
+            aria-hidden={!isScrollButtonVisible}
+            tabIndex={isScrollButtonVisible ? 0 : -1}
+            onClick={scrollToBottom}
+            aria-label={
+              unseenCount > 0
+                ? `Jump to ${unseenCount} new messages`
+                : "Jump to latest messages"
+            }
+            title="Jump to latest"
+          >
+            <IconArrowDown size={16} />
+            <span
+              class="chat-scroll-badge"
+              data-visible={unseenCount > 0 ? "true" : "false"}
+              aria-hidden="true"
+            >
+              {badgeCount > 99 ? "99+" : badgeCount > 0 ? badgeCount : ""}
             </span>
-          )}
-        </button>
-      )}
+          </button>
+        );
+      })()}
 
       {isDragOver && (
         <div class="chat-drop-overlay" aria-hidden="true">
@@ -2603,6 +3118,33 @@ export function ChatPane({
               aria-label={editLabels.cancelEditAria}
               title={editLabels.cancelEditAria}
               onClick={() => cancelEditing(true)}
+            >
+              <IconClose size={13} />
+            </button>
+          </div>
+        )}
+        {!editingMessage && replyingMessage && (
+          <div
+            class="chat-reply-banner"
+            role="status"
+            aria-live="polite"
+            data-message-id={replyingMessage.id}
+          >
+            <span class="chat-reply-banner-bar" aria-hidden="true" />
+            <div class="chat-reply-banner-body">
+              <span class="chat-reply-banner-title">
+                {actionLabels.replyingToTitle(replyingMessage.senderName)}
+              </span>
+              {replyingMessage.preview && (
+                <span class="chat-reply-banner-preview">{replyingMessage.preview}</span>
+              )}
+            </div>
+            <button
+              type="button"
+              class="chat-edit-banner-close"
+              aria-label={actionLabels.cancelReplyAria}
+              title={actionLabels.cancelReplyAria}
+              onClick={() => cancelReplying(true)}
             >
               <IconClose size={13} />
             </button>
@@ -2956,6 +3498,19 @@ export function ChatPane({
               }}
               onPaste={handlePaste}
               onKeyDown={(e) => {
+                if (
+                  e.key === "Escape" &&
+                  !e.isComposing &&
+                  e.keyCode !== 229 &&
+                  !isMentionPopoverOpen &&
+                  !editingMessage &&
+                  replyingMessage
+                ) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelReplying(true);
+                  return;
+                }
                 const action = resolveComposerQuickEditKeyAction({
                   key: e.key,
                   keyCode: e.keyCode,
@@ -2968,6 +3523,7 @@ export function ChatPane({
                   draftLength: (e.currentTarget as HTMLTextAreaElement).value.length,
                   pendingAttachmentCount: pendingAttachments.length,
                   isEditing: Boolean(editingMessage),
+                  isReplying: Boolean(replyingMessage),
                   canCompose,
                   hasEditableMessage: hasEditCallback && latestEditableMessage !== null,
                 });
@@ -3142,17 +3698,24 @@ export function ChatPane({
 
       {msgContextMenu && (() => {
         const ctxEntry = entries.find((m) => m.id === msgContextMenu.messageId);
-        const canEditCtxEntry = Boolean(
-          ctxEntry && isMessageEditableByUser(ctxEntry, selfIdentity) && hasEditCallback,
-        );
-        const copyAction = ctxEntry
-          ? resolveMessageCopyAction({
-              body: ctxEntry.body,
-              deletedAt: ctxEntry.deletedAt,
-              selectedText: msgContextMenu.selectedText,
-              locale,
-            })
-          : null;
+        if (!ctxEntry) return null;
+        const menuModel = resolveUnifiedMessageContextMenu({
+          entry: ctxEntry,
+          selectedText: msgContextMenu.selectedText,
+          locale,
+          selfIdentity,
+          isDirectMode,
+          canManageChannelMessages,
+          hasReactionCallback: canReactInView,
+          hasReplyCallback: canCompose,
+          hasEditCallback,
+          hasDeleteCallback,
+          hasReadByAction: true,
+          photo: msgContextMenu.photo ?? null,
+        });
+        const copyAction = menuModel.copyTextAction;
+        const ctxReactions = ctxEntry.reactions ?? [];
+        const photoCtx = msgContextMenu.photo ?? null;
         return (
           <div
             ref={msgContextMenuRef}
@@ -3161,6 +3724,46 @@ export function ChatPane({
             aria-label={receiptLabels.readReceiptsLabel}
             style={{ left: `${msgContextMenu.x}px`, top: `${msgContextMenu.y}px` }}
           >
+            {menuModel.quickReactionEmojis.length > 0 && (
+              <>
+                <div class="chat-quick-reactions-bar" role="group" aria-label={actionLabels.addReactionLabel}>
+                  {menuModel.quickReactionEmojis.map((emoji) => {
+                    const reacted = ctxReactions.some(
+                      (r) => r.emoji === emoji && r.reacted_by_me,
+                    );
+                    return (
+                      <button
+                        key={emoji}
+                        type="button"
+                        role="menuitem"
+                        class={`chat-quick-reaction-btn${reacted ? " active" : ""}`}
+                        aria-pressed={reacted}
+                        aria-label={`${actionLabels.addReactionLabel} ${emoji}`}
+                        onClick={() => {
+                          handleToggleMessageReaction(ctxEntry.id, emoji);
+                          setMsgContextMenu(null);
+                        }}
+                      >
+                        {emoji}
+                      </button>
+                    );
+                  })}
+                </div>
+                {menuModel.showsMoreEmoji && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="chat-plus-menu-item chat-msg-context-item"
+                    onClick={() => openReactionPickerForMessage(ctxEntry.id, msgContextMenu.anchorRect)}
+                  >
+                    <IconSmilePlus size={14} />
+                    <span>{actionLabels.moreEmojiLabel}</span>
+                  </button>
+                )}
+                <div class="chat-menu-divider" role="separator" />
+              </>
+            )}
+
             {copyAction && copyAction.kind !== "none" && ctxEntry && (
               <>
                 <button
@@ -3172,11 +3775,13 @@ export function ChatPane({
                     const liveSelection =
                       typeof window !== "undefined" ? window.getSelection() : null;
                     const bubbleEl = msgContextMenuBubbleRef.current;
-                    const effectiveSelectedText = resolveEffectiveBubbleSelectedText(
-                      liveSelection,
-                      bubbleEl && bubbleEl.isConnected ? bubbleEl : null,
-                      msgContextMenu.selectedText,
-                    );
+                    const effectiveSelectedText = photoCtx
+                      ? ""
+                      : resolveEffectiveBubbleSelectedText(
+                          liveSelection,
+                          bubbleEl && bubbleEl.isConnected ? bubbleEl : null,
+                          msgContextMenu.selectedText,
+                        );
                     const liveAction = resolveMessageCopyAction({
                       body: ctxEntry.body,
                       deletedAt: ctxEntry.deletedAt,
@@ -3195,37 +3800,235 @@ export function ChatPane({
                 <div class="chat-menu-divider" role="separator" />
               </>
             )}
-            {canEditCtxEntry && ctxEntry && (
+
+            {menuModel.showsReply && (
+              <button
+                type="button"
+                role="menuitem"
+                class="chat-plus-menu-item chat-msg-context-item"
+                onClick={() => startReplyingToMessage(ctxEntry)}
+              >
+                <IconReply size={14} />
+                <span>{actionLabels.replyMenuItem}</span>
+              </button>
+            )}
+
+            {menuModel.showsEdit && (
+              <button
+                type="button"
+                role="menuitem"
+                class="chat-plus-menu-item chat-msg-context-item"
+                onClick={() => startEditingMessage(ctxEntry)}
+              >
+                <IconEdit size={14} />
+                <span>{editLabels.editMenuItem}</span>
+              </button>
+            )}
+
+            {menuModel.showsReadBy && (
+              <button
+                type="button"
+                role="menuitem"
+                class="chat-plus-menu-item chat-msg-context-item"
+                onClick={() => {
+                  const { messageId, anchorRect } = msgContextMenu;
+                  setInspectorAnchorRect(anchorRect);
+                  setMsgContextMenu(null);
+                  setInspectedMessageId(messageId);
+                }}
+              >
+                <IconMessageCheck size={14} />
+                <span>{receiptLabels.readByMenuItem}</span>
+              </button>
+            )}
+
+            {menuModel.hasImageActions && photoCtx && (
               <>
+                {menuModel.hasMessageActions && (
+                  <div class="chat-menu-divider" role="separator" />
+                )}
+                {menuModel.showsCopyImage && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="chat-plus-menu-item chat-msg-context-item"
+                    disabled={!photoCtx.canCopyImage}
+                    onClick={() => {
+                      photoCtx.onCopyImage();
+                      setMsgContextMenu(null);
+                    }}
+                  >
+                    <IconCopy size={14} />
+                    <span>{actionLabels.copyImageMenuItem}</span>
+                  </button>
+                )}
+                {menuModel.showsOpenInQuickLook && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="chat-plus-menu-item chat-msg-context-item"
+                    onClick={() => {
+                      photoCtx.onOpenQuickLook();
+                      setMsgContextMenu(null);
+                    }}
+                  >
+                    <IconEye size={14} />
+                    <span>{actionLabels.openQuickLookMenuItem}</span>
+                  </button>
+                )}
+                {menuModel.layoutToggle && photoCtx.onToggleLayout && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="chat-plus-menu-item chat-msg-context-item"
+                    onClick={() => {
+                      photoCtx.onToggleLayout?.();
+                      setMsgContextMenu(null);
+                    }}
+                  >
+                    {menuModel.layoutToggle === "show_as_grid" ? (
+                      <IconGrid size={14} />
+                    ) : (
+                      <IconStack size={14} />
+                    )}
+                    <span>
+                      {menuModel.layoutToggle === "show_as_grid"
+                        ? actionLabels.showAsGridMenuItem
+                        : actionLabels.showAsStackMenuItem}
+                    </span>
+                  </button>
+                )}
+              </>
+            )}
+
+            {menuModel.showsDelete && (
+              <>
+                <div class="chat-menu-divider" role="separator" />
                 <button
                   type="button"
                   role="menuitem"
-                  class="chat-plus-menu-item chat-msg-context-item"
-                  onClick={() => startEditingMessage(ctxEntry)}
+                  class="chat-plus-menu-item chat-msg-context-item danger"
+                  onClick={() => requestDeleteMessage(ctxEntry)}
                 >
-                  <IconEdit size={14} />
-                  <span>{editLabels.editMenuItem}</span>
+                  <IconTrash size={14} />
+                  <span>{actionLabels.deleteMenuItem}</span>
                 </button>
-                <div class="chat-menu-divider" role="separator" />
               </>
             )}
-            <button
-              type="button"
-              role="menuitem"
-              class="chat-plus-menu-item chat-msg-context-item"
-              onClick={() => {
-                const { messageId, anchorRect } = msgContextMenu;
-                setInspectorAnchorRect(anchorRect);
-                setMsgContextMenu(null);
-                setInspectedMessageId(messageId);
-              }}
-            >
-              <IconMessageCheck size={14} />
-              <span>{receiptLabels.readByMenuItem}</span>
-            </button>
           </div>
         );
       })()}
+
+      {reactionPicker && (() => {
+        const pickerEntry = entries.find((m) => m.id === reactionPicker.messageId);
+        const existingReactions = pickerEntry?.reactions ?? [];
+        const canSubmitCustom = isValidReactionEmoji(customEmojiDraft);
+        return (
+          <div
+            ref={reactionPickerRef}
+            class="chat-reaction-picker-popover"
+            role="dialog"
+            aria-label={actionLabels.moreEmojiLabel}
+            data-glass-surface="static-chrome"
+            data-glass-role="popover"
+            style={{ left: `${reactionPicker.x}px`, top: `${reactionPicker.y}px` }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="chat-reaction-picker-grid">
+              {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                const reacted = existingReactions.some((r) => r.emoji === emoji && r.reacted_by_me);
+                return (
+                  <button
+                    key={emoji}
+                    type="button"
+                    class={`chat-quick-reaction-btn${reacted ? " active" : ""}`}
+                    aria-pressed={reacted}
+                    onClick={() => {
+                      handleToggleMessageReaction(reactionPicker.messageId, emoji);
+                      setReactionPicker(null);
+                    }}
+                  >
+                    {emoji}
+                  </button>
+                );
+              })}
+            </div>
+            <form
+              class="chat-reaction-custom-form"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!canSubmitCustom) return;
+                handleToggleMessageReaction(reactionPicker.messageId, customEmojiDraft.trim());
+                setCustomEmojiDraft("");
+                setReactionPicker(null);
+              }}
+            >
+              <input
+                type="text"
+                class="chat-reaction-custom-input"
+                value={customEmojiDraft}
+                placeholder={actionLabels.customEmojiPlaceholder}
+                aria-label={actionLabels.customEmojiPlaceholder}
+                onInput={(e) => setCustomEmojiDraft((e.currentTarget as HTMLInputElement).value)}
+              />
+              <button
+                type="submit"
+                class="btn-primary chat-reaction-custom-submit"
+                disabled={!canSubmitCustom}
+              >
+                {actionLabels.customEmojiSubmitLabel}
+              </button>
+            </form>
+          </div>
+        );
+      })()}
+
+      {confirmDelete && (
+        <div
+          class="modal-backdrop"
+          role="presentation"
+          onClick={() => setConfirmDelete(null)}
+        >
+          <div
+            class="glass-modal chat-delete-confirm-modal"
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={actionLabels.deleteConfirmTitle}
+            data-glass-surface="static-chrome"
+            data-glass-role="modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="modal-header">
+              <h3>{actionLabels.deleteConfirmTitle}</h3>
+              <button
+                type="button"
+                class="btn-ghost"
+                onClick={() => setConfirmDelete(null)}
+                aria-label={actionLabels.cancelLabel}
+              >
+                <IconClose size={14} />
+              </button>
+            </div>
+            <p class="chat-delete-confirm-copy">{actionLabels.deleteConfirmBody}</p>
+            <div class="chat-delete-confirm-actions">
+              <button
+                type="button"
+                class="btn-ghost"
+                onClick={() => setConfirmDelete(null)}
+              >
+                {actionLabels.cancelLabel}
+              </button>
+              <button
+                type="button"
+                class="btn-danger"
+                onClick={confirmDeleteAction}
+              >
+                {actionLabels.deleteConfirmButton}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {inspectedEntry && inspectedModel && (
         <ReaderInspectorPopover
