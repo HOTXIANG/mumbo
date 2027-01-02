@@ -453,7 +453,7 @@ func (s *Server) syncIdentityPermissions(ctx context.Context, identity string) (
 			continue
 		}
 		for _, p := range participants {
-			if !strings.EqualFold(strings.TrimSpace(p.Identity), strings.TrimSpace(identity)) {
+			if livekit.IsMixerIdentity(p.Identity) || !strings.EqualFold(strings.TrimSpace(p.Identity), strings.TrimSpace(identity)) {
 				continue
 			}
 			path, err := s.channels.Ancestors(ch.ID)

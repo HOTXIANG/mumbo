@@ -191,6 +191,17 @@ const (
 	// DefaultLiveWHIPIdleTTL is the default idle expiration window for unused WHIP
 	// ingress endpoints. Set to 0 to disable background orphan GC.
 	DefaultLiveWHIPIdleTTL = 30 * time.Minute
+	// DefaultMixerEnabled enables default server-side mixed downlink audio (ADR-0009)
+	// whenever a healthy mixer worker heartbeat covers the channel's voice node.
+	DefaultMixerEnabled = true
+	// DefaultMixerHeartbeatTTL is the default liveness window for mixer worker heartbeats.
+	DefaultMixerHeartbeatTTL = 15 * time.Second
+	// MinMixerHeartbeatTTL is the minimum permitted MUMBO_MIXER_HEARTBEAT_TTL.
+	MinMixerHeartbeatTTL = 5 * time.Second
+	// MaxMixerHeartbeatTTL is the maximum permitted MUMBO_MIXER_HEARTBEAT_TTL.
+	MaxMixerHeartbeatTTL = 120 * time.Second
+	// DefaultMixerTokenTTL is the default validity of hidden mumbo-mixer room tokens.
+	DefaultMixerTokenTTL = 2 * time.Hour
 )
 
 // Config holds runtime configuration for mumbo-server.
@@ -285,6 +296,10 @@ type Config struct {
 	IngressPublicWHIPURL            string
 	LiveMaxConcurrentStreams        int
 	LiveWHIPIdleTTL                 time.Duration
+	MixerEnabled                    bool
+	MixerSharedSecret               string
+	MixerHeartbeatTTL               time.Duration
+	MixerTokenTTL                   time.Duration
 	sources                         map[string]string
 }
 
@@ -335,6 +350,30 @@ func (c Config) EffectiveIdentityConflictPolicy() string {
 // auth.AuthModeOptional when unset.
 func (c Config) EffectiveAuthMode() auth.AuthMode {
 	return auth.NormalizeAuthMode(c.AuthMode)
+}
+
+// MixerSharedSecretConfigured reports whether MUMBO_MIXER_SHARED_SECRET is set.
+// Internal mixer routes fail closed when it is not.
+func (c Config) MixerSharedSecretConfigured() bool {
+	return strings.TrimSpace(c.MixerSharedSecret) != ""
+}
+
+// EffectiveMixerHeartbeatTTL returns the mixer heartbeat liveness window,
+// falling back to DefaultMixerHeartbeatTTL when unset (zero-value Config).
+func (c Config) EffectiveMixerHeartbeatTTL() time.Duration {
+	if c.MixerHeartbeatTTL > 0 {
+		return c.MixerHeartbeatTTL
+	}
+	return DefaultMixerHeartbeatTTL
+}
+
+// EffectiveMixerTokenTTL returns the hidden mixer room token TTL, falling back
+// to DefaultMixerTokenTTL when unset (zero-value Config).
+func (c Config) EffectiveMixerTokenTTL() time.Duration {
+	if c.MixerTokenTTL > 0 {
+		return c.MixerTokenTTL
+	}
+	return DefaultMixerTokenTTL
 }
 
 // EffectiveLiveMaxConcurrentStreams returns the configured per-channel live
@@ -516,6 +555,13 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_MCP_AUTH_TOKEN"] = "default"
 	}
 
+	mixerSharedSecret := strings.TrimSpace(os.Getenv("MUMBO_MIXER_SHARED_SECRET"))
+	if mixerSharedSecret != "" {
+		sources["MUMBO_MIXER_SHARED_SECRET"] = "env"
+	} else {
+		sources["MUMBO_MIXER_SHARED_SECRET"] = "default"
+	}
+
 	cfg := Config{
 		ListenAddr:                      getStr("MUMBO_LISTEN_ADDR", DefaultListenAddr),
 		LiveKitURL:                      getStr("LIVEKIT_URL", DefaultLiveKitURL),
@@ -603,8 +649,15 @@ func LoadFromEnv() (Config, error) {
 		IngressPublicWHIPURL:            getStr("MUMBO_INGRESS_PUBLIC_WHIP_URL", DefaultIngressPublicWHIPURL),
 		LiveMaxConcurrentStreams:        DefaultLiveMaxConcurrentStreams,
 		LiveWHIPIdleTTL:                 DefaultLiveWHIPIdleTTL,
+		MixerEnabled:                    DefaultMixerEnabled,
+		MixerSharedSecret:               mixerSharedSecret,
+		MixerHeartbeatTTL:               DefaultMixerHeartbeatTTL,
+		MixerTokenTTL:                   DefaultMixerTokenTTL,
 		sources:                         sources,
 	}
+	sources["MUMBO_MIXER_ENABLED"] = "default"
+	sources["MUMBO_MIXER_HEARTBEAT_TTL"] = "default"
+	sources["MUMBO_MIXER_TOKEN_TTL"] = "default"
 	sources["MUMBO_LIVE_MAX_CONCURRENT_STREAMS"] = "default"
 	sources["MUMBO_LIVE_WHIP_IDLE_TTL"] = "default"
 	sources["MUMBO_TEMP_CHANNEL_GRACE_PERIOD"] = "default"
@@ -1095,6 +1148,39 @@ func LoadFromEnv() (Config, error) {
 		sources["MUMBO_LIVE_WHIP_IDLE_TTL"] = "env"
 	}
 
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MIXER_ENABLED")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MIXER_ENABLED %q: %w", raw, err)
+		}
+		cfg.MixerEnabled = enabled
+		sources["MUMBO_MIXER_ENABLED"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MIXER_HEARTBEAT_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MIXER_HEARTBEAT_TTL %q: %w", raw, err)
+		}
+		if ttl < MinMixerHeartbeatTTL || ttl > MaxMixerHeartbeatTTL {
+			return Config{}, fmt.Errorf("invalid MUMBO_MIXER_HEARTBEAT_TTL %q: must be between %s and %s", raw, MinMixerHeartbeatTTL, MaxMixerHeartbeatTTL)
+		}
+		cfg.MixerHeartbeatTTL = ttl
+		sources["MUMBO_MIXER_HEARTBEAT_TTL"] = "env"
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("MUMBO_MIXER_TOKEN_TTL")); raw != "" {
+		ttl, err := time.ParseDuration(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid MUMBO_MIXER_TOKEN_TTL %q: %w", raw, err)
+		}
+		if ttl <= 0 {
+			return Config{}, fmt.Errorf("invalid MUMBO_MIXER_TOKEN_TTL %q: must be positive", raw)
+		}
+		cfg.MixerTokenTTL = ttl
+		sources["MUMBO_MIXER_TOKEN_TTL"] = "env"
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -1286,6 +1372,12 @@ func (c Config) Validate() error {
 	}
 	if c.LiveWHIPIdleTTL < 0 {
 		return errors.New("MUMBO_LIVE_WHIP_IDLE_TTL must be non-negative")
+	}
+	if c.MixerHeartbeatTTL != 0 && (c.MixerHeartbeatTTL < MinMixerHeartbeatTTL || c.MixerHeartbeatTTL > MaxMixerHeartbeatTTL) {
+		return fmt.Errorf("MUMBO_MIXER_HEARTBEAT_TTL must be between %s and %s", MinMixerHeartbeatTTL, MaxMixerHeartbeatTTL)
+	}
+	if c.MixerTokenTTL < 0 {
+		return errors.New("MUMBO_MIXER_TOKEN_TTL must be positive")
 	}
 	return nil
 }

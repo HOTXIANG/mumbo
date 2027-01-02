@@ -110,6 +110,8 @@ type TokenRequest struct {
 	Hidden               bool
 	Agent                bool
 	Recorder             bool
+	// TTL optionally overrides the minter's default token validity when positive.
+	TTL time.Duration
 }
 
 // TokenResult holds the minted LiveKit JWT and associated metadata.
@@ -235,11 +237,16 @@ func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
 		grant.CanSubscribeMetrics = &v
 	}
 
+	ttl := m.ttl
+	if req.TTL > 0 {
+		ttl = req.TTL
+	}
+
 	at := auth.NewAccessToken(m.apiKey, m.apiSecret).
 		SetIdentity(identity).
 		SetName(displayName).
 		SetMetadata(req.Metadata).
-		SetValidFor(m.ttl).
+		SetValidFor(ttl).
 		SetVideoGrant(grant)
 	if len(attrs) > 0 {
 		at.SetAttributes(attrs)
@@ -251,8 +258,8 @@ func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
 	}
 
 	issuedAt := m.now().UTC()
-	ttlSeconds := int64(m.ttl / time.Second)
-	if ttlSeconds <= 0 && m.ttl > 0 {
+	ttlSeconds := int64(ttl / time.Second)
+	if ttlSeconds <= 0 && ttl > 0 {
 		ttlSeconds = 1
 	}
 
@@ -261,7 +268,7 @@ func (m *Minter) MintJoinToken(req TokenRequest) (TokenResult, error) {
 		Identity:    identity,
 		DisplayName: displayName,
 		RoomName:    roomName,
-		ExpiresAt:   issuedAt.Add(m.ttl),
+		ExpiresAt:   issuedAt.Add(ttl),
 		IssuedAt:    issuedAt,
 		TTLSeconds:  ttlSeconds,
 	}, nil

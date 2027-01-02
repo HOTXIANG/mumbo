@@ -142,6 +142,9 @@ func (s *Server) handleAdminUpdateSubscriptions(w http.ResponseWriter, r *http.R
 	if !ok {
 		return
 	}
+	if rejectReservedMixerIdentity(w, identity) {
+		return
+	}
 
 	var req adminUpdateSubscriptionsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -251,6 +254,9 @@ func (s *Server) handleAdminCreateToken(w http.ResponseWriter, r *http.Request) 
 	identity := strings.TrimSpace(req.Identity)
 	if identity == "" || utf8.RuneCountInString(identity) > maxIdentityLength {
 		writeError(w, http.StatusBadRequest, "invalid_identity", "identity is required and must not exceed maximum length")
+		return
+	}
+	if rejectReservedMixerIdentity(w, identity) {
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)

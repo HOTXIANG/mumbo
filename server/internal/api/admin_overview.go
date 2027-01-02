@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/mumbo-org/mumbo/server/internal/config"
+	"github.com/mumbo-org/mumbo/server/internal/livekit"
 	"github.com/mumbo-org/mumbo/server/internal/observability"
 )
 
@@ -142,9 +143,13 @@ func (s *Server) operationalCounts() (channels, activeRooms, activeParticipants 
 	}
 	if s.presence != nil {
 		participants := s.presence.ListParticipants()
-		activeParticipants = len(participants)
 		roomSet := make(map[string]struct{}, len(participants))
 		for _, p := range participants {
+			// The hidden server mixer (ADR-0009) never counts as an active user.
+			if livekit.IsMixerIdentity(p.Identity) {
+				continue
+			}
+			activeParticipants++
 			if p.RoomName != "" {
 				roomSet[p.RoomName] = struct{}{}
 			}

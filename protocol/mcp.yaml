@@ -34,7 +34,7 @@ server:
     LiveKit join tokens, webhook-driven room presence, and recent diagnostic events.
   tools:
     - name: server_info
-      description: Return server metadata, LiveKit URL, channel count, active rooms, server_loopback_enabled capability flag, uptime, and MCP capabilities.
+      description: Return server metadata, LiveKit URL, channel count, active rooms, server_loopback_enabled capability flag, uptime, MCP capabilities, and read-only ADR-0009 server-side mixed downlink audio status (capabilities.server_audio_mix, capabilities.default_downlink_audio_mode, capabilities.mixer_healthy_workers count; never mixer worker IDs/addresses, secrets, or tokens).
       input_schema:
         type: object
         additionalProperties: false

@@ -130,6 +130,12 @@ func (s *Server) authenticateJoinTokenWithVerifier(w http.ResponseWriter, r *htt
 		writeError(w, http.StatusForbidden, "forbidden", "loopback tokens cannot be used for this request")
 		return "", "", false
 	}
+	// Hidden server mixer tokens (ADR-0009) are media-plane only and never
+	// authenticate control-plane requests (messages, read cursors, uploads, ...).
+	if livekit.IsMixerIdentity(identity) {
+		writeError(w, http.StatusForbidden, "reserved_identity", "mixer tokens cannot be used for this request")
+		return "", "", false
+	}
 	return identity, roomName, true
 }
 

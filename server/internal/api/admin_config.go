@@ -88,6 +88,10 @@ type adminConfigResponse struct {
 	RetentionMaxTTLSeconds           adminIntField     `json:"retention_max_ttl_seconds"`
 	MessageCleanupIntervalSeconds    adminIntField     `json:"message_cleanup_interval_seconds"`
 	AttachmentCleanupIntervalSeconds adminIntField     `json:"attachment_cleanup_interval_seconds"`
+	MixerEnabled                     adminBoolField    `json:"mixer_enabled"`
+	MixerSharedSecret                adminSecretField  `json:"mixer_shared_secret"`
+	MixerHeartbeatTTLSeconds         adminIntField     `json:"mixer_heartbeat_ttl_seconds"`
+	MixerTokenTTLSeconds             adminIntField     `json:"mixer_token_ttl_seconds"`
 }
 
 func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
@@ -348,6 +352,24 @@ func (s *Server) handleAdminConfig(w http.ResponseWriter, r *http.Request) {
 		AttachmentCleanupIntervalSeconds: adminIntField{
 			Value:  int64(cfg.AttachmentCleanupInterval / time.Second),
 			Source: cfg.FieldSource("MUMBO_ATTACHMENT_CLEANUP_INTERVAL"),
+		},
+		MixerEnabled: adminBoolField{
+			Value:  cfg.MixerEnabled,
+			Source: cfg.FieldSource("MUMBO_MIXER_ENABLED"),
+		},
+		// Never expose any portion (masked or otherwise) of the mixer shared secret.
+		MixerSharedSecret: adminSecretField{
+			Configured: cfg.MixerSharedSecretConfigured(),
+			Redacted:   true,
+			Source:     cfg.FieldSource("MUMBO_MIXER_SHARED_SECRET"),
+		},
+		MixerHeartbeatTTLSeconds: adminIntField{
+			Value:  int64(cfg.EffectiveMixerHeartbeatTTL() / time.Second),
+			Source: cfg.FieldSource("MUMBO_MIXER_HEARTBEAT_TTL"),
+		},
+		MixerTokenTTLSeconds: adminIntField{
+			Value:  int64(cfg.EffectiveMixerTokenTTL() / time.Second),
+			Source: cfg.FieldSource("MUMBO_MIXER_TOKEN_TTL"),
 		},
 	})
 }

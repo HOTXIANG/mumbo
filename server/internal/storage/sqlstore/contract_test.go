@@ -436,6 +436,18 @@ func runStoreContractSuite(t *testing.T, s storeSuite) {
 		if err != nil || len(cursors) != 2 || cursors[0].Identity != "alice" || cursors[1].Identity != "bob" {
 			t.Fatalf("ListChannelReadCursors unexpected: %+v err=%v", cursors, err)
 		}
+		// The hidden ADR-0009 server mixer never holds read cursors.
+		for _, reserved := range []string{"mumbo-mixer", " MUMBO-MIXER "} {
+			if _, err := s.messages.SetReadCursor(reserved, "root", m1.ID); !errors.Is(err, message.ErrInvalidInput) {
+				t.Fatalf("SetReadCursor(%q) err = %v, want ErrInvalidInput", reserved, err)
+			}
+			if _, err := s.messages.GetReadCursor(reserved, "root"); !errors.Is(err, message.ErrInvalidInput) {
+				t.Fatalf("GetReadCursor(%q) err = %v, want ErrInvalidInput", reserved, err)
+			}
+		}
+		if cursors, err := s.messages.ListChannelReadCursors("root"); err != nil || len(cursors) != 2 {
+			t.Fatalf("ListChannelReadCursors after reserved attempts: %+v err=%v", cursors, err)
+		}
 
 		// Direct message symmetry + DM read cursors (incoming-only unread + monotonic + pair isolation).
 		dm1, _, err := s.messages.Create(message.CreateInput{
@@ -1504,5 +1516,38 @@ func TestDialectRebindAndRedactDSN(t *testing.T) {
 	redactedMalformed := sqlstore.RedactDSN("postgres://admin:supersecret@db.internal:badport%/mumbo")
 	if strings.Contains(redactedMalformed, "supersecret") || redactedMalformed != "<redacted-dsn>" {
 		t.Fatalf("RedactDSN leaked malformed URL secret: %q", redactedMalformed)
+	}
+}
+
+func TestSQLiteListChannelReadCursorsExcludesMixer(t *testing.T) {
+	ctx := context.Background()
+	bundle, err := sqlite.Open(ctx, filepath.Join(t.TempDir(), "mumbo.db"))
+	if err != nil {
+		t.Fatalf("sqlite.Open: %v", err)
+	}
+	defer func() { _ = bundle.Close() }()
+	store := bundle.MessageStore(func() time.Time { return time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC) })
+	msg, _, err := store.Create(message.CreateInput{
+		ClientMsgID:    "33333333-3333-4333-8333-333333333333",
+		Scope:          message.ScopeChannel,
+		ChannelID:      "root",
+		SenderIdentity: "alice",
+		Body:           "hello",
+		Format:         message.FormatPlain,
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if _, err := store.SetReadCursor("alice", "root", msg.ID); err != nil {
+		t.Fatalf("SetReadCursor: %v", err)
+	}
+	// Simulate a legacy/imported row for the mixer identity.
+	if _, err := bundle.DB().ExecContext(ctx, `INSERT INTO message_read_cursors (identity, channel_id, last_read_message_id, last_read_seq, updated_at) VALUES (?, ?, ?, ?, ?)`,
+		"mumbo-mixer", "root", msg.ID, msg.Seq, time.Date(2026, 6, 1, 12, 0, 1, 0, time.UTC).Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert raw mixer cursor: %v", err)
+	}
+	cursors, err := store.ListChannelReadCursors("root")
+	if err != nil || len(cursors) != 1 || cursors[0].Identity != "alice" {
+		t.Fatalf("ListChannelReadCursors = %+v err=%v", cursors, err)
 	}
 }

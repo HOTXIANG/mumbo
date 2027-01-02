@@ -1464,6 +1464,9 @@ func (s *MemoryStore) SetReadCursor(identity, channelID, lastReadMessageID strin
 	if err != nil {
 		return ReadCursor{}, err
 	}
+	if err := rejectReservedReader(id); err != nil {
+		return ReadCursor{}, err
+	}
 	cid, err := validateIdentityField("channel_id", channelID, true)
 	if err != nil {
 		return ReadCursor{}, err
@@ -1535,6 +1538,9 @@ func (s *MemoryStore) GetReadCursor(identity, channelID string) (ReadCursor, err
 	if err != nil {
 		return ReadCursor{}, err
 	}
+	if err := rejectReservedReader(id); err != nil {
+		return ReadCursor{}, err
+	}
 	cid, err := validateIdentityField("channel_id", channelID, true)
 	if err != nil {
 		return ReadCursor{}, err
@@ -1576,7 +1582,7 @@ func (s *MemoryStore) ListChannelReadCursors(channelID string) ([]ReadCursor, er
 
 	out := make([]ReadCursor, 0)
 	for _, rc := range s.readCursors {
-		if rc.ChannelID != cid || rc.LastReadMessageID == "" {
+		if rc.ChannelID != cid || rc.LastReadMessageID == "" || IsReservedReaderIdentity(rc.Identity) {
 			continue
 		}
 		afterSeq := s.resolveChannelCursorSeqLocked(rc, cid)

@@ -16,6 +16,7 @@ import (
 	"github.com/mumbo-org/mumbo/server/internal/adminauth"
 	"github.com/mumbo-org/mumbo/server/internal/adminui"
 	"github.com/mumbo-org/mumbo/server/internal/attachments"
+	"github.com/mumbo-org/mumbo/server/internal/audiomix"
 	"github.com/mumbo-org/mumbo/server/internal/audit"
 	"github.com/mumbo-org/mumbo/server/internal/auth"
 	"github.com/mumbo-org/mumbo/server/internal/channel"
@@ -103,6 +104,8 @@ type Server struct {
 	loopbackSessions        *loopbackSessionStore
 	liveSessions            *LiveSessionRegistry
 	nodes                   *nodes.Registry
+	audioMix                *audiomix.Manager
+	audioMixLimiter         *clientRateLimiter
 	logger                  *slog.Logger
 }
 
@@ -467,6 +470,13 @@ func NewHandlerWithOptions(
 	if s.liveSessions == nil {
 		s.liveSessions = NewLiveSessionRegistry()
 	}
+	if s.audioMixLimiter == nil {
+		s.audioMixLimiter = newClientRateLimiter(defaultAudioMixRateLimitPerMin, defaultRateLimitWindow, nil)
+	}
+	if s.audioMix == nil {
+		s.audioMix = audiomix.NewManager(audiomix.Options{HeartbeatTTL: cfg.EffectiveMixerHeartbeatTTL()})
+	}
+	s.wireAudioMixListeners()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealth)
@@ -492,6 +502,9 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("DELETE /api/v1/invites/{id}", s.handleRevokeOwnInvite)
 	mux.HandleFunc("POST /api/v1/channels/{id}/token", s.rateLimitMiddleware("token_mint", s.tokenLimiter, s.handleCreateToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/token/refresh", s.rateLimitMiddleware("token_refresh", s.tokenLimiter, s.handleRefreshToken))
+	mux.HandleFunc("GET /api/v1/channels/{id}/audio-mix/preferences", s.handleGetAudioMixPreferences)
+	mux.HandleFunc("PUT /api/v1/channels/{id}/audio-mix/preferences", s.rateLimitMiddleware("audio_mix_preferences", s.audioMixLimiter, s.handlePutAudioMixPreferences))
+	mux.HandleFunc("DELETE /api/v1/channels/{id}/audio-mix/preferences", s.rateLimitMiddleware("audio_mix_preferences", s.audioMixLimiter, s.handleDeleteAudioMixPreferences))
 	mux.HandleFunc("POST /api/v1/channels/{id}/participants/{identity}/move", s.rateLimitMiddleware("channel_move", s.channelMoveLimiter, s.handleMoveChannelParticipant))
 	mux.HandleFunc("POST /api/v1/channels/{id}/live/token", s.rateLimitMiddleware("live_token_mint", s.tokenLimiter, s.handleCreateChannelLiveToken))
 	mux.HandleFunc("POST /api/v1/channels/{id}/live/whip", s.handleCreateChannelWHIP)
@@ -533,6 +546,7 @@ func NewHandlerWithOptions(
 	mux.HandleFunc("GET /api/v1/presence", s.handleListPresence)
 	mux.HandleFunc("GET /api/v1/events", s.handleEventsStream)
 	mux.HandleFunc("POST /api/v1/webhooks/livekit", s.handleLiveKitWebhook)
+	s.registerMixerInternalRoutes(mux)
 
 	if cfg.MCPEnabled {
 		mcpPath := strings.TrimSpace(cfg.MCPPath)
@@ -682,6 +696,14 @@ func NewHandlerWithOptions(
 			AllowAnonymous: s.auth == nil || (!s.auth.RequiresSessionForToken() && !s.auth.HasInstancePassphrase()),
 			WebhookDiag:    webhookDiagFn,
 			StartedAt:      s.startedAt,
+			AudioMixCapabilities: func() map[string]any {
+				caps := s.serverAudioMixCapabilities()
+				return map[string]any{
+					"server_audio_mix":            caps.ServerAudioMix,
+					"default_downlink_audio_mode": caps.DefaultDownlinkAudioMode,
+					"mixer_healthy_workers":       s.mixerHealthyWorkers(),
+				}
+			},
 		})
 		mcpHTTP := s.mcpServer.HTTPHandler(cfg.MCPAuthToken)
 		mux.Handle("POST "+mcpPath, mcpHTTP)
@@ -802,6 +824,7 @@ type serverInfoResponse struct {
 	GuestDirectMessages   bool                 `json:"guest_direct_messages"`
 	AdminAPIAvailable     bool                 `json:"admin_api_available"`
 	RetentionPolicy       *retentionPolicyInfo `json:"retention_policy,omitempty"`
+	Capabilities          *serverCapabilities  `json:"capabilities,omitempty"`
 }
 
 type publicStatusResponse struct {
@@ -824,22 +847,24 @@ type presenceResponse struct {
 }
 
 type createTokenRequest struct {
-	Identity    string            `json:"identity"`
-	DisplayName string            `json:"display_name"`
-	Metadata    string            `json:"metadata"`
-	Password    string            `json:"password,omitempty"`
-	Passphrase  string            `json:"passphrase,omitempty"`
-	Attributes  map[string]string `json:"attributes,omitempty"`
+	Identity              string            `json:"identity"`
+	DisplayName           string            `json:"display_name"`
+	Metadata              string            `json:"metadata"`
+	Password              string            `json:"password,omitempty"`
+	Passphrase            string            `json:"passphrase,omitempty"`
+	Attributes            map[string]string `json:"attributes,omitempty"`
+	PreferredAudioMixMode string            `json:"preferred_audio_mix_mode,omitempty"`
 }
 
 type refreshTokenRequest struct {
-	Identity      string            `json:"identity"`
-	DisplayName   string            `json:"display_name,omitempty"`
-	Metadata      string            `json:"metadata,omitempty"`
-	Password      string            `json:"password,omitempty"`
-	Passphrase    string            `json:"passphrase,omitempty"`
-	Attributes    map[string]string `json:"attributes,omitempty"`
-	PreviousToken string            `json:"previous_token,omitempty"`
+	Identity              string            `json:"identity"`
+	DisplayName           string            `json:"display_name,omitempty"`
+	Metadata              string            `json:"metadata,omitempty"`
+	Password              string            `json:"password,omitempty"`
+	Passphrase            string            `json:"passphrase,omitempty"`
+	Attributes            map[string]string `json:"attributes,omitempty"`
+	PreviousToken         string            `json:"previous_token,omitempty"`
+	PreferredAudioMixMode string            `json:"preferred_audio_mix_mode,omitempty"`
 }
 
 type joinTokenResponse struct {
@@ -862,6 +887,7 @@ type joinTokenResponse struct {
 	ExpiresAt        time.Time                   `json:"expires_at"`
 	TokenTTLSeconds  int64                       `json:"token_ttl_seconds"`
 	ServerTime       time.Time                   `json:"server_time"`
+	AudioMix         *audioMixDescriptor         `json:"audio_mix,omitempty"`
 }
 
 type webhookAckResponse struct {
@@ -901,6 +927,7 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 			MaxRetentionSeconds:        int64(resolved.maxTTL / time.Second),
 		}
 	}
+	caps := s.serverAudioMixCapabilities()
 	writeJSON(w, http.StatusOK, serverInfoResponse{
 		Name:                  s.cfg.ServerName,
 		Version:               s.cfg.ServerVersion,
@@ -915,6 +942,7 @@ func (s *Server) handleServerInfo(w http.ResponseWriter, r *http.Request) {
 		GuestDirectMessages:   s.cfg.GuestDirectMessages,
 		AdminAPIAvailable:     s.sharedAdminRoutes && s.cfg.AdminReady() && s.admin != nil,
 		RetentionPolicy:       retPolicy,
+		Capabilities:          &caps,
 	})
 }
 
@@ -1042,7 +1070,12 @@ func (s *Server) handleGetChannel(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListPresence(w http.ResponseWriter, _ *http.Request) {
 	participants := []presence.Participant{}
 	if s.presence != nil {
-		participants = s.presence.ListParticipants()
+		for _, p := range s.presence.ListParticipants() {
+			if livekit.IsMixerIdentity(p.Identity) {
+				continue
+			}
+			participants = append(participants, p)
+		}
 	}
 	writeJSON(w, http.StatusOK, presenceResponse{Participants: participants})
 }
@@ -1347,9 +1380,19 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	preferredMix, ok := parsePreferredAudioMixMode(w, req.PreferredAudioMixMode)
+	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, req.Identity) {
+		return
+	}
 
 	identity, displayName, userID, ok := s.resolveTokenIdentity(w, r, req.Identity, req.DisplayName, req.Passphrase)
 	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, identity) {
 		return
 	}
 	if err := livekit.ValidateMetadata(req.Metadata); err != nil {
@@ -1418,7 +1461,9 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		"source":         "http",
 	})
 	timing.setHeader(w)
-	writeJSON(w, http.StatusOK, s.buildJoinTokenResponseForNodes(ch, res, voiceRT.Node, streamRT.Node, streamSplit))
+	resp := s.buildJoinTokenResponseForNodes(ch, res, voiceRT.Node, streamRT.Node, streamSplit)
+	s.finalizeTokenAudioMix(&resp, ch, voiceRT.Node.ID, preferredMix)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
@@ -1439,9 +1484,19 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	preferredMix, ok := parsePreferredAudioMixMode(w, req.PreferredAudioMixMode)
+	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, req.Identity) {
+		return
+	}
 
 	identity, displayName, userID, ok := s.resolveTokenIdentity(w, r, req.Identity, req.DisplayName, req.Passphrase)
 	if !ok {
+		return
+	}
+	if rejectReservedMixerIdentity(w, identity) {
 		return
 	}
 	if err := livekit.ValidateMetadata(req.Metadata); err != nil {
@@ -1520,7 +1575,9 @@ func (s *Server) handleRefreshToken(w http.ResponseWriter, r *http.Request) {
 		"source":         "http",
 	})
 	timing.setHeader(w)
-	writeJSON(w, http.StatusOK, s.buildJoinTokenResponseForNodes(ch, res, voiceRT.Node, streamRT.Node, streamSplit))
+	resp := s.buildJoinTokenResponseForNodes(ch, res, voiceRT.Node, streamRT.Node, streamSplit)
+	s.finalizeTokenAudioMix(&resp, ch, voiceRT.Node.ID, preferredMix)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type tokenStageTiming struct {
@@ -1723,6 +1780,7 @@ func (s *Server) buildJoinTokenResponseForNodes(
 		ExpiresAt:        res.ExpiresAt,
 		TokenTTLSeconds:  ttlSeconds,
 		ServerTime:       serverTime,
+		AudioMix:         s.buildAudioMixDescriptor(ch, voiceNode.ID, res.Identity, ""),
 	}
 }
 
@@ -1934,7 +1992,9 @@ func (s *Server) handleLiveKitWebhook(w http.ResponseWriter, r *http.Request) {
 	// in voice presence / max_users. Screen-share track events, WHIP/ingress/egress,
 	// room_finished, and participant_left still flow through so live stream state
 	// and SSE remain accurate.
-	skipVoicePresence := false
+	// The hidden server mixer (ADR-0009) never counts toward voice presence,
+	// max_users, temp-channel liveness, or SSE join/leave events.
+	skipVoicePresence := livekit.IsMixerIdentity(event.Participant.Identity)
 	if isChannelRoom && isLiveRoom {
 		switch evName {
 		case "participant_joined", "room_started":
