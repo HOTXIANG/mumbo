@@ -544,6 +544,8 @@ pub struct MessageDto {
     pub edited_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<mumbo_core::ReactionSummary>,
 }
 
 impl MessageDto {
@@ -579,7 +581,7 @@ impl MessageDto {
             created_at: self.created_at.clone(),
             edited_at: self.edited_at.clone(),
             deleted_at: self.deleted_at.clone(),
-            reactions: Vec::new(),
+            reactions: self.reactions.clone(),
         }
     }
 
@@ -614,6 +616,7 @@ impl MessageDto {
             created_at: msg.created_at.clone(),
             edited_at: msg.edited_at.clone(),
             deleted_at: msg.deleted_at.clone(),
+            reactions: msg.reactions.clone(),
         }
     }
 }

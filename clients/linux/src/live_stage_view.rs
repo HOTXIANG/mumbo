@@ -29,6 +29,10 @@ use crate::state::{
 /// Apple-benchmark LiveStage & Go Live CSS tokens derived from
 /// `docs/ui-reference/live-stage-whip/README.md` (zero `@media` rules).
 pub(crate) const LIVE_STAGE_CSS: &str = r#"
+@keyframes mumbo-live-badge-pop {
+    0% { opacity: 0.0; transform: scale(0.80); }
+    100% { opacity: 1.0; transform: scale(1.0); }
+}
 .mumbo-live-badge {
     background-color: #eb3845;
     color: #ffffff;
@@ -37,6 +41,14 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     font-size: 9px;
     font-weight: 700;
     letter-spacing: 0.3px;
+}
+.mumbo-live-badge-enter {
+    animation: mumbo-live-badge-pop 240ms cubic-bezier(0.34, 1.32, 0.64, 1.0) both;
+}
+.mumbo-reduced-motion .mumbo-live-badge,
+.mumbo-reduced-motion .mumbo-live-badge-enter {
+    animation: none;
+    transition: none;
 }
 .mumbo-live-dot {
     min-width: 6px;
@@ -77,6 +89,10 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
 .mumbo-live-card {
     border-radius: 12px;
     padding: 10px 12px;
+    transition: background-color 220ms ease-in-out, border-color 220ms ease-in-out;
+}
+.mumbo-reduced-motion .mumbo-live-card {
+    transition: none;
 }
 .mumbo-dark .mumbo-live-card {
     background-color: rgba(48, 50, 56, 0.90);
@@ -133,6 +149,15 @@ pub(crate) const LIVE_STAGE_CSS: &str = r#"
     padding: 0;
     border-radius: 999px;
     color: #ffffff;
+    transition: background-color 180ms ease-in-out, color 180ms ease-in-out, transform 160ms cubic-bezier(0.25, 0.9, 0.35, 1.0);
+}
+.mumbo-live-overlay-btn:active {
+    transform: scale(0.94);
+}
+.mumbo-reduced-motion .mumbo-live-overlay-btn,
+.mumbo-reduced-motion .mumbo-live-overlay-btn:active {
+    transition: none;
+    transform: none;
 }
 .mumbo-live-overlay-btn.active {
     background-color: rgba(10, 132, 255, 0.32);

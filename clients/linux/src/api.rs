@@ -733,8 +733,10 @@ pub struct SetReadCursorRequest {
 /// `DirectConversation` and `DirectMessageCreatedEvent` redact private DM data in `Debug`.
 pub use mumbo_core::{
     ChatMessage, CreateMessageRequest as CoreCreateMessageRequest, DirectConversation,
-    DirectConversationListResponse, DirectMessageCreatedEvent, PeerReadReceipt, ReadCursor,
-    ReadCursorUpdatedPayload, DIRECT_MESSAGE_CREATED_EVENT_TYPE,
+    DirectConversationListResponse, DirectMessageCreatedEvent, MessageReactionResponse,
+    MessageReactionsUpdatedPayload, PeerReadReceipt, ReactionSummary, ReadCursor,
+    ReadCursorUpdatedPayload, DIRECT_MESSAGE_CREATED_EVENT_TYPE, DIRECT_MESSAGE_DELETED_EVENT_TYPE,
+    MESSAGE_DELETED_EVENT_TYPE, MESSAGE_REACTIONS_UPDATED_EVENT_TYPE,
 };
 
 /// Response payload for `GET /api/v1/channels/{id}/read-cursors`.
@@ -853,10 +855,26 @@ pub const SSE_EVENT_PRESENCE_UPDATED: &str = "presence_updated";
 pub const SSE_EVENT_MESSAGE_CREATED: &str = "message_created";
 pub const SSE_EVENT_MESSAGE_UPDATED: &str = "message_updated";
 pub const SSE_EVENT_MESSAGE_EDITED_ALIAS: &str = "message_edited";
+pub const SSE_EVENT_MESSAGE_DELETED: &str = MESSAGE_DELETED_EVENT_TYPE;
 pub const SSE_EVENT_DIRECT_MESSAGE_CREATED: &str = DIRECT_MESSAGE_CREATED_EVENT_TYPE;
 pub const SSE_EVENT_DIRECT_MESSAGE_UPDATED: &str = "direct_message_updated";
 pub const SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS: &str = "direct_message_edited";
+pub const SSE_EVENT_DIRECT_MESSAGE_DELETED: &str = DIRECT_MESSAGE_DELETED_EVENT_TYPE;
+pub const SSE_EVENT_MESSAGE_REACTIONS_UPDATED: &str = MESSAGE_REACTIONS_UPDATED_EVENT_TYPE;
 pub const MAX_MESSAGE_BODY_BYTES: usize = 4096;
+pub const MAX_REACTION_EMOJI_BYTES: usize = 64;
+
+/// Response payload for `DELETE /api/v1/channels/{id}/messages/{messageId}` and
+/// `DELETE /api/v1/direct-messages/{identity}/messages/{messageId}` matching
+/// `protocol/openapi.yaml` (`MessageDeleteResponse`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageDeleteResponse {
+    pub message: MessageDto,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub already_deleted: bool,
+}
 
 /// Request payload for `PATCH /api/v1/channels/{id}/messages/{messageId}` and
 /// `PATCH /api/v1/direct-messages/{identity}/messages/{messageId}` matching
@@ -1173,11 +1191,23 @@ pub enum DecodedSseEvent {
         channel_id: String,
         message: MessageDto,
     },
+    MessageDeleted {
+        id: u64,
+        channel_id: String,
+        message: MessageDto,
+    },
     DirectMessageCreated {
         event: DirectMessageCreatedEvent,
     },
     DirectMessageUpdated {
         event: DirectMessageUpdatedEvent,
+    },
+    DirectMessageDeleted {
+        event: DirectMessageUpdatedEvent,
+    },
+    MessageReactionsUpdated {
+        id: u64,
+        reaction: MessageReactionsUpdatedPayload,
     },
     ReadCursorUpdated {
         event: ReadCursorUpdatedEvent,
@@ -1424,7 +1454,10 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                 participants,
             })
         }
-        SSE_EVENT_MESSAGE_CREATED | SSE_EVENT_MESSAGE_UPDATED | SSE_EVENT_MESSAGE_EDITED_ALIAS => {
+        SSE_EVENT_MESSAGE_CREATED
+        | SSE_EVENT_MESSAGE_UPDATED
+        | SSE_EVENT_MESSAGE_EDITED_ALIAS
+        | SSE_EVENT_MESSAGE_DELETED => {
             let msg_val = payload.get("message")?;
             let message: MessageDto = serde_json::from_value(msg_val.clone()).ok()?;
             let channel_id = payload
@@ -1456,6 +1489,12 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
                     channel_id,
                     message,
                 })
+            } else if event_type == SSE_EVENT_MESSAGE_DELETED {
+                Some(DecodedSseEvent::MessageDeleted {
+                    id,
+                    channel_id,
+                    message,
+                })
             } else {
                 Some(DecodedSseEvent::MessageUpdated {
                     id,
@@ -1483,7 +1522,10 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             event.message.mention_all = false;
             Some(DecodedSseEvent::DirectMessageCreated { event })
         }
-        SSE_EVENT_DIRECT_MESSAGE_UPDATED | SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS => {
+        SSE_EVENT_DIRECT_MESSAGE_UPDATED
+        | SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS
+        | SSE_EVENT_DIRECT_MESSAGE_DELETED => {
+            let is_deleted = event_type == SSE_EVENT_DIRECT_MESSAGE_DELETED;
             let mut event: DirectMessageUpdatedEvent = serde_json::from_value(payload).ok()?;
             if event.message.scope != mumbo_core::MessageScope::Direct {
                 return None;
@@ -1497,10 +1539,40 @@ pub fn decode_sse_frame(frame: &SseFrame) -> Option<DecodedSseEvent> {
             {
                 return None;
             }
-            // Private ephemeral DM edit frames never carry @all and never advance Last-Event-ID.
+            // Private ephemeral DM edit/delete frames never carry @all and never advance Last-Event-ID.
             event.id = 0;
             event.message.mention_all = false;
-            Some(DecodedSseEvent::DirectMessageUpdated { event })
+            if is_deleted {
+                Some(DecodedSseEvent::DirectMessageDeleted { event })
+            } else {
+                Some(DecodedSseEvent::DirectMessageUpdated { event })
+            }
+        }
+        SSE_EVENT_MESSAGE_REACTIONS_UPDATED => {
+            let rx_val = payload.get("reaction")?;
+            let reaction: MessageReactionsUpdatedPayload =
+                serde_json::from_value(rx_val.clone()).ok()?;
+            if reaction.message_id.trim().is_empty()
+                || reaction.emoji.trim().is_empty()
+                || reaction.actor.trim().is_empty()
+            {
+                return None;
+            }
+            let id = if reaction.scope == "direct" {
+                0
+            } else {
+                payload
+                    .get("id")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| {
+                        frame
+                            .id
+                            .as_deref()
+                            .and_then(|s| s.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(0)
+            };
+            Some(DecodedSseEvent::MessageReactionsUpdated { id, reaction })
         }
         SSE_EVENT_READ_CURSOR_UPDATED => {
             let event: ReadCursorUpdatedEvent = serde_json::from_value(payload).ok()?;
@@ -1563,7 +1635,9 @@ pub fn should_advance_public_event_id(event: &DecodedSseEvent) -> bool {
         event,
         DecodedSseEvent::DirectMessageCreated { .. }
             | DecodedSseEvent::DirectMessageUpdated { .. }
+            | DecodedSseEvent::DirectMessageDeleted { .. }
             | DecodedSseEvent::TypingUpdated { .. }
+            | DecodedSseEvent::MessageReactionsUpdated { id: 0, .. }
     )
 }
 
@@ -1795,6 +1869,7 @@ impl SseEventReader {
                     SSE_EVENT_DIRECT_MESSAGE_CREATED
                         | SSE_EVENT_DIRECT_MESSAGE_UPDATED
                         | SSE_EVENT_DIRECT_MESSAGE_EDITED_ALIAS
+                        | SSE_EVENT_DIRECT_MESSAGE_DELETED
                         | SSE_EVENT_TYPING_UPDATED
                 )
             );
@@ -4384,6 +4459,88 @@ impl MumboApiClient {
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
     }
 
+    /// `DELETE /api/v1/channels/{id}/messages/{messageId}` (author or `manage_messages`).
+    pub fn delete_channel_message(
+        &self,
+        bearer_token: &str,
+        channel_id: &str,
+        message_id: &str,
+    ) -> Result<MessageDeleteResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_channel = channel_id.trim();
+        let trimmed_msg = message_id.trim();
+        if trimmed_channel.is_empty() || has_ctl_char(trimmed_channel) {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_msg.is_empty() || has_ctl_char(trimmed_msg) {
+            return Err(ApiError::InvalidArgument(
+                "message id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        let encoded_ch = percent_encode_path_segment(trimmed_channel);
+        let encoded_msg = percent_encode_path_segment(trimmed_msg);
+        let resp = self.transport.send(&HttpRequest {
+            method: "DELETE".to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded_ch}/messages/{encoded_msg}",
+                self.base_url
+            ),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `PUT` or `DELETE /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}`.
+    pub fn set_channel_message_reaction(
+        &self,
+        bearer_token: &str,
+        channel_id: &str,
+        message_id: &str,
+        emoji: &str,
+        add: bool,
+    ) -> Result<MessageReactionResponse, ApiError> {
+        let auth_header = build_bearer_header(bearer_token)?;
+        let trimmed_channel = channel_id.trim();
+        let trimmed_msg = message_id.trim();
+        let trimmed_emoji = emoji.trim();
+        if trimmed_channel.is_empty() || has_ctl_char(trimmed_channel) {
+            return Err(ApiError::InvalidArgument(
+                "channel id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_msg.is_empty() || has_ctl_char(trimmed_msg) {
+            return Err(ApiError::InvalidArgument(
+                "message id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_emoji.is_empty()
+            || trimmed_emoji.len() > MAX_REACTION_EMOJI_BYTES
+            || has_ctl_char(trimmed_emoji)
+        {
+            return Err(ApiError::InvalidArgument(
+                "emoji must be 1..=64 UTF-8 bytes without control characters".to_string(),
+            ));
+        }
+        let encoded_ch = percent_encode_path_segment(trimmed_channel);
+        let encoded_msg = percent_encode_path_segment(trimmed_msg);
+        let encoded_emoji = percent_encode_path_segment(trimmed_emoji);
+        let resp = self.transport.send(&HttpRequest {
+            method: if add { "PUT" } else { "DELETE" }.to_string(),
+            url: format!(
+                "{}/api/v1/channels/{encoded_ch}/messages/{encoded_msg}/reactions/{encoded_emoji}",
+                self.base_url
+            ),
+            headers: vec![("Authorization".to_string(), auth_header)],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
     /// `GET /api/v1/channels/{id}/messages` with optional bearer JWT and pagination.
     pub fn list_channel_messages(
         &self,
@@ -4707,6 +4864,95 @@ impl MumboApiClient {
                 ("Content-Type".to_string(), "application/json".to_string()),
             ],
             body: Some(body),
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `DELETE /api/v1/direct-messages/{identity}/messages/{messageId}` (author-only, `Cache-Control: no-store`).
+    pub fn delete_direct_message(
+        &self,
+        bearer_token: &str,
+        peer_identity: &str,
+        message_id: &str,
+    ) -> Result<MessageDeleteResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        let trimmed_msg = message_id.trim();
+        if trimmed_peer.is_empty() || has_ctl_char(trimmed_peer) {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_msg.is_empty() || has_ctl_char(trimmed_msg) {
+            return Err(ApiError::InvalidArgument(
+                "message id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded_peer = percent_encode_path_segment(trimmed_peer);
+        let encoded_msg = percent_encode_path_segment(trimmed_msg);
+        let resp = self.transport.send(&HttpRequest {
+            method: "DELETE".to_string(),
+            url: format!(
+                "{}/api/v1/direct-messages/{encoded_peer}/messages/{encoded_msg}",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
+            max_response_bytes: Some(MAX_RESPONSE_BYTES),
+        })?;
+        decode_json_response_with_secret(&resp, Some(bearer_token.trim()))
+    }
+
+    /// `PUT` or `DELETE /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}`
+    /// (`Cache-Control: no-store`).
+    pub fn set_direct_message_reaction(
+        &self,
+        bearer_token: &str,
+        peer_identity: &str,
+        message_id: &str,
+        emoji: &str,
+        add: bool,
+    ) -> Result<MessageReactionResponse, ApiError> {
+        let trimmed_peer = peer_identity.trim();
+        let trimmed_msg = message_id.trim();
+        let trimmed_emoji = emoji.trim();
+        if trimmed_peer.is_empty() || has_ctl_char(trimmed_peer) {
+            return Err(ApiError::InvalidArgument(
+                "peer identity must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_msg.is_empty() || has_ctl_char(trimmed_msg) {
+            return Err(ApiError::InvalidArgument(
+                "message id must not be empty or contain control characters".to_string(),
+            ));
+        }
+        if trimmed_emoji.is_empty()
+            || trimmed_emoji.len() > MAX_REACTION_EMOJI_BYTES
+            || has_ctl_char(trimmed_emoji)
+        {
+            return Err(ApiError::InvalidArgument(
+                "emoji must be 1..=64 UTF-8 bytes without control characters".to_string(),
+            ));
+        }
+        let auth_header = build_bearer_header(bearer_token)?;
+        let encoded_peer = percent_encode_path_segment(trimmed_peer);
+        let encoded_msg = percent_encode_path_segment(trimmed_msg);
+        let encoded_emoji = percent_encode_path_segment(trimmed_emoji);
+        let resp = self.transport.send(&HttpRequest {
+            method: if add { "PUT" } else { "DELETE" }.to_string(),
+            url: format!(
+                "{}/api/v1/direct-messages/{encoded_peer}/messages/{encoded_msg}/reactions/{encoded_emoji}",
+                self.base_url
+            ),
+            headers: vec![
+                ("Authorization".to_string(), auth_header),
+                ("Cache-Control".to_string(), "no-store".to_string()),
+            ],
+            body: None,
             max_response_bytes: Some(MAX_RESPONSE_BYTES),
         })?;
         decode_json_response_with_secret(&resp, Some(bearer_token.trim()))

@@ -272,13 +272,35 @@ fn load_best_copy_texture(
 
 type MediaModeToggle = (Rc<dyn Fn() -> PhotoStackMode>, Rc<dyn Fn()>);
 
+/// Unified right-click request emitted by a single image, stacked photo deck,
+/// or grid tile so the parent chat timeline can present one combined context
+/// menu exposing reactions, reply, edit, read-by, delete, and image actions.
+pub struct MediaContextMenuRequest {
+    pub anchor: gtk::Widget,
+    pub x: f64,
+    pub y: f64,
+    pub is_expired: bool,
+    pub can_copy_image: bool,
+    pub copy_image: Rc<dyn Fn()>,
+    pub can_open_quick_look: bool,
+    pub open_quick_look: Rc<dyn Fn()>,
+    pub layout_toggle: Option<(PhotoStackMode, Rc<dyn Fn()>)>,
+}
+
+/// Callback invoked on secondary-click (`button == 3`) across single images,
+/// stacked photo decks, and grid tiles.
+pub type MediaContextMenuHandler = Rc<dyn Fn(MediaContextMenuRequest)>;
+
+#[allow(clippy::too_many_arguments)]
 fn attach_media_context_menu<W: IsA<gtk::Widget>>(
     anchor: &W,
     copy_texture: Rc<dyn Fn() -> Option<gdk::Texture>>,
     can_copy: Rc<dyn Fn() -> bool>,
     on_open_quick_look: Rc<dyn Fn()>,
     can_open_quick_look: Rc<dyn Fn() -> bool>,
+    is_expired: Rc<dyn Fn() -> bool>,
     mode_toggle: Option<MediaModeToggle>,
+    on_context_menu: Option<MediaContextMenuHandler>,
 ) {
     let anchor_widget = anchor.clone().upcast::<gtk::Widget>();
     let group = gio::SimpleActionGroup::new();
@@ -324,6 +346,32 @@ fn attach_media_context_menu<W: IsA<gtk::Widget>>(
             return;
         };
         gesture.set_state(gtk::EventSequenceState::Claimed);
+
+        if let Some(ref handler) = on_context_menu {
+            let anchor_for_copy = target.downgrade();
+            let copy_tex_cb = Rc::clone(&copy_texture);
+            let copy_image: Rc<dyn Fn()> = Rc::new(move || {
+                if let (Some(w), Some(tex)) = (anchor_for_copy.upgrade(), copy_tex_cb()) {
+                    w.clipboard().set_texture(&tex);
+                }
+            });
+            let layout_toggle = mode_toggle
+                .as_ref()
+                .map(|(get_mode, toggle_fn)| (get_mode(), Rc::clone(toggle_fn)));
+            handler(MediaContextMenuRequest {
+                anchor: target,
+                x,
+                y,
+                is_expired: is_expired(),
+                can_copy_image: can_copy(),
+                copy_image,
+                can_open_quick_look: can_open_quick_look(),
+                open_quick_look: Rc::clone(&on_open_quick_look),
+                layout_toggle,
+            });
+            return;
+        }
+
         copy_act.set_enabled(can_copy());
         open_act.set_enabled(can_open_quick_look());
 
@@ -876,6 +924,10 @@ pub struct PhotoStackOptions {
     /// Called with the card and its height change (px) when a decoded image turns
     /// out to need a different size than the row had reserved.
     pub on_height_change: Option<HeightChangeFn>,
+    /// Optional unified secondary-click menu handler combining message actions
+    /// (Quick Reactions, `More Emoji…`, `Reply`, `Edit`, `Read By…`, `Delete`)
+    /// with image actions (`Copy Image`, `Open in Quick Look`, `Stack ↔ Grid`).
+    pub on_context_menu: Option<MediaContextMenuHandler>,
 }
 
 /// Callback receiving a resized card and its height delta in px.
@@ -1696,6 +1748,8 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
     let menu_token = opts.bearer_token.clone();
     let can_open_cache = Arc::clone(&opts.cache);
     let can_open_att = att_id.clone();
+    let is_exp_cache = Arc::clone(&opts.cache);
+    let is_exp_att = att_id.clone();
     attach_media_context_menu(
         &outer_overlay,
         Rc::new(move || {
@@ -1736,7 +1790,13 @@ fn build_single_image_card<W: IsA<gtk::Widget>>(
                 .original_download_state(&can_open_att)
                 .is_expired()
         }),
+        Rc::new(move || {
+            is_exp_cache
+                .original_download_state(&is_exp_att)
+                .is_expired()
+        }),
         None,
+        opts.on_context_menu.clone(),
     );
 
     outer_overlay
@@ -1839,6 +1899,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let ids = opts.attachment_ids.clone();
     let count = ids.len();
     let reduced_motion = opts.reduced_motion;
+    let on_context_menu = opts.on_context_menu.clone();
     let card_w = PHOTO_STACK_CARD_MAX_WIDTH as i32;
     let card_h = PHOTO_STACK_CARD_MAX_HEIGHT as i32;
 
@@ -2302,11 +2363,13 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
         let rt_tm_can_copy = Rc::downgrade(&runtime);
         let rt_tm_open = Rc::downgrade(&runtime);
         let rt_tm_can_open = Rc::downgrade(&runtime);
+        let rt_tm_exp = Rc::downgrade(&runtime);
         let rt_tm_mode_get = Rc::downgrade(&runtime);
         let rt_tm_mode_set = Rc::downgrade(&runtime);
         let att_tm_copy = att_id.clone();
         let att_tm_can = att_id.clone();
         let att_tm_open = att_id.clone();
+        let att_tm_exp = att_id.clone();
         let tile_weak_ctx = tile.downgrade();
         attach_media_context_menu(
             &tile_outer,
@@ -2356,6 +2419,11 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                     .upgrade()
                     .is_some_and(|rt| !rt.cache.original_download_state(&att_tm_open).is_expired())
             }),
+            Rc::new(move || {
+                rt_tm_exp
+                    .upgrade()
+                    .is_some_and(|rt| rt.cache.original_download_state(&att_tm_exp).is_expired())
+            }),
             Some((
                 Rc::new(move || {
                     rt_tm_mode_get
@@ -2369,6 +2437,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                     }
                 }),
             )),
+            on_context_menu.clone(),
         );
 
         let col = (idx % 2) as i32;
@@ -2696,6 +2765,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
     let rt_sc_can_copy = Rc::downgrade(&runtime);
     let rt_sc_open = Rc::downgrade(&runtime);
     let rt_sc_can_open = Rc::downgrade(&runtime);
+    let rt_sc_exp = Rc::downgrade(&runtime);
     let rt_sc_mode_get = Rc::downgrade(&runtime);
     let rt_sc_mode_set = Rc::downgrade(&runtime);
     attach_media_context_menu(
@@ -2741,6 +2811,18 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
             drop(st);
             !rt.cache.original_download_state(&att_id).is_expired()
         }),
+        Rc::new(move || {
+            let Some(rt) = rt_sc_exp.upgrade() else {
+                return false;
+            };
+            let mut st = rt.state.borrow_mut();
+            st.clamp_to(rt.attachment_ids.len());
+            let Some(att_id) = rt.attachment_ids.get(st.active_index()).cloned() else {
+                return false;
+            };
+            drop(st);
+            rt.cache.original_download_state(&att_id).is_expired()
+        }),
         Some((
             Rc::new(move || {
                 rt_sc_mode_get
@@ -2754,6 +2836,7 @@ fn build_multi_image_stack<W: IsA<gtk::Widget>>(
                 }
             }),
         )),
+        on_context_menu,
     );
 
     // Keyboard shortcuts on focused stack: Left / Right / Space.
