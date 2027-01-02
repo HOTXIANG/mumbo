@@ -18,12 +18,14 @@ import com.mumbo.core.network.RefreshTokenRequest
 import com.mumbo.core.network.ServerBookmark
 import com.mumbo.core.network.ServerCapabilities
 import com.mumbo.core.network.ServerInfo
+import com.mumbo.core.voice.ChannelSwitchPhase
 import com.mumbo.core.voice.DownlinkAudioStatus
 import com.mumbo.core.voice.DownlinkAudioTransportEvent
 import com.mumbo.core.voice.E2EEConfig
 import com.mumbo.core.voice.E2EEKeySize
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.TalkingState
+import com.mumbo.core.voice.VoiceConnectionState
 import com.mumbo.core.voice.VoiceParticipant
 import com.mumbo.feature.channels.ui.AudioMixBadgeKind
 import com.mumbo.feature.channels.ui.AudioMixStatsFormatter
@@ -86,6 +88,7 @@ class AudioMixCoordinatorAndViewModelTest {
         var autoAckImmediately: Boolean = true,
         var legacyAudioMixUnavailable: Boolean = false,
         var failNextPutWith: Throwable? = null,
+        var failNextTokenCreateWith: Throwable? = null,
     ) : MumboControlPlaneClient {
         val tokenRequests = mutableListOf<CreateTokenRequest>()
         val refreshRequests = mutableListOf<RefreshTokenRequest>()
@@ -125,6 +128,10 @@ class AudioMixCoordinatorAndViewModelTest {
             request: CreateTokenRequest,
         ): JoinTokenResponse {
             tokenRequests += request
+            failNextTokenCreateWith?.let { err ->
+                failNextTokenCreateWith = null
+                throw err
+            }
             val ch = channels.firstOrNull { it.id == channelId }
             val isE2EE = ch?.isE2EEChannel == true
             val requestedMode = request.preferredAudioMixMode ?: storedMode
@@ -1106,6 +1113,97 @@ class AudioMixCoordinatorAndViewModelTest {
         assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
         assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
         assertEquals(AudioMixReason.Default, vm.uiState.value.downlinkAudioStatus.reason)
+
+        vm.leaveChannel()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `pre-join E2EE key survives token fetch failure so retryChannelSwitch stays Direct E2EE`() = runTest {
+        val api = AudioMixFakeApiClient(
+            channels = listOf(generalChannel),
+            tokenTtlSeconds = null,
+        )
+        val voice = FakeVoiceTransport().apply {
+            mimicDeferredPreJoinE2EEState = true
+        }
+        val vm = createViewModel(api, voice)
+
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+
+        val preJoinKey = ByteArray(16) { 0x6B }
+        vm.configureE2EE(E2EEConfig(rawKeyBytes = preJoinKey, keySize = E2EEKeySize.BITS_128))
+        runCurrent()
+        assertTrue(voice.hasPendingE2EEConfig)
+
+        // First join attempt fails while minting join token (before voiceTransport.connect).
+        api.failNextTokenCreateWith = MumboApiException.HttpError(503, "unavailable", "transient")
+        vm.joinChannel(generalChannel)
+        advanceUntilIdle()
+
+        assertEquals(ChannelSwitchPhase.FAILED, vm.channelSwitchState.value.status.phase)
+        assertNull(vm.uiState.value.activeChannelId)
+        assertTrue("Pre-join E2EE key must NOT be zeroized on token fetch failure", preJoinKey.all { it == 0x6B.toByte() })
+        assertTrue(voice.hasPendingE2EEConfig)
+
+        // Retrying the channel switch must still stage and enter Direct (E2EE), never plaintext Mixed!
+        voice.appliedDownlinkRoutings.clear()
+        vm.retryChannelSwitch()
+        advanceUntilIdle()
+
+        assertEquals("general", vm.uiState.value.activeChannelId)
+        assertFalse("Retry with pre-join E2EE must not subscribe mumbo-mix", voice.appliedDownlinkRoutings.first().subscribeMixTrack)
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.E2EE, vm.uiState.value.downlinkAudioStatus.reason)
+        assertTrue(preJoinKey.all { it == 0x6B.toByte() })
+
+        vm.leaveChannel()
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `failed switch token fetch while active E2EE room is reconnecting preserves live E2EE key`() = runTest {
+        val api = AudioMixFakeApiClient(
+            channels = listOf(generalChannel, loungeChannel),
+            tokenTtlSeconds = null,
+        )
+        val voice = FakeVoiceTransport()
+        val vm = createViewModel(api, voice)
+
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+        vm.joinChannel(generalChannel)
+        advanceUntilIdle()
+
+        // Enable local E2EE inside room A.
+        val roomAKey = ByteArray(16) { 0x4D }
+        vm.configureE2EE(E2EEConfig(rawKeyBytes = roomAKey, keySize = E2EEKeySize.BITS_128))
+        runCurrent()
+        assertTrue(vm.uiState.value.isActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.E2EE, vm.uiState.value.downlinkAudioStatus.reason)
+
+        // Simulate transient LiveKit RoomEvent.Reconnecting (Connecting state while room A stays alive).
+        voice.simulateReconnecting("mumbo-general")
+        runCurrent()
+        assertTrue(vm.uiState.value.connectionState is VoiceConnectionState.Connecting)
+
+        // Attempt switching to room B, but token mint fails (403) before connect() is touched.
+        api.failNextTokenCreateWith = MumboApiException.HttpError(403, "forbidden", "denied")
+        vm.joinChannel(loungeChannel)
+        advanceUntilIdle()
+
+        assertEquals(ChannelSwitchPhase.FAILED, vm.channelSwitchState.value.status.phase)
+        assertEquals("general", vm.uiState.value.activeChannelId)
+        assertTrue("Active reconnecting room E2EE key must NOT be zeroized on failed switch", roomAKey.all { it == 0x4D.toByte() })
+        assertTrue(voice.hasPendingE2EEConfig)
+        assertTrue(vm.uiState.value.isActiveChannelE2EE)
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.E2EE, vm.uiState.value.downlinkAudioStatus.reason)
+        assertEquals(1, vm.rotateE2EEKey())
 
         vm.leaveChannel()
         advanceUntilIdle()

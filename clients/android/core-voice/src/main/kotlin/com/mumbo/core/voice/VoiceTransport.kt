@@ -521,6 +521,11 @@ class FakeVoiceTransport(
     fun simulateChannelSwitch(command: ChannelSwitchCommand): ChannelSwitchAck? =
         channelSwitchHandler?.invoke(command)
 
+    /** Simulates a transient `RoomEvent.Reconnecting` state while the active room stays alive. */
+    fun simulateReconnecting(roomName: String = lastJoinToken?.roomName.orEmpty()) {
+        _state.update { it.copy(connectionState = VoiceConnectionState.Connecting(roomName)) }
+    }
+
     /**
      * Simulates an unexpected `RoomEvent.Disconnected` (e.g. network drop) matching
      * [LiveKitVoiceTransport]'s room-disconnect teardown, including E2EE key zeroization.

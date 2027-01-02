@@ -2672,6 +2672,8 @@ class ChannelSessionViewModel(
             val mintBearerToken = signedInSession?.accessToken
             val serverConnectMsForJoin = lastServerConnectMs
             var pendingToken: String? = null
+            var didStageAudioMixForConnect = false
+            var didAttemptTransportConnect = false
             try {
                 // Always read the latest persisted downlink audio preference right before token mint.
                 val requestedDownlinkMode = currentPreferredDownlinkAudioMode()
@@ -2719,11 +2721,11 @@ class ChannelSessionViewModel(
                     voiceTransport.state.value.connectionState is VoiceConnectionState.Connected
                 val preConnectLocalE2EE = !isReplacingActiveRoom &&
                     (hasPendingPreJoinE2EEConfig || voiceTransport.hasPendingE2EEConfig)
-                hasPendingPreJoinE2EEConfig = false
                 var channelIsE2EE = joinToken.isE2EEChannel ||
                     channel.isE2EEChannel ||
                     preConnectLocalE2EE
                 val listenerId = joinToken.identity.ifBlank { mintIdentity }
+                didStageAudioMixForConnect = true
                 val initialRouting = audioMixCoordinator.configureForChannelJoin(
                     channelId = channel.id,
                     listenerIdentity = listenerId,
@@ -2754,6 +2756,8 @@ class ChannelSessionViewModel(
                     }
                 }
                 try {
+                    didAttemptTransportConnect = true
+                    hasPendingPreJoinE2EEConfig = false
                     voiceTransport.connect(joinToken)
                 } finally {
                     progressTicker.cancel()
@@ -2918,20 +2922,30 @@ class ChannelSessionViewModel(
                 if (gen != channelSwitchGen) {
                     return@launch
                 }
-                if (_uiState.value.activeChannelId == null) {
-                    resetAudioMixSessionState(resetServerCapabilities = false)
+                if (didStageAudioMixForConnect && _uiState.value.activeChannelId == null) {
+                    resetAudioMixSessionState(
+                        resetServerCapabilities = false,
+                        clearE2EE = didAttemptTransportConnect,
+                    )
                     voiceTransport.applyDownlinkAudioRouting(DownlinkAudioRouting.DEFAULT_DIRECT)
                 }
                 throw cancel
             } catch (err: Throwable) {
                 if (gen != channelSwitchGen) return@launch
-                if (_uiState.value.activeChannelId == null) {
+                val currentActiveChannelId = _uiState.value.activeChannelId
+                if (currentActiveChannelId == null) {
                     clearSensitiveAttachmentState()
                 }
-                if (_uiState.value.activeChannelId == null ||
-                    voiceTransport.state.value.connectionState !is VoiceConnectionState.Connected
+                val connectionState = voiceTransport.state.value.connectionState
+                val lostVoiceConnection = connectionState is VoiceConnectionState.Disconnected ||
+                    connectionState is VoiceConnectionState.Failed
+                if ((currentActiveChannelId == null && didStageAudioMixForConnect) ||
+                    (currentActiveChannelId != null && lostVoiceConnection)
                 ) {
-                    resetAudioMixSessionState(resetServerCapabilities = false)
+                    resetAudioMixSessionState(
+                        resetServerCapabilities = false,
+                        clearE2EE = didAttemptTransportConnect || currentActiveChannelId != null,
+                    )
                     voiceTransport.applyDownlinkAudioRouting(DownlinkAudioRouting.DEFAULT_DIRECT)
                     _uiState.update { it.copy(isActiveChannelE2EE = false) }
                 }
@@ -4939,10 +4953,15 @@ class ChannelSessionViewModel(
         joinTokenRefreshJob = null
     }
 
-    private fun resetAudioMixSessionState(resetServerCapabilities: Boolean = false) {
+    private fun resetAudioMixSessionState(
+        resetServerCapabilities: Boolean = false,
+        clearE2EE: Boolean = true,
+    ) {
         cancelJoinTokenRefresh()
-        hasPendingPreJoinE2EEConfig = false
-        runCatching { voiceTransport.configureE2EE(null) }
+        if (clearE2EE) {
+            hasPendingPreJoinE2EEConfig = false
+            runCatching { voiceTransport.configureE2EE(null) }
+        }
         audioMixCoordinator.setServerSync(null)
         if (resetServerCapabilities) {
             audioMixCoordinator.updateServerCapabilities(false)
