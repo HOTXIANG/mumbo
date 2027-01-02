@@ -1,5 +1,6 @@
 package com.mumbo.feature.channels.ui
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
@@ -89,6 +90,7 @@ fun LiveBadgePill(
     modifier: Modifier = Modifier,
 ) {
     if (count <= 0) return
+    val reducedMotion = rememberMochiReducedMotion()
     val label = if (count > 1) "LIVE $count" else "LIVE"
     val accessibility = if (count == 1) "1 live stream active" else "$count live streams active"
 
@@ -108,14 +110,28 @@ fun LiveBadgePill(
                     .clip(CircleShape)
                     .background(Color.White),
             )
-            Text(
-                text = label,
-                color = Color.White,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.3.sp,
-                maxLines = 1,
-            )
+            AnimatedContent(
+                targetState = label,
+                transitionSpec = {
+                    MumboMotionTokens.numericCountContentTransform(
+                        reducedMotion = reducedMotion,
+                        increasing = true,
+                    )
+                },
+                label = "liveBadgeCount",
+            ) { currentLabel ->
+                Text(
+                    text = currentLabel,
+                    color = Color.White,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.3.sp,
+                    maxLines = 1,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                )
+            }
         }
     }
 }
@@ -296,7 +312,11 @@ fun LiveStageView(
     modifier: Modifier = Modifier,
 ) {
     val cleanSplitError = splitStreamErrorMessage?.trim()?.takeIf { it.isNotEmpty() }
-    if (streams.isEmpty() && cleanSplitError == null) return
+    val hasStageBanner = streams.isNotEmpty() || cleanSplitError != null
+    var lastSplitError by remember { mutableStateOf("") }
+    if (cleanSplitError != null) {
+        lastSplitError = cleanSplitError
+    }
 
     var isTheatreMode by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
@@ -307,92 +327,126 @@ fun LiveStageView(
         Modifier
     } else {
         Modifier.animateContentSize(
-            animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+            animationSpec = MumboMotionTokens.intSizeSpec(
+                kind = MumboMotionTokenKind.BANNER_SLIDE,
+                reducedMotion = false,
+            ),
         )
     }
 
+    AnimatedVisibility(
+        visible = hasStageBanner,
+        enter = MumboMotionTokens.bannerSlideEnter(
+            fromTop = true,
+            reducedMotion = reducedMotion,
+        ),
+        exit = MumboMotionTokens.bannerSlideExit(
+            fromTop = true,
+            reducedMotion = reducedMotion,
+        ),
+        modifier = modifier,
+    ) {
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = NeoMumbleTokens.LiveOuterPadding, vertical = 6.dp)
             .then(sizeModifier),
         verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.LiveControlSpacing),
     ) {
-        if (cleanSplitError != null) {
+        AnimatedVisibility(
+            visible = cleanSplitError != null,
+            enter = MumboMotionTokens.bannerSlideEnter(
+                fromTop = true,
+                reducedMotion = reducedMotion,
+            ),
+            exit = MumboMotionTokens.bannerSlideExit(
+                fromTop = true,
+                reducedMotion = reducedMotion,
+            ),
+        ) {
             SplitStreamErrorBanner(
-                message = cleanSplitError,
+                message = cleanSplitError ?: lastSplitError,
                 splitNodeBadgeLabel = splitNodeBadgeLabel,
                 onRetry = onRetrySplitStream,
             )
         }
-        if (streams.isEmpty()) {
-            return@Column
-        }
-        if (watchedStream == null) {
-            OnDemandWatchShelf(
-                channelName = channelName,
-                streams = streams,
-                voiceNodeBadgeLabel = voiceNodeBadgeLabel,
-                splitNodeBadgeLabel = splitNodeBadgeLabel,
-                onWatchStream = onWatchStream,
-            )
-        } else {
-            val trackInfo = resolveTrackInfo(watchedStream, liveVideoTracks)
-            val trackSid = trackInfo?.trackSid ?: watchedStream.trackSid
-            val qos = trackSid?.let { videoQoSByTrackSid[it] }
-            val audioOverride = streamAudioOverrideLookup(watchedStream.streamId)
-            val stageHeight = if (isTheatreMode) {
-                NeoMumbleTokens.LiveTheatrePlayerHeight
-            } else {
-                NeoMumbleTokens.LiveInlinePlayerHeight
-            }
+        if (streams.isNotEmpty()) {
+            AnimatedContent(
+                targetState = watchedStream?.streamId,
+                transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+                label = "liveStageFocus",
+            ) { activeStreamId ->
+                val resolvedWatched = activeStreamId?.let { id -> streams.firstOrNull { it.streamId == id } }
+                if (resolvedWatched == null) {
+                    OnDemandWatchShelf(
+                        channelName = channelName,
+                        streams = streams,
+                        voiceNodeBadgeLabel = voiceNodeBadgeLabel,
+                        splitNodeBadgeLabel = splitNodeBadgeLabel,
+                        onWatchStream = onWatchStream,
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(NeoMumbleTokens.LiveControlSpacing)) {
+                        val trackInfo = resolveTrackInfo(resolvedWatched, liveVideoTracks)
+                        val trackSid = trackInfo?.trackSid ?: resolvedWatched.trackSid
+                        val qos = trackSid?.let { videoQoSByTrackSid[it] }
+                        val audioOverride = streamAudioOverrideLookup(resolvedWatched.streamId)
+                        val stageHeight = if (isTheatreMode) {
+                            NeoMumbleTokens.LiveTheatrePlayerHeight
+                        } else {
+                            NeoMumbleTokens.LiveInlinePlayerHeight
+                        }
 
-            LiveStagePlayerCard(
-                stream = watchedStream,
-                trackSid = trackSid,
-                isSubscribed = watchedStream.streamId in subscribedStreamIds &&
-                    (trackInfo?.isSubscribed != false),
-                qos = qos,
-                audioOverride = audioOverride,
-                isGlobalDeafened = isGlobalDeafened,
-                showStatsHud = showStatsHud,
-                isTheatreMode = isTheatreMode,
-                isFullscreen = false,
-                reducedMotion = reducedMotion,
-                voiceNodeBadgeLabel = voiceNodeBadgeLabel,
-                splitNodeBadgeLabel = splitNodeBadgeLabel,
-                onToggleStats = { showStatsHud = !showStatsHud },
-                onToggleTheatre = { isTheatreMode = !isTheatreMode },
-                onToggleFullscreen = { isFullscreen = true },
-                onClose = { onStopWatchingStream(watchedStream.streamId) },
-                onVolumeChange = { onStreamVolumeChange(watchedStream.streamId, it) },
-                onMuteChange = { onStreamMuteChange(watchedStream.streamId, it) },
-                videoContent = videoContent,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(stageHeight),
-            )
-
-            // Secondary stream thumbnail switcher strip (up to 2+ streams).
-            val otherStreams = streams.filterNot { it.streamId == watchedStream.streamId }
-            if (otherStreams.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.LiveControlSpacing),
-                ) {
-                    otherStreams.forEach { secondary ->
-                        val isSecondarySubscribed = secondary.streamId in subscribedStreamIds
-                        SecondaryStreamThumbnailCard(
-                            stream = secondary,
-                            isSubscribed = isSecondarySubscribed,
-                            onClick = { onWatchStream(secondary.streamId) },
+                        LiveStagePlayerCard(
+                            stream = resolvedWatched,
+                            trackSid = trackSid,
+                            isSubscribed = resolvedWatched.streamId in subscribedStreamIds &&
+                                (trackInfo?.isSubscribed != false),
+                            qos = qos,
+                            audioOverride = audioOverride,
+                            isGlobalDeafened = isGlobalDeafened,
+                            showStatsHud = showStatsHud,
+                            isTheatreMode = isTheatreMode,
+                            isFullscreen = false,
+                            reducedMotion = reducedMotion,
+                            voiceNodeBadgeLabel = voiceNodeBadgeLabel,
+                            splitNodeBadgeLabel = splitNodeBadgeLabel,
+                            onToggleStats = { showStatsHud = !showStatsHud },
+                            onToggleTheatre = { isTheatreMode = !isTheatreMode },
+                            onToggleFullscreen = { isFullscreen = true },
+                            onClose = { onStopWatchingStream(resolvedWatched.streamId) },
+                            onVolumeChange = { onStreamVolumeChange(resolvedWatched.streamId, it) },
+                            onMuteChange = { onStreamMuteChange(resolvedWatched.streamId, it) },
+                            videoContent = videoContent,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(stageHeight),
                         )
+
+                        // Secondary stream thumbnail switcher strip (up to 2+ streams).
+                        val otherStreams = streams.filterNot { it.streamId == resolvedWatched.streamId }
+                        if (otherStreams.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(NeoMumbleTokens.LiveControlSpacing),
+                            ) {
+                                otherStreams.forEach { secondary ->
+                                    val isSecondarySubscribed = secondary.streamId in subscribedStreamIds
+                                    SecondaryStreamThumbnailCard(
+                                        stream = secondary,
+                                        isSubscribed = isSecondarySubscribed,
+                                        onClick = { onWatchStream(secondary.streamId) },
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
     }
 
     if (isFullscreen && watchedStream != null) {

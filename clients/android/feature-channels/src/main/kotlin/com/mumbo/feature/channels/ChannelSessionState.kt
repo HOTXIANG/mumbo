@@ -18,6 +18,7 @@ import com.mumbo.core.network.LiveStreamPreset
 import com.mumbo.core.network.MediaNodeSummary
 import com.mumbo.core.network.PeerReadReceipt
 import com.mumbo.core.network.PresenceParticipant
+import com.mumbo.core.network.ReactionSummary
 import com.mumbo.core.network.ReadCursorDto
 import com.mumbo.core.network.SavedIdentitySummary
 import com.mumbo.core.network.ServerBookmark
@@ -496,6 +497,8 @@ data class ChannelChatMessage(
     val mentionAll: Boolean = false,
     val editedAt: String? = null,
     val deletedAt: String? = null,
+    val replyToId: String? = null,
+    val reactions: List<ReactionSummary> = emptyList(),
 )
 
 @Immutable
@@ -1016,6 +1019,11 @@ data class ChannelSessionUiState(
 
     val currentChatChannelId: String?
         get() = activeChannelId ?: selectedChannelId ?: serverInfo?.rootChannelId
+
+    val canManageCurrentChannelMessages: Boolean
+        get() = currentChatChannelId?.let { id ->
+            channels.firstOrNull { it.id == id }?.myPermissions?.manageMessages == true
+        } == true
 
     val currentChatMessages: List<ChannelChatMessage>
         get() = currentChatChannelId?.let { chatMessagesByChannel[it] }.orEmpty()

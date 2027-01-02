@@ -1,5 +1,9 @@
 package com.mumbo.feature.channels.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,7 +32,6 @@ import androidx.compose.material.icons.automirrored.filled.Message
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Search
@@ -51,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -58,6 +62,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -133,6 +138,7 @@ fun MentionAutocompleteOverlay(
 ) {
     if (candidates.isEmpty()) return
     val palette = rememberNeoMumblePalette()
+    val reducedMotion = rememberMochiReducedMotion()
     val clampedIndex = selectedIndex.coerceIn(0, candidates.lastIndex)
 
     MochiStaticGlassChrome(
@@ -164,11 +170,19 @@ fun MentionAutocompleteOverlay(
             ) { index, candidate ->
                 val isSelected = index == clampedIndex
                 val rowShape = RoundedCornerShape(MentionTokens.PopoverRowCornerRadius)
-                val rowBg = if (isSelected) {
+                val targetRowBg = if (isSelected) {
                     MentionTokens.selectionRowColor(palette.accentBlue, palette.isDark)
                 } else {
                     Color.Transparent
                 }
+                val rowBg by animateColorAsState(
+                    targetValue = targetRowBg,
+                    animationSpec = MumboMotionTokens.colorSpec(
+                        kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+                        reducedMotion = reducedMotion,
+                    ),
+                    label = "mentionRowSelectionBg",
+                )
                 val candidateHandle = preferredDisplayHandle(
                     username = candidate.alias,
                     userId = candidate.identity,
@@ -350,6 +364,7 @@ fun DirectUnreadBadge(
 ) {
     val badgeText = ReadReceiptPolicy.formatUnreadBadge(unreadCount) ?: return
     val palette = rememberNeoMumblePalette()
+    val reducedMotion = rememberMochiReducedMotion()
     val horizontalPadding = if (unreadCount < 10) 0.dp else 5.dp
     Surface(
         shape = CircleShape,
@@ -362,15 +377,26 @@ fun DirectUnreadBadge(
             contentAlignment = Alignment.Center,
             modifier = Modifier.padding(horizontal = horizontalPadding),
         ) {
-            Text(
-                text = badgeText,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                color = DirectMessageTokens.UnreadBadgeContent,
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFeatureSettings = "tnum",
-                ),
-            )
+            AnimatedContent(
+                targetState = badgeText,
+                transitionSpec = {
+                    MumboMotionTokens.numericCountContentTransform(
+                        reducedMotion = reducedMotion,
+                        increasing = true,
+                    )
+                },
+                label = "dmUnreadBadgeCount",
+            ) { labelText ->
+                Text(
+                    text = labelText,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = DirectMessageTokens.UnreadBadgeContent,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFeatureSettings = "tnum",
+                    ),
+                )
+            }
         }
     }
 }
@@ -396,6 +422,19 @@ fun DirectMessageSection(
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedMotion = rememberMochiReducedMotion()
+    val chevronDegrees by animateFloatAsState(
+        targetValue = MumboMotionTokens.disclosureChevronDegrees(isExpanded = isExpanded),
+        animationSpec = MumboMotionTokens.floatSpec(
+            kind = MumboMotionTokenKind.INTERACTIVE_PRESS,
+            reducedMotion = reducedMotion,
+        ),
+        label = "dmChevronRotation",
+    )
+    var lastTotalUnread by remember { mutableIntStateOf(totalUnreadCount.coerceAtLeast(1)) }
+    if (totalUnreadCount > 0) {
+        lastTotalUnread = totalUnreadCount
+    }
     val sectionTitle = if (isChinese) "私信" else "DIRECT MESSAGES"
     val expandHint = if (isExpanded) {
         if (isChinese) "收起私信" else "Collapse direct messages"
@@ -429,10 +468,12 @@ fun DirectMessageSection(
                 },
         ) {
             Icon(
-                imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                imageVector = Icons.Default.ChevronRight,
                 contentDescription = null,
                 tint = palette.labelTertiary,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier
+                    .size(16.dp)
+                    .graphicsLayer { rotationZ = chevronDegrees },
             )
             Spacer(modifier = Modifier.width(4.dp))
             Text(
@@ -445,9 +486,15 @@ fun DirectMessageSection(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
             )
-            if (!isExpanded && totalUnreadCount > 0) {
-                DirectUnreadBadge(unreadCount = totalUnreadCount)
-                Spacer(modifier = Modifier.width(4.dp))
+            AnimatedVisibility(
+                visible = !isExpanded && totalUnreadCount > 0,
+                enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                exit = MumboMotionTokens.badgePopExit(reducedMotion),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    DirectUnreadBadge(unreadCount = if (totalUnreadCount > 0) totalUnreadCount else lastTotalUnread)
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
             }
             Box(
                 contentAlignment = Alignment.Center,
@@ -468,7 +515,15 @@ fun DirectMessageSection(
             }
         }
 
-        if (isExpanded) {
+        AnimatedVisibility(
+            visible = isExpanded,
+            enter = MumboMotionTokens.disclosureEnter(reducedMotion),
+            exit = MumboMotionTokens.disclosureExit(reducedMotion),
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
             if (conversations.isEmpty()) {
                 Text(
                     text = if (isChinese) "暂无私信会话" else "No direct messages yet",
@@ -489,6 +544,10 @@ fun DirectMessageSection(
                     val isSelected = activeDirectPeer == peerId
                     val isOnline = isPeerOnlineLookup(peerId)
                     val unread = unreadCountLookup(peerId)
+                    var lastRowUnread by remember(peerId) { mutableIntStateOf(unread.coerceAtLeast(1)) }
+                    if (unread > 0) {
+                        lastRowUnread = unread
+                    }
                     val rawPreview = conversation.lastMessagePreview.ifBlank {
                         MentionsAndDmPolicy.IMAGE_PREVIEW_PLACEHOLDER
                     }
@@ -503,11 +562,19 @@ fun DirectMessageSection(
                         isChineseLocale = isChinese,
                     )
                     val rowShape = RoundedCornerShape(DirectMessageTokens.RowCornerRadius)
-                    val rowBg = if (isSelected) {
+                    val targetRowBg = if (isSelected) {
                         DirectMessageTokens.selectedRowFill(palette.accentBlue, palette.isDark)
                     } else {
                         Color.Transparent
                     }
+                    val rowBg by animateColorAsState(
+                        targetValue = targetRowBg,
+                        animationSpec = MumboMotionTokens.colorSpec(
+                            kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+                            reducedMotion = reducedMotion,
+                        ),
+                        label = "dmRowSelectionBg",
+                    )
                     val statusWord = if (isOnline) {
                         if (isChinese) "在线" else "Online"
                     } else {
@@ -586,13 +653,18 @@ fun DirectMessageSection(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f),
                                 )
-                                if (unread > 0) {
-                                    DirectUnreadBadge(unreadCount = unread)
+                                AnimatedVisibility(
+                                    visible = unread > 0,
+                                    enter = MumboMotionTokens.badgePopEnter(reducedMotion),
+                                    exit = MumboMotionTokens.badgePopExit(reducedMotion),
+                                ) {
+                                    DirectUnreadBadge(unreadCount = if (unread > 0) unread else lastRowUnread)
                                 }
                             }
                         }
                     }
                 }
+            }
             }
         }
     }

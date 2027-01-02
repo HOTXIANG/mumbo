@@ -821,11 +821,20 @@ object ReadReceiptPolicy {
                 // Prefer authoritative server record, and on equal id/seq prefer newer editedAt or newly set deletedAt.
                 val shouldReplace = shouldIncomingReplaceExisting(prev, candidate)
                 val merged = if (shouldReplace) {
+                    val isCandidateDeleted = !candidate.deletedAt.isNullOrBlank()
+                    val resolvedReactions = when {
+                        isCandidateDeleted -> emptyList()
+                        candidate.reactions.isNotEmpty() -> candidate.reactions
+                        prev.reactions.isNotEmpty() && candidate.editedAt != prev.editedAt -> prev.reactions
+                        else -> candidate.reactions
+                    }
                     candidate.copy(
                         isLocal = prev.isLocal || candidate.isLocal,
                         clientMsgId = candidate.clientMsgId.ifBlank { prev.clientMsgId },
                         timestampEpochMs = if (candidate.timestampEpochMs > 0L) candidate.timestampEpochMs else prev.timestampEpochMs,
                         timestampLabel = candidate.timestampLabel.ifBlank { prev.timestampLabel },
+                        replyToId = candidate.replyToId ?: prev.replyToId,
+                        reactions = resolvedReactions,
                         deliveryState = if (candidate.deliveryState == MessageDeliveryState.FAILED) {
                             candidate.deliveryState
                         } else {

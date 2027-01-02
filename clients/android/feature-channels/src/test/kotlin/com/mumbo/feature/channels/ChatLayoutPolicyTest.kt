@@ -63,6 +63,133 @@ class ChatLayoutPolicyTest {
     }
 
     @Test
+    fun jumpButtonHysteresisAndAutoHideCoverMomentumShortContentEmptyAndImeResize() {
+        val density = 2f // 152dp = 304px reveal, 56dp = 112px hide, 24dp = 48px lock
+
+        // Scrolling away from bottom stays hidden until >= 152dp.
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 200,
+                density = density,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = false,
+            ),
+        )
+        assertTrue(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 304,
+                density = density,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = false,
+            ),
+        )
+
+        // Once visible, hysteresis keeps it visible inside (56dp, 152dp) during item recycling
+        // and hides cleanly once back within <= 56dp.
+        assertTrue(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 113,
+                density = density,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = true,
+            ),
+        )
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 112,
+                density = density,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = true,
+            ),
+        )
+
+        // Short content / momentum settle at bottom (`canScrollForward == false`) ALWAYS hides
+        // even if a transient IME or composer height change inflated `distancePx`.
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 600,
+                density = density,
+                hasMessages = true,
+                canScrollForward = false,
+                currentlyVisible = true,
+            ),
+        )
+        assertTrue(
+            ChatScrollPolicy.isAtBottom(
+                distancePx = 600,
+                density = density,
+                canScrollForward = false,
+                hasMessages = true,
+            ),
+        )
+
+        // Empty timeline ALWAYS hides and is considered at bottom.
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 500,
+                density = density,
+                hasMessages = false,
+                canScrollForward = true,
+                currentlyVisible = true,
+            ),
+        )
+        assertTrue(
+            ChatScrollPolicy.isAtBottom(
+                distancePx = 500,
+                density = density,
+                canScrollForward = true,
+                hasMessages = false,
+            ),
+        )
+
+        // Active bottom lock (e.g. IME opens while anchored at bottom) or programmatic jump ALWAYS hides.
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 500,
+                density = density,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = true,
+                isLockedToBottom = true,
+            ),
+        )
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 500,
+                density = density,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = true,
+                isJumpingToBottom = true,
+            ),
+        )
+
+        // Guard against invalid density or negative distances.
+        assertFalse(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = -20,
+                density = Float.NaN,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = true,
+            ),
+        )
+        assertTrue(
+            ChatScrollPolicy.resolveJumpButtonVisibility(
+                distancePx = 200,
+                density = 0f,
+                hasMessages = true,
+                canScrollForward = true,
+                currentlyVisible = false,
+            ),
+        )
+    }
+
+    @Test
     fun distanceUsesMeasuredRowsThenKnownTrailingRowsThenAverages() {
         assertEquals(0, ChatScrollPolicy.distanceToBottomPx(emptyList(), 0, 500))
         assertEquals(0, ChatScrollPolicy.distanceToBottomPx(listOf(row(0, 0, 100)), 1, 500))

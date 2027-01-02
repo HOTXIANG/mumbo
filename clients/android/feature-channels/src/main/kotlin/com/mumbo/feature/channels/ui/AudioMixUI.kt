@@ -1,5 +1,8 @@
 package com.mumbo.feature.channels.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -29,6 +32,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -357,23 +361,24 @@ fun AudioMixRouteBadge(
     modifier: Modifier = Modifier,
 ) {
     val palette = rememberNeoMumblePalette()
-    val foreground: Color
-    val background: Color
-    val borderColor: Color
+    val reducedMotion = rememberMochiReducedMotion()
+    val targetForeground: Color
+    val targetBackground: Color
+    val targetBorderColor: Color
 
     if (isOnAccentBackground) {
-        foreground = Color.White
-        background = Color.White.copy(alpha = 0.22f)
-        borderColor = Color.White.copy(alpha = 0.42f)
+        targetForeground = Color.White
+        targetBackground = Color.White.copy(alpha = 0.22f)
+        targetBorderColor = Color.White.copy(alpha = 0.42f)
     } else when (kind) {
         AudioMixBadgeKind.SERVER_MIX -> {
-            foreground = palette.labelSecondary
-            background = if (palette.isDark) {
+            targetForeground = palette.labelSecondary
+            targetBackground = if (palette.isDark) {
                 Color.White.copy(alpha = 0.11f)
             } else {
                 palette.labelPrimary.copy(alpha = 0.08f)
             }
-            borderColor = if (palette.isDark) {
+            targetBorderColor = if (palette.isDark) {
                 Color.White.copy(alpha = 0.18f)
             } else {
                 palette.labelPrimary.copy(alpha = 0.14f)
@@ -381,16 +386,19 @@ fun AudioMixRouteBadge(
         }
 
         AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX -> {
-            foreground = palette.accentBlue
-            background = palette.accentBlue.copy(alpha = if (palette.isDark) 0.22f else 0.14f)
-            borderColor = palette.accentBlue.copy(alpha = if (palette.isDark) 0.42f else 0.32f)
+            targetForeground = palette.accentBlue
+            targetBackground = palette.accentBlue.copy(alpha = if (palette.isDark) 0.22f else 0.14f)
+            targetBorderColor = palette.accentBlue.copy(alpha = if (palette.isDark) 0.42f else 0.32f)
         }
     }
 
-    val labelText = when (kind) {
-        AudioMixBadgeKind.SERVER_MIX -> AudioMixCopy.serverMixBadge(isChinese)
-        AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX -> AudioMixCopy.splitTrackLocalFxBadge(isChinese)
-    }
+    val colorAnimSpec = MumboMotionTokens.colorSpec(
+        kind = MumboMotionTokenKind.STATE_CROSSFADE,
+        reducedMotion = reducedMotion,
+    )
+    val foreground by animateColorAsState(targetValue = targetForeground, animationSpec = colorAnimSpec, label = "audioMixBadgeFg")
+    val background by animateColorAsState(targetValue = targetBackground, animationSpec = colorAnimSpec, label = "audioMixBadgeBg")
+    val borderColor by animateColorAsState(targetValue = targetBorderColor, animationSpec = colorAnimSpec, label = "audioMixBadgeBorder")
     val accessibilityText = AudioMixCopy.badgeAccessibilityDescription(kind, isChinese)
 
     Surface(
@@ -401,39 +409,49 @@ fun AudioMixRouteBadge(
             contentDescription = accessibilityText
         },
     ) {
-        Row(
-            modifier = Modifier.padding(
-                horizontal = AudioMixUiStyle.BadgeHorizontalPadding,
-                vertical = AudioMixUiStyle.BadgeVerticalPadding,
-            ),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(AudioMixUiStyle.BadgeIconSpacing),
-        ) {
-            if (isPending) {
-                CircularProgressIndicator(
+        AnimatedContent(
+            targetState = kind to isPending,
+            transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+            label = "audioMixBadgeContent",
+        ) { (currentKind, pending) ->
+            val currentLabel = when (currentKind) {
+                AudioMixBadgeKind.SERVER_MIX -> AudioMixCopy.serverMixBadge(isChinese)
+                AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX -> AudioMixCopy.splitTrackLocalFxBadge(isChinese)
+            }
+            Row(
+                modifier = Modifier.padding(
+                    horizontal = AudioMixUiStyle.BadgeHorizontalPadding,
+                    vertical = AudioMixUiStyle.BadgeVerticalPadding,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AudioMixUiStyle.BadgeIconSpacing),
+            ) {
+                if (pending) {
+                    CircularProgressIndicator(
+                        color = foreground,
+                        strokeWidth = 1.5.dp,
+                        modifier = Modifier.size(11.dp),
+                    )
+                } else {
+                    Icon(
+                        imageVector = when (currentKind) {
+                            AudioMixBadgeKind.SERVER_MIX -> Icons.Default.GraphicEq
+                            AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX -> Icons.Default.Tune
+                        },
+                        contentDescription = null,
+                        tint = foreground,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+                Text(
+                    text = currentLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
                     color = foreground,
-                    strokeWidth = 1.5.dp,
-                    modifier = Modifier.size(11.dp),
-                )
-            } else {
-                Icon(
-                    imageVector = when (kind) {
-                        AudioMixBadgeKind.SERVER_MIX -> Icons.Default.GraphicEq
-                        AudioMixBadgeKind.SPLIT_TRACK_LOCAL_FX -> Icons.Default.Tune
-                    },
-                    contentDescription = null,
-                    tint = foreground,
-                    modifier = Modifier.size(12.dp),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-            Text(
-                text = labelText,
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = foreground,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
     }
 }
@@ -454,6 +472,7 @@ fun DownlinkAudioModeCard(
     isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedMotion = rememberMochiReducedMotion()
     val pickerState = DownlinkAudioPickerState.resolve(
         preferredMode = preferredMode,
         status = downlinkAudioStatus,
@@ -479,7 +498,11 @@ fun DownlinkAudioModeCard(
             onSelect = onSelectMode,
         )
 
-        if (pickerState.isModeSwitchInFlight) {
+        AnimatedVisibility(
+            visible = pickerState.isModeSwitchInFlight,
+            enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+            exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -506,35 +529,41 @@ fun DownlinkAudioModeCard(
             AudioMixCopy.directModeFootnote(isChinese)
         }
 
-        Row(
-            verticalAlignment = Alignment.Top,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (disabledReason != null) {
-                Icon(
-                    imageVector = if (disabledReason == DownlinkAudioDisabledReason.E2EE) {
-                        Icons.Default.Lock
-                    } else {
-                        Icons.Default.Warning
-                    },
-                    contentDescription = null,
-                    tint = if (disabledReason == DownlinkAudioDisabledReason.E2EE) {
-                        palette.labelSecondary
-                    } else {
-                        palette.warningOrange
-                    },
-                    modifier = Modifier
-                        .padding(top = 2.dp)
-                        .size(14.dp),
+        AnimatedContent(
+            targetState = disabledReason to footnoteText,
+            transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+            label = "audioMixModeFootnote",
+        ) { (currentReason, currentFootnote) ->
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (currentReason != null) {
+                    Icon(
+                        imageVector = if (currentReason == DownlinkAudioDisabledReason.E2EE) {
+                            Icons.Default.Lock
+                        } else {
+                            Icons.Default.Warning
+                        },
+                        contentDescription = null,
+                        tint = if (currentReason == DownlinkAudioDisabledReason.E2EE) {
+                            palette.labelSecondary
+                        } else {
+                            palette.warningOrange
+                        },
+                        modifier = Modifier
+                            .padding(top = 2.dp)
+                            .size(14.dp),
+                    )
+                }
+                Text(
+                    text = currentFootnote,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.labelSecondary,
+                    modifier = Modifier.weight(1f),
                 )
             }
-            Text(
-                text = footnoteText,
-                style = MaterialTheme.typography.bodySmall,
-                color = palette.labelSecondary,
-                modifier = Modifier.weight(1f),
-            )
         }
     }
 }
@@ -558,6 +587,7 @@ fun PerUserAudioMixSection(
     isChinese: Boolean = ReadReceiptPolicy.isChineseLocale(),
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedMotion = rememberMochiReducedMotion()
     val state = PerUserAudioMixControlState.resolve(
         userId = userId,
         override = override,
@@ -589,178 +619,204 @@ fun PerUserAudioMixSection(
             )
         }
 
-        when (val mode = state.interactionMode) {
-            PerUserAudioMixInteractionMode.ActiveMixed -> {
-                val buttonEnabled = !state.isPending && !state.isLockedByActiveLocalFx
-                val targetSplit = !state.isSplitActive
-                val buttonLabel = if (state.isSplitActive) {
-                    AudioMixCopy.returnToServerMixAction(isChinese)
-                } else {
-                    AudioMixCopy.splitTrackAction(isChinese)
-                }
-                OutlinedButton(
-                    onClick = { onSetManualSplit(targetSplit) },
-                    enabled = buttonEnabled,
-                    shape = glassRoundedShape(14.dp),
-                    border = palette.glassBorderStroke(
-                        if (buttonEnabled) palette.accentBlue.copy(alpha = 0.45f) else palette.glassBorder,
-                    ),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = palette.accentBlue,
-                        disabledContentColor = palette.labelTertiary,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight),
-                ) {
-                    Icon(
-                        imageVector = if (state.isSplitActive) Icons.Default.GraphicEq else Icons.Default.Tune,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(buttonLabel)
-                }
-
-                if (state.isAutoSplitForFx) {
-                    Text(
-                        text = AudioMixCopy.autoSplitForFxNote(isChinese),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.labelSecondary,
-                    )
-                }
-                if (state.isLockedByActiveLocalFx) {
-                    Text(
-                        text = AudioMixCopy.disableLocalFxHint(isChinese),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.labelSecondary,
-                    )
-                }
-
-                state.scopedError?.takeIf { it.isNotBlank() }?.let { errText ->
-                    Row(
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Warning,
-                            contentDescription = null,
-                            tint = palette.warningOrange,
+        AnimatedContent(
+            targetState = state.interactionMode,
+            transitionSpec = { MumboMotionTokens.stateCrossfadeContentTransform(reducedMotion) },
+            label = "perUserAudioMixMode",
+        ) { mode ->
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                when (mode) {
+                    PerUserAudioMixInteractionMode.ActiveMixed -> {
+                        val buttonEnabled = !state.isPending && !state.isLockedByActiveLocalFx
+                        val targetSplit = !state.isSplitActive
+                        val buttonLabel = if (state.isSplitActive) {
+                            AudioMixCopy.returnToServerMixAction(isChinese)
+                        } else {
+                            AudioMixCopy.splitTrackAction(isChinese)
+                        }
+                        OutlinedButton(
+                            onClick = { onSetManualSplit(targetSplit) },
+                            enabled = buttonEnabled,
+                            shape = glassRoundedShape(14.dp),
+                            border = palette.glassBorderStroke(
+                                if (buttonEnabled) palette.accentBlue.copy(alpha = 0.45f) else palette.glassBorder,
+                            ),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = palette.accentBlue,
+                                disabledContentColor = palette.labelTertiary,
+                            ),
                             modifier = Modifier
-                                .padding(top = 2.dp)
-                                .size(14.dp),
+                                .fillMaxWidth()
+                                .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight),
+                        ) {
+                            Icon(
+                                imageVector = if (state.isSplitActive) Icons.Default.GraphicEq else Icons.Default.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(buttonLabel)
+                        }
+
+                        AnimatedVisibility(
+                            visible = state.isAutoSplitForFx,
+                            enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+                            exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+                        ) {
+                            Text(
+                                text = AudioMixCopy.autoSplitForFxNote(isChinese),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.labelSecondary,
+                            )
+                        }
+                        AnimatedVisibility(
+                            visible = state.isLockedByActiveLocalFx,
+                            enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+                            exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+                        ) {
+                            Text(
+                                text = AudioMixCopy.disableLocalFxHint(isChinese),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.labelSecondary,
+                            )
+                        }
+
+                        val activeError = state.scopedError?.takeIf { it.isNotBlank() }
+                        AnimatedVisibility(
+                            visible = activeError != null,
+                            enter = MumboMotionTokens.bannerSlideEnter(fromTop = true, reducedMotion = reducedMotion),
+                            exit = MumboMotionTokens.bannerSlideExit(fromTop = true, reducedMotion = reducedMotion),
+                        ) {
+                            activeError?.let { errText ->
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = palette.warningOrange,
+                                        modifier = Modifier
+                                            .padding(top = 2.dp)
+                                            .size(14.dp),
+                                    )
+                                    Text(
+                                        text = errText,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = palette.warningOrange,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    PerUserAudioMixInteractionMode.DirectClientOverride -> {
+                        Text(
+                            text = AudioMixCopy.perUserAudioRouting(isChinese),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.labelSecondary,
+                        )
+                        AudioMixSegmentedControl(
+                            options = listOf(
+                                false to AudioMixCopy.serverMixBadge(isChinese),
+                                true to AudioMixCopy.independentTrack(isChinese),
+                            ),
+                            selected = state.isManualSplitPersisted,
+                            enabled = true,
+                            onSelect = onSetManualSplit,
                         )
                         Text(
-                            text = errText,
+                            text = AudioMixCopy.directClientOverrideNote(isChinese),
                             style = MaterialTheme.typography.bodySmall,
-                            color = palette.warningOrange,
-                            modifier = Modifier.weight(1f),
+                            color = palette.labelSecondary,
                         )
+                        Button(
+                            onClick = onSwitchToServerMixed,
+                            enabled = !state.isModeSwitchInFlight,
+                            shape = glassRoundedShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = palette.accentBlue,
+                                contentColor = Color.White,
+                                disabledContainerColor = palette.accentBlue.copy(alpha = 0.45f),
+                                disabledContentColor = Color.White.copy(alpha = 0.75f),
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight),
+                        ) {
+                            if (state.isModeSwitchInFlight) {
+                                CircularProgressIndicator(
+                                    color = Color.White,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.GraphicEq,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(AudioMixCopy.switchToServerMixedAction(isChinese))
+                        }
                     }
-                }
-            }
 
-            PerUserAudioMixInteractionMode.DirectClientOverride -> {
-                Text(
-                    text = AudioMixCopy.perUserAudioRouting(isChinese),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = palette.labelSecondary,
-                )
-                AudioMixSegmentedControl(
-                    options = listOf(
-                        false to AudioMixCopy.serverMixBadge(isChinese),
-                        true to AudioMixCopy.independentTrack(isChinese),
-                    ),
-                    selected = state.isManualSplitPersisted,
-                    enabled = true,
-                    onSelect = onSetManualSplit,
-                )
-                Text(
-                    text = AudioMixCopy.directClientOverrideNote(isChinese),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.labelSecondary,
-                )
-                Button(
-                    onClick = onSwitchToServerMixed,
-                    enabled = !state.isModeSwitchInFlight,
-                    shape = glassRoundedShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = palette.accentBlue,
-                        contentColor = Color.White,
-                        disabledContainerColor = palette.accentBlue.copy(alpha = 0.45f),
-                        disabledContentColor = Color.White.copy(alpha = 0.75f),
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight),
-                ) {
-                    if (state.isModeSwitchInFlight) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Default.GraphicEq,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
+                    is PerUserAudioMixInteractionMode.Disabled -> {
+                        OutlinedButton(
+                            onClick = {},
+                            enabled = false,
+                            shape = glassRoundedShape(14.dp),
+                            border = palette.glassBorderStroke(),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                disabledContentColor = palette.labelTertiary,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(AudioMixCopy.splitTrackAction(isChinese))
+                        }
+                        Row(
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(
+                                imageVector = if (mode.reason == DownlinkAudioDisabledReason.E2EE) {
+                                    Icons.Default.Lock
+                                } else {
+                                    Icons.Default.Warning
+                                },
+                                contentDescription = null,
+                                tint = if (mode.reason == DownlinkAudioDisabledReason.E2EE) {
+                                    palette.labelSecondary
+                                } else {
+                                    palette.warningOrange
+                                },
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .size(14.dp),
+                            )
+                            Text(
+                                text = AudioMixCopy.disabledReasonFootnote(mode.reason, isChinese),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = palette.labelSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(AudioMixCopy.switchToServerMixedAction(isChinese))
-                }
-            }
-
-            is PerUserAudioMixInteractionMode.Disabled -> {
-                OutlinedButton(
-                    onClick = {},
-                    enabled = false,
-                    shape = glassRoundedShape(14.dp),
-                    border = palette.glassBorderStroke(),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        disabledContentColor = palette.labelTertiary,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight),
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Tune,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(AudioMixCopy.splitTrackAction(isChinese))
-                }
-                Row(
-                    verticalAlignment = Alignment.Top,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(
-                        imageVector = if (mode.reason == DownlinkAudioDisabledReason.E2EE) {
-                            Icons.Default.Lock
-                        } else {
-                            Icons.Default.Warning
-                        },
-                        contentDescription = null,
-                        tint = if (mode.reason == DownlinkAudioDisabledReason.E2EE) {
-                            palette.labelSecondary
-                        } else {
-                            palette.warningOrange
-                        },
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .size(14.dp),
-                    )
-                    Text(
-                        text = AudioMixCopy.disabledReasonFootnote(mode.reason, isChinese),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.labelSecondary,
-                        modifier = Modifier.weight(1f),
-                    )
                 }
             }
         }
@@ -833,6 +889,7 @@ private fun <T> AudioMixSegmentedControl(
     onSelect: (T) -> Unit,
 ) {
     val palette = rememberNeoMumblePalette()
+    val reducedMotion = rememberMochiReducedMotion()
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -844,12 +901,28 @@ private fun <T> AudioMixSegmentedControl(
     ) {
         options.forEach { (value, label) ->
             val isSelected = value == selected
+            val segmentBg by animateColorAsState(
+                targetValue = if (isSelected) palette.glassElevated else Color.Transparent,
+                animationSpec = MumboMotionTokens.colorSpec(
+                    kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+                    reducedMotion = reducedMotion,
+                ),
+                label = "audioMixSegmentBg",
+            )
+            val segmentTextColor by animateColorAsState(
+                targetValue = if (isSelected) palette.labelPrimary else palette.labelSecondary,
+                animationSpec = MumboMotionTokens.colorSpec(
+                    kind = MumboMotionTokenKind.SELECTION_HIGHLIGHT,
+                    reducedMotion = reducedMotion,
+                ),
+                label = "audioMixSegmentText",
+            )
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .heightIn(min = AudioMixUiStyle.MinTouchTargetHeight)
                     .clip(CircleShape)
-                    .background(if (isSelected) palette.glassElevated else Color.Transparent)
+                    .background(segmentBg)
                     .clickable(enabled = enabled) { onSelect(value) }
                     .semantics {
                         this.selected = isSelected
@@ -862,7 +935,7 @@ private fun <T> AudioMixSegmentedControl(
                     text = label,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                    color = if (isSelected) palette.labelPrimary else palette.labelSecondary,
+                    color = segmentTextColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     textAlign = TextAlign.Center,
