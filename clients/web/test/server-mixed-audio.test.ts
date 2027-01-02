@@ -17,6 +17,7 @@ import {
 } from "../src/index.ts";
 import type {
   AudioMixPreferences,
+  AudioMixTransportEvent,
   LiveKitEventHandler,
   LiveKitParticipantLike,
   LiveKitRemoteAudioTrackLike,
@@ -434,6 +435,17 @@ test("MumboAPIClient decodes ServerInfo capabilities, JoinTokenResponse audio_mi
         { status: 401 },
       );
     }
+    if (url.endsWith("/api/v1/channels/ch-err/token/refresh")) {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: "unauthorized",
+            message: `Refresh rejected auth=${init?.headers ? new Headers(init.headers).get("Authorization") : ""} prev=${body?.previous_token} pw=${body?.password}`,
+          },
+        }),
+        { status: 401 },
+      );
+    }
     return new Response("not found", { status: 404 });
   };
 
@@ -555,6 +567,30 @@ test("MumboAPIClient decodes ServerInfo capabilities, JoinTokenResponse audio_mi
       assert.ok(err instanceof MumboAPIError);
       assert.equal(err.message.includes(secretJwt), false);
       assert.equal(err.message.includes("secretSigToken123"), false);
+      return true;
+    },
+  );
+
+  // Error redaction on refreshJoinToken: bearerToken, previous_token, and channel password never leak
+  const refreshChannelPassword = "ultraSecretRoomPassword987";
+  await assert.rejects(
+    api.refreshJoinToken(
+      "ch-err",
+      {
+        identity: "usr_alice",
+        previous_token: secretJwt,
+        password: refreshChannelPassword,
+        preferred_audio_mix_mode: "mixed",
+      },
+      accountAccessToken,
+    ),
+    (err: unknown) => {
+      assert.ok(err instanceof MumboAPIError);
+      assert.equal(err.message.includes(accountAccessToken), false);
+      assert.equal(err.message.includes("accountAccessSecret456"), false);
+      assert.equal(err.message.includes(secretJwt), false);
+      assert.equal(err.message.includes("secretSigToken123"), false);
+      assert.equal(err.message.includes(refreshChannelPassword), false);
       return true;
     },
   );
@@ -1950,6 +1986,7 @@ test("Regression: direct server switch from active E2EE voice call, logout durin
   const { factory } = makeRoomFactory();
   const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
   const serverAPuts: string[] = [];
+  const accountRefreshCalls: Array<{ auth: string | null; body: any }> = [];
 
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = String(input);
@@ -2074,6 +2111,31 @@ test("Regression: direct server switch from active E2EE voice call, logout durin
         { status: 200 },
       );
     }
+    if (url.endsWith("/api/v1/channels/ch-b/token/refresh")) {
+      const headers = new Headers(init?.headers);
+      const parsedBody = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      accountRefreshCalls.push({ auth: headers.get("Authorization"), body: parsedBody });
+      return new Response(
+        JSON.stringify({
+          url: "wss://rtc-b.example.test",
+          token: "tok-b-refreshed",
+          channel_id: "ch-b",
+          room_name: "mumbo-ch-b",
+          identity: parsedBody?.identity ?? "usr_alice",
+          display_name: parsedBody?.display_name ?? "Alice",
+          expires_at: "2027-01-01T02:00:00Z",
+          audio_mix: {
+            mode: parsedBody?.preferred_audio_mix_mode ?? "mixed",
+            reason: parsedBody?.preferred_audio_mix_mode === "direct" ? "client_override" : "default",
+            mixer_identity: "mumbo-mixer",
+            mix_track_name: "mumbo-mix:usr_alice",
+            sample_rate_hz: 48_000,
+            channels: 2,
+          },
+        }),
+        { status: 200 },
+      );
+    }
     return new Response(
       JSON.stringify({ messages: [], has_more: false, streams: [], read_cursors: [], conversations: [] }),
       { status: 200 },
@@ -2116,14 +2178,25 @@ test("Regression: direct server switch from active E2EE voice call, logout durin
     assert.equal(pickerOnB.isEnabled, true);
     assert.equal(pickerOnB.disabledReason, null);
 
-    // Sign in, join Server B voice channel, arm a volume debounce timer, then logoutAuthSession():
-    // coordinator timers MUST cancel immediately so no stale PUT fires after logout.
+    // Sign in, join Server B voice channel, verify signed-in refreshActiveJoinToken() sends
+    // account access_token in Authorization Bearer and prior join JWT in previous_token,
+    // arm a volume debounce timer, then logoutAuthSession(): coordinator timers MUST cancel immediately.
     await controller.authenticateSession({
       mode: "local_login",
       username: "alice",
       password: "password123",
     });
     await controller.joinChannel("ch-b");
+    await controller.refreshActiveJoinToken();
+    assert.equal(accountRefreshCalls.length, 1);
+    assert.equal(accountRefreshCalls[0].auth, "Bearer acct-access-tok");
+    assert.deepEqual(accountRefreshCalls[0].body, {
+      identity: "usr_alice",
+      display_name: "Alice",
+      previous_token: "tok-b",
+      preferred_audio_mix_mode: "mixed",
+    });
+
     controller.setParticipantAudio("bob", { gain: 2.2 });
     assert.ok(scheduler.pendingCount > 0);
     await controller.logoutAuthSession();
@@ -2214,4 +2287,403 @@ test("Regression: direct server switch from active E2EE voice call, logout durin
   assert.equal(Object.keys(lastSpeakersPayload).length, 128);
   assert.ok("zzz-active-split" in lastSpeakersPayload);
   capCoordinator.dispose();
+});
+
+test("Round 2 concurrency guards: slow disconnect generation guard, rapid joinChannel(A)->joinChannel(B), and logout during in-flight join", async () => {
+  // 1. LiveKitWebVoiceTransport.disconnect() generation guard:
+  //    Slow roomA.disconnect() resolving AFTER connect(B) MUST NOT clobber room B snapshot
+  //    or emit room_disconnected into room B; disconnect() throwing when still current MUST
+  //    still reset snapshot and emit room_disconnected.
+  {
+    let resolveRoomADisconnect: (() => void) | null = null;
+    let roomBShouldThrowOnDisconnect = false;
+    const createdRooms: FakeAudioMixRoom[] = [];
+    const factory: LiveKitRoomFactory = {
+      createRoom() {
+        const idx = createdRooms.length;
+        const room = new FakeAudioMixRoom();
+        if (idx === 0) {
+          room.disconnect = async () => {
+            room.disconnectCalls += 1;
+            await new Promise<void>((resolve) => {
+              resolveRoomADisconnect = resolve;
+            });
+          };
+        } else if (idx === 1) {
+          room.disconnect = async () => {
+            room.disconnectCalls += 1;
+            if (roomBShouldThrowOnDisconnect) {
+              throw new Error("disconnect transport failure");
+            }
+          };
+        }
+        createdRooms.push(room);
+        return room;
+      },
+    };
+    const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
+    const events: AudioMixTransportEvent[] = [];
+    const unsub = transport.subscribeAudioMixEvents((ev) => events.push(ev));
+
+    try {
+      await transport.connect({
+        url: "wss://rtc.example.test",
+        token: "tok-a",
+        channel_id: "ch-a",
+        room_name: "mumbo-ch-a",
+        identity: "alice",
+        display_name: "Alice",
+        audio_mix: {
+          mode: "mixed",
+          reason: "default",
+          mixer_identity: "mumbo-mixer",
+          mix_track_name: "mumbo-mix:alice",
+          sample_rate_hz: 48_000,
+          channels: 2,
+        },
+      });
+      assert.equal(transport.getSnapshot().channel_id, "ch-a");
+      assert.equal(transport.getSnapshot().connection_state.status, "connected");
+
+      // Start slow disconnect of room A, then immediately connect room B before room A settles.
+      const slowDisconnectPromise = transport.disconnect();
+      await waitForCondition(() => resolveRoomADisconnect !== null, "roomA disconnect started");
+
+      await transport.connect({
+        url: "wss://rtc.example.test",
+        token: "tok-b",
+        channel_id: "ch-b",
+        room_name: "mumbo-ch-b",
+        identity: "alice",
+        display_name: "Alice",
+        audio_mix: {
+          mode: "mixed",
+          reason: "default",
+          mixer_identity: "mumbo-mixer",
+          mix_track_name: "mumbo-mix:alice",
+          sample_rate_hz: 48_000,
+          channels: 2,
+        },
+      });
+      assert.equal(transport.getSnapshot().channel_id, "ch-b");
+      assert.equal(transport.getSnapshot().connection_state.status, "connected");
+
+      // Now let stale roomA.disconnect() finish.
+      resolveRoomADisconnect!();
+      await slowDisconnectPromise;
+
+      assert.equal(
+        events.some((e) => e.type === "room_disconnected"),
+        false,
+        "stale slow disconnect must NOT emit room_disconnected after connect(B)",
+      );
+      assert.equal(transport.getSnapshot().connection_state.status, "connected");
+      assert.equal(transport.getSnapshot().channel_id, "ch-b");
+      assert.equal(transport.getAudioMixTelemetry().mode, "mixed");
+
+      // Current room B disconnect rejecting MUST still run finally reset and emit room_disconnected.
+      roomBShouldThrowOnDisconnect = true;
+      await assert.rejects(() => transport.disconnect(), /disconnect transport failure/);
+      assert.equal(transport.getSnapshot().connection_state.status, "disconnected");
+      assert.equal(transport.getSnapshot().channel_id, null);
+      assert.equal(
+        events.filter((e) => e.type === "room_disconnected").length,
+        1,
+      );
+    } finally {
+      unsub();
+    }
+  }
+
+  // 2. Rapid concurrent joinChannel(A) -> joinChannel(B):
+  //    When joinChannel(A) is stalled in roomA.connect() and joinChannel(B) claims the session
+  //    and connects room B, resolving roomA.connect() MUST NOT invoke handleRoomDisconnected()
+  //    or wipe room B's active AudioMixCoordinator/routing state.
+  {
+    const scheduler = new FakeScheduler();
+    let resolveRoomAConnect: (() => void) | null = null;
+    let resolveE2EEConnect: (() => void) | null = null;
+    const rooms: FakeAudioMixRoom[] = [];
+    const factory: LiveKitRoomFactory = {
+      createRoom() {
+        const room = new FakeAudioMixRoom();
+        const origConnect = room.connect.bind(room);
+        room.connect = async (url, token, opts) => {
+          await origConnect(url, token, opts);
+          if (token === "tok-a") {
+            await new Promise<void>((resolve) => {
+              resolveRoomAConnect = resolve;
+            });
+          } else if (token === "tok-e2ee") {
+            await new Promise<void>((resolve) => {
+              resolveE2EEConnect = resolve;
+            });
+          }
+        };
+        rooms.push(room);
+        return room;
+      },
+    };
+    const transport = new LiveKitWebVoiceTransport({ roomFactory: factory });
+    const putChannels: string[] = [];
+    let rev = 0;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+      if (url.endsWith("/healthz")) {
+        return new Response(JSON.stringify({ status: "ok" }), { status: 200 });
+      }
+      if (url.endsWith("/api/v1/server")) {
+        return new Response(
+          JSON.stringify({
+            name: "Concurrent Switch Server",
+            version: "1.0.0",
+            protocol_version: "1",
+            root_channel_id: "ch-a",
+            channel_count: 3,
+            capabilities: {
+              server_audio_mix: true,
+              default_downlink_audio_mode: "mixed",
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/channels")) {
+        return new Response(
+          JSON.stringify({
+            channels: [
+              {
+                id: "ch-a",
+                parent_id: null,
+                name: "Room A",
+                description: "",
+                position: 0,
+                max_users: 0,
+                room_name: "mumbo-ch-a",
+                e2ee_enabled: false,
+                created_at: "2027-01-01T00:00:00Z",
+              },
+              {
+                id: "ch-b",
+                parent_id: null,
+                name: "Room B",
+                description: "",
+                position: 1,
+                max_users: 0,
+                room_name: "mumbo-ch-b",
+                e2ee_enabled: false,
+                created_at: "2027-01-01T00:00:00Z",
+              },
+              {
+                id: "ch-e2ee",
+                parent_id: null,
+                name: "Room E2EE",
+                description: "",
+                position: 2,
+                max_users: 0,
+                room_name: "mumbo-ch-e2ee",
+                e2ee_enabled: true,
+                e2ee_mode: "sframe_shared_key",
+                created_at: "2027-01-01T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/presence")) {
+        return new Response(
+          JSON.stringify({
+            participants: [
+              { identity: "bob", display_name: "Bob", channel_id: "ch-b", joined_at: "2027-01-01T00:00:00Z" },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/channels/ch-a/token")) {
+        return new Response(
+          JSON.stringify({
+            url: "wss://rtc.example.test",
+            token: "tok-a",
+            channel_id: "ch-a",
+            room_name: "mumbo-ch-a",
+            identity: "alice",
+            display_name: "Alice",
+            expires_at: "2027-01-01T01:00:00Z",
+            audio_mix: {
+              mode: "mixed",
+              reason: "default",
+              mixer_identity: "mumbo-mixer",
+              mix_track_name: "mumbo-mix:alice",
+              sample_rate_hz: 48_000,
+              channels: 2,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/channels/ch-b/token")) {
+        return new Response(
+          JSON.stringify({
+            url: "wss://rtc.example.test",
+            token: "tok-b",
+            channel_id: "ch-b",
+            room_name: "mumbo-ch-b",
+            identity: "alice",
+            display_name: "Alice",
+            expires_at: "2027-01-01T01:00:00Z",
+            audio_mix: {
+              mode: "mixed",
+              reason: "default",
+              mixer_identity: "mumbo-mixer",
+              mix_track_name: "mumbo-mix:alice",
+              sample_rate_hz: 48_000,
+              channels: 2,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/channels/ch-e2ee/token")) {
+        return new Response(
+          JSON.stringify({
+            url: "wss://rtc.example.test",
+            token: "tok-e2ee",
+            channel_id: "ch-e2ee",
+            room_name: "mumbo-ch-e2ee",
+            identity: "alice",
+            display_name: "Alice",
+            e2ee_enabled: true,
+            e2ee_mode: "sframe_shared_key",
+            expires_at: "2027-01-01T01:00:00Z",
+            audio_mix: {
+              mode: "direct",
+              reason: "e2ee",
+              mixer_identity: "mumbo-mixer",
+              mix_track_name: "mumbo-mix:alice",
+              sample_rate_hz: 48_000,
+              channels: 2,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/audio-mix/preferences") && init?.method === "PUT") {
+        const match = url.match(/\/channels\/([^/]+)\/audio-mix\/preferences/);
+        const chId = match?.[1] ?? "";
+        putChannels.push(chId);
+        rev += 1;
+        return new Response(
+          JSON.stringify(
+            makePrefsResponse({
+              channel_id: chId,
+              mode: body?.mode ?? "mixed",
+              speakers: body?.speakers ?? {},
+              revision: rev,
+              applied_revision: rev,
+              sync_state: "applied",
+            }),
+          ),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/auth/logout")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(
+        JSON.stringify({ messages: [], has_more: false, streams: [], read_cursors: [] }),
+        { status: 200 },
+      );
+    };
+
+    const controller = new MumboWebClientController({
+      transport,
+      roomFactory: factory,
+      fetchImpl,
+      audioMixTiming: { scheduler },
+    });
+
+    try {
+      controller.setDisplayName("Alice");
+      controller.setIdentity("alice");
+      await controller.connectToServer("http://127.0.0.1:8080");
+
+      // Start joinChannel(A); wait until roomA.connect() is paused in-flight.
+      const joinAPromise = controller.joinChannel("ch-a");
+      await waitForCondition(() => resolveRoomAConnect !== null, "roomA.connect entered");
+
+      // Rapidly switch to ch-b while ch-a is still connecting.
+      const joinedB = await controller.joinChannel("ch-b");
+      assert.equal(joinedB, true);
+      assert.equal(controller.getState().joinedChannelId, "ch-b");
+      assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+
+      // Now let stale roomA.connect() complete.
+      resolveRoomAConnect!();
+      const joinedA = await joinAPromise;
+      assert.equal(joinedA, false);
+
+      // Room B coordinator & transport routing MUST remain completely intact!
+      assert.equal(controller.getState().joinedChannelId, "ch-b");
+      assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+      assert.equal(controller.getState().audioMix.reason, "default");
+      assert.equal(transport.audioMixSubscriptionRouter.getRouting().mode, "mixed");
+      assert.equal(transport.audioMixSubscriptionRouter.getRouting().subscribeMixTrack, true);
+
+      // Prove activeChannelId is still "ch-b": requesting Bob split hits ch-b and ACKs cleanly.
+      controller.setParticipantManualSplit("bob", true);
+      await waitForCondition(
+        () => controller.getState().audioMix.splitIdentities.includes("bob"),
+        "Bob split ACK on ch-b after stale joinChannel(A) settled",
+      );
+      assert.equal(putChannels.includes("ch-b"), true);
+      assert.equal(putChannels.includes("ch-a"), false);
+
+      // 3a. logoutAuthSession() triggered during an in-flight join BEFORE session.connect()
+      //     (when joinedChannelId is strictly null -> hadVoiceChannel === false) MUST still
+      //     unconditionally reset audioMixCoordinator!
+      await controller.leaveChannel();
+      assert.equal(controller.getState().joinedChannelId, null);
+
+      let triggeredPreConnectLogout = false;
+      let preConnectLogoutPromise: Promise<void> | null = null;
+      const unsubPreConnect = controller.subscribe((st) => {
+        if (!triggeredPreConnectLogout && st.audioMix.isE2EEChannel && st.joinedChannelId === null) {
+          triggeredPreConnectLogout = true;
+          preConnectLogoutPromise = controller.logoutAuthSession();
+        }
+      });
+      const joinedE2EEAborted = await controller.joinChannel("ch-e2ee");
+      unsubPreConnect();
+      if (preConnectLogoutPromise) await preConnectLogoutPromise;
+      assert.equal(triggeredPreConnectLogout, true);
+      assert.equal(joinedE2EEAborted, false);
+      assert.equal(controller.getState().joinedChannelId, null);
+      assert.equal(controller.getState().audioMix.isE2EEChannel, false);
+      assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+
+      // 3b. logoutAuthSession() while room.connect() is paused in-flight (connecting)
+      //     MUST also reset audioMixCoordinator and keep state clean after stale connect settles.
+      const joinE2EEPromise = controller.joinChannel("ch-e2ee");
+      await waitForCondition(() => resolveE2EEConnect !== null, "ch-e2ee connect entered");
+      assert.equal(controller.getState().connectionState.status, "connecting");
+      assert.equal(controller.getState().audioMix.isE2EEChannel, true);
+
+      await controller.logoutAuthSession();
+      assert.equal(controller.getState().joinedChannelId, null);
+      assert.equal(controller.getState().audioMix.isE2EEChannel, false);
+      assert.equal(controller.getState().audioMix.effectiveMode, "mixed");
+
+      resolveE2EEConnect!();
+      const joinedE2EE = await joinE2EEPromise;
+      assert.equal(joinedE2EE, false);
+      assert.equal(controller.getState().audioMix.isE2EEChannel, false);
+      assert.equal(scheduler.pendingCount, 0);
+    } finally {
+      controller.dispose();
+    }
+  }
 });

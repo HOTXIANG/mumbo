@@ -1598,11 +1598,11 @@ export class MumboWebClientController {
       this.startPreconnectStatusPolling({ immediate: false });
     }
 
+    this.audioMixCoordinator.handleRoomDisconnected();
     if (hadVoiceChannel) {
       await this.stopLoopback();
       await this.cleanupLiveStateForChannelTransition({ stopScreenShare: true });
       await this.teardownSplitStreamRoom();
-      this.audioMixCoordinator.handleRoomDisconnected();
       this.clearStreamHandlers();
       try {
         await this.session.disconnect();
@@ -3816,6 +3816,10 @@ export class MumboWebClientController {
       // Configure ADR-0009 downlink audio routing BEFORE session.connect() so
       // autoSubscribe:false routes mumbo-mix:<self> / split tracks cleanly from frame 1.
       this.configureAudioMixForJoin(join);
+      if (isStale()) {
+        pendingToken = null;
+        return false;
+      }
 
       // Register chat stream handlers before session.connect() so LiveKitWebVoiceTransport
       // binds them onto the new room before room.connect() finishes.
@@ -3823,9 +3827,9 @@ export class MumboWebClientController {
       await this.session.connect(join);
       if (isStale()) {
         pendingToken = null;
-        this.audioMixCoordinator.handleRoomDisconnected();
         if (this.sessionConnectClaimGen === gen) {
           this.sessionConnectClaimGen = 0;
+          this.audioMixCoordinator.handleRoomDisconnected();
           try {
             if (this.channelSwitchAbort !== null && this.channelSwitchGen > gen) {
               await this.transport.disconnect({ preserveE2EE: true });
@@ -4474,9 +4478,10 @@ export class MumboWebClientController {
       Boolean(join.e2ee_enabled) ||
       (join.e2ee_mode !== undefined && join.e2ee_mode !== "none") ||
       join.audio_mix?.reason === "e2ee";
+    const e2eeMode = this.transport.getE2EEMetadata?.().mode;
     if (
       !isE2EE &&
-      (this.state.e2eeEnabled || this.transport.getE2EEMetadata?.().mode !== "none")
+      (this.state.e2eeEnabled || (e2eeMode !== undefined && e2eeMode !== "none"))
     ) {
       void this.transport.setE2EEKey({ mode: "none" }).catch(() => undefined);
     }

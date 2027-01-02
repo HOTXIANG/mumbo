@@ -3079,7 +3079,7 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
   }
 
   async disconnect(options?: { preserveE2EE?: boolean }): Promise<void> {
-    this.connectGeneration += 1;
+    const generation = ++this.connectGeneration;
     this.streamConnectGeneration += 1;
     this.prewarmRoom = null;
     this.lastPrewarmOrigin = null;
@@ -3103,27 +3103,32 @@ export class LiveKitWebVoiceTransport implements WebVoiceTransport {
     } else {
       this.e2eeMeta = { ...this.e2eeMeta, enabled: false };
     }
-    if (streamRoom) {
-      await streamRoom.disconnect(true).catch(() => undefined);
+    try {
+      if (streamRoom) {
+        await streamRoom.disconnect(true).catch(() => undefined);
+      }
+      if (room) {
+        await room.disconnect(true);
+      }
+    } finally {
+      if (generation === this.connectGeneration) {
+        this.isRecording = false;
+        this.rawActiveSpeakerIdentities = [];
+        this.activeSpeakerIdentities = [];
+        this.isGateOpen = false;
+        this.switchPhase = "idle";
+        this.switchTargetChannelId = null;
+        this.snapshot = {
+          ...this.snapshot,
+          connection_state: { status: "disconnected" },
+          channel_id: null,
+          room_name: null,
+        };
+        this.emitSplitStreamState();
+        this.emitAudioMixEvent({ type: "room_disconnected" });
+        this.emit();
+      }
     }
-    if (room) {
-      await room.disconnect(true);
-    }
-    this.isRecording = false;
-    this.rawActiveSpeakerIdentities = [];
-    this.activeSpeakerIdentities = [];
-    this.isGateOpen = false;
-    this.switchPhase = "idle";
-    this.switchTargetChannelId = null;
-    this.snapshot = {
-      ...this.snapshot,
-      connection_state: { status: "disconnected" },
-      channel_id: null,
-      room_name: null,
-    };
-    this.emitSplitStreamState();
-    this.emitAudioMixEvent({ type: "room_disconnected" });
-    this.emit();
   }
 
   async setMuted(muted: boolean): Promise<void> {
