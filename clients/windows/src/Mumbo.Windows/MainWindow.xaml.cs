@@ -134,6 +134,7 @@ public sealed partial class MainWindow : Window
     private string? _lastSwitchUiError;
     private bool _lastSwitchUiRetryVisible;
     private bool _lastSwitchUiAnimationsEnabled = true;
+    private bool _lastLeaveVoiceVisible;
     private ElementTheme _lastSwitchUiTheme = ElementTheme.Default;
     private string? _lastSwitchCapsuleA11yName;
     private string? _lastSwitchBarItemStatus;
@@ -201,6 +202,9 @@ public sealed partial class MainWindow : Window
         ApplyThemeMode(_appearancePrefs.ThemeMode);
         SystemBackdrop = new MicaBackdrop();
         ConfigureLiquidGlassChrome();
+        UiMotionHelper.AttachPressFeedback(DeafenButton, GetAnimationsEnabled);
+        UiMotionHelper.AttachPressFeedback(MuteButton, GetAnimationsEnabled);
+        UiMotionHelper.AttachPressFeedback(LeaveVoiceButton, GetAnimationsEnabled);
         ConfigureWindowBounds();
         LoadCoreVersionBadge();
         _updateTransport = new HttpAppUpdateTransport();
@@ -472,8 +476,15 @@ public sealed partial class MainWindow : Window
             _session.LoadUserAvatarBytesAsync(userId, knownETag, ct);
         MessagesPane.SendTypingAsync = (isTyping, channelId, peerIdentity, ct) =>
             _session.SendTypingAsync(isTyping, channelId, peerIdentity, ct);
+        MessagesPane.CanManageMessagesProvider = () =>
+            string.IsNullOrEmpty(_session.FocusedDirectPeerIdentity)
+            && _session.Channels.Any(c =>
+                string.Equals(c.Id, _session.SelectedChannelId, StringComparison.Ordinal)
+                && c.MyPermissions?.ManageMessages == true);
         MessagesPane.MessageWithAttachmentsSubmitted += MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.MessageEditSubmitted += MessagesPane_MessageEditSubmitted;
+        MessagesPane.MessageReactionToggleRequested += MessagesPane_MessageReactionToggleRequested;
+        MessagesPane.MessageDeleteRequested += MessagesPane_MessageDeleteRequested;
         MessagesPane.DirectMessageRequested += MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested += MessagesPane_BackToChannelRequested;
         MessagesPane.AccountSignInRequested += AccountSignInRequested_Handler;
@@ -533,6 +544,9 @@ public sealed partial class MainWindow : Window
         _session.AttachmentCache.OriginalDownloadStateChanged -= AttachmentCache_OriginalDownloadStateChanged;
         MessagesPane.MessageWithAttachmentsSubmitted -= MessagesPane_MessageWithAttachmentsSubmitted;
         MessagesPane.MessageEditSubmitted -= MessagesPane_MessageEditSubmitted;
+        MessagesPane.MessageReactionToggleRequested -= MessagesPane_MessageReactionToggleRequested;
+        MessagesPane.MessageDeleteRequested -= MessagesPane_MessageDeleteRequested;
+        MessagesPane.CanManageMessagesProvider = null;
         MessagesPane.DirectMessageRequested -= MessagesPane_DirectMessageRequested;
         MessagesPane.BackToChannelRequested -= MessagesPane_BackToChannelRequested;
         MessagesPane.AccountSignInRequested -= AccountSignInRequested_Handler;
@@ -1133,7 +1147,9 @@ public sealed partial class MainWindow : Window
         }
 
         WelcomeView.SetWindowActive(isWindowActive);
+        ToastBanner.SetAnimationsEnabled(animationsEnabled);
         ToastBanner.SetWindowActive(isWindowActive);
+        LiveStageView.SetAnimationsEnabled(animationsEnabled);
         MessagesPane.SetAnimationsEnabled(animationsEnabled);
         MessagesPane.SetWindowActive(isWindowActive);
         ChannelTreePane.SetAnimationsEnabled(animationsEnabled);
@@ -1691,7 +1707,18 @@ public sealed partial class MainWindow : Window
 
         bool inVoice = _session.VoiceState != VoiceConnectionState.Disconnected;
         _updateService.UpdateActiveCallState(AppUpdateService.IsVoiceCallActive(_session.VoiceState));
-        LeaveVoiceButton.Visibility = inVoice ? Visibility.Visible : Visibility.Collapsed;
+        if (inVoice != _lastLeaveVoiceVisible)
+        {
+            _lastLeaveVoiceVisible = inVoice;
+            UiMotionHelper.AnimateVisibility(
+                LeaveVoiceButton,
+                visible: inVoice,
+                UiMotionTokenKind.FloatingControlAppear,
+                GetAnimationsEnabled(),
+                initialScale: UiMotionTokens.ToolbarControlScale,
+                renderTransformOrigin: new global::Windows.Foundation.Point(0.5, 0.5));
+        }
+
         LeaveVoiceButton.IsEnabled = inVoice && !_session.IsBusy;
 
         bool showingMixer = _audioMixerWindow is not null;
@@ -3675,7 +3702,12 @@ public sealed partial class MainWindow : Window
         bool isServer = mode == LoopbackMode.Server;
         bool isDeafened = _session.IsDeafened;
 
-        LoopbackActiveBanner.Visibility = isActive ? Visibility.Visible : Visibility.Collapsed;
+        UiMotionHelper.AnimateVisibility(
+            LoopbackActiveBanner,
+            visible: isActive,
+            UiMotionTokenKind.BannerSlide,
+            GetAnimationsEnabled(),
+            edge: BannerSlideEdge.Top);
 
         if (isActive)
         {
@@ -4350,7 +4382,8 @@ public sealed partial class MainWindow : Window
                     focusedPeer,
                     request.Body,
                     request.AttachmentIds,
-                    request.MentionIdentities)
+                    request.MentionIdentities,
+                    replyToId: request.ReplyToId)
                 && !_isClosed
                 && string.Equals(_session.FocusedDirectPeerIdentity, focusedPeer, StringComparison.Ordinal))
             {
@@ -4372,13 +4405,84 @@ public sealed partial class MainWindow : Window
                 request.Body,
                 request.AttachmentIds,
                 request.MentionIdentities,
-                request.MentionAll)
+                request.MentionAll,
+                replyToId: request.ReplyToId)
             && !_isClosed
             && string.IsNullOrWhiteSpace(_session.FocusedDirectPeerIdentity)
             && string.Equals(_session.SelectedChannelId, channelId, StringComparison.Ordinal))
         {
             MessagesPane.ClearComposer();
             MessagesPane.ClearPendingAttachments();
+        }
+    }
+
+    private async void MessagesPane_MessageReactionToggleRequested(object? sender, MessageReactionRequest request)
+    {
+        if (_isClosed || request?.Message is null || string.IsNullOrWhiteSpace(request.Emoji))
+        {
+            return;
+        }
+
+        string? focusedPeer = _session.FocusedDirectPeerIdentity;
+        if (!string.IsNullOrWhiteSpace(focusedPeer) || request.Message.IsDirectMessage)
+        {
+            string? peerId = !string.IsNullOrWhiteSpace(focusedPeer)
+                ? focusedPeer
+                : ReadReceiptPolicy.NonEmptyTrimmed(request.Message.ChannelId);
+            if (!string.IsNullOrWhiteSpace(peerId))
+            {
+                await _session.ToggleDirectMessageReactionAsync(peerId, request.Message.Id, request.Emoji);
+            }
+
+            return;
+        }
+
+        string? channelId = ReadReceiptPolicy.NonEmptyTrimmed(request.Message.ChannelId) ?? _session.SelectedChannelId;
+        if (!string.IsNullOrWhiteSpace(channelId))
+        {
+            await _session.ToggleChannelMessageReactionAsync(channelId, request.Message.Id, request.Emoji);
+        }
+    }
+
+    private async void MessagesPane_MessageDeleteRequested(object? sender, ChatMessage message)
+    {
+        if (_isClosed || message is null || message.IsSystem || message.DeletedAt is not null)
+        {
+            return;
+        }
+
+        bool isZh = CultureInfo.CurrentUICulture.Name.StartsWith("zh", StringComparison.OrdinalIgnoreCase);
+        var confirm = new ContentDialog
+        {
+            Title = isZh ? "删除消息？" : "Delete Message?",
+            Content = isZh ? "此消息将被删除并替换为已删除占位提示。" : "This message will be removed and replaced with a deleted placeholder.",
+            PrimaryButtonText = isZh ? "删除" : "Delete",
+            CloseButtonText = isZh ? "取消" : "Cancel",
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await ShowDialogSafeAsync(confirm) != ContentDialogResult.Primary || _isClosed)
+        {
+            return;
+        }
+
+        string? focusedPeer = _session.FocusedDirectPeerIdentity;
+        if (!string.IsNullOrWhiteSpace(focusedPeer) || message.IsDirectMessage)
+        {
+            string? peerId = !string.IsNullOrWhiteSpace(focusedPeer)
+                ? focusedPeer
+                : ReadReceiptPolicy.NonEmptyTrimmed(message.ChannelId);
+            if (!string.IsNullOrWhiteSpace(peerId))
+            {
+                await _session.DeleteDirectMessageAsync(peerId, message.Id);
+            }
+
+            return;
+        }
+
+        string? channelId = ReadReceiptPolicy.NonEmptyTrimmed(message.ChannelId) ?? _session.SelectedChannelId;
+        if (!string.IsNullOrWhiteSpace(channelId))
+        {
+            await _session.DeleteChannelMessageAsync(channelId, message.Id);
         }
     }
 
@@ -5317,11 +5421,21 @@ public sealed partial class MainWindow : Window
                 AppUpdateLocalization.Get("UpdateMinSupportedLabel"),
                 minVersion);
             MandatoryBannerViewUpdateButton.Content = AppUpdateLocalization.Get("UpdateViewUpdateButton");
-            MandatoryUpdateBanner.Visibility = Visibility.Visible;
+            UiMotionHelper.AnimateVisibility(
+                MandatoryUpdateBanner,
+                visible: true,
+                UiMotionTokenKind.BannerSlide,
+                GetAnimationsEnabled(),
+                edge: BannerSlideEdge.Top);
         }
         else
         {
-            MandatoryUpdateBanner.Visibility = Visibility.Collapsed;
+            UiMotionHelper.AnimateVisibility(
+                MandatoryUpdateBanner,
+                visible: false,
+                UiMotionTokenKind.BannerSlide,
+                GetAnimationsEnabled(),
+                edge: BannerSlideEdge.Top);
         }
     }
 

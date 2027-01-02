@@ -1540,6 +1540,97 @@ public sealed class MumboApiClient
             .ConfigureAwait(false);
     }
 
+    /// <summary>Deletes a channel message as a tombstone (<c>DELETE /api/v1/channels/{id}/messages/{messageId}</c>).</summary>
+    public async Task<MessageDeleteResponse> DeleteChannelMessageAsync(
+        string channelId,
+        string messageId,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            throw new ArgumentException("Message ID must not be empty.", nameof(messageId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedChannelId = Uri.EscapeDataString(channelId.Trim());
+        string encodedMessageId = Uri.EscapeDataString(messageId.Trim());
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedChannelId}/messages/{encodedMessageId}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Delete, targetUri);
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageDeleteResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Adds an emoji reaction to a channel message (<c>PUT /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}</c>).</summary>
+    public Task<MessageReactionResponse> AddChannelMessageReactionAsync(
+        string channelId,
+        string messageId,
+        string emoji,
+        string bearerToken,
+        CancellationToken cancellationToken = default) =>
+        SendChannelMessageReactionAsync(HttpMethod.Put, channelId, messageId, emoji, bearerToken, cancellationToken);
+
+    /// <summary>Removes caller's emoji reaction from a channel message (<c>DELETE /api/v1/channels/{id}/messages/{messageId}/reactions/{emoji}</c>).</summary>
+    public Task<MessageReactionResponse> RemoveChannelMessageReactionAsync(
+        string channelId,
+        string messageId,
+        string emoji,
+        string bearerToken,
+        CancellationToken cancellationToken = default) =>
+        SendChannelMessageReactionAsync(HttpMethod.Delete, channelId, messageId, emoji, bearerToken, cancellationToken);
+
+    private async Task<MessageReactionResponse> SendChannelMessageReactionAsync(
+        HttpMethod method,
+        string channelId,
+        string messageId,
+        string emoji,
+        string bearerToken,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(channelId))
+        {
+            throw new ArgumentException("Channel ID must not be empty.", nameof(channelId));
+        }
+
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            throw new ArgumentException("Message ID must not be empty.", nameof(messageId));
+        }
+
+        if (!MessageReactionPolicy.IsValidEmojiInput(emoji, out string normalizedEmoji))
+        {
+            throw new ArgumentException("Emoji reaction is invalid.", nameof(emoji));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedChannelId = Uri.EscapeDataString(channelId.Trim());
+        string encodedMessageId = Uri.EscapeDataString(messageId.Trim());
+        string encodedEmoji = Uri.EscapeDataString(normalizedEmoji);
+        Uri targetUri = BuildUri($"api/v1/channels/{encodedChannelId}/messages/{encodedMessageId}/reactions/{encodedEmoji}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(method, targetUri);
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageReactionResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>Lists paginated channel message history (newest-first).</summary>
     public async Task<MessageListResponse> ListChannelMessagesAsync(
         string channelId,
@@ -2059,6 +2150,99 @@ public sealed class MumboApiClient
         using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
             .ConfigureAwait(false);
         return await ReadJsonOrThrowAsync<MessageMutationResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Deletes an author's 1:1 direct message as a tombstone (<c>DELETE /api/v1/direct-messages/{identity}/messages/{messageId}</c>).</summary>
+    public async Task<MessageDeleteResponse> DeleteDirectMessageAsync(
+        string peerIdentity,
+        string messageId,
+        string bearerToken,
+        CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            throw new ArgumentException("Message ID must not be empty.", nameof(messageId));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        string encodedMessageId = Uri.EscapeDataString(messageId.Trim());
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}/messages/{encodedMessageId}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Delete, targetUri);
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageDeleteResponse>(response, cancellationToken, rawToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>Adds an emoji reaction to a 1:1 direct message (<c>PUT /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}</c>).</summary>
+    public Task<MessageReactionResponse> AddDirectMessageReactionAsync(
+        string peerIdentity,
+        string messageId,
+        string emoji,
+        string bearerToken,
+        CancellationToken cancellationToken = default) =>
+        SendDirectMessageReactionAsync(HttpMethod.Put, peerIdentity, messageId, emoji, bearerToken, cancellationToken);
+
+    /// <summary>Removes caller's emoji reaction from a 1:1 direct message (<c>DELETE /api/v1/direct-messages/{identity}/messages/{messageId}/reactions/{emoji}</c>).</summary>
+    public Task<MessageReactionResponse> RemoveDirectMessageReactionAsync(
+        string peerIdentity,
+        string messageId,
+        string emoji,
+        string bearerToken,
+        CancellationToken cancellationToken = default) =>
+        SendDirectMessageReactionAsync(HttpMethod.Delete, peerIdentity, messageId, emoji, bearerToken, cancellationToken);
+
+    private async Task<MessageReactionResponse> SendDirectMessageReactionAsync(
+        HttpMethod method,
+        string peerIdentity,
+        string messageId,
+        string emoji,
+        string bearerToken,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(peerIdentity))
+        {
+            throw new ArgumentException("Peer identity must not be empty.", nameof(peerIdentity));
+        }
+
+        if (string.IsNullOrWhiteSpace(messageId))
+        {
+            throw new ArgumentException("Message ID must not be empty.", nameof(messageId));
+        }
+
+        if (!MessageReactionPolicy.IsValidEmojiInput(emoji, out string normalizedEmoji))
+        {
+            throw new ArgumentException("Emoji reaction is invalid.", nameof(emoji));
+        }
+
+        string rawToken = ExtractBearerToken(bearerToken);
+        string encodedPeer = Uri.EscapeDataString(peerIdentity.Trim());
+        string encodedMessageId = Uri.EscapeDataString(messageId.Trim());
+        string encodedEmoji = Uri.EscapeDataString(normalizedEmoji);
+        Uri targetUri = BuildUri($"api/v1/direct-messages/{encodedPeer}/messages/{encodedMessageId}/reactions/{encodedEmoji}");
+        EnsureSameOrigin(targetUri);
+
+        using var httpRequest = new HttpRequestMessage(method, targetUri);
+        httpRequest.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+        httpRequest.Headers.CacheControl = new CacheControlHeaderValue { NoStore = true };
+        httpRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", rawToken);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(httpRequest, cancellationToken)
+            .ConfigureAwait(false);
+        return await ReadJsonOrThrowAsync<MessageReactionResponse>(response, cancellationToken, rawToken)
             .ConfigureAwait(false);
     }
 

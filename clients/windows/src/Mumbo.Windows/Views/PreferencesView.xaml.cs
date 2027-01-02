@@ -12,6 +12,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Mumbo.Core.Models;
 using Mumbo.Core.Services;
 using Mumbo.Windows.Services;
+using Mumbo.Windows.Theme;
 
 namespace Mumbo.Windows.Views;
 
@@ -146,6 +147,8 @@ public sealed partial class PreferencesView : UserControl
     private bool _isInVoiceChannelForAudioMix;
     private bool _serverSupportsAudioMix;
     private bool _isE2eeChannelForAudioMix;
+    private string? _lastDownlinkFootnoteKey;
+    private bool _animationsEnabled = ReadOsAnimationsEnabled();
     private bool _isVoiceConnected;
     private float _lastBgLowerThreshold = float.NaN;
     private float _lastBgUpperThreshold = float.NaN;
@@ -2011,9 +2014,12 @@ public sealed partial class PreferencesView : UserControl
         SelectDownlinkAudioMode(pickerState.EffectiveSelectedMode);
         DownlinkAudioModeComboBox.IsEnabled = !pickerState.IsDisabled && !pickerState.IsModeSwitchInFlight;
 
-        DownlinkModeSwitchingRow.Visibility = pickerState.IsModeSwitchInFlight
-            ? Visibility.Visible
-            : Visibility.Collapsed;
+        UiMotionHelper.AnimateVisibility(
+            DownlinkModeSwitchingRow,
+            visible: pickerState.IsModeSwitchInFlight,
+            UiMotionTokenKind.BannerSlide,
+            _animationsEnabled,
+            edge: BannerSlideEdge.Top);
         DownlinkModeSwitchingRing.IsActive = pickerState.IsModeSwitchInFlight;
 
         if (pickerState.DisabledReason is DownlinkAudioDisabledReason reason)
@@ -2029,7 +2035,30 @@ public sealed partial class PreferencesView : UserControl
             DownlinkAudioModeReasonIcon.Visibility = Visibility.Collapsed;
         }
 
-        DownlinkAudioModeFootnoteText.Text = AudioMixLocalization.Get(pickerState.FootnoteKey);
+        string nextFootnote = AudioMixLocalization.Get(pickerState.FootnoteKey);
+        bool footnoteChanged = _lastDownlinkFootnoteKey is not null
+            && !string.Equals(_lastDownlinkFootnoteKey, pickerState.FootnoteKey, StringComparison.Ordinal);
+        _lastDownlinkFootnoteKey = pickerState.FootnoteKey;
+        DownlinkAudioModeFootnoteText.Text = nextFootnote;
+        if (footnoteChanged)
+        {
+            UiMotionHelper.PlayCrossfade(
+                DownlinkAudioModeFootnoteText,
+                _animationsEnabled,
+                UiMotionTokenKind.StateCrossfade);
+        }
+    }
+
+    private static bool ReadOsAnimationsEnabled()
+    {
+        try
+        {
+            return new global::Windows.UI.ViewManagement.UISettings().AnimationsEnabled;
+        }
+        catch
+        {
+            return true;
+        }
     }
 
     private void DownlinkAudioModeComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)

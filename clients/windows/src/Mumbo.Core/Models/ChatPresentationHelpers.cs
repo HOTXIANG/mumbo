@@ -1515,26 +1515,128 @@ public static class ComposerLayoutHelper
     }
 }
 
+/// <summary>Resolved jump-to-bottom visibility and bottom-lock state with hysteresis.</summary>
+public readonly record struct TimelineScrollBottomState(
+    bool ShowsJumpToBottom,
+    bool IsLockedToBottom)
+{
+    public static TimelineScrollBottomState AtBottom { get; } = new(
+        ShowsJumpToBottom: false,
+        IsLockedToBottom: true);
+}
+
 /// <summary>
-/// Pure timeline scroll and auto-fold policy matching Apple's <c>MumboChatStyle</c> and
-/// <c>recomputeScrollVisibility()</c>.
+/// Pure timeline scroll and auto-fold policy matching Apple's <c>MumboChatStyle</c>,
+/// <c>MumboScrollBottomPolicy</c>, and <c>recomputeScrollVisibility()</c>.
 /// </summary>
 public static class TimelineScrollPolicy
 {
     public const double BottomLockThreshold = 24.0;
     public const double JumpButtonRevealThreshold = 120.0;
     public const double LatestMessageHeight = 32.0;
+    public const double RevealDistanceThreshold = LatestMessageHeight + JumpButtonRevealThreshold;
+    public const double HideDistanceThreshold = BottomLockThreshold;
+    public const double ContentFitsTolerance = 1.0;
     public const double JumpButtonBottomSpacing = 12.0;
+    public const double DefaultDistanceQuantum = 1.0;
+    public const int ProgrammaticJumpSettleTimeoutMs = 550;
     public const int FoldWindow = 50;
     public const double FoldIdleDelaySeconds = 15.0;
 
+    /// <summary>Quantizes a raw distance from bottom to whole DIPs to eliminate subpixel jitter across DPI scales.</summary>
+    public static double QuantizeDistance(double rawDistance, double quantum = DefaultDistanceQuantum)
+    {
+        if (!double.IsFinite(rawDistance) || rawDistance <= 0.0)
+        {
+            return 0.0;
+        }
+
+        if (!double.IsFinite(quantum) || quantum <= 0.0)
+        {
+            return rawDistance;
+        }
+
+        double quantized = Math.Round(rawDistance / quantum, MidpointRounding.AwayFromZero) * quantum;
+        return quantized == 0.0 ? 0.0 : quantized;
+    }
+
+    /// <summary>
+    /// Computes quantized distance from bottom for a WinUI <c>ScrollViewer</c>, returning <c>0</c>
+    /// whenever the timeline is empty, unmeasured, or short enough to fit inside the viewport.
+    /// </summary>
+    public static double ComputeDistanceFromBottom(
+        double scrollableHeight,
+        double verticalOffset,
+        double extentHeight = double.NaN,
+        double viewportHeight = double.NaN)
+    {
+        if (!double.IsFinite(scrollableHeight) || scrollableHeight <= ContentFitsTolerance)
+        {
+            return 0.0;
+        }
+
+        if (double.IsFinite(extentHeight)
+            && double.IsFinite(viewportHeight)
+            && viewportHeight > 0.0
+            && extentHeight <= viewportHeight + ContentFitsTolerance)
+        {
+            return 0.0;
+        }
+
+        double safeOffset = double.IsFinite(verticalOffset) ? Math.Max(0.0, verticalOffset) : 0.0;
+        return QuantizeDistance(scrollableHeight - safeOffset);
+    }
+
+    /// <summary>
+    /// Evaluates jump-to-bottom visibility and bottom-lock state with Apple-aligned hysteresis:
+    /// <list type="bullet">
+    /// <item>Empty timelines, short timelines fitting in viewport, or active programmatic bottom jumps always resolve to <see cref="TimelineScrollBottomState.AtBottom"/>.</item>
+    /// <item><c>distanceFromBottom &lt;= hideThreshold</c> auto-hides immediately and locks to bottom.</item>
+    /// <item><c>distanceFromBottom &gt;= revealThreshold</c> reveals the jump button.</item>
+    /// <item>Distances strictly inside <c>(hideThreshold, revealThreshold)</c> preserve <paramref name="currentlyShowingButton"/> to prevent flicker during momentum settle.</item>
+    /// </list>
+    /// </summary>
+    public static TimelineScrollBottomState EvaluateScrollBottom(
+        double distanceFromBottom,
+        int messageCount,
+        bool currentlyShowingButton,
+        bool contentFitsInViewport = false,
+        bool isProgrammaticJumpToBottom = false,
+        double revealThreshold = RevealDistanceThreshold,
+        double hideThreshold = HideDistanceThreshold,
+        double bottomLockThreshold = BottomLockThreshold)
+    {
+        if (messageCount <= 0 || contentFitsInViewport || isProgrammaticJumpToBottom)
+        {
+            return TimelineScrollBottomState.AtBottom;
+        }
+
+        double safeDistance = double.IsFinite(distanceFromBottom) ? Math.Max(0.0, distanceFromBottom) : 0.0;
+        bool isLocked = safeDistance <= bottomLockThreshold;
+        bool showsButton;
+        if (safeDistance <= hideThreshold)
+        {
+            showsButton = false;
+        }
+        else if (safeDistance >= revealThreshold)
+        {
+            showsButton = true;
+        }
+        else
+        {
+            showsButton = currentlyShowingButton;
+        }
+
+        return new TimelineScrollBottomState(showsButton, isLocked);
+    }
+
     /// <summary>Returns whether the timeline is close enough to the bottom to follow new messages.</summary>
     public static bool IsLockedToBottom(double distanceFromBottom) =>
-        distanceFromBottom <= BottomLockThreshold;
+        !double.IsFinite(distanceFromBottom) || distanceFromBottom <= BottomLockThreshold;
 
     /// <summary>Returns whether the latest message is far enough out of view to offer the jump button.</summary>
     public static bool ShouldShowJumpButton(double distanceFromBottom, int messageCount) =>
-        messageCount > 0 && distanceFromBottom >= LatestMessageHeight + JumpButtonRevealThreshold;
+        messageCount > 0 && double.IsFinite(distanceFromBottom) && distanceFromBottom >= RevealDistanceThreshold;
 
     /// <summary>Number of older messages to hide so only the newest <see cref="FoldWindow"/> stay rendered.</summary>
     public static int ComputeFoldedCount(int messageCount) => Math.Max(0, messageCount - FoldWindow);
@@ -1820,8 +1922,13 @@ public static class ConcentricSenderPillMath
 {
     public const double DefaultContentHeight = 24.0;
     public const double DefaultUniformInset = 3.0;
+    public const double DefaultBorderThickness = 0.0;
     public const double MinAvatarDiameter = 12.0;
     public const double DefaultTrailingPadding = 10.0;
+    /// <summary>Sticky sender ID pills render borderless (zero outer stroke), matching Apple #1058.</summary>
+    public const bool ShowsPillBorderStroke = false;
+    /// <summary>Sticky sender ID pills omit inline timestamps (covered by centered 15-min separators &amp; swipe timestamps).</summary>
+    public const bool ShowsPillTimestamp = false;
 
     /// <summary>
     /// Computes strictly concentric outer capsule and circular avatar metrics across DPI/font scales.
@@ -1831,7 +1938,7 @@ public static class ConcentricSenderPillMath
     public static ConcentricSenderPillMetrics Compute(
         double contentHeight = DefaultContentHeight,
         double uniformInset = DefaultUniformInset,
-        double borderThickness = 1.0,
+        double borderThickness = DefaultBorderThickness,
         double trailingPadding = DefaultTrailingPadding)
     {
         double safeHeight = double.IsFinite(contentHeight) ? Math.Max(0.0, contentHeight) : DefaultContentHeight;
@@ -1873,7 +1980,7 @@ public static class ConcentricSenderPillMath
     public static (double Left, double Top, double Right, double Bottom) GetPaddingTuple(
         ConcentricSenderPillMetrics metrics,
         bool isLocal,
-        double borderThickness = 1.0)
+        double borderThickness = DefaultBorderThickness)
     {
         double safeBorder = double.IsFinite(borderThickness) ? Math.Max(0.0, borderThickness) : 0.0;
         double avatarSide = Math.Max(0.0, metrics.UniformInset - safeBorder);

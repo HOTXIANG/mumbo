@@ -185,7 +185,8 @@ public sealed record EffectivePermissions(
     [property: JsonPropertyName("camera")] bool Camera = false,
     [property: JsonPropertyName("write_acl")] bool WriteAcl = false,
     [property: JsonPropertyName("move")] bool Move = false,
-    [property: JsonPropertyName("create_invite")] bool CreateInvite = false);
+    [property: JsonPropertyName("create_invite")] bool CreateInvite = false,
+    [property: JsonPropertyName("manage_messages")] bool ManageMessages = false);
 
 /// <summary>Response payload from GET /api/v1/channels.</summary>
 public sealed record ChannelsResponse(
@@ -228,6 +229,7 @@ public sealed record ServerEvent(
     [property: JsonPropertyName("message")] MessageDto? Message = null,
     [property: JsonPropertyName("read_cursor")] ReadCursorUpdatedPayload? ReadCursor = null,
     [property: JsonPropertyName("typing")] TypingUpdatedPayload? Typing = null,
+    [property: JsonPropertyName("reaction")] MessageReactionsUpdatedPayload? Reaction = null,
     [property: JsonIgnore] bool HasWireEventId = false);
 /// <summary>Request payload for POST /api/v1/channels.</summary>
 public sealed record CreateChannelRequest(
@@ -674,7 +676,9 @@ public sealed record ChatMessage(
     bool MentionAll = false,
     bool IsDirectMessage = false,
     DateTimeOffset? EditedAt = null,
-    DateTimeOffset? DeletedAt = null);
+    DateTimeOffset? DeletedAt = null,
+    string? ReplyToId = null,
+    IReadOnlyList<MessageReactionSummary>? Reactions = null);
 
 /// <summary>Action resolved for composer arrow-up / escape keys under strict precedence.</summary>
 public enum ComposerQuickEditKeyAction
@@ -1071,6 +1075,41 @@ public sealed record UpdateMessageRequest(
     [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
     [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? MentionAll = null);
 
+/// <summary>Aggregated emoji reaction summary attached to a message matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record MessageReactionSummary(
+    [property: JsonPropertyName("emoji")] string Emoji,
+    [property: JsonPropertyName("count")] int Count,
+    [property: JsonPropertyName("reacted_by_me")] bool ReactedByMe = false);
+
+/// <summary>Response payload from <c>PUT</c>/<c>DELETE .../reactions/{emoji}</c> matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record MessageReactionResponse(
+    [property: JsonPropertyName("message_id")] string MessageId,
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("emoji")] string Emoji,
+    [property: JsonPropertyName("count")] int Count,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("changed")] bool Changed,
+    [property: JsonPropertyName("reactions")] IReadOnlyList<MessageReactionSummary> Reactions,
+    [property: JsonPropertyName("channel_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ChannelId = null);
+
+/// <summary>Reaction update payload carried on <c>message_reactions_updated</c> SSE events.</summary>
+public sealed record MessageReactionsUpdatedPayload(
+    [property: JsonPropertyName("message_id")] string MessageId,
+    [property: JsonPropertyName("scope")] string Scope,
+    [property: JsonPropertyName("emoji")] string Emoji,
+    [property: JsonPropertyName("count")] int Count,
+    [property: JsonPropertyName("actor")] string Actor,
+    [property: JsonPropertyName("action")] string Action,
+    [property: JsonPropertyName("updated_at")] string UpdatedAt,
+    [property: JsonPropertyName("channel_id"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ChannelId = null,
+    [property: JsonPropertyName("peer_identity"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? PeerIdentity = null);
+
+/// <summary>Response payload from <c>DELETE .../messages/{messageId}</c> matching <c>protocol/openapi.yaml</c>.</summary>
+public sealed record MessageDeleteResponse(
+    [property: JsonPropertyName("message")] MessageDto Message,
+    [property: JsonPropertyName("deleted")] bool Deleted,
+    [property: JsonPropertyName("already_deleted")] bool AlreadyDeleted);
+
 /// <summary>Persisted message DTO matching <c>protocol/openapi.yaml</c>.</summary>
 public sealed record MessageDto(
     [property: JsonPropertyName("id")] string Id,
@@ -1090,7 +1129,8 @@ public sealed record MessageDto(
     [property: JsonPropertyName("mention_identities"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? MentionIdentities = null,
     [property: JsonPropertyName("mention_all"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool MentionAll = false,
     [property: JsonPropertyName("edited_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? EditedAt = null,
-    [property: JsonPropertyName("deleted_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DeletedAt = null)
+    [property: JsonPropertyName("deleted_at"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? DeletedAt = null,
+    [property: JsonPropertyName("reactions"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<MessageReactionSummary>? Reactions = null)
 {
     public override string ToString()
     {
