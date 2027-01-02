@@ -521,6 +521,54 @@ class FakeVoiceTransport(
     fun simulateChannelSwitch(command: ChannelSwitchCommand): ChannelSwitchAck? =
         channelSwitchHandler?.invoke(command)
 
+    /**
+     * Simulates an unexpected `RoomEvent.Disconnected` (e.g. network drop) matching
+     * [LiveKitVoiceTransport]'s room-disconnect teardown, including E2EE key zeroization.
+     */
+    fun simulateUnexpectedRoomDisconnected(errorMessage: String? = null) {
+        currentSwitchGeneration += 1L
+        val nextGen = currentSwitchGeneration
+        lastJoinToken = null
+        lastConnectedOrigin = null
+        lastSplitLiveToken = null
+        currentE2EEConfig?.zeroize()
+        currentE2EEConfig = null
+        currentE2EEKeyIndex = 0
+        subscribedVideoTrackSids.clear()
+        streamAudioVolumes.clear()
+        streamAudioMutedSids.clear()
+        pendingFoldCompletions.clear()
+        currentDownlinkAudioRouting = DownlinkAudioRouting.DEFAULT_DIRECT
+        mediaQoSSink?.invoke(null)
+        val safeMsg = errorMessage?.takeIf { it.isNotBlank() }?.let {
+            ChannelSwitchStatus.sanitizeErrorMessage(it)
+        }
+        val nextConnectionState = if (safeMsg != null) {
+            VoiceConnectionState.Failed(safeMsg)
+        } else {
+            VoiceConnectionState.Disconnected
+        }
+        _state.update {
+            it.copy(
+                connectionState = nextConnectionState,
+                isScreenSharing = false,
+                isRecording = false,
+                e2eeEnabled = false,
+                mediaQoS = null,
+                liveVideoTracks = emptyList(),
+                videoQoSByTrackSid = emptyMap(),
+                participants = emptyList(),
+                switchStatus = ChannelSwitchStatus(generation = nextGen),
+                splitStreamState = SplitStreamRoomState.DISCONNECTED,
+                localInputMonitorLevel = 0f,
+                localInputMonitorDbfs = -60f,
+                downlinkAudioStatus = DownlinkAudioStatus.DEFAULT_DIRECT,
+            )
+        }
+        localInputMonitorEnabled = false
+        downlinkAudioEventListener?.invoke(DownlinkAudioTransportEvent.RoomDisconnected)
+    }
+
     override fun setLocalInputMonitorEnabled(enabled: Boolean) {
         localInputMonitorEnabled = enabled
         if (!enabled) {

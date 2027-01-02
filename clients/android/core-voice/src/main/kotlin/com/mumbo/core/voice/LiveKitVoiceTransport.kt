@@ -1574,6 +1574,10 @@ class LiveKitVoiceTransport(
                 audioSubscriptionReconcileJob?.cancel()
                 audioSubscriptionReconcileJob = null
                 audioSubscriptionReconcileState.reset()
+                keyProvider = null
+                activeE2EEConfig?.zeroize()
+                activeE2EEConfig = null
+                activeE2EEKeyIndex = 0
                 val safeMsg = ChannelSwitchStatus.sanitizeErrorMessage(
                     event.error.message ?: "Failed to connect",
                 )
@@ -1582,6 +1586,7 @@ class LiveKitVoiceTransport(
                         connectionState = VoiceConnectionState.Failed(safeMsg),
                         isScreenSharing = false,
                         isRecording = false,
+                        e2eeEnabled = false,
                         participants = emptyList(),
                         switchStatus = if (it.switchStatus.isActive) {
                             ChannelSwitchStatus(
@@ -1618,6 +1623,10 @@ class LiveKitVoiceTransport(
                 primaryLiveVideoTracks = emptyList()
                 VoiceForegroundService.screenShareGuard.reset()
                 stopLocalInputMonitorInternal()
+                keyProvider = null
+                activeE2EEConfig?.zeroize()
+                activeE2EEConfig = null
+                activeE2EEKeyIndex = 0
                 requestedVideoTrackSids.clear()
                 streamAudioOverrides.clear()
                 videoStatsPrevBySid.clear()

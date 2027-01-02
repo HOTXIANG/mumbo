@@ -1930,8 +1930,13 @@ class ChannelSessionViewModel(
         if (shouldRestorePrevious && previous != null) {
             apiClient = previous.apiClient
             activeAuthSession = previous.activeAuthSession
+            val restoredOverrides = audioMixPreferencesStore.loadUserAudioOverrides(previous.bookmark.baseUrl)
             audioMixCoordinator.updateServerCapabilities(
                 previous.serverInfo?.supportsServerAudioMix == true,
+            )
+            audioMixCoordinator.setDisconnectedPreferenceState(
+                userPreferredMode = currentPreferredDownlinkAudioMode(),
+                manualSplitIdentities = restoredOverrides.filterValues { it.isSplit }.keys,
             )
             _uiState.update {
                 it.copy(
@@ -1940,6 +1945,8 @@ class ChannelSessionViewModel(
                     channels = previous.channels,
                     presenceParticipants = previous.presenceParticipants,
                     selectedChannelId = previous.selectedChannelId,
+                    userAudioOverrides = restoredOverrides,
+                    downlinkAudioStatus = audioMixCoordinator.currentStatus,
                     activeAuthAccount = previous.activeAuthAccount,
                     isAuthSessionLocked = previous.isAuthSessionLocked,
                     isLoading = false,
@@ -2955,6 +2962,8 @@ class ChannelSessionViewModel(
         val prevChannel = _uiState.value.activeChannel
         speculativeTokenEntry = null
         cancelActiveSwitch(resetStatus = true)
+        val expectedSwitchGen = channelSwitchGen
+        val expectedScopeGen = sessionScopeGeneration
         resetAudioMixSessionState(resetServerCapabilities = false)
         releasePtt()
         clearLiveStageState(clearCatalog = false, teardownSplit = false)
@@ -2969,8 +2978,14 @@ class ChannelSessionViewModel(
             if (_uiState.value.isScreenSharing) {
                 runCatching { voiceTransport.stopScreenShare() }
             }
+            if (channelSwitchGen != expectedSwitchGen || sessionScopeGeneration != expectedScopeGen) {
+                return@launch
+            }
             runCatching { voiceTransport.disconnectSplitStreamRoom() }
             voiceTransport.disconnect()
+            if (channelSwitchGen != expectedSwitchGen || sessionScopeGeneration != expectedScopeGen) {
+                return@launch
+            }
             _uiState.update { current ->
                 val nextMsgs = if (prevChannel != null) {
                     appendSystemMessage(
@@ -4927,6 +4942,7 @@ class ChannelSessionViewModel(
     private fun resetAudioMixSessionState(resetServerCapabilities: Boolean = false) {
         cancelJoinTokenRefresh()
         hasPendingPreJoinE2EEConfig = false
+        runCatching { voiceTransport.configureE2EE(null) }
         audioMixCoordinator.setServerSync(null)
         if (resetServerCapabilities) {
             audioMixCoordinator.updateServerCapabilities(false)

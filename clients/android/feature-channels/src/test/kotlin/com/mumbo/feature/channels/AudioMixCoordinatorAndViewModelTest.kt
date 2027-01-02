@@ -21,6 +21,7 @@ import com.mumbo.core.network.ServerInfo
 import com.mumbo.core.voice.DownlinkAudioStatus
 import com.mumbo.core.voice.DownlinkAudioTransportEvent
 import com.mumbo.core.voice.E2EEConfig
+import com.mumbo.core.voice.E2EEKeySize
 import com.mumbo.core.voice.FakeVoiceTransport
 import com.mumbo.core.voice.TalkingState
 import com.mumbo.core.voice.VoiceParticipant
@@ -1000,5 +1001,113 @@ class AudioMixCoordinatorAndViewModelTest {
         advanceUntilIdle()
         assertNull(vm.uiState.value.activeChannelId)
         assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+    }
+
+    @Test
+    fun `disconnected pre-join E2EE config is zeroized on direct server switch and logout`() = runTest {
+        val apiA = AudioMixFakeApiClient(channels = listOf(generalChannel), tokenTtlSeconds = null)
+        val apiB = AudioMixFakeApiClient(channels = listOf(loungeChannel), tokenTtlSeconds = null)
+        val serverBBookmark = ServerBookmark(
+            id = "srv-mix-b2",
+            name = "Mix Server B2",
+            baseUrl = "https://mix-b2.example.invalid",
+            identity = "alice",
+            displayName = "Alice",
+        )
+        val voice = FakeVoiceTransport().apply {
+            mimicDeferredPreJoinE2EEState = true
+        }
+        val vm = ChannelSessionViewModel(
+            voiceTransport = voice,
+            apiClientFactory = { bookmark ->
+                if (bookmark.id == serverBBookmark.id) apiB else apiA
+            },
+            ioDispatcher = testDispatcher,
+            audioMixPreferencesStore = InMemoryAudioMixPreferencesStore(),
+        )
+
+        // Connect to Server A without joining any voice channel, then stage pre-join E2EE key.
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+        val serverAKey = ByteArray(16) { 0x5A }
+        vm.configureE2EE(E2EEConfig(rawKeyBytes = serverAKey, keySize = E2EEKeySize.BITS_128))
+        runCurrent()
+        assertTrue(voice.hasPendingE2EEConfig)
+
+        // Switch directly to Server B while still disconnected (hadActiveVoice == false):
+        // must zeroize Server A key material and enter Server B's non-E2EE room in Mixed!
+        vm.connectToServer(serverBBookmark)
+        advanceUntilIdle()
+        assertTrue("Server A pre-join E2EE key must be zeroized on server switch", serverAKey.all { it == 0.toByte() })
+        assertFalse(voice.hasPendingE2EEConfig)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+
+        voice.appliedDownlinkRoutings.clear()
+        vm.joinChannel(loungeChannel)
+        advanceUntilIdle()
+        assertTrue(voice.appliedDownlinkRoutings.first().subscribeMixTrack)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.Default, vm.uiState.value.downlinkAudioStatus.reason)
+
+        // Leave channel, stage pre-join E2EE again while disconnected, then logout -> key must be zeroized.
+        vm.leaveChannel()
+        advanceUntilIdle()
+        val logoutKey = ByteArray(16) { 0x3C }
+        vm.configureE2EE(E2EEConfig(rawKeyBytes = logoutKey, keySize = E2EEKeySize.BITS_128))
+        runCurrent()
+        assertTrue(voice.hasPendingE2EEConfig)
+
+        vm.logoutAuthSession()
+        advanceUntilIdle()
+        assertTrue("Pre-join E2EE key must be zeroized on disconnected logout", logoutKey.all { it == 0.toByte() })
+        assertFalse(voice.hasPendingE2EEConfig)
+    }
+
+    @Test
+    fun `unexpected disconnect from E2EE room zeroizes key and does not lock subsequent non-E2EE cold join`() = runTest {
+        val api = AudioMixFakeApiClient(
+            channels = listOf(generalChannel, loungeChannel),
+            tokenTtlSeconds = null,
+        )
+        val voice = FakeVoiceTransport().apply {
+            mimicDeferredPreJoinE2EEState = true
+        }
+        val vm = createViewModel(api, voice)
+
+        vm.connectToServer(testBookmark)
+        advanceUntilIdle()
+        vm.joinChannel(generalChannel)
+        advanceUntilIdle()
+        assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
+
+        // Enable local E2EE inside room A.
+        val roomAKey = ByteArray(16) { 0x7E }
+        vm.configureE2EE(E2EEConfig(rawKeyBytes = roomAKey, keySize = E2EEKeySize.BITS_128))
+        runCurrent()
+        assertTrue(voice.hasPendingE2EEConfig)
+        assertTrue(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Direct, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.E2EE, vm.uiState.value.downlinkAudioStatus.reason)
+
+        // Unexpected room disconnect (mimicking LiveKit RoomEvent.Disconnected) must zeroize E2EE key!
+        voice.simulateUnexpectedRoomDisconnected("network dropped")
+        advanceUntilIdle()
+        assertTrue("Room A E2EE key must be zeroized on unexpected disconnect", roomAKey.all { it == 0.toByte() })
+        assertFalse(voice.hasPendingE2EEConfig)
+        assertNull(vm.uiState.value.activeChannelId)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+
+        // Cold-joining non-E2EE room B afterward must enter Mixed cleanly (not locked in Direct E2EE).
+        voice.appliedDownlinkRoutings.clear()
+        vm.joinChannel(loungeChannel)
+        advanceUntilIdle()
+        assertTrue(voice.appliedDownlinkRoutings.first().subscribeMixTrack)
+        assertFalse(vm.uiState.value.effectiveActiveChannelE2EE)
+        assertEquals(DownlinkAudioMode.Mixed, vm.uiState.value.downlinkAudioStatus.mode)
+        assertEquals(AudioMixReason.Default, vm.uiState.value.downlinkAudioStatus.reason)
+
+        vm.leaveChannel()
+        advanceUntilIdle()
     }
 }
