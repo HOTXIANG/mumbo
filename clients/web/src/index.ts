@@ -203,6 +203,268 @@ export interface RetentionPolicyInfo {
   max_retention_seconds: number;
 }
 
+export const DEFAULT_AUDIO_MIXER_IDENTITY = "mumbo-mixer";
+export const DEFAULT_AUDIO_MIX_TRACK_PREFIX = "mumbo-mix:";
+export const DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ = 48_000;
+export const DEFAULT_AUDIO_MIX_CHANNELS = 2;
+export const AUDIO_MIX_MIN_VOLUME = 0.0;
+export const AUDIO_MIX_MAX_VOLUME = 3.0;
+export const AUDIO_MIX_MAX_SPEAKERS = 128;
+
+export type DownlinkAudioMode = "mixed" | "direct";
+
+export type AudioMixFallbackReason =
+  | "default"
+  | "e2ee"
+  | "mixer_unavailable"
+  | "client_override"
+  | (string & {});
+
+export type AudioMixSyncState = "applied" | "pending" | "unavailable" | (string & {});
+
+export interface ServerCapabilities {
+  server_audio_mix?: boolean;
+  default_downlink_audio_mode?: DownlinkAudioMode;
+}
+
+export interface TokenAudioMixConfig {
+  mode: DownlinkAudioMode;
+  reason: AudioMixFallbackReason;
+  mixer_identity: string;
+  mix_track_name: string;
+  sample_rate_hz: number;
+  channels: number;
+}
+
+export interface SpeakerMixPreference {
+  volume: number;
+  muted: boolean;
+  split: boolean;
+}
+
+export interface SpeakerMixPreferenceUpdate {
+  volume?: number;
+  muted?: boolean;
+  split?: boolean;
+}
+
+export interface AudioMixPreferences {
+  channel_id: string;
+  room_name: string;
+  listener_identity: string;
+  mode: DownlinkAudioMode;
+  reason: AudioMixFallbackReason;
+  preferred_mode?: DownlinkAudioMode;
+  mixer_identity: string;
+  mix_track_name: string;
+  sample_rate_hz: number;
+  channels: number;
+  speakers: Record<string, SpeakerMixPreference>;
+  revision: number;
+  applied_revision: number;
+  sync_state: AudioMixSyncState;
+  updated_at?: string;
+}
+
+export interface UpdateAudioMixPreferencesRequest {
+  identity?: string;
+  mode?: DownlinkAudioMode;
+  speakers?: Record<string, SpeakerMixPreferenceUpdate>;
+}
+
+const AUDIO_MIX_CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
+
+export function normalizeDownlinkAudioMode(raw: unknown): DownlinkAudioMode {
+  return typeof raw === "string" && raw.trim() === "mixed" ? "mixed" : "direct";
+}
+
+export function normalizeAudioMixFallbackReason(raw: unknown): AudioMixFallbackReason {
+  if (typeof raw !== "string") return "mixer_unavailable";
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : "mixer_unavailable";
+}
+
+export function normalizeAudioMixSyncState(raw: unknown): AudioMixSyncState {
+  if (typeof raw !== "string") return "unavailable";
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : "unavailable";
+}
+
+export function clampAudioMixVolume(raw: number): number {
+  if (!Number.isFinite(raw)) return 1.0;
+  return Math.max(AUDIO_MIX_MIN_VOLUME, Math.min(AUDIO_MIX_MAX_VOLUME, raw));
+}
+
+export function buildDefaultMixTrackName(listenerIdentity: string): string {
+  const trimmed = listenerIdentity.trim();
+  return trimmed.length > 0 ? `${DEFAULT_AUDIO_MIX_TRACK_PREFIX}${trimmed}` : "";
+}
+
+/**
+ * Exact case-sensitive identity check matching `LiveKitAudioMixPolicy.isMixerServiceParticipant`
+ * against the effective mixer identity (default `"mumbo-mixer"`).
+ */
+export function isMixerServiceIdentity(
+  identity: string | null | undefined,
+  mixerIdentity: string = DEFAULT_AUDIO_MIXER_IDENTITY,
+): boolean {
+  if (typeof identity !== "string" || identity.length === 0) return false;
+  const trimmedMixer = mixerIdentity.trim();
+  const effectiveMixer = trimmedMixer.length > 0 ? trimmedMixer : DEFAULT_AUDIO_MIXER_IDENTITY;
+  return identity === effectiveMixer;
+}
+
+/**
+ * Validates a remote speaker key for ADR-0009 `PUT /api/v1/channels/{id}/audio-mix/preferences`.
+ * Rejects empty keys, leading/trailing whitespace, control characters, >128 UTF-8 bytes,
+ * and the reserved `mumbo-mixer` identity.
+ */
+export function isValidAudioMixSpeakerKey(
+  key: string,
+  mixerIdentity: string = DEFAULT_AUDIO_MIXER_IDENTITY,
+): boolean {
+  if (typeof key !== "string" || key.length === 0) return false;
+  if (key.trim() !== key) return false;
+  if (AUDIO_MIX_CONTROL_CHAR_RE.test(key)) return false;
+  const bytes = new TextEncoder().encode(key).byteLength;
+  if (bytes < 1 || bytes > 128) return false;
+  if (key.toLowerCase() === DEFAULT_AUDIO_MIXER_IDENTITY) return false;
+  if (isMixerServiceIdentity(key, mixerIdentity)) return false;
+  return true;
+}
+
+export function normalizeServerCapabilities(raw: unknown): ServerCapabilities | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const out: ServerCapabilities = {};
+  if (typeof obj.server_audio_mix === "boolean") {
+    out.server_audio_mix = obj.server_audio_mix;
+  }
+  if (typeof obj.default_downlink_audio_mode === "string") {
+    out.default_downlink_audio_mode = normalizeDownlinkAudioMode(obj.default_downlink_audio_mode);
+  }
+  return out;
+}
+
+export function normalizeTokenAudioMixConfig(
+  raw: unknown,
+  listenerIdentity?: string,
+): TokenAudioMixConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const mode = normalizeDownlinkAudioMode(obj.mode);
+  const reason = normalizeAudioMixFallbackReason(obj.reason);
+  const rawMixer = typeof obj.mixer_identity === "string" ? obj.mixer_identity.trim() : "";
+  const mixer_identity = rawMixer.length > 0 ? rawMixer : DEFAULT_AUDIO_MIXER_IDENTITY;
+  const rawTrack = typeof obj.mix_track_name === "string" ? obj.mix_track_name.trim() : "";
+  const mix_track_name =
+    rawTrack.length > 0 ? rawTrack : buildDefaultMixTrackName(listenerIdentity ?? "");
+  const sample_rate_hz =
+    typeof obj.sample_rate_hz === "number" &&
+    Number.isFinite(obj.sample_rate_hz) &&
+    obj.sample_rate_hz > 0
+      ? Math.floor(obj.sample_rate_hz)
+      : DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ;
+  const channels =
+    typeof obj.channels === "number" && Number.isFinite(obj.channels) && obj.channels > 0
+      ? Math.floor(obj.channels)
+      : DEFAULT_AUDIO_MIX_CHANNELS;
+  return {
+    mode,
+    reason,
+    mixer_identity,
+    mix_track_name,
+    sample_rate_hz,
+    channels,
+  };
+}
+
+export function normalizeAudioMixPreferences(
+  raw: unknown,
+  fallbackChannelId = "",
+): AudioMixPreferences {
+  const obj = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : {};
+  const listener_identity =
+    typeof obj.listener_identity === "string" ? obj.listener_identity.trim() : "";
+  const rawMixer = typeof obj.mixer_identity === "string" ? obj.mixer_identity.trim() : "";
+  const mixer_identity = rawMixer.length > 0 ? rawMixer : DEFAULT_AUDIO_MIXER_IDENTITY;
+  const rawTrack = typeof obj.mix_track_name === "string" ? obj.mix_track_name.trim() : "";
+  const mix_track_name =
+    rawTrack.length > 0 ? rawTrack : buildDefaultMixTrackName(listener_identity);
+  const speakers: Record<string, SpeakerMixPreference> = {};
+  if (obj.speakers && typeof obj.speakers === "object" && !Array.isArray(obj.speakers)) {
+    for (const [key, val] of Object.entries(obj.speakers as Record<string, unknown>)) {
+      if (!isValidAudioMixSpeakerKey(key, mixer_identity)) continue;
+      if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+      const entry = val as Record<string, unknown>;
+      speakers[key] = {
+        volume: clampAudioMixVolume(typeof entry.volume === "number" ? entry.volume : 1.0),
+        muted: entry.muted === true,
+        split: entry.split === true,
+      };
+    }
+  }
+  const revision =
+    typeof obj.revision === "number" && Number.isFinite(obj.revision) && obj.revision >= 0
+      ? Math.floor(obj.revision)
+      : 0;
+  const applied_revision =
+    typeof obj.applied_revision === "number" &&
+    Number.isFinite(obj.applied_revision) &&
+    obj.applied_revision >= 0
+      ? Math.floor(obj.applied_revision)
+      : 0;
+  const out: AudioMixPreferences = {
+    channel_id:
+      typeof obj.channel_id === "string" && obj.channel_id.trim().length > 0
+        ? obj.channel_id.trim()
+        : fallbackChannelId,
+    room_name: typeof obj.room_name === "string" ? obj.room_name.trim() : "",
+    listener_identity,
+    mode: normalizeDownlinkAudioMode(obj.mode),
+    reason: normalizeAudioMixFallbackReason(obj.reason),
+    mixer_identity,
+    mix_track_name,
+    sample_rate_hz:
+      typeof obj.sample_rate_hz === "number" &&
+      Number.isFinite(obj.sample_rate_hz) &&
+      obj.sample_rate_hz > 0
+        ? Math.floor(obj.sample_rate_hz)
+        : DEFAULT_AUDIO_MIX_SAMPLE_RATE_HZ,
+    channels:
+      typeof obj.channels === "number" && Number.isFinite(obj.channels) && obj.channels > 0
+        ? Math.floor(obj.channels)
+        : DEFAULT_AUDIO_MIX_CHANNELS,
+    speakers,
+    revision,
+    applied_revision,
+    sync_state: normalizeAudioMixSyncState(obj.sync_state),
+  };
+  if (typeof obj.preferred_mode === "string" && obj.preferred_mode.trim().length > 0) {
+    out.preferred_mode = normalizeDownlinkAudioMode(obj.preferred_mode);
+  }
+  if (typeof obj.updated_at === "string" && obj.updated_at.trim().length > 0) {
+    out.updated_at = obj.updated_at;
+  }
+  return out;
+}
+
+export function isAudioMixEndpointUnavailableError(err: unknown): boolean {
+  if (!(err instanceof MumboAPIError)) return false;
+  if (err.status === 404 || err.status === 501) return true;
+  const code = err.code.trim().toLowerCase();
+  return code === "not_found" || code === "not_implemented" || code === "mixer_disabled";
+}
+
+export function isAudioMixE2EEForbiddenError(err: unknown): boolean {
+  if (!(err instanceof MumboAPIError)) return false;
+  if (err.status !== 409) return false;
+  const code = err.code.trim().toLowerCase();
+  return code === "e2ee_mix_forbidden" || code === "e2ee_room_forbidden";
+}
+
 export interface ServerInfo {
   name: string;
   version: string;
@@ -221,6 +483,8 @@ export interface ServerInfo {
   /** Optional for older servers (`undefined` preserved vs explicit `false`). */
   admin_api_available?: boolean;
   retention_policy?: RetentionPolicyInfo;
+  /** Optional for older servers (`undefined` preserved vs explicit capability flags). */
+  capabilities?: ServerCapabilities;
 }
 
 export type AuthIdentityProvider = "guest" | "passphrase" | "invite" | "local" | "oidc" | "passkey";
@@ -680,6 +944,13 @@ export interface JoinTokenRequest {
   identity: string;
   display_name?: string;
   metadata?: string;
+  /** Explicit ADR-0009 downlink audio preference (`"mixed"` or `"direct"`). */
+  preferred_audio_mix_mode?: DownlinkAudioMode;
+}
+
+export interface RefreshJoinTokenRequest {
+  /** Explicit ADR-0009 downlink audio preference (`"mixed"` or `"direct"`). */
+  preferred_audio_mix_mode?: DownlinkAudioMode;
 }
 
 export interface JoinTokenServerTiming {
@@ -742,6 +1013,7 @@ export interface JoinTokenResponse {
   display_name: string;
   audio_profile?: ChannelAudioProfile;
   audio_preset?: AudioProfilePreset;
+  audio_mix?: TokenAudioMixConfig;
   e2ee_enabled?: boolean;
   e2ee_mode?: E2EEMode;
   voice_node_id?: string;
@@ -1069,7 +1341,12 @@ export class MumboAPIClient {
   }
 
   async getServerInfo(): Promise<ServerInfo> {
-    return this.request<ServerInfo>("GET", "/api/v1/server");
+    const raw = await this.request<ServerInfo>("GET", "/api/v1/server");
+    const capabilities = normalizeServerCapabilities(raw.capabilities);
+    if (capabilities !== undefined) {
+      return { ...raw, capabilities };
+    }
+    return raw;
   }
 
   async listChannels(bearerToken?: string): Promise<Channel[]> {
@@ -1751,14 +2028,248 @@ export class MumboAPIClient {
       },
     );
     const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));
+    const normalizedAudioMix = normalizeTokenAudioMixConfig(data.audio_mix, data.identity);
     const normalized: JoinTokenResponse = {
       ...data,
       stream_split: Boolean(data.stream_split),
     };
+    if (normalizedAudioMix !== undefined) {
+      normalized.audio_mix = normalizedAudioMix;
+    } else {
+      delete normalized.audio_mix;
+    }
     if (serverTiming) {
       normalized.server_timing = serverTiming;
     }
     return normalized;
+  }
+
+  /**
+   * Refreshes an active channel join token (`POST /api/v1/channels/{id}/token/refresh`)
+   * using header-only `Authorization: Bearer <joinToken>` and explicit `preferred_audio_mix_mode`.
+   * Zero token leakage in errors or logs.
+   */
+  async refreshJoinToken(
+    channelId: string,
+    joinToken: string,
+    body: RefreshJoinTokenRequest = {},
+    options?: { signal?: AbortSignal },
+  ): Promise<JoinTokenResponse> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = joinToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: RefreshJoinTokenRequest = {};
+    if (body.preferred_audio_mix_mode !== undefined) {
+      if (body.preferred_audio_mix_mode !== "mixed" && body.preferred_audio_mix_mode !== "direct") {
+        throw new MumboAPIError(
+          400,
+          "invalid_audio_mix_mode",
+          'preferred_audio_mix_mode must be "mixed" or "direct".',
+        );
+      }
+      payload.preferred_audio_mix_mode = body.preferred_audio_mix_mode;
+    }
+    const { data, response } = await this.requestWithResponse<JoinTokenResponse>(
+      "POST",
+      `/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/token/refresh`,
+      payload,
+      {
+        headers: {
+          "Cache-Control": "no-store",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        signal: options?.signal,
+        secrets: [trimmedToken],
+      },
+    );
+    const serverTiming = parseServerTimingHeader(response.headers.get("Server-Timing"));
+    const normalizedAudioMix = normalizeTokenAudioMixConfig(data.audio_mix, data.identity);
+    const normalized: JoinTokenResponse = {
+      ...data,
+      stream_split: Boolean(data.stream_split),
+    };
+    if (normalizedAudioMix !== undefined) {
+      normalized.audio_mix = normalizedAudioMix;
+    } else {
+      delete normalized.audio_mix;
+    }
+    if (serverTiming) {
+      normalized.server_timing = serverTiming;
+    }
+    return normalized;
+  }
+
+  /**
+   * Fetches the authenticated listener's server-mixed downlink audio preferences
+   * (`GET /api/v1/channels/{id}/audio-mix/preferences`). Header-only Bearer join JWT.
+   */
+  async getAudioMixPreferences(
+    channelId: string,
+    joinToken: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<AudioMixPreferences> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = joinToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/audio-mix/preferences`,
+      {
+        method: "GET",
+        headers: {
+          Accept: "application/json",
+          "Cache-Control": "no-store",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        signal: options?.signal,
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return normalizeAudioMixPreferences(await res.json(), trimmedChannelId);
+  }
+
+  /**
+   * Updates the authenticated listener's downlink audio mode and/or per-speaker mix preferences
+   * (`PUT /api/v1/channels/{id}/audio-mix/preferences`). Header-only Bearer join JWT.
+   */
+  async putAudioMixPreferences(
+    channelId: string,
+    body: UpdateAudioMixPreferencesRequest,
+    joinToken: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<AudioMixPreferences> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = joinToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const payload: UpdateAudioMixPreferencesRequest = {};
+    if (body.identity !== undefined) {
+      const trimmedId = body.identity.trim();
+      if (trimmedId.length > 0) {
+        payload.identity = trimmedId;
+      }
+    }
+    if (body.mode !== undefined) {
+      if (body.mode !== "mixed" && body.mode !== "direct") {
+        throw new MumboAPIError(
+          400,
+          "invalid_audio_mix_mode",
+          'mode must be "mixed" or "direct".',
+        );
+      }
+      payload.mode = body.mode;
+    }
+    if (body.speakers !== undefined) {
+      const entries = Object.entries(body.speakers);
+      if (entries.length > AUDIO_MIX_MAX_SPEAKERS) {
+        throw new MumboAPIError(
+          400,
+          "invalid_audio_mix_preference",
+          `speakers map exceeds ${AUDIO_MIX_MAX_SPEAKERS} entries.`,
+        );
+      }
+      const sanitizedSpeakers: Record<string, SpeakerMixPreferenceUpdate> = {};
+      for (const [key, pref] of entries) {
+        if (!isValidAudioMixSpeakerKey(key)) {
+          throw new MumboAPIError(
+            400,
+            "invalid_audio_mix_preference",
+            "Invalid speaker identity in audio mix preferences.",
+          );
+        }
+        const entry: SpeakerMixPreferenceUpdate = {};
+        if (pref.volume !== undefined) {
+          if (!Number.isFinite(pref.volume)) {
+            throw new MumboAPIError(
+              400,
+              "invalid_audio_mix_preference",
+              "Speaker volume must be a finite number.",
+            );
+          }
+          entry.volume = clampAudioMixVolume(pref.volume);
+        }
+        if (pref.muted !== undefined) {
+          entry.muted = Boolean(pref.muted);
+        }
+        if (pref.split !== undefined) {
+          entry.split = Boolean(pref.split);
+        }
+        sanitizedSpeakers[key] = entry;
+      }
+      payload.speakers = sanitizedSpeakers;
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/audio-mix/preferences`,
+      {
+        method: "PUT",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "Cache-Control": "no-store",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        body: JSON.stringify(payload),
+        signal: options?.signal,
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return normalizeAudioMixPreferences(await res.json(), trimmedChannelId);
+  }
+
+  /**
+   * Resets the authenticated listener's server-mixed audio preferences to defaults
+   * (`DELETE /api/v1/channels/{id}/audio-mix/preferences`). Header-only Bearer join JWT.
+   */
+  async deleteAudioMixPreferences(
+    channelId: string,
+    joinToken: string,
+    options?: { signal?: AbortSignal },
+  ): Promise<AudioMixPreferences> {
+    const trimmedChannelId = channelId.trim();
+    if (!trimmedChannelId) {
+      throw new MumboAPIError(400, "invalid_channel_id", "Channel ID is required.");
+    }
+    const trimmedToken = joinToken.trim();
+    if (!trimmedToken) {
+      throw new MumboAPIError(401, "unauthorized", "Active bearer join token is required.");
+    }
+    const res = await this.fetchImpl(
+      `${this.baseUrl}/api/v1/channels/${encodeURIComponent(trimmedChannelId)}/audio-mix/preferences`,
+      {
+        method: "DELETE",
+        headers: {
+          Accept: "application/json",
+          "Cache-Control": "no-store",
+          Authorization: `Bearer ${trimmedToken}`,
+        },
+        cache: "no-store",
+        signal: options?.signal,
+      },
+    );
+    if (!res.ok) {
+      throw await this.parseAPIError(res, [trimmedToken]);
+    }
+    return normalizeAudioMixPreferences(await res.json(), trimmedChannelId);
   }
 
   /**
@@ -2861,7 +3372,10 @@ export type {
 } from "./events.ts";
 
 export {
+  AudioMixSubscriptionRouter,
+  AudioSubscriptionReconcileState,
   DEFAULT_AUDIO_QUALITY_SETTINGS,
+  DEFAULT_DIRECT_ROUTING_DIRECTIVE,
   DEFAULT_LIVEKIT_ROOM_OPTIONS,
   DEFAULT_POST_VAD_AGC_CONFIG,
   DEFAULT_SAMPLE_RATE_HZ,
@@ -2890,7 +3404,12 @@ export {
   validateLiveKitPrewarmUrl,
 } from "./livekit-transport.ts";
 export type {
+  AudioMixPublicationDescriptor,
+  AudioMixTelemetrySnapshot,
+  AudioMixTransportEvent,
+  AudioMixVolumeRoute,
   AudioQualitySettings,
+  DownlinkAudioRoutingDirective,
   E2EEConfig,
   E2EEKeyDerivation,
   ExternalE2EEKeyProviderLike,

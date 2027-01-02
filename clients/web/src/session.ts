@@ -7,7 +7,11 @@
  * and Node 22+/24+ native type stripping.
  */
 
-import type { AudioProfilePreset, ChannelAudioProfile } from "./index.ts";
+import type {
+  AudioProfilePreset,
+  ChannelAudioProfile,
+  TokenAudioMixConfig,
+} from "./index.ts";
 import type { WebConnectionState } from "./mcp.ts";
 
 export type { WebConnectionState };
@@ -23,6 +27,8 @@ export interface WebVoiceJoinParams {
   display_name: string;
   audio_profile?: ChannelAudioProfile;
   audio_preset?: AudioProfilePreset;
+  audio_mix?: TokenAudioMixConfig;
+  e2ee_enabled?: boolean;
   voice_node_id?: string;
   voice_node_region?: string;
   stream_node_id?: string;
@@ -148,6 +154,8 @@ function normalizeJoinParams(params: WebVoiceJoinParams): WebVoiceJoinParams {
   const normalized: WebVoiceJoinParams = { url, token, channel_id, room_name, identity, display_name };
   if (params.audio_profile) normalized.audio_profile = params.audio_profile;
   if (params.audio_preset) normalized.audio_preset = params.audio_preset;
+  if (params.audio_mix) normalized.audio_mix = params.audio_mix;
+  if (typeof params.e2ee_enabled === "boolean") normalized.e2ee_enabled = params.e2ee_enabled;
   return normalized;
 }
 

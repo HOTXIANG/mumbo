@@ -12,11 +12,14 @@ import type {
   ExternalE2EEKeyProviderLike,
   LiveKitByteStreamReaderLike,
   LiveKitEventHandler,
+  LiveKitParticipantLike,
   LiveKitRoomConnectOptions,
   LiveKitRoomFactory,
   LiveKitRoomLike,
   LiveKitRoomOptions,
   LiveKitTextStreamReaderLike,
+  LiveKitTrackLike,
+  LiveKitTrackPublicationLike,
 } from "../livekit-transport.ts";
 
 function toLiveKitRoomOptions(options: LiveKitRoomOptions): RoomOptions {
@@ -135,6 +138,8 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
         ["recordingStatusChanged", RoomEvent.RecordingStatusChanged],
         ["activeSpeakersChanged", RoomEvent.ActiveSpeakersChanged],
         ["connectionQualityChanged", RoomEvent.ConnectionQualityChanged],
+        ["participantConnected", RoomEvent.ParticipantConnected],
+        ["participantDisconnected", RoomEvent.ParticipantDisconnected],
         ["trackPublished", RoomEvent.TrackPublished],
         ["trackUnpublished", RoomEvent.TrackUnpublished],
         ["trackSubscribed", RoomEvent.TrackSubscribed],
@@ -145,13 +150,32 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
         ["trackUnmuted", RoomEvent.TrackUnmuted],
       ]);
 
-      room.on(RoomEvent.TrackSubscribed, (track, publication) => {
+      let audioAttachGuard:
+        | ((
+            track: LiveKitTrackLike,
+            publication: LiveKitTrackPublicationLike,
+            participant: LiveKitParticipantLike,
+          ) => boolean)
+        | null = null;
+
+      room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
         if (track.kind === Track.Kind.Audio) {
+          if (
+            audioAttachGuard &&
+            !audioAttachGuard(
+              track as unknown as LiveKitTrackLike,
+              publication as unknown as LiveKitTrackPublicationLike,
+              participant as unknown as LiveKitParticipantLike,
+            )
+          ) {
+            return;
+          }
           const trackId = track.sid ?? publication.trackSid;
           audioHost.attach(trackId, track);
         }
       });
       room.on(RoomEvent.TrackUnsubscribed, (track, publication) => {
+        if (publication.isSubscribed) return;
         const trackId = track.sid ?? publication.trackSid;
         if (trackId) audioHost.detach(trackId);
       });
@@ -205,6 +229,9 @@ export function createBrowserLiveKitRoomFactory(): LiveKitRoomFactory {
         off(event: string, handler: LiveKitEventHandler): unknown {
           const mapped = eventMap.get(event) ?? (event as RoomEvent);
           return room.off(mapped, handler as (...args: never[]) => void);
+        },
+        setAudioTrackAttachGuard(guard): void {
+          audioAttachGuard = guard;
         },
         registerTextStreamHandler(
           topic: string,
