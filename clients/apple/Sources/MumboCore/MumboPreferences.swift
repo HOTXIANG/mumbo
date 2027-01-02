@@ -462,9 +462,11 @@ public final class MumboPreferencesStore: ObservableObject {
     nonisolated public static let globalOutputVolumeDetentTolerance: Double = ParticipantAudioPreference.unitySnapTolerance
     nonisolated public static let defaultChannelDisplayStorageKey = "mumbo.prefs.channelDisplay.v1"
     nonisolated public static let defaultIgnoredParticipantsStorageKey = "mumbo.prefs.ignoredParticipants.v1"
+    nonisolated public static let defaultManualSplitParticipantsStorageKey = "mumbo.prefs.manualSplitParticipants.v1"
 
     private enum Keys {
         static let colorSchemeOption = "mumbo.prefs.colorSchemeOption"
+        static let downlinkAudioMode = "mumbo.prefs.downlinkAudioMode.v1"
         static let pttHotkeyCode = "mumbo.prefs.pttHotkeyCode"
         static let pttBinding = "mumbo.prefs.pttBinding.v1"
         static let vadLowerThreshold = "mumbo.prefs.vadLowerThreshold"
@@ -514,6 +516,7 @@ public final class MumboPreferencesStore: ObservableObject {
     private let participantSocialStorageKey: String
     private let channelDisplayStorageKey: String
     private let ignoredParticipantsStorageKey: String
+    private let manualSplitParticipantsStorageKey: String
     private var isSyncingPTTBinding = false
     private var isClampingInputChannelMapping = false
     private var pendingClampDeviceChannelCount: Int?
@@ -972,6 +975,15 @@ public final class MumboPreferencesStore: ObservableObject {
     /// Persisted per-server channel pin & hide sets keyed by canonical server URL (`scheme://host[:port][/path]`).
     @Published public private(set) var channelDisplayPreferencesByServer: [String: ChannelDisplayPreferences]
 
+    /// Persisted user preference for downlink audio mode (`.mixed` default / `.direct`, ADR-0009).
+    @Published public var downlinkAudioMode: MumboDownlinkAudioMode {
+        didSet { userDefaults.set(downlinkAudioMode.rawValue, forKey: Keys.downlinkAudioMode) }
+    }
+
+    /// Persisted per-`(serverKey, remoteUserIdentity)` manual track split-out set (`Independent Track` vs `Server Mix`).
+    /// Persists across channels and reconnects on the same server; empty server buckets are pruned automatically.
+    @Published public private(set) var manualSplitParticipantIDsByServer: [String: Set<String>]
+
     /// Persisted per-server locally ignored participant identities keyed by canonical `serverKey`.
     @Published public private(set) var ignoredParticipantIDsByServer: [String: Set<String>]
 
@@ -980,16 +992,20 @@ public final class MumboPreferencesStore: ObservableObject {
         participantAudioStorageKey: String = MumboPreferencesStore.defaultParticipantAudioStorageKey,
         channelDisplayStorageKey: String = MumboPreferencesStore.defaultChannelDisplayStorageKey,
         ignoredParticipantsStorageKey: String = MumboPreferencesStore.defaultIgnoredParticipantsStorageKey,
-        participantSocialStorageKey: String = MumboPreferencesStore.defaultParticipantSocialStorageKey
+        participantSocialStorageKey: String = MumboPreferencesStore.defaultParticipantSocialStorageKey,
+        manualSplitParticipantsStorageKey: String = MumboPreferencesStore.defaultManualSplitParticipantsStorageKey
     ) {
         self.userDefaults = userDefaults
         self.participantAudioStorageKey = participantAudioStorageKey
         self.channelDisplayStorageKey = channelDisplayStorageKey
         self.ignoredParticipantsStorageKey = ignoredParticipantsStorageKey
         self.participantSocialStorageKey = participantSocialStorageKey
+        self.manualSplitParticipantsStorageKey = manualSplitParticipantsStorageKey
 
         self.colorSchemeOption = userDefaults.string(forKey: Keys.colorSchemeOption)
             .flatMap(MumboColorSchemeOption.init(rawValue:)) ?? .system
+        self.downlinkAudioMode = userDefaults.string(forKey: Keys.downlinkAudioMode)
+            .flatMap(MumboDownlinkAudioMode.init(rawValue:)) ?? .mixed
 
         let savedHotkey = userDefaults.object(forKey: Keys.pttHotkeyCode) as? Int
         let resolvedHotkey = savedHotkey ?? MumboPTTHotkeyOption.space.rawValue
@@ -1153,6 +1169,97 @@ public final class MumboPreferencesStore: ObservableObject {
             from: userDefaults,
             key: ignoredParticipantsStorageKey
         )
+        self.manualSplitParticipantIDsByServer = Self.loadManualSplitParticipantIDs(
+            from: userDefaults,
+            key: manualSplitParticipantsStorageKey
+        )
+    }
+
+    // MARK: - Canonical Per-(Server, RemoteUser) Manual Split Persistence (ADR-0009)
+
+    public func manualSplitParticipants(forServerKey serverKey: String) -> Set<String> {
+        guard let normalizedServer = Self.normalizedComponent(serverKey) else { return [] }
+        return manualSplitParticipantIDsByServer[normalizedServer] ?? []
+    }
+
+    public func isParticipantManuallySplit(serverKey: String, identity: String) -> Bool {
+        guard let normalizedIdentity = Self.normalizedComponent(identity) else { return false }
+        return manualSplitParticipants(forServerKey: serverKey).contains(normalizedIdentity)
+    }
+
+    public func setParticipantManuallySplit(serverKey: String, identity: String, split: Bool) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey),
+              let normalizedIdentity = Self.normalizedComponent(identity),
+              MumboAudioMixSpeakerPreference.isValidSpeakerKey(normalizedIdentity) else {
+            return
+        }
+        var current = manualSplitParticipantIDsByServer[normalizedServer] ?? []
+        if split {
+            current.insert(normalizedIdentity)
+        } else {
+            current.remove(normalizedIdentity)
+        }
+        var next = manualSplitParticipantIDsByServer
+        if current.isEmpty {
+            next.removeValue(forKey: normalizedServer)
+        } else {
+            next[normalizedServer] = current
+        }
+        if next != manualSplitParticipantIDsByServer {
+            manualSplitParticipantIDsByServer = next
+            persistManualSplitParticipantIDs()
+        }
+    }
+
+    public func resetManualSplitParticipants(forServerKey serverKey: String) {
+        guard let normalizedServer = Self.normalizedComponent(serverKey) else { return }
+        guard manualSplitParticipantIDsByServer[normalizedServer] != nil else { return }
+        manualSplitParticipantIDsByServer.removeValue(forKey: normalizedServer)
+        persistManualSplitParticipantIDs()
+    }
+
+    private func persistManualSplitParticipantIDs() {
+        let encodable = manualSplitParticipantIDsByServer.mapValues { $0.sorted() }
+        if encodable.isEmpty {
+            userDefaults.removeObject(forKey: manualSplitParticipantsStorageKey)
+            return
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: encodable, options: [.sortedKeys]) {
+            userDefaults.set(data, forKey: manualSplitParticipantsStorageKey)
+        }
+    }
+
+    /// Tolerantly loads persisted per-`(serverKey, remoteUserIdentity)` manual split sets.
+    /// Corrupted bytes, unknown/legacy shapes, non-string elements, or reserved `mumbo-mixer` entries
+    /// are ignored safely without crashing.
+    private static func loadManualSplitParticipantIDs(
+        from userDefaults: UserDefaults,
+        key: String
+    ) -> [String: Set<String>] {
+        guard let data = userDefaults.data(forKey: key),
+              let rawRoot = try? JSONSerialization.jsonObject(with: data, options: []) as? [String: Any] else {
+            return [:]
+        }
+        var result: [String: Set<String>] = [:]
+        for (rawServer, value) in rawRoot {
+            guard let serverKey = normalizedComponent(rawServer),
+                  let rawItems = value as? [Any] else {
+                continue
+            }
+            var cleaned: Set<String> = []
+            for item in rawItems {
+                guard let rawID = item as? String,
+                      let identity = normalizedComponent(rawID),
+                      MumboAudioMixSpeakerPreference.isValidSpeakerKey(identity) else {
+                    continue
+                }
+                cleaned.insert(identity)
+            }
+            if !cleaned.isEmpty {
+                result[serverKey] = cleaned
+            }
+        }
+        return result
     }
 
     // MARK: - Canonical Server-Scoped Ignored Users

@@ -161,6 +161,453 @@ public struct MumboRetentionPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// Downlink audio mode (ADR-0009).
+/// Forward-compatible wire decoding maps unknown future values to `.direct`.
+public enum MumboDownlinkAudioMode: String, CaseIterable, Codable, Equatable, Hashable, Identifiable, Sendable {
+    case mixed
+    case direct
+
+    public var id: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        switch raw {
+        case Self.mixed.rawValue:
+            self = .mixed
+        case Self.direct.rawValue:
+            self = .direct
+        default:
+            self = .direct
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Reason why the effective downlink audio mode was resolved (ADR-0009 §3).
+/// Forward-compatible: unknown wire strings decode as `.unknown(raw)` instead of failing decoding.
+public enum MumboAudioMixReason: Equatable, Hashable, Sendable, Codable {
+    case `default`
+    case e2ee
+    case mixerUnavailable
+    case clientOverride
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .default: return "default"
+        case .e2ee: return "e2ee"
+        case .mixerUnavailable: return "mixer_unavailable"
+        case .clientOverride: return "client_override"
+        case let .unknown(value): return value
+        }
+    }
+
+    public var isUnknown: Bool {
+        if case .unknown = self {
+            return true
+        }
+        return false
+    }
+
+    public init(rawValue: String) {
+        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "default":
+            self = .default
+        case "e2ee":
+            self = .e2ee
+        case "mixer_unavailable":
+            self = .mixerUnavailable
+        case "client_override":
+            self = .clientOverride
+        default:
+            self = .unknown(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Mixer preference synchronization state (ADR-0009 §5 / OpenAPI `AudioMixSyncState`).
+public enum MumboAudioMixSyncState: Equatable, Hashable, Sendable, Codable {
+    case applied
+    case pending
+    case unavailable
+    case unknown(String)
+
+    public var rawValue: String {
+        switch self {
+        case .applied: return "applied"
+        case .pending: return "pending"
+        case .unavailable: return "unavailable"
+        case let .unknown(value): return value
+        }
+    }
+
+    public init(rawValue: String) {
+        switch rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "applied":
+            self = .applied
+        case "pending":
+            self = .pending
+        case "unavailable":
+            self = .unavailable
+        default:
+            self = .unknown(rawValue)
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self.init(rawValue: raw)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
+/// Non-sensitive server feature capabilities advertised on `GET /api/v1/server` (ADR-0009).
+public struct MumboServerCapabilities: Codable, Equatable, Hashable, Sendable {
+    public let serverAudioMix: Bool
+    public let defaultDownlinkAudioMode: MumboDownlinkAudioMode
+
+    enum CodingKeys: String, CodingKey {
+        case serverAudioMix = "server_audio_mix"
+        case defaultDownlinkAudioMode = "default_downlink_audio_mode"
+    }
+
+    public init(
+        serverAudioMix: Bool = false,
+        defaultDownlinkAudioMode: MumboDownlinkAudioMode = .direct
+    ) {
+        self.serverAudioMix = serverAudioMix
+        self.defaultDownlinkAudioMode = defaultDownlinkAudioMode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let serverAudioMix = (try? container.decodeIfPresent(Bool.self, forKey: .serverAudioMix)) ?? false
+        let rawMode = (try? container.decodeIfPresent(MumboDownlinkAudioMode.self, forKey: .defaultDownlinkAudioMode)) ?? .direct
+        self.serverAudioMix = serverAudioMix
+        self.defaultDownlinkAudioMode = serverAudioMix ? rawMode : .direct
+    }
+}
+
+/// Effective server-side mixed downlink audio descriptor returned in `JoinTokenResponse.audio_mix` (ADR-0009).
+public struct MumboAudioMixInfo: Codable, Equatable, Hashable, Sendable {
+    public static let defaultMixerIdentity = "mumbo-mixer"
+    public static let mixTrackPrefix = "mumbo-mix:"
+    public static let defaultSampleRateHz = 48_000
+    public static let defaultChannels = 2
+
+    public let mode: MumboDownlinkAudioMode
+    public let reason: MumboAudioMixReason
+    public let mixerIdentity: String
+    public let mixTrackName: String
+    public let sampleRateHz: Int
+    public let channels: Int
+
+    public static func defaultMixTrackName(for listenerIdentity: String) -> String {
+        "\(mixTrackPrefix)\(listenerIdentity)"
+    }
+
+    /// Forward-compatible effective mode: any unknown mode/reason or non-mixed reason degrades to `.direct`.
+    public var effectiveMode: MumboDownlinkAudioMode {
+        guard mode == .mixed, !reason.isUnknown else {
+            return .direct
+        }
+        switch reason {
+        case .default:
+            return .mixed
+        case .e2ee, .mixerUnavailable, .clientOverride, .unknown:
+            return .direct
+        }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case reason
+        case mixerIdentity = "mixer_identity"
+        case mixTrackName = "mix_track_name"
+        case sampleRateHz = "sample_rate_hz"
+        case channels
+    }
+
+    public init(
+        mode: MumboDownlinkAudioMode,
+        reason: MumboAudioMixReason,
+        mixerIdentity: String = defaultMixerIdentity,
+        mixTrackName: String,
+        sampleRateHz: Int = defaultSampleRateHz,
+        channels: Int = defaultChannels
+    ) {
+        self.mode = mode
+        self.reason = reason
+        let trimmedMixer = mixerIdentity.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.mixerIdentity = trimmedMixer.isEmpty ? Self.defaultMixerIdentity : trimmedMixer
+        self.mixTrackName = mixTrackName
+        self.sampleRateHz = sampleRateHz > 0 ? sampleRateHz : Self.defaultSampleRateHz
+        self.channels = channels > 0 ? channels : Self.defaultChannels
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedReason = (try? container.decodeIfPresent(MumboAudioMixReason.self, forKey: .reason)) ?? .mixerUnavailable
+        let decodedMode = (try? container.decodeIfPresent(MumboDownlinkAudioMode.self, forKey: .mode)) ?? .direct
+        self.reason = decodedReason
+        self.mode = decodedReason.isUnknown ? .direct : decodedMode
+        let rawMixer = (try? container.decodeIfPresent(String.self, forKey: .mixerIdentity))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.mixerIdentity = (rawMixer?.isEmpty == false) ? rawMixer! : Self.defaultMixerIdentity
+        self.mixTrackName = (try? container.decodeIfPresent(String.self, forKey: .mixTrackName)) ?? ""
+        let sr = (try? container.decodeIfPresent(Int.self, forKey: .sampleRateHz)) ?? Self.defaultSampleRateHz
+        self.sampleRateHz = sr > 0 ? sr : Self.defaultSampleRateHz
+        let ch = (try? container.decodeIfPresent(Int.self, forKey: .channels)) ?? Self.defaultChannels
+        self.channels = ch > 0 ? ch : Self.defaultChannels
+    }
+}
+
+/// Per-speaker preference in `AudioMixPreferences` / `AudioMixPreferencesUpdate` (OpenAPI `AudioMixSpeakerPreference`).
+public struct MumboAudioMixSpeakerPreference: Codable, Equatable, Hashable, Sendable {
+    public static let maxSpeakerMapEntries = 128
+    public static let maxSpeakerKeyUTF8Bytes = 128
+
+    public var volume: Double
+    public var muted: Bool
+    public var split: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case volume
+        case muted
+        case split
+    }
+
+    public init(
+        volume: Double = ParticipantAudioPreference.defaultVolume,
+        muted: Bool = false,
+        split: Bool = false
+    ) {
+        self.volume = ParticipantAudioPreference.clampVolume(volume)
+        self.muted = muted
+        self.split = split
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawVolume = (try? container.decodeIfPresent(Double.self, forKey: .volume)) ?? ParticipantAudioPreference.defaultVolume
+        self.volume = ParticipantAudioPreference.clampVolume(rawVolume)
+        self.muted = (try? container.decodeIfPresent(Bool.self, forKey: .muted)) ?? false
+        self.split = (try? container.decodeIfPresent(Bool.self, forKey: .split)) ?? false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(ParticipantAudioPreference.clampVolume(volume), forKey: .volume)
+        try container.encode(muted, forKey: .muted)
+        try container.encode(split, forKey: .split)
+    }
+
+    public var isDefault: Bool {
+        abs(ParticipantAudioPreference.clampVolume(volume) - ParticipantAudioPreference.defaultVolume) <= 0.000_001
+            && !muted
+            && !split
+    }
+
+    /// Validates speaker map keys against ADR-0009 / OpenAPI `AudioMixSpeakerMap`:
+    /// 1..128 UTF-8 bytes, no leading/trailing whitespace, no ASCII control characters,
+    /// and never the reserved `mumbo-mixer` identity (case-insensitive).
+    public static func isValidSpeakerKey(
+        _ key: String,
+        mixerIdentity: String = MumboAudioMixInfo.defaultMixerIdentity
+    ) -> Bool {
+        guard !key.isEmpty, key.utf8.count <= maxSpeakerKeyUTF8Bytes else {
+            return false
+        }
+        if key != key.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return false
+        }
+        if key.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+            return false
+        }
+        let lower = key.lowercased()
+        if lower == MumboAudioMixInfo.defaultMixerIdentity {
+            return false
+        }
+        let normalizedMixer = mixerIdentity.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !normalizedMixer.isEmpty && lower == normalizedMixer {
+            return false
+        }
+        return true
+    }
+
+    /// Sanitizes and bounds a speaker preference map to OpenAPI `AudioMixSpeakerMap` limits (`<= 128` entries).
+    public static func sanitizedSpeakerMap(
+        _ map: [String: MumboAudioMixSpeakerPreference],
+        mixerIdentity: String = MumboAudioMixInfo.defaultMixerIdentity
+    ) -> [String: MumboAudioMixSpeakerPreference] {
+        var valid: [(String, MumboAudioMixSpeakerPreference)] = []
+        valid.reserveCapacity(min(map.count, maxSpeakerMapEntries))
+        for (key, pref) in map {
+            guard isValidSpeakerKey(key, mixerIdentity: mixerIdentity) else { continue }
+            let sanitized = MumboAudioMixSpeakerPreference(
+                volume: pref.volume,
+                muted: pref.muted,
+                split: pref.split
+            )
+            valid.append((key, sanitized))
+        }
+        if valid.count > maxSpeakerMapEntries {
+            valid.sort { lhs, rhs in
+                if lhs.1.split != rhs.1.split { return lhs.1.split && !rhs.1.split }
+                if lhs.1.muted != rhs.1.muted { return lhs.1.muted && !rhs.1.muted }
+                return lhs.0 < rhs.0
+            }
+            valid = Array(valid.prefix(maxSpeakerMapEntries))
+        }
+        var result: [String: MumboAudioMixSpeakerPreference] = [:]
+        result.reserveCapacity(valid.count)
+        for (key, pref) in valid {
+            result[key] = pref
+        }
+        return result
+    }
+}
+
+/// Response payload for `GET / PUT / DELETE /api/v1/channels/{id}/audio-mix/preferences`.
+public struct MumboAudioMixPreferences: Codable, Equatable, Hashable, Sendable {
+    public let channelID: String
+    public let roomName: String
+    public let listenerIdentity: String
+    public let mode: MumboDownlinkAudioMode
+    public let reason: MumboAudioMixReason
+    public let preferredMode: MumboDownlinkAudioMode?
+    public let mixerIdentity: String
+    public let mixTrackName: String
+    public let sampleRateHz: Int
+    public let channels: Int
+    public let speakers: [String: MumboAudioMixSpeakerPreference]
+    public let revision: Int64
+    public let appliedRevision: Int64
+    public let syncState: MumboAudioMixSyncState
+    public let updatedAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case channelID = "channel_id"
+        case roomName = "room_name"
+        case listenerIdentity = "listener_identity"
+        case mode
+        case reason
+        case preferredMode = "preferred_mode"
+        case mixerIdentity = "mixer_identity"
+        case mixTrackName = "mix_track_name"
+        case sampleRateHz = "sample_rate_hz"
+        case channels
+        case speakers
+        case revision
+        case appliedRevision = "applied_revision"
+        case syncState = "sync_state"
+        case updatedAt = "updated_at"
+    }
+
+    public init(
+        channelID: String,
+        roomName: String,
+        listenerIdentity: String,
+        mode: MumboDownlinkAudioMode,
+        reason: MumboAudioMixReason,
+        preferredMode: MumboDownlinkAudioMode? = nil,
+        mixerIdentity: String = MumboAudioMixInfo.defaultMixerIdentity,
+        mixTrackName: String,
+        sampleRateHz: Int = MumboAudioMixInfo.defaultSampleRateHz,
+        channels: Int = MumboAudioMixInfo.defaultChannels,
+        speakers: [String: MumboAudioMixSpeakerPreference] = [:],
+        revision: Int64 = 0,
+        appliedRevision: Int64 = 0,
+        syncState: MumboAudioMixSyncState = .applied,
+        updatedAt: String? = nil
+    ) {
+        self.channelID = channelID
+        self.roomName = roomName
+        self.listenerIdentity = listenerIdentity
+        self.mode = mode
+        self.reason = reason
+        self.preferredMode = preferredMode
+        self.mixerIdentity = mixerIdentity
+        self.mixTrackName = mixTrackName
+        self.sampleRateHz = sampleRateHz
+        self.channels = channels
+        self.speakers = speakers
+        self.revision = revision
+        self.appliedRevision = appliedRevision
+        self.syncState = syncState
+        self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.channelID = try container.decode(String.self, forKey: .channelID)
+        self.roomName = try container.decode(String.self, forKey: .roomName)
+        self.listenerIdentity = try container.decode(String.self, forKey: .listenerIdentity)
+        let decodedReason = (try? container.decodeIfPresent(MumboAudioMixReason.self, forKey: .reason)) ?? .mixerUnavailable
+        let decodedMode = (try? container.decodeIfPresent(MumboDownlinkAudioMode.self, forKey: .mode)) ?? .direct
+        self.reason = decodedReason
+        self.mode = decodedReason.isUnknown ? .direct : decodedMode
+        self.preferredMode = try container.decodeIfPresent(MumboDownlinkAudioMode.self, forKey: .preferredMode)
+        let rawMixer = (try? container.decodeIfPresent(String.self, forKey: .mixerIdentity))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        self.mixerIdentity = (rawMixer?.isEmpty == false) ? rawMixer! : MumboAudioMixInfo.defaultMixerIdentity
+        self.mixTrackName = (try? container.decodeIfPresent(String.self, forKey: .mixTrackName)) ?? ""
+        self.sampleRateHz = (try? container.decodeIfPresent(Int.self, forKey: .sampleRateHz)) ?? MumboAudioMixInfo.defaultSampleRateHz
+        self.channels = (try? container.decodeIfPresent(Int.self, forKey: .channels)) ?? MumboAudioMixInfo.defaultChannels
+        self.speakers = (try? container.decodeIfPresent([String: MumboAudioMixSpeakerPreference].self, forKey: .speakers)) ?? [:]
+        self.revision = (try? container.decodeIfPresent(Int64.self, forKey: .revision)) ?? 0
+        self.appliedRevision = (try? container.decodeIfPresent(Int64.self, forKey: .appliedRevision)) ?? 0
+        self.syncState = (try? container.decodeIfPresent(MumboAudioMixSyncState.self, forKey: .syncState)) ?? .unavailable
+        self.updatedAt = try container.decodeIfPresent(String.self, forKey: .updatedAt)
+    }
+}
+
+/// Request payload for `PUT /api/v1/channels/{id}/audio-mix/preferences`.
+public struct MumboAudioMixPreferencesUpdate: Codable, Equatable, Hashable, Sendable {
+    public let identity: String?
+    public let mode: MumboDownlinkAudioMode?
+    public let speakers: [String: MumboAudioMixSpeakerPreference]?
+
+    enum CodingKeys: String, CodingKey {
+        case identity
+        case mode
+        case speakers
+    }
+
+    public init(
+        identity: String? = nil,
+        mode: MumboDownlinkAudioMode? = nil,
+        speakers: [String: MumboAudioMixSpeakerPreference]? = nil
+    ) {
+        self.identity = identity
+        self.mode = mode
+        self.speakers = speakers.map { MumboAudioMixSpeakerPreference.sanitizedSpeakerMap($0) }
+    }
+}
+
 public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let serverID: String?
     public let name: String
@@ -176,9 +623,19 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
     public let allowLocalAccounts: Bool?
     public let guestDirectMessages: Bool?
     public let adminAPIAvailable: Bool?
+    public let capabilities: MumboServerCapabilities?
 
     public var isServerLoopbackEnabled: Bool {
         serverLoopbackEnabled ?? false
+    }
+
+    public var supportsServerAudioMix: Bool {
+        capabilities?.serverAudioMix ?? false
+    }
+
+    public var defaultDownlinkAudioMode: MumboDownlinkAudioMode {
+        guard supportsServerAudioMix else { return .direct }
+        return capabilities?.defaultDownlinkAudioMode ?? .direct
     }
 
     public var normalizedAuthMode: String? {
@@ -224,6 +681,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         case allowLocalAccounts = "allow_local_accounts"
         case guestDirectMessages = "guest_direct_messages"
         case adminAPIAvailable = "admin_api_available"
+        case capabilities
     }
 
     public init(
@@ -240,7 +698,8 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         authMode: String? = nil,
         allowLocalAccounts: Bool? = nil,
         guestDirectMessages: Bool? = nil,
-        adminAPIAvailable: Bool? = nil
+        adminAPIAvailable: Bool? = nil,
+        capabilities: MumboServerCapabilities? = nil
     ) {
         self.serverID = serverID
         self.name = name
@@ -256,6 +715,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.allowLocalAccounts = allowLocalAccounts
         self.guestDirectMessages = guestDirectMessages
         self.adminAPIAvailable = adminAPIAvailable
+        self.capabilities = capabilities
     }
 
     public init(from decoder: Decoder) throws {
@@ -274,6 +734,7 @@ public struct MumboServerInfo: Codable, Equatable, Sendable {
         self.allowLocalAccounts = try container.decodeIfPresent(Bool.self, forKey: .allowLocalAccounts)
         self.guestDirectMessages = try container.decodeIfPresent(Bool.self, forKey: .guestDirectMessages)
         self.adminAPIAvailable = try container.decodeIfPresent(Bool.self, forKey: .adminAPIAvailable)
+        self.capabilities = try container.decodeIfPresent(MumboServerCapabilities.self, forKey: .capabilities)
     }
 }
 
@@ -786,6 +1247,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
     public let password: String?
     public let passphrase: String?
     public let attributes: [String: String]?
+    public let preferredAudioMixMode: MumboDownlinkAudioMode?
 
     enum CodingKeys: String, CodingKey {
         case identity
@@ -794,6 +1256,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         case password
         case passphrase
         case attributes
+        case preferredAudioMixMode = "preferred_audio_mix_mode"
     }
 
     public init(
@@ -802,7 +1265,8 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         metadata: String = "",
         password: String? = nil,
         passphrase: String? = nil,
-        attributes: [String: String]? = nil
+        attributes: [String: String]? = nil,
+        preferredAudioMixMode: MumboDownlinkAudioMode? = nil
     ) {
         self.identity = identity
         self.displayName = displayName
@@ -810,6 +1274,7 @@ public struct JoinTokenRequest: Codable, Equatable, Sendable {
         self.password = password
         self.passphrase = passphrase
         self.attributes = attributes
+        self.preferredAudioMixMode = preferredAudioMixMode
     }
 }
 
@@ -1296,6 +1761,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
     public let liveRoomName: String?
     public let expiresAt: String
     public let serverTime: String?
+    public let audioMix: MumboAudioMixInfo?
 
     public var effectiveAudioProfile: ChannelAudioProfile {
         audioProfile ?? audioPreset?.profile ?? .voice
@@ -1341,6 +1807,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         case liveRoomName = "live_room_name"
         case expiresAt = "expires_at"
         case serverTime = "server_time"
+        case audioMix = "audio_mix"
     }
 
     public init(
@@ -1361,7 +1828,8 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         streamSplit: Bool? = nil,
         liveRoomName: String? = nil,
         expiresAt: String,
-        serverTime: String? = nil
+        serverTime: String? = nil,
+        audioMix: MumboAudioMixInfo? = nil
     ) {
         self.url = url
         self.token = token
@@ -1381,6 +1849,7 @@ public struct JoinTokenResponse: Codable, Equatable, Sendable {
         self.liveRoomName = liveRoomName
         self.expiresAt = expiresAt
         self.serverTime = serverTime
+        self.audioMix = audioMix
     }
 }
 

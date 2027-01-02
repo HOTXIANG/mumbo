@@ -251,6 +251,14 @@ public final class MumboSessionStore: ObservableObject {
     @Published public private(set) var audioProcessingBackendStatus: AudioProcessingBackendStatus?
     @Published public private(set) var participantVolumes: [String: Double] = [:]
     @Published public private(set) var locallyMutedParticipantIDs: Set<String> = []
+    @Published public private(set) var manualSplitParticipantIDs: Set<String> = []
+    @Published public private(set) var enabledRemotePluginIdentities: Set<String> = []
+    @Published public private(set) var downlinkAudioStatus: MumboAudioMixStatus = .defaultDirect
+    public let audioMixCoordinator: MumboAudioMixCoordinator
+    private var audioMixTransportDriver: VoiceTransportAudioMixDriver?
+    private weak var remotePluginObserver: (any MumboRemotePluginObserver)?
+    private var knownRemoteParticipantIDsForMix: Set<String> = []
+    private var isSyncingDownlinkModeFromPreferences: Bool = false
     @Published public private(set) var participantSocialPreferences: [String: ParticipantSocialPreference] = [:]
     @Published public private(set) var pinnedChannelIDs: Set<String> = []
     @Published public private(set) var hiddenChannelIDs: Set<String> = []
@@ -815,9 +823,16 @@ public final class MumboSessionStore: ObservableObject {
         typingHeartbeatInterval: Duration = .milliseconds(3000),
         typingIdleTimeout: Duration = .milliseconds(4000),
         typingClock: @escaping @Sendable () -> Date = { Date() },
-        postJoinBackgroundRefreshDelay: Duration = .milliseconds(275)
+        postJoinBackgroundRefreshDelay: Duration = .milliseconds(275),
+        audioMixCoordinator: MumboAudioMixCoordinator? = nil
     ) {
-        self.voiceTransport = voiceTransport ?? MockVoiceTransport()
+        let resolvedTransport = voiceTransport ?? MockVoiceTransport()
+        self.voiceTransport = resolvedTransport
+        let resolvedAudioMixCoordinator = audioMixCoordinator ?? MumboAudioMixCoordinator()
+        self.audioMixCoordinator = resolvedAudioMixCoordinator
+        let mixDriver = VoiceTransportAudioMixDriver(transport: resolvedTransport)
+        self.audioMixTransportDriver = mixDriver
+        resolvedAudioMixCoordinator.setTransportDriver(mixDriver)
         self.audioSessionCoordinator = audioSessionCoordinator
         let resolvedPreferences = preferences ?? MumboPreferencesStore(userDefaults: userDefaults)
         self.userDefaults = userDefaults
@@ -878,9 +893,30 @@ public final class MumboSessionStore: ObservableObject {
         self.voiceTransport.onAudioHealthWarning = { [weak self] message in
             self?.showToast(message, type: .info, cooldownKey: "audio-health-warning")
         }
-        self.voiceTransport.onE2EEStateChange = { [weak self] _ in
+        self.voiceTransport.onE2EEStateChange = { [weak self] state in
             self?.syncE2EEFromTransport(clearErrorOnActive: true)
+            if state == .active || state == .keyMismatch {
+                self?.audioMixCoordinator.handleE2EEActivated()
+            }
         }
+        self.voiceTransport.onDownlinkAudioMixEvent = { [weak self] event in
+            self?.audioMixCoordinator.handleTransportEvent(event)
+        }
+        self.audioMixCoordinator.onStatusChange = { [weak self] status in
+            guard let self else { return }
+            if self.downlinkAudioStatus != status {
+                self.downlinkAudioStatus = status
+            }
+        }
+        self.audioMixCoordinator.onAutoSplitForPlugins = { [weak self] identity in
+            guard let self else { return }
+            self.showToast(
+                "Split from server mix to apply local effects",
+                type: .info,
+                cooldownKey: "audio-mix-autosplit-\(identity)"
+            )
+        }
+        self.downlinkAudioStatus = self.audioMixCoordinator.currentStatus
         self.voiceTransport.onE2EEKeyRotation = { [weak self] _ in
             self?.syncE2EEFromTransport(clearErrorOnActive: true)
         }
@@ -1064,6 +1100,7 @@ public final class MumboSessionStore: ObservableObject {
         let bookmarkBaseURL: String
         let identity: String
         let hasBearerToken: Bool
+        let preferredAudioMixMode: MumboDownlinkAudioMode
         let task: Task<(response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)?, Never>
     }
 
@@ -1214,6 +1251,22 @@ public final class MumboSessionStore: ObservableObject {
                 let updated = allByServer[serverKey] ?? [:]
                 if self.participantSocialPreferences != updated {
                     self.participantSocialPreferences = updated
+                }
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$downlinkAudioMode
+            .removeDuplicates()
+            .sink { [weak self] mode in
+                guard let self, !self.isSyncingDownlinkModeFromPreferences else { return }
+                self.audioMixCoordinator.requestModeSwitch(to: mode)
+            }
+            .store(in: &preferencesCancellables)
+        preferences.$manualSplitParticipantIDsByServer
+            .sink { [weak self] allByServer in
+                guard let self, let serverKey = self.currentServerKey else { return }
+                let updated = allByServer[serverKey] ?? []
+                if self.manualSplitParticipantIDs != updated {
+                    self.manualSplitParticipantIDs = updated
                 }
             }
             .store(in: &preferencesCancellables)
@@ -3172,10 +3225,12 @@ public final class MumboSessionStore: ObservableObject {
                     isGuest: normalizedBookmark.authMode == .guest
                 )
             }()
+            let preferredMode = preferences.downlinkAudioMode
             let request = JoinTokenRequest(
                 identity: speculativeBearer != nil ? (preConnectSession?.user.userID ?? normalizedBookmark.identity) : normalizedBookmark.identity,
                 displayName: speculativeDisplayName,
-                password: nil
+                password: nil,
+                preferredAudioMixMode: preferredMode
             )
             let task = Task<(response: JoinTokenResponse, serverTiming: MumboTokenServerTiming?, elapsedMs: Double)?, Never> {
                 try? await client.requestJoinTokenWithTiming(
@@ -3189,6 +3244,7 @@ public final class MumboSessionStore: ObservableObject {
                 bookmarkBaseURL: normalizedBookmark.baseURLString,
                 identity: normalizedBookmark.identity,
                 hasBearerToken: speculativeBearer != nil,
+                preferredAudioMixMode: preferredMode,
                 task: task
             )
         }()
@@ -3278,6 +3334,13 @@ public final class MumboSessionStore: ObservableObject {
             channelFilterText = ""
             loadPersistedParticipantSocialPreferences(forServerKey: nextServerKey)
             loadPersistedParticipantAudio(forServerKey: nextServerKey)
+            manualSplitParticipantIDs = preferences.manualSplitParticipants(forServerKey: nextServerKey)
+            audioMixCoordinator.updateServerCapabilities(supportsServerAudioMix: info.supportsServerAudioMix)
+            audioMixCoordinator.setDisconnectedPreferenceState(
+                userPreferredMode: preferences.downlinkAudioMode,
+                manualSplitIdentities: manualSplitParticipantIDs,
+                enabledPluginIdentities: enabledRemotePluginIdentities
+            )
             loadPersistedChannelDisplayPreferences(forServerURL: normalizedBookmark.baseURLString)
             ignoredParticipantIDs = preferences.ignoredParticipants(forServerKey: nextServerKey)
             showHiddenChannels = preferences.showHiddenChannels
@@ -3468,6 +3531,11 @@ public final class MumboSessionStore: ObservableObject {
         seenTextStreamKeysByChannel = [:]
         participantVolumes = [:]
         locallyMutedParticipantIDs = []
+        manualSplitParticipantIDs = []
+        knownRemoteParticipantIDsForMix = []
+        audioMixCoordinator.setServerSync(nil)
+        audioMixCoordinator.handleRoomDisconnected()
+        audioMixCoordinator.updateServerCapabilities(supportsServerAudioMix: false)
         participantSocialPreferences = [:]
         pinnedChannelIDs = []
         hiddenChannelIDs = []
@@ -3709,12 +3777,14 @@ public final class MumboSessionStore: ObservableObject {
                         userID: activeBookmark.identity,
                         isGuest: activeBookmark.authMode == .guest
                     )
+                let requestedMixMode = self.preferences.downlinkAudioMode
                 if trimmedPassword == nil,
                    let attempt = speculativeAttempt,
                    attempt.channelID == channel.id,
                    attempt.bookmarkBaseURL == activeBookmark.baseURLString,
                    attempt.identity == activeBookmark.identity,
                    attempt.hasBearerToken == (activeBearer != nil),
+                   attempt.preferredAudioMixMode == requestedMixMode,
                    let speculativeResult = await attempt.task.value,
                    !Task.isCancelled,
                    self.channelSwitchGeneration == generation,
@@ -3730,7 +3800,8 @@ public final class MumboSessionStore: ObservableObject {
                         request: JoinTokenRequest(
                             identity: requestIdentity,
                             displayName: requestDisplayName,
-                            password: trimmedPassword
+                            password: trimmedPassword,
+                            preferredAudioMixMode: requestedMixMode
                         ),
                         bearerToken: activeBearer
                     )
@@ -3793,6 +3864,41 @@ public final class MumboSessionStore: ObservableObject {
                 guard !Task.isCancelled, self.channelSwitchGeneration == generation else {
                     return false
                 }
+                // Configure downlink audio-mix coordinator BEFORE media connect so LiveKitVoiceTransport
+                // connects with `autoSubscribe: false` and subscribes strictly according to the mix policy.
+                let joinTokenString = tokenResponse.token
+                let joinTokenIdentity = tokenResponse.identity.trimmingCharacters(in: .whitespacesAndNewlines)
+                self.audioMixCoordinator.setServerSync(
+                    MumboAPIAudioMixServerSync(
+                        apiClient: apiClient,
+                        bearerTokenProvider: { joinTokenString },
+                        identityProvider: { joinTokenIdentity.isEmpty ? nil : joinTokenIdentity }
+                    )
+                )
+                let mergedPersistedAudioPrefs = self.currentMergedSpeakerAudioPreferences()
+                let persistedManualSplits: Set<String>
+                if let serverKey = self.currentServerKey {
+                    persistedManualSplits = self.preferences.manualSplitParticipants(forServerKey: serverKey)
+                    self.manualSplitParticipantIDs = persistedManualSplits
+                } else {
+                    persistedManualSplits = self.manualSplitParticipantIDs
+                }
+                let isChannelE2EE = tokenResponse.isE2EEEnabled
+                    || channel.isE2EEEnabled
+                    || self.voiceTransport.e2eeConfiguration.enabled
+                self.knownRemoteParticipantIDsForMix = []
+                _ = self.audioMixCoordinator.configureForChannelJoin(
+                    channelID: channel.id,
+                    listenerIdentity: joinTokenIdentity.isEmpty ? requestIdentity : joinTokenIdentity,
+                    audioMix: tokenResponse.audioMix,
+                    isE2EE: isChannelE2EE,
+                    serverSupportsAudioMix: self.serverInfo?.supportsServerAudioMix ?? (tokenResponse.audioMix != nil),
+                    userPreferredMode: requestedMixMode,
+                    persistedManualSplits: persistedManualSplits,
+                    persistedAudioPreferences: mergedPersistedAudioPrefs,
+                    enabledPluginIdentities: self.enabledRemotePluginIdentities,
+                    initialRemoteIdentities: []
+                )
                 self.voiceTransport.setAudioQualityPreferences(self.preferences.audioQualityPreferences)
                 self.voiceTransport.setTransmitMode(self.transmitMode)
                 self.voiceTransport.setVADConfiguration(self.preferences.vadConfiguration)
@@ -3951,6 +4057,13 @@ public final class MumboSessionStore: ObservableObject {
                     self.e2eeStatus = .disabled
                 }
                 self.syncFromTransport()
+                let initialRemoteIDs = Set(
+                    self.voiceTransport.participants
+                        .filter { !$0.isSelf }
+                        .map(\.id)
+                )
+                self.knownRemoteParticipantIDsForMix = initialRemoteIDs
+                self.audioMixCoordinator.hydrateAfterChannelJoin(remoteIdentities: initialRemoteIDs)
                 self.channelSwitchStore.update(
                     self.channelSwitchStore.transition.complete(generation: generation)
                 )
@@ -4107,6 +4220,9 @@ public final class MumboSessionStore: ObservableObject {
         }
         await teardownSplitStreamRoom()
         await voiceTransport.disconnect()
+        knownRemoteParticipantIDsForMix = []
+        audioMixCoordinator.setServerSync(nil)
+        audioMixCoordinator.handleRoomDisconnected()
         setActiveJoinToken(nil)
         activeVoiceNodeURL = nil
         activeChannelID = nil
@@ -4716,6 +4832,7 @@ public final class MumboSessionStore: ObservableObject {
         } else {
             participantVolumes[id] = resolved
         }
+        audioMixCoordinator.setSpeakerVolume(identity: id, volume: resolved)
         await voiceTransport.setParticipantVolume(id: id, volume: resolved)
         syncFromTransport()
     }
@@ -4748,6 +4865,7 @@ public final class MumboSessionStore: ObservableObject {
         } else {
             locallyMutedParticipantIDs.remove(trimmed)
         }
+        audioMixCoordinator.setSpeakerMuted(identity: trimmed, muted: muted)
         await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: muted)
         syncFromTransport()
     }
@@ -4772,9 +4890,76 @@ public final class MumboSessionStore: ObservableObject {
         }
         participantVolumes.removeValue(forKey: trimmed)
         locallyMutedParticipantIDs.remove(trimmed)
+        audioMixCoordinator.resetSpeakerAudio(identity: trimmed)
         await voiceTransport.setParticipantVolume(id: trimmed, volume: ParticipantAudioPreference.defaultVolume)
         await voiceTransport.setParticipantLocalMuted(id: trimmed, muted: false)
         syncFromTransport()
+    }
+
+    // MARK: - Downlink Audio Mode, Per-User Split-Out & Plugin Observer Binding (ADR-0009)
+
+    /// Persists the user's preferred downlink audio mode and triggers a live in-room hot-switch
+    /// via `PUT /api/v1/channels/{id}/audio-mix/preferences` (zero reconnect or token re-mint).
+    public func setDownlinkAudioMode(_ mode: MumboDownlinkAudioMode) {
+        if preferences.downlinkAudioMode != mode {
+            isSyncingDownlinkModeFromPreferences = true
+            preferences.downlinkAudioMode = mode
+            isSyncingDownlinkModeFromPreferences = false
+        }
+        audioMixCoordinator.requestModeSwitch(to: mode)
+    }
+
+    /// Persists and applies per-`(serverKey, remoteUserIdentity)` manual split choice (`Independent Track` vs `Server Mix`).
+    public func setParticipantManualSplit(id: String, split: Bool) {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard MumboAudioMixSpeakerPreference.isValidSpeakerKey(trimmed) else { return }
+        if let serverKey = currentServerKey {
+            preferences.setParticipantManuallySplit(serverKey: serverKey, identity: trimmed, split: split)
+            manualSplitParticipantIDs = preferences.manualSplitParticipants(forServerKey: serverKey)
+        } else {
+            if split {
+                manualSplitParticipantIDs.insert(trimmed)
+            } else {
+                manualSplitParticipantIDs.remove(trimmed)
+            }
+        }
+        audioMixCoordinator.setManualSplit(identity: trimmed, split: split)
+    }
+
+    public func isParticipantManuallySplit(_ id: String) -> Bool {
+        manualSplitParticipantIDs.contains(id)
+    }
+
+    /// Binds a narrow Core-side remote plugin observer (e.g., `AudioPluginRackManager`)
+    /// so enabling/removing/bypassing per-user plugins triggers automatic split-out and re-fold
+    /// without `MumboCore` importing `MumboUI`.
+    public func bindRemotePluginObserver(_ observer: any MumboRemotePluginObserver) {
+        remotePluginObserver = observer
+        let initial = observer.enabledRemotePluginIdentities
+        enabledRemotePluginIdentities = initial
+        audioMixCoordinator.setEnabledPluginIdentities(initial)
+        observer.onEnabledRemotePluginIdentitiesChange = { [weak self] next in
+            guard let self else { return }
+            if self.enabledRemotePluginIdentities != next {
+                self.enabledRemotePluginIdentities = next
+            }
+            self.audioMixCoordinator.setEnabledPluginIdentities(next)
+        }
+    }
+
+    private func currentMergedSpeakerAudioPreferences() -> [String: ParticipantAudioPreference] {
+        var result: [String: ParticipantAudioPreference] = [:]
+        var allIDs = Set(participantVolumes.keys)
+        allIDs.formUnion(locallyMutedParticipantIDs)
+        for id in allIDs {
+            let vol = participantVolumes[id] ?? ParticipantAudioPreference.defaultVolume
+            let muted = locallyMutedParticipantIDs.contains(id)
+            let pref = ParticipantAudioPreference(volume: vol, isLocallyMuted: muted)
+            if !pref.isDefault {
+                result[id] = pref
+            }
+        }
+        return result
     }
 
     // MARK: - Persistent Chat, Direct Messages, Attachments & Unread State
@@ -7957,6 +8142,20 @@ public final class MumboSessionStore: ObservableObject {
         if !MumboAudioTelemetryStore.structuralParticipantsEqual(liveParticipants, nextStructuralParticipants) {
             liveParticipants = nextStructuralParticipants
         }
+        if activeChannelID != nil {
+            let currentRemoteIDs = Set(nextStructuralParticipants.filter { !$0.isSelf }.map(\.id))
+            if currentRemoteIDs != knownRemoteParticipantIDsForMix {
+                let joined = currentRemoteIDs.subtracting(knownRemoteParticipantIDsForMix)
+                let left = knownRemoteParticipantIDsForMix.subtracting(currentRemoteIDs)
+                knownRemoteParticipantIDsForMix = currentRemoteIDs
+                for id in joined.sorted() {
+                    audioMixCoordinator.handleRemoteParticipantJoined(id)
+                }
+                for id in left.sorted() {
+                    audioMixCoordinator.handleRemoteParticipantLeft(id)
+                }
+            }
+        }
         let presenceMod = selfServerModerationFromPresence()
         let nextServerDeafened = voiceTransport.isServerDeafened || presenceMod.deafened
         let nextServerMuted = voiceTransport.isServerMuted || presenceMod.muted || nextServerDeafened
@@ -10770,5 +10969,26 @@ public final class MumboSessionStore: ObservableObject {
             return .serverError(apiError.localizedDescription)
         }
         return .serverError(error.localizedDescription)
+    }
+}
+
+@MainActor
+private final class VoiceTransportAudioMixDriver: MumboAudioMixTransportDriver {
+    private weak var transport: (any VoiceTransport)?
+
+    init(transport: any VoiceTransport) {
+        self.transport = transport
+    }
+
+    func applyDownlinkAudioRouting(_ routing: MumboDownlinkAudioRouting) {
+        transport?.setDownlinkAudioRouting(routing)
+    }
+
+    func prepareLocalFoldUnsubscribe(identity: String, completion: @escaping @MainActor () -> Void) {
+        guard let transport else {
+            completion()
+            return
+        }
+        transport.muteAndUnsubscribeRawAudioTrack(for: identity, completion: completion)
     }
 }

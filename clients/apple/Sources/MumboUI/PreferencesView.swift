@@ -706,6 +706,8 @@ public struct PreferencesView: View {
                 #endif
             }
 
+            DownlinkAudioModeSection(store: store, preferences: preferences)
+
             Section("Priority Speaker Ducking") {
                 Toggle("Duck Others When Priority Speaker Talks", isOn: $preferences.prioritySpeakerDuckingEnabled)
 
@@ -824,7 +826,7 @@ public struct PreferencesView: View {
             guard ProcessInfo.processInfo.environment[MumboUIReferenceCaptureParser.enableEnvKey] == "1" else {
                 return
             }
-            scrollProxy.scrollTo("non-ducking-voice-mode", anchor: .center)
+            scrollProxy.scrollTo("downlink-audio-mode", anchor: UnitPoint(x: 0.5, y: 0.16))
         }
         #endif
         #endif

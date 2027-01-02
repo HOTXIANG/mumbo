@@ -53,7 +53,7 @@ public struct MumboPluginParameterInfo: Identifiable, Hashable, Sendable {
 /// auto-bypass recovery, and 5-second sentinel Safe Mode startup.
 /// Completely decoupled from `LiveKit` via sync closures.
 @MainActor
-public final class AudioPluginRackManager: ObservableObject {
+public final class AudioPluginRackManager: ObservableObject, MumboRemotePluginObserver {
     public static let shared = AudioPluginRackManager()
 
     private static let chainsKey = "mumbo.audioRack.chains.v1"
@@ -64,7 +64,9 @@ public final class AudioPluginRackManager: ObservableObject {
     private static let pluginCategoriesKey = "mumbo.audioRack.pluginCategories.v1"
     private static let duckingConfigKey = "mumbo.audioRack.duckingConfig.v1"
 
-    @Published public var pluginChainByTrack: [String: [MumboTrackPlugin]] = [:]
+    @Published public var pluginChainByTrack: [String: [MumboTrackPlugin]] = [:] {
+        didSet { notifyEnabledRemotePluginIdentitiesIfChanged() }
+    }
     @Published public private(set) var slotCountByTrack: [String: Int] = [:]
     @Published public private(set) var sendRoutes: [TrackSendRoute] = []
     @Published public private(set) var previousChainByTrack: [String: MumboTrackChainUndoSnapshot] = [:]
@@ -77,7 +79,9 @@ public final class AudioPluginRackManager: ObservableObject {
     @Published public private(set) var parameterStateByPlugin: [String: [MumboPluginParameterInfo]] = [:]
     @Published public private(set) var discoveredPlugins: [MumboDiscoveredPlugin] = []
     @Published public var presets: [MumboAudioPluginChainPreset] = []
-    @Published public private(set) var isSafeModeActive: Bool = false
+    @Published public private(set) var isSafeModeActive: Bool = false {
+        didSet { notifyEnabledRemotePluginIdentitiesIfChanged() }
+    }
     @Published public private(set) var autoBypassedPluginIDs: Set<String> = []
 
     /// Wired by `MumboApp` to `LiveKitAudioRackBridge.shared.syncTrack(...)`.
@@ -89,6 +93,31 @@ public final class AudioPluginRackManager: ObservableObject {
     /// Wired by `MumboApp` to `LiveKitAudioRackBridge.shared.syncDuckingConfig(...)`.
     public var onSyncSidechainDucking: ((MumboSidechainDuckingConfig) -> Void)?
     public var onSafeModeChanged: ((Bool) -> Void)?
+    /// Narrow Core-side observer callback invoked whenever the set of remote user identities
+    /// with at least one enabled (non-bypassed) plugin on `MumboTrackKey.remoteUser(identity:)` changes.
+    public var onEnabledRemotePluginIdentitiesChange: ((Set<String>) -> Void)?
+    private var lastNotifiedEnabledRemotePluginIdentities: Set<String> = []
+
+    public var enabledRemotePluginIdentities: Set<String> {
+        guard !isSafeModeActive else { return [] }
+        var result: Set<String> = []
+        for (rawKey, plugins) in pluginChainByTrack {
+            guard case let .remoteUser(identity) = MumboTrackKey(rawKey: rawKey) else {
+                continue
+            }
+            if plugins.contains(where: { !$0.bypassed }) {
+                result.insert(identity)
+            }
+        }
+        return result
+    }
+
+    private func notifyEnabledRemotePluginIdentitiesIfChanged() {
+        let next = enabledRemotePluginIdentities
+        guard next != lastNotifiedEnabledRemotePluginIdentities else { return }
+        lastNotifiedEnabledRemotePluginIdentities = next
+        onEnabledRemotePluginIdentitiesChange?(next)
+    }
 
     public let recoveryStore: MumboSafeModeRecoveryStore
     private let userDefaults: UserDefaults

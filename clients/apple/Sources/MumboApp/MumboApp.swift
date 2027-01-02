@@ -115,6 +115,7 @@ struct MumboApp: App {
             )
         )
         _rackManager = StateObject(wrappedValue: AudioPluginRackManager.shared)
+        sessionStore.bindRemotePluginObserver(AudioPluginRackManager.shared)
         self.videoViewProvider = LiveKitVideoViewFactory(transport: transport)
         #if os(iOS)
         self.voiceCallController = MumboVoiceCallController(store: sessionStore, transport: transport)

@@ -175,4 +175,39 @@ final class OpenAPIFixturesTests: XCTestCase {
         let missingType = try dataWithoutKey("type", from: messageData)
         XCTAssertThrowsError(try decoder.decode(MumboServerEvent.self, from: missingType))
     }
+
+    func testAudioMixCapabilitiesAndTokenDescriptorOpenAPIShapeRoundTrip() throws {
+        let serverData = try loadFixture("server_info.json")
+        var serverObj = try XCTUnwrap(JSONSerialization.jsonObject(with: serverData) as? [String: Any])
+        serverObj["capabilities"] = [
+            "server_audio_mix": true,
+            "default_downlink_audio_mode": "mixed"
+        ]
+        let enrichedServer = try decoder.decode(
+            MumboServerInfo.self,
+            from: try JSONSerialization.data(withJSONObject: serverObj)
+        )
+        XCTAssertTrue(enrichedServer.supportsServerAudioMix)
+        XCTAssertEqual(enrichedServer.defaultDownlinkAudioMode, .mixed)
+
+        let tokenData = try loadFixture("join_token_response.json")
+        var tokenObj = try XCTUnwrap(JSONSerialization.jsonObject(with: tokenData) as? [String: Any])
+        tokenObj["audio_mix"] = [
+            "mode": "mixed",
+            "reason": "default",
+            "mixer_identity": "mumbo-mixer",
+            "mix_track_name": "mumbo-mix:alice",
+            "sample_rate_hz": 48000,
+            "channels": 2
+        ]
+        let enrichedToken = try decoder.decode(
+            JoinTokenResponse.self,
+            from: try JSONSerialization.data(withJSONObject: tokenObj)
+        )
+        XCTAssertEqual(enrichedToken.audioMix?.mode, .mixed)
+        XCTAssertEqual(enrichedToken.audioMix?.reason, .default)
+        XCTAssertEqual(enrichedToken.audioMix?.mixTrackName, "mumbo-mix:alice")
+        let roundTripped = try decoder.decode(JoinTokenResponse.self, from: encoder.encode(enrichedToken))
+        XCTAssertEqual(roundTripped, enrichedToken)
+    }
 }

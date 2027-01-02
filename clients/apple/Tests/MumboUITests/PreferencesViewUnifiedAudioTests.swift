@@ -163,4 +163,24 @@ final class PreferencesViewUnifiedAudioTests: XCTestCase {
             "Active backend: Hybrid (Software + Apple VPIO — may duck other apps)"
         )
     }
+
+    func testDownlinkAudioModeSectionRendersAndSyncsModeSelection() throws {
+        let suiteName = "com.mumbo.ui-downlink-prefs.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = MumboPreferencesStore(userDefaults: defaults)
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults,
+            preferences: prefs
+        )
+        let section = DownlinkAudioModeSection(store: store, preferences: prefs)
+        XCTAssertNotNil(section.body)
+
+        store.setDownlinkAudioMode(.direct)
+        XCTAssertEqual(prefs.downlinkAudioMode, .direct)
+        store.setDownlinkAudioMode(.mixed)
+        XCTAssertEqual(prefs.downlinkAudioMode, .mixed)
+    }
 }

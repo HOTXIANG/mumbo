@@ -127,4 +127,24 @@ final class StandaloneAudioMixerTests: XCTestCase {
             [.deafen, .mute, .leave, .more]
         )
     }
+
+    func testAudioPluginMixerViewSupportsRemoteUserInitialTrackAndTrackSelectionNotification() throws {
+        let suiteName = "com.mumbo.ui-remote-mixer.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = MumboSessionStore(
+            voiceTransport: MockVoiceTransport(),
+            userDefaults: defaults
+        )
+        let rack = AudioPluginRackManager(userDefaults: defaults)
+        let mixer = AudioPluginMixerView(
+            rackManager: rack,
+            store: store,
+            showsBackButton: false,
+            initialTrack: .remoteUser(identity: "bob")
+        )
+        XCTAssertNotNil(mixer.body)
+        XCTAssertEqual(Notification.Name.mumboSelectAudioMixerTrack.rawValue, "com.mumbo.apple.selectAudioMixerTrack")
+    }
 }
